@@ -138,12 +138,15 @@ async function claimBatch(db, batchSize) {
  * it to zero. A peer not present in `dispositions` this pass (no row
  * currently targets it) is left untouched — no information, no update.
  * @param {object} mgr
- * @param {Record<string, 'appended'|'parked'|'failed'>} dispositions
+ * @param {Record<string, 'appended'|'parked'|'failed'|'skipped'>} dispositions
  */
 function trackUnarmedStreaks(mgr, dispositions) {
   if (!mgr._outboxUnarmedStreaks) mgr._outboxUnarmedStreaks = new Map();
   const streaks = mgr._outboxUnarmedStreaks;
   for (const [peerId, disposition] of Object.entries(dispositions)) {
+    // `skipped` (a profile blob toward a peer that is not lk-capable) says nothing
+    // about whether the feed is armed.
+    if (disposition === "skipped") continue;
     if (disposition !== "parked") {
       streaks.delete(peerId);
       continue;
@@ -212,12 +215,15 @@ async function drainOnceInner(mgr, db, { batchSize }) {
       // delivered ahead of one that isn't durably accounted for yet.
       const dispositions = err?.dispositions || {};
       const appended = Array.isArray(err?.appended) ? err.appended : [];
+      // `skipped` (device-local profile keys: a profile blob toward a peer that is
+      // not lk-capable) is accounted for: credited like an append, never parked.
+      const skipped = Array.isArray(err?.skipped) ? err.skipped : [];
       for (const [peerId, disposition] of Object.entries(dispositions)) {
-        if (disposition !== "appended") parkedPeers.add(peerId);
+        if (disposition !== "appended" && disposition !== "skipped") parkedPeers.add(peerId);
       }
       trackUnarmedStreaks(mgr, dispositions);
       const delivered = parseDelivered(row.delivered_json);
-      for (const peerId of appended) delivered[peerId] = true;
+      for (const peerId of [...appended, ...skipped]) delivered[peerId] = true;
       await unclaimRow(db, row.id, delivered);
       emitted++;
 
@@ -236,10 +242,13 @@ async function drainOnceInner(mgr, db, { batchSize }) {
       continue;
     }
 
-    // Success shape: { lamport, appended: [peerIds] }.
+    // Success shape: { lamport, appended: [peerIds], skipped?: [peerIds] }. A
+    // `skipped` peer (device-local profile keys) counts as delivered: the lk
+    // re-emit sends it the current value once it is capable.
     emitted++;
     const delivered = parseDelivered(row.delivered_json);
     for (const peerId of result.appended) delivered[peerId] = true;
+    for (const peerId of Array.isArray(result.skipped) ? result.skipped : []) delivered[peerId] = true;
 
     const pairedIds = await getPairedPeerIds(db, mgr.localInstanceId);
     // Zero-paired-peers equivalence: Array.prototype.every() over an empty

@@ -17,6 +17,7 @@ import { getOrCreateLocalInstanceId } from "../gateway/instance-registry.js";
 import { readSetting } from "../gateway/dashboard/settings/registry.js";
 import { SYNCED_TABLES, shouldSyncRow, shouldInitInstanceSync, stripLocalOnlyColumns } from "../sharing/instance-sync.js";
 import { eraseSyncEnabled } from "./history/erase.js";
+import { stripProfileKeysFromSettingRow } from "./profile-key-settings.js";
 import {
   ensureSyncTables,
   seedCounterSql,
@@ -226,6 +227,10 @@ export async function emitOrQueue(syncManager, db, table, op, row, opts = {}) {
     // providers row's api_key belongs to this instance alone — the same strip
     // emitChange applies on its way out (instance-sync.js LOCAL_ONLY_COLUMNS).
     row = stripLocalOnlyColumns(table, row);
+    // Device-local profile keys: the four profile blobs are queued WITHOUT any
+    // profile's apiKey / apiKeySealed, so no key byte is ever at rest in the outbox
+    // (the drain's emitChange strips again before it signs).
+    if (table === "dashboard_settings") row = stripProfileKeysFromSettingRow(row);
 
     const eligible = await isDeploymentEligible(db);
     if (!eligible) return null;

@@ -9,6 +9,7 @@ import { renderScopeToggle, scopeToggleScript } from "../../../shared/scope-togg
 import { listProvidersAll } from "../../../../../shared/providers-db.js";
 import { providerRowToObject } from "../../../../../shared/provider-row.js";
 import { DEFAULT_ROUTES } from "../../../../ai/smart-router.js";
+import { withOpenedProfileKeys } from "../../../../../shared/profile-key-reader.js";
 
 // Canonical route ids the Smart Chat router dispatches to. Keep in sync
 // with DEFAULT_ROUTES in servers/gateway/ai/smart-router.js.
@@ -42,6 +43,9 @@ export default {
     const profilesResult = await db.execute({ sql: "SELECT value FROM dashboard_settings WHERE key = 'ai_profiles'", args: [] });
     let aiProfiles = [];
     try { aiProfiles = JSON.parse(profilesResult.rows[0]?.value || "[]"); } catch {}
+    // Display only (never written back): a key stored sealed (`apiKeySealed`) is
+    // opened by the gateway keyring so the masked last-4 shows it.
+    aiProfiles = withOpenedProfileKeys(aiProfiles, "ai");
 
     // Enrich pointer-mode profiles with provider row data (post-v3-strip).
     // Renderer and Edit form read `p.provider/baseUrl/models/apiKey`; for
@@ -227,7 +231,7 @@ export default {
     </div>
 
     <script>
-    var _profileData = ${JSON.stringify(aiProfiles.map(p => ({ ...p, apiKey: undefined })))};
+    var _profileData = ${JSON.stringify(aiProfiles.map(p => ({ ...p, apiKey: undefined, apiKeySealed: undefined })))};
     var _autoRoutes = ${JSON.stringify(AUTO_ROUTES.map((r) => r.id))};
     var _autoRuleToggles = ${JSON.stringify(AUTO_RULE_TOGGLES.map((r) => r.id))};
 
@@ -430,6 +434,7 @@ export default {
           delete profiles[idx].provider_id;
           delete profiles[idx].model_id;
           delete profiles[idx].apiKey;
+          delete profiles[idx].apiKeySealed; // a sealed key must not outlive the provider fields
           delete profiles[idx].baseUrl;
           delete profiles[idx].models;
           delete profiles[idx].defaultModel;
@@ -502,7 +507,8 @@ export default {
 
       try {
         const { testProfileConnection } = await import("../../../../ai/provider.js");
-        const result = await testProfileConnection(profile, db);
+        // A key stored sealed is opened for the test exactly as the reader does.
+        const result = await testProfileConnection(withOpenedProfileKeys([profile], "ai")[0], db);
         res.json(result);
       } catch (err) {
         res.json({ ok: false, error: err.message });

@@ -385,7 +385,7 @@ export class PeerManager {
     // closing while another connection stays up does not fire it. No server code
     // consumes it today (the review of the per-instance plan confirmed that).
     this.onPeerDisconnected = null;
-    this.onInstanceConnected = null; // callback(crowId, conn, remoteInstanceId|null, { peerMuxEarly }) — instance-to-instance connections
+    this.onInstanceConnected = null; // callback(crowId, conn, remoteInstanceId|null, { peerMuxEarly, lk }) — instance-to-instance connections
     this.onInstanceKeyReceived = null; // callback(remoteInstanceId, feedKeyHex) — a proven sibling advertised its outgoing Hypercore feed key
     this.onInstanceAdmitting = null; // sync (conn) => muxer|null — a sibling is being admitted: put the replication muxer on the stream before our `authenticated`
     this.getFeedKeyForInstance = null; // async (remoteInstanceId) => hex — our outgoing feed key to this specific peer instance
@@ -584,6 +584,13 @@ export class PeerManager {
       crowId: this.identity.crowId,
     };
     if (this.instanceSyncEnabled) { challengePayload.pb = 1; state.ourPb = true; }
+    // `lk` (local keys, version 1), beside `pb`: this build keeps profile keys
+    // device-local, so a stripped profile blob is safe to send it. A COMPATIBILITY
+    // claim, never a proof: the peer's `lk` is recorded only once ITS sibling proof
+    // on this same connection succeeded (_completeAdmit -> onInstanceConnected ->
+    // InstanceSyncManager#notePeerProof) and cleared on close. A false `lk` only
+    // makes an old peer receive a stripped blob, which costs only its own keys.
+    if (this.instanceSyncEnabled) challengePayload.lk = 1;
     if (this.localInstanceId) {
       challengePayload.instance_id = this.localInstanceId;
     }
@@ -857,6 +864,8 @@ export class PeerManager {
     if (state.answered || state.authenticated || state.deciding) return;
     state.answered = true;
     if (typeof msg.instance_id === "string" && msg.instance_id) state.peerInstanceId = msg.instance_id;
+    // A claim until this connection's sibling proof succeeds; only then is it passed on.
+    state.peerLk = msg.lk === 1;
 
     if (msg.cb === 1) {
       const hh = state.handshakeHashHex || hashHexOf(conn);
@@ -1174,7 +1183,7 @@ export class PeerManager {
     }
 
     if (state.kind === "instance") {
-      if (this.onInstanceConnected) fire(() => this.onInstanceConnected(crowId, conn, state.remoteInstanceId, { peerMuxEarly: state.peerMuxEarly === true }));
+      if (this.onInstanceConnected) fire(() => this.onInstanceConnected(crowId, conn, state.remoteInstanceId, { peerMuxEarly: state.peerMuxEarly === true, lk: state.peerLk === true }));
     } else if (this.onPeerConnected) {
       fire(() => this.onPeerConnected(crowId, conn));
     }

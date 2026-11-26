@@ -11,6 +11,8 @@
  * They do not self-read from the DB — call sites pass the profile in.
  */
 
+import { withOpenedProfileKeys, withoutProfileKeys } from "../../../shared/profile-key-reader.js";
+
 const ADAPTER_LOADERS = {
   openai:     () => import("./adapters/openai.js"),
   azure:      () => import("./adapters/azure.js"),
@@ -41,8 +43,10 @@ export async function getTtsProfiles(db, { includeKeys = false } = {}) {
   if (!result.rows[0]?.value) return [];
   try {
     const profiles = JSON.parse(result.rows[0].value);
-    if (!includeKeys) return profiles.map(({ apiKey, ...rest }) => rest);
-    return profiles;
+    if (!includeKeys) return withoutProfileKeys(profiles);
+    // A sealed key (`apiKeySealed: sk1:`, the at-rest form) opens only
+    // through the gateway's installed profile keyring; a plaintext one is unchanged.
+    return withOpenedProfileKeys(profiles, "tts");
   } catch { return []; }
 }
 

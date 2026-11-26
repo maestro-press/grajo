@@ -1,123 +1,26 @@
 /**
- * The profile-key transit box (`ps1:`, design §2.1) and the at-rest `sk1:` purpose of the
- * provider-key box (design §2.1, profile purpose). Every key here is a fixture.
+ * The at-rest `sk1:` purpose of the provider-key box (profile-key design §2.1, profile
+ * purpose) and the gateway-only keychain loader. Moved here from the deleted
+ * profile-key-transport test when the `ps1:` transit box was removed (profile keys no
+ * longer travel between instances). Every key here is a fixture.
  */
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { sealTransit, openTransit, TRANSIT_SETTING_KEYS } from "../servers/gateway/keychain/profile-key-transport.js";
 import { seal, open, makeProfileKeyring, isProfileSlotId } from "../servers/gateway/keychain/provider-key-box.js";
 import { loadKeychainKey, keychainKeyState } from "../servers/gateway/keychain/key.js";
-import { sealSecret } from "../servers/sharing/secret-box.js";
 import {
   hasProviderKey, isProviderKeyEnvelope, parseStoredKey, parseProfileEnvelope, isProfileKeyEnvelope,
 } from "../servers/shared/provider-key-shape.js";
 
-const scratch = mkdtempSync(join(tmpdir(), "crow-pk-transport-"));
+const scratch = mkdtempSync(join(tmpdir(), "crow-pk-sk1-"));
 after(() => { try { rmSync(scratch, { recursive: true, force: true }); } catch { /* best effort */ } });
 
-const seed = randomBytes(32);
 const sentinel = () => `sentinel-${randomUUID()}`;
-const base = { seed, settingKey: "stt_profiles", profileId: "p1" };
-
-test("transit: round trip, trimmed, and every setting key", () => {
-  const k = sentinel();
-  const env = sealTransit({ ...base, plaintext: `  ${k}\n` });
-  assert.match(env, /^ps1:[A-Za-z0-9_-]+$/);
-  assert.equal(openTransit({ ...base, stored: env }), k);
-  for (const settingKey of TRANSIT_SETTING_KEYS) {
-    const e = sealTransit({ ...base, settingKey, plaintext: k });
-    assert.equal(openTransit({ ...base, settingKey, stored: e }), k);
-  }
-});
-
-test("transit: layout is exactly gen(1) + nonce(12) + n + tag(16), no fingerprint, fresh nonce", () => {
-  const k = sentinel();
-  const a = sealTransit({ ...base, plaintext: k });
-  const b = sealTransit({ ...base, plaintext: k });
-  assert.notEqual(a, b);
-  const blob = Buffer.from(a.slice(4), "base64url");
-  assert.equal(blob.length, 1 + 12 + Buffer.byteLength(k) + 16);
-  assert.equal(blob[0], 0x01);
-  assert.notDeepEqual(blob.subarray(1, 13), Buffer.from(b.slice(4), "base64url").subarray(1, 13));
-  // The plaintext's sha256 prefix appears nowhere in the value.
-  const fp = createHash("sha256").update(k).digest("hex").slice(0, 16);
-  assert.equal(a.includes(fp), false);
-});
-
-test("transit: wrong setting key, wrong profile id, wrong seed all open null", () => {
-  const env = sealTransit({ ...base, plaintext: sentinel() });
-  assert.equal(openTransit({ ...base, settingKey: "tts_profiles", stored: env }), null);
-  assert.equal(openTransit({ ...base, profileId: "p2", stored: env }), null);
-  assert.equal(openTransit({ ...base, seed: randomBytes(32), stored: env }), null);
-});
-
-test("transit: flipped or unknown generation byte, truncation, bad base64 all open null (never throw)", () => {
-  const env = sealTransit({ ...base, plaintext: sentinel() });
-  const blob = Buffer.from(env.slice(4), "base64url");
-  const withGen = (g) => { const c = Buffer.from(blob); c[0] = g; return "ps1:" + c.toString("base64url"); };
-  assert.equal(openTransit({ ...base, stored: withGen(0x02) }), null);
-  assert.equal(openTransit({ ...base, stored: withGen(0x00) }), null);
-  assert.equal(openTransit({ ...base, stored: withGen(0x81) }), null);
-  assert.equal(openTransit({ ...base, stored: "ps1:" + blob.subarray(0, 20).toString("base64url") }), null);
-  assert.equal(openTransit({ ...base, stored: "ps1:" }), null);
-  assert.equal(openTransit({ ...base, stored: "ps1:!!!not base64!!!" }), null);
-  assert.equal(openTransit({ ...base, stored: env + "=" }), null);
-  const flipped = Buffer.from(blob); flipped[flipped.length - 1] ^= 1;
-  assert.equal(openTransit({ ...base, stored: "ps1:" + flipped.toString("base64url") }), null);
-  for (const junk of [undefined, null, 5, {}, "", "keep", "plain-key"]) {
-    assert.equal(openTransit({ ...base, stored: junk }), null);
-  }
-  assert.equal(openTransit({ seed: null, settingKey: "stt_profiles", profileId: "p1", stored: env }), null);
-  assert.equal(openTransit({ ...base, settingKey: "providers", stored: env }), null);
-  assert.equal(openTransit(), null);
-});
-
-test("transit: profile ids are bounded and well-formed; the envelope is capped before decoding", () => {
-  const k = sentinel();
-  const long = "a".repeat(256);
-  const env = sealTransit({ ...base, profileId: long, plaintext: k });
-  assert.equal(openTransit({ ...base, profileId: long, stored: env }), k);
-  for (const bad of ["a".repeat(257), "\ud800", "x\udc00y", ""]) {
-    assert.throws(() => sealTransit({ ...base, profileId: bad, plaintext: k }));
-    assert.equal(openTransit({ ...base, profileId: bad, stored: env }), null);
-  }
-  // 8 KiB cap: a huge (even valid-looking) value is refused without being decoded.
-  assert.equal(openTransit({ ...base, stored: "ps1:" + "A".repeat(9000) }), null);
-  const key = { id: "0123456789abcdef", seed: randomBytes(32) };
-  assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: "sk1:0123456789abcdef:0123456789abcdef:" + "A".repeat(9000), key }), null);
-  assert.equal(isProfileSlotId("stt/" + "a".repeat(256)), true);
-  assert.equal(isProfileSlotId("stt/" + "a".repeat(257)), false);
-  assert.equal(isProfileSlotId("stt/\ud800"), false);
-  assert.throws(() => seal({ purpose: "profile", slotId: "stt/" + "a".repeat(257), plaintext: k, key }));
-});
-
-test("transit: seal refuses with fixed, value-free errors", () => {
-  const k = sentinel();
-  for (const args of [
-    { ...base, plaintext: "" }, { ...base, plaintext: "   " }, { ...base, plaintext: 5 },
-    { ...base, seed: null, plaintext: k }, { ...base, seed: Buffer.alloc(8), plaintext: k },
-    { ...base, settingKey: "providers", plaintext: k }, { ...base, profileId: "", plaintext: k },
-  ]) {
-    assert.throws(() => sealTransit(args), (e) => !String(e.message).includes(k) && !String(e.stack).includes(k));
-  }
-});
-
-test("transit: an sk1: is not a ps1: and a ps1: is not an sk1:; enc:v1: from the same seed does not open", () => {
-  const key = { id: randomBytes(8).toString("hex"), seed: randomBytes(32) };
-  const k = sentinel();
-  const sk = seal({ purpose: "profile", slotId: "stt/p1", plaintext: k, key });
-  assert.equal(openTransit({ ...base, stored: sk }), null);
-  const ps = sealTransit({ ...base, plaintext: k });
-  assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: ps, key }), null);
-  assert.equal(openTransit({ ...base, stored: sealSecret(k, { seed }) }), null);
-  // The same bytes re-prefixed do not cross over either.
-  assert.equal(openTransit({ ...base, stored: "ps1:" + sk.split(":")[3] }), null);
-});
 
 // ─── sk1: at rest (the profile purpose of the P1a box) ───────────────────────
 const keyA = { id: "0123456789abcdef", seed: randomBytes(32) };
@@ -222,15 +125,15 @@ test("mint: the loader creates nothing in a stdio-like env with no key file", ()
   assert.deepEqual(readdirSync(home2), []);
 });
 
-test("mint: the new modules import no minting or identity code and nothing in production calls them", () => {
-  for (const f of ["servers/gateway/keychain/profile-key-transport.js", "servers/gateway/ai/profile-keys.js"]) {
-    const src = readFileSync(new URL("../" + f, import.meta.url), "utf8");
-    assert.equal(/createKeychainKey|ensureWriteKey|sharing\/identity|secret-box/.test(src), false, f);
-  }
-  // Inert: no production file imports either module (this PR is a library plus tests).
-  assert.deepEqual(productionImportersOfNewModules(), []);
+test("mint: the helper imports no minting or identity code, and only the gateway's keyring install calls it", () => {
+  const src = readFileSync(new URL("../servers/gateway/ai/profile-keys.js", import.meta.url), "utf8");
+  assert.equal(/createKeychainKey|ensureWriteKey|sharing\/identity|secret-box/.test(src), false);
+  // The transit box is gone; the one production caller of the helper and of the
+  // profile purpose is the gateway's boot install of the profile keyring.
+  assert.equal(existsSync(new URL("../servers/gateway/keychain/profile-key-transport.js", import.meta.url)), false);
+  assert.deepEqual(productionImportersOfProfileKeys(), ["servers/gateway/keychain/profile-keys-install.js"]);
 });
-function productionImportersOfNewModules() {
+function productionImportersOfProfileKeys() {
   const root = new URL("..", import.meta.url).pathname;
   const hits = [];
   const walk = (dir) => {
@@ -238,12 +141,12 @@ function productionImportersOfNewModules() {
       if (e.name === "node_modules" || e.name === ".git" || e.name === "tests") continue;
       const p = join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else if (/\.(m?js)$/.test(e.name) && !/profile-key-transport\.js$|ai\/profile-keys\.js$/.test(p)) {
+      else if (/\.(m?js)$/.test(e.name) && !/ai\/profile-keys\.js$/.test(p)) {
         const s = readFileSync(p, "utf8");
-        if ((/(?:from|import\(|require\()\s*["'][^"']*(?:profile-key-transport|profile-keys)\.js["']/.test(s) || /makeProfileKeyring|PROFILE_KEY_PURPOSE|purpose:\s*["']profile["']/.test(s)) && !p.endsWith("keychain/provider-key-box.js")) hits.push(p.slice(root.length));
+        if ((/(?:from|import\(|require\()\s*["'][^"']*(?:profile-key-transport|ai\/profile-keys)\.js["']/.test(s) || /makeProfileKeyring|PROFILE_KEY_PURPOSE|purpose:\s*["']profile["']/.test(s)) && !p.endsWith("keychain/provider-key-box.js")) hits.push(p.slice(root.length));
       }
     }
   };
   for (const d of ["servers", "scripts", "bundles"]) { try { walk(join(root, d)); } catch { /* absent */ } }
-  return hits;
+  return hits.sort();
 }

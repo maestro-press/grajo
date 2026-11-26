@@ -205,6 +205,23 @@ const CR_VERSION = 1;
 // proof, so release 2 must treat the gate it feeds as a COMPATIBILITY check (would that peer
 // break on a bound value?) and never as a security proof of what the peer can do.
 const SA_VERSION = 2;
+// `lk` (local keys, version 1), advertised UNCONDITIONALLY beside `cr`/`pb`/`sm`/`sa` by every
+// CR-capable hello of this build: "this build keeps profile keys device-local (it strips them on
+// the way out and keeps its own on the way in), so a stripped profile blob is safe to send it".
+//
+// A COMPATIBILITY CLAIM, NOT A PROOF, exactly like `sa`: it is recorded
+// (InstanceSyncManager#notePeerProof) only on a connection whose own challenge-response /
+// pair-binding proof succeeded, cleared when that connection closes, and never trusted for
+// anything but "may I send this peer a stripped blob". A false `lk` only makes an OLD peer
+// receive a stripped blob, and that costs only that peer's own keys (an old build replaces its
+// stored blob wholesale). No entry ever carries a key, so a lie discloses nothing.
+const LK_VERSION = 1;
+/** Record a proven tailnet connection and whether it advertised `lk`. Never throws. */
+function noteLk(ism, peerId, ws, hello) {
+  try {
+    ism?.notePeerProof?.(peerId, ws, { lk: hello?.lk === LK_VERSION });
+  } catch { /* a compatibility flag is best effort */ }
+}
 const NONCE_RE = /^[0-9a-f]{16,128}$/;
 function crRespMessage(serverId, clientId, clientNonce, serverNonce) {
   return `cr-resp:${serverId}:${clientId}:${clientNonce}:${serverNonce}`;
@@ -929,6 +946,7 @@ async function handleAcceptedConnection(ws, peerHandshake, c1Raw, frameReader, c
   if (negotiateSm) ourHs.sm = SM_VERSION;
   // Advertised by every CR-capable (non-legacy) server hello, beside cr_sig/pb_mac/sm.
   if (useCr) ourHs.sa = SA_VERSION;
+  if (useCr) ourHs.lk = LK_VERSION;
   const s1Text = JSON.stringify(ourHs);
   ws.send(s1Text);
 
@@ -995,6 +1013,8 @@ async function handleAcceptedConnection(ws, peerHandshake, c1Raw, frameReader, c
     }
     await markPeerCr(ctx, remoteInstanceId);
     await markPeerSa(ctx, remoteInstanceId, peerHandshake.sa);
+    // Proven (cr_proof, and the pair decision): its `lk` may now count (see LK_VERSION).
+    noteLk(instanceSyncManager, remoteInstanceId, ws, peerHandshake);
     // Our own dial may have started while we waited for the proof.
     if (fallbackRefused()) {
       ws.close(1013, "already linked");
@@ -1332,7 +1352,7 @@ export class PeerDialer {
         const offerSm = sessionOn(this.ctx) && offerPb;
         const sessionMode = this.ctx.pairBindingMode ?? pairBindingMode();
         const ourHs = buildHandshakePayload(identity, instanceSyncManager.localInstanceId, await resolveSelfAddress(this.ctx),
-          this.ctx.legacyHandshake ? null : { cr: CR_VERSION, sa: SA_VERSION, ...(offerPb ? { pb: PB_VERSION } : {}), ...(offerSm ? { sm: SM_VERSION } : {}) });
+          this.ctx.legacyHandshake ? null : { cr: CR_VERSION, sa: SA_VERSION, lk: LK_VERSION, ...(offerPb ? { pb: PB_VERSION } : {}), ...(offerSm ? { sm: SM_VERSION } : {}) });
         const c1Text = JSON.stringify(ourHs);
         ws.send(c1Text);
         // Read server handshake — with its exact bytes (the transcript's other half).
@@ -1458,6 +1478,8 @@ export class PeerDialer {
             ws.send(JSON.stringify(proofFrame));
             await markPeerCr(this.ctx, remoteInstanceId);
             await markPeerSa(this.ctx, remoteInstanceId, serverHs.sa);
+            // Proven (cr_sig verified, pair decided): its `lk` may now count (see LK_VERSION).
+            noteLk(instanceSyncManager, remoteInstanceId, ws, serverHs);
           } else if (await peerCrRequired(this.ctx, remoteInstanceId)) {
             console.warn(`[tailnet-sync] ${wsUrl} answered without challenge-response, but this peer has done CR before (replay or downgrade); closing`);
             recordDialFailure(peerId, `${wsUrl}: answered without challenge-response (downgrade refused)`);

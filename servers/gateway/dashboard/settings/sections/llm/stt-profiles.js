@@ -13,6 +13,7 @@ import { escapeHtml } from "../../../shared/components.js";
 import { upsertSetting } from "../../registry.js";
 import { PROVIDER_INFO } from "../../../../ai/stt/index.js";
 import { renderScopeToggle, scopeToggleScript } from "../../../shared/scope-toggle.js";
+import { withOpenedProfileKeys } from "../../../../../shared/profile-key-reader.js";
 
 /**
  * Make `id` the one default STT profile. False when no profile has that id
@@ -60,6 +61,9 @@ export default {
     });
     let profiles = [];
     try { profiles = JSON.parse(result.rows[0]?.value || "[]"); } catch {}
+    // Display only (never written back): a key stored sealed (`apiKeySealed`) is
+    // opened by the gateway keyring so the masked last-4 shows it.
+    profiles = withOpenedProfileKeys(profiles, "stt");
 
     const providerOptions = Object.entries(PROVIDER_INFO)
       .map(([id, info]) => `<option value="${id}">${escapeHtml(info.name)}${info.supportsStreaming ? " (streaming)" : ""}</option>`)
@@ -141,7 +145,7 @@ export default {
       </div>
 
       <script>
-      var _sttProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined })))};
+      var _sttProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined, apiKeySealed: undefined })))};
 
       function editSttProfile(id) {
         var p = _sttProfileData.find(function(x){return x.id===id});
@@ -333,7 +337,8 @@ export default {
       if (!profile) { res.json({ ok: false, error: "Profile not found" }); return true; }
       try {
         const { testSttProfile } = await import("../../../../ai/stt/index.js");
-        const result = await testSttProfile(profile);
+        // A key stored sealed is opened for the test exactly as the reader does.
+        const result = await testSttProfile(withOpenedProfileKeys([profile], "stt")[0]);
         res.json(result);
       } catch (err) {
         res.json({ ok: false, error: err.message });
