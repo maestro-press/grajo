@@ -106,9 +106,8 @@ const GUARDED_MODULES = [
   // read either could open every saved provider key and every add-on secret.
   "servers/gateway/keychain/key.js",
   "servers/gateway/keychain/provider-key-box.js",
-  // Profile-key sync (the `ps1:` transit box and the one helper that calls the box for
-  // the `profile` purpose): gateway-only, never bot-reachable.
-  "servers/gateway/keychain/profile-key-transport.js",
+  // The profile-key helper (the one module that calls the box for the `profile`
+  // purpose): gateway-only, never bot-reachable.
   "servers/gateway/ai/profile-keys.js",
 ].map((p) => resolve(ROOT, p));
 

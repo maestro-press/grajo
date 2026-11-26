@@ -16,6 +16,7 @@ import { readSetting, writeSetting, getSettingScope } from "../../registry.js";
 import { renderScopeToggle, scopeToggleScript } from "../../../shared/scope-toggle.js";
 import { listProviders, resolveProvider } from "../../../../ai/resolve-provider.js";
 import { analyzeImage } from "../../../../ai/vision.js";
+import { profileKeyOf } from "../../../../../shared/profile-key-reader.js";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve as resolvePath } from "node:path";
@@ -45,9 +46,11 @@ async function resolveProfileToConfig(profile, db) {
     return resolveProvider(profile.provider_id, profile.model_id, db);
   }
   if (!profile?.baseUrl || !profile?.model) return null;
+  // A sealed key (`apiKeySealed: sk1:`, the at-rest form) opens through
+  // the gateway's installed profile keyring; a plaintext `apiKey` is used as before.
   return {
     baseUrl: profile.baseUrl,
-    apiKey: profile.apiKey || "none",
+    apiKey: profileKeyOf(profile, "vision") || "none",
     model: profile.model,
   };
 }
@@ -180,7 +183,7 @@ export default {
       </div>
 
       <script>
-      var _visionProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined })))};
+      var _visionProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined, apiKeySealed: undefined })))};
       var _providerModels = ${providerModels};
 
       function vpModeChange() {
@@ -330,7 +333,7 @@ export default {
         if (profile_mode === "pointer") {
           p.provider_id = (provider_id || "").trim() || undefined;
           p.model_id = (model_id || "").trim() || undefined;
-          delete p.baseUrl; delete p.apiKey; delete p.model;
+          delete p.baseUrl; delete p.apiKey; delete p.apiKeySealed; delete p.model;
           if (!p.provider_id) throw new Error("provider_id required in pointer mode");
         } else {
           p.baseUrl = (profile_base_url || "").trim();

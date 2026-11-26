@@ -19,6 +19,7 @@ import { guardedFetch } from "./adapter-guard.js";
 import { timeoutSignal, AI_TIMEOUT_MS } from "../../shared/http-timeout.js";
 import { providerKeyUnreadable } from "../../shared/provider-row.js";
 import { PROVIDER_KEY_UNREADABLE } from "../../shared/provider-keyring.js";
+import { withOpenedProfileKeys, withoutProfileKeys } from "../../shared/profile-key-reader.js";
 
 // Lazy-loaded adapter modules
 const ADAPTER_LOADERS = {
@@ -165,10 +166,10 @@ export async function getAiProfiles(db, { includeKeys = false } = {}) {
   if (!result.rows[0]?.value) return [];
   try {
     const profiles = JSON.parse(result.rows[0].value);
-    if (!includeKeys) {
-      return profiles.map(({ apiKey, ...rest }) => rest);
-    }
-    return profiles;
+    if (!includeKeys) return withoutProfileKeys(profiles);
+    // A key stored sealed (`apiKeySealed: sk1:`) is opened by the gateway's
+    // installed profile keyring; anywhere else it reads as no key. A plaintext `apiKey` is returned exactly as before.
+    return withOpenedProfileKeys(profiles, "ai");
   } catch { return []; }
 }
 

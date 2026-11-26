@@ -65,6 +65,10 @@ import { noticeProviderKeyNeeded } from "../shared/provider-key-need.js";
 import { hasProviderKey } from "../shared/provider-key-shape.js";
 import { providerEndpointChanged, noticeProviderEndpointHeld } from "../shared/provider-endpoint.js";
 import { withWriteContext, peerWriteContext } from "../shared/history/write-context.js";
+// Profile keys are device-local (servers/shared/profile-key-settings.js): a pure,
+// dependency-free module. instance-sync.js never imports the keychain, the key box
+// or the profile-key helper (tests/profile-key-local-lazy-import.test.js).
+import { isProfileKeySetting, PROFILE_KEY_SETTINGS, stripProfileKeysFromSettingRow, restoreLocalProfileKeys } from "../shared/profile-key-settings.js";
 import {
   applyRemoteErasure,
   eraseLiveRowStatements,
@@ -1830,6 +1834,15 @@ export class InstanceSyncManager {
     // construction so ALL feed-open paths (eagerInitPairedPeers, tailnet-sync,
     // boot.js) are gated uniformly. See shouldInitInstanceSync().
     this.feedsDisabled = !shouldInitInstanceSync({ argv: process.argv, env: process.env });
+
+    // Device-local profile keys, the `lk` compatibility flag (all in memory: it is
+    // a fact about a LIVE connection, so a restart forgets it and the next proven
+    // connection re-establishes it).
+    this._peerProofs = new Map();         // peerId -> Map<conn, {lk: boolean}> (proven connections only)
+    this._lastProofLk = new Map();        // peerId -> lk of the most recent proven connection
+    this._lkSkipped = new Map();          // peerId -> Set<setting key> skipped for it (not lk-capable)
+    this._lkReemits = new Map();          // peerId -> in-flight re-emit promise (tests await it)
+    this._lkReemittedConns = new WeakSet(); // connections a re-emit already ran for (once per connection)
   }
 
   /**
@@ -2892,6 +2905,162 @@ export class InstanceSyncManager {
     if (inFeed) inFeed.replicate(stream, { live: true });
   }
 
+  /* ------------------------------------- device-local profile keys (lk) */
+
+  /**
+   * Is `peerId` lk-capable RIGHT NOW: its most recent proven connection advertised
+   * `lk`, and a proven connection that advertised it is still open.
+   */
+  isPeerLkCapable(peerId) {
+    if (this._lastProofLk?.get(peerId) !== true) return false;
+    for (const v of this._peerProofs?.get(peerId)?.values() ?? []) if (v.lk) return true;
+    return false;
+  }
+
+  /**
+   * Record one PROVEN connection to a peer and whether it advertised `lk` (local
+   * keys, version 1). The transports call this only AFTER that connection's own
+   * proof succeeded: tailnet after the challenge-response (and pair-binding)
+   * verification, hyperswarm after the sibling proof admitted it (and before
+   * replicate starts). Cleared when that connection closes.
+   *
+   * `lk` IS A COMPATIBILITY CLAIM, NOT A PROOF. It is not covered by any signature;
+   * it says "this build strips profile keys on the way out and keeps its own on the
+   * way in, so a stripped blob is safe to send it". A false `lk` only makes an OLD
+   * peer receive a stripped blob, and that costs only that peer's own keys (an old
+   * build replaces its whole stored blob); it never discloses a key, because no
+   * entry carries one.
+   *
+   * A not-capable -> capable transition re-emits the current value of the four
+   * profile settings to that peer (stripped, preserve mode), at most once per
+   * connection, outside any apply chain.
+   */
+  notePeerProof(peerId, conn, { lk = false } = {}) {
+    if (typeof peerId !== "string" || !peerId || !conn) return;
+    // A connection that already closed (it went away during the transport's awaits)
+    // is never recorded: its close event has fired and would never clear it.
+    if (conn.destroyed === true || conn.closed === true) return;
+    if (typeof conn.readyState === "number" && conn.readyState !== 1) return;
+    const capable = lk === true;
+    const wasCapable = this.isPeerLkCapable(peerId);
+    let conns = this._peerProofs.get(peerId);
+    if (!conns) { conns = new Map(); this._peerProofs.set(peerId, conns); }
+    if (!conns.has(conn)) {
+      const drop = () => this._dropPeerProof(peerId, conn);
+      try {
+        if (typeof conn.once === "function") conn.once("close", drop);
+        else if (typeof conn.on === "function") conn.on("close", drop);
+      } catch { /* a stream that cannot be watched is dropped by teardown instead */ }
+    }
+    conns.set(conn, { lk: capable });
+    this._lastProofLk.set(peerId, capable);
+    if (!capable || wasCapable) return;
+    if (this._lkReemittedConns.has(conn)) return;
+    this._lkReemittedConns.add(conn);
+    this._scheduleLkReemit(peerId);
+  }
+
+  /** A proven connection closed: its lk record goes with it. */
+  _dropPeerProof(peerId, conn) {
+    const conns = this._peerProofs.get(peerId);
+    if (!conns) return;
+    conns.delete(conn);
+    if (conns.size === 0 && this._peerProofs.get(peerId) === conns) this._peerProofs.delete(peerId);
+  }
+
+  /**
+   * Should `entry` be SKIPPED for `peerId` (a profile blob toward a peer that is not
+   * lk-capable now)? Records the setting key in the peer's in-memory skipped set.
+   *
+   * NEVER DOWNGRADE A BOX ACROSS lk. This gate judges the peer when the entry is
+   * appended, not when it is replicated: an entry appended while the peer was
+   * lk-capable but not yet replicated stays in our out-feed, and if that peer is
+   * then rolled back to pre-lk code it will replicate the stripped blob and replace
+   * its whole stored value with it, wiping its own keys.
+   */
+  _lkSkips(peerId, entry) {
+    if (!this._lkSkipped) return false; // a partial test receiver: no lk state
+    if (entry?.table !== "dashboard_settings" || !isProfileKeySetting(entry?.row?.key)) return false;
+    if (this.isPeerLkCapable(peerId)) return false;
+    let set = this._lkSkipped.get(peerId);
+    if (!set) { set = new Set(); this._lkSkipped.set(peerId, set); }
+    set.add(entry.row.key);
+    return true;
+  }
+
+  /** Snapshot of skipped profile settings per peer (observability; synchronous). */
+  skippedProfileKeyStats() {
+    const out = {};
+    for (const [peerId, set] of this._lkSkipped) if (set.size) out[peerId] = [...set].sort();
+    return out;
+  }
+
+  /** Queue the lk re-emit on its own task (never inside _applyEntry). */
+  _scheduleLkReemit(peerId) {
+    const prior = this._lkReemits.get(peerId) || Promise.resolve();
+    const run = prior
+      .catch(() => {})
+      .then(() => new Promise((r) => setImmediate(r)))
+      .then(() => this._reemitProfileSettingsTo(peerId))
+      .catch((err) => { console.warn(`[instance-sync] profile settings re-emit to ${String(peerId).slice(0, 12)} failed: ${err?.message}`); return 0; });
+    this._lkReemits.set(peerId, run);
+    run.finally(() => { if (this._lkReemits.get(peerId) === run) this._lkReemits.delete(peerId); });
+    return run;
+  }
+
+  /** Test seam: settle once every queued lk re-emit for `peerId` has run. */
+  async _lkReemitIdle(peerId) {
+    for (;;) {
+      const p = this._lkReemits.get(peerId);
+      if (!p) return;
+      await p;
+    }
+  }
+
+  /**
+   * Re-emit the CURRENT value of the four profile settings to ONE peer: a fresh
+   * read, stripped by emitChange like every emit, in preserve mode (the row's own
+   * lamport_ts and lamport_origin), so a newer edit the peer made meanwhile wins by
+   * LWW. Each append is serialized on that peer's append chain (emitChange ->
+   * _appendToPeer), and the gate there sends nothing if the peer stopped being
+   * capable meanwhile. An empty value IS re-emitted (unlike
+   * reemitSyncableSettingsOnce): a deliberate `""` clear made while the peer was not
+   * capable must still reach it, it carries no key, and preserve mode keeps it from
+   * beating a newer value. Clears the peer's skipped set when every row reached its
+   * feed (appended, or parked for the arming feed).
+   * @returns {Promise<number>} rows emitted
+   */
+  async _reemitProfileSettingsTo(peerId) {
+    if (this.feedsDisabled) return 0;
+    const hasOrigin = await settingsOriginReady(this.db);
+    const { rows } = await this.db.execute({
+      sql: `SELECT key, value, lamport_ts${hasOrigin ? ", lamport_origin" : ""} FROM dashboard_settings WHERE key IN (${PROFILE_KEY_SETTINGS.map(() => "?").join(", ")})`,
+      args: [...PROFILE_KEY_SETTINGS],
+    });
+    let emitted = 0;
+    let missed = false;
+    for (const row of rows) {
+      if (typeof row.value !== "string") continue;
+      const dispositions = {};
+      try {
+        await this.emitChange("dashboard_settings", "update", {
+          key: row.key,
+          value: row.value,
+          instance_id: null,
+          lamport_origin: normalizeLamportOrigin(row.lamport_origin),
+        }, { lamportTs: Number(row.lamport_ts) || 0, onlyPeers: [peerId], dispositions });
+      } catch (err) {
+        console.warn(`[instance-sync] profile settings re-emit of ${row.key} failed: ${err?.message}`);
+        missed = true;
+        continue;
+      }
+      if (dispositions[peerId] === "appended" || dispositions[peerId] === "parked") emitted++;
+      else missed = true;
+    }
+    if (!missed) this._lkSkipped.delete(peerId);
+    return emitted;
+  }
+
   /** Chain helper: run taskFn as the next link on peerId's append chain. */
   async _chainAppendTask(peerId, taskFn) {
     const prior = this._appendLocks.get(peerId) || Promise.resolve();
@@ -2918,14 +3087,23 @@ export class InstanceSyncManager {
    * drain": a mid-batch revoke/disarm discards parked slots, which would
    * silently lose an entry the strict caller believes is durably accounted
    * for). Live (non-strict) callers keep the pre-existing park behavior.
+   *
+   * `'skipped'` (device-local profile keys): a `dashboard_settings` entry of one of
+   * the four profile settings, toward a peer that is not lk-capable on a live
+   * connection right now (an old build, or not connected). An OLD peer replaces the
+   * whole stored blob with what it receives, so a stripped blob would wipe ITS own
+   * keys. Nothing is appended and nothing is parked (in either mode); the setting
+   * key joins `_lkSkipped[peerId]`, and the not-capable -> capable transition
+   * re-emits the current value. A strict caller counts it as delivered.
    * @param {string} peerId
    * @param {object} entry
    * @param {{strict?: boolean}} [opts]
-   * @returns {Promise<'appended'|'parked'|'failed'>}
+   * @returns {Promise<'appended'|'parked'|'failed'|'skipped'>}
    */
   async _appendToPeer(peerId, entry, opts = {}) {
     const strict = !!opts.strict;
     return this._chainAppendTask(peerId, async () => {
+      if (this._lkSkips(peerId, entry)) return "skipped";
       const feed = this.outFeeds.get(peerId);
       if (feed) {
         try {
@@ -2967,6 +3145,9 @@ export class InstanceSyncManager {
       }
       let n = 0;
       for (const entry of slot) {
+        // A parked profile blob goes only to a peer that is STILL lk-capable; the
+        // next capable transition re-emits the current value otherwise.
+        if (this._lkSkips(peerId, entry)) continue;
         try {
           await feed.append(entry);
           n++;
@@ -3064,6 +3245,11 @@ export class InstanceSyncManager {
     // Apply per-table outbound transform (e.g. NULL project_id on notes).
     const transform = OUTBOUND_TRANSFORMS[table];
     if (transform) cleanRow = transform(cleanRow);
+    // Device-local profile keys: the four profile blobs leave WITHOUT apiKey /
+    // apiKeySealed in any profile, BEFORE the entry is signed. Every emit path runs
+    // through here (a live save, reemitSyncableSettingsOnce, the outbox drain, the
+    // lk re-emit), and a parked entry was stripped when it was signed.
+    if (table === "dashboard_settings") cleanRow = stripProfileKeysFromSettingRow(cleanRow);
 
     // M6: a synced setting names the instance that WROTE its Lamport inside the
     // row, so an equal-Lamport tie breaks the same on every Crow. A live write
@@ -3126,25 +3312,16 @@ export class InstanceSyncManager {
     // peers park in _pendingPeerEmits and ride when the feed arms (2c C3 — the
     // boot-window fix; previously they were silently dropped while the caller
     // saw a valid lamport).
-    let pairedIds = [];
-    let revokedIds = new Set();
-    try {
-      const { rows } = await this.db.execute({
-        sql: "SELECT id, status FROM crow_instances WHERE status IN ('active','offline','revoked') AND id != ?",
-        args: [this.localInstanceId],
-      });
-      pairedIds = rows.filter((r) => r.status !== "revoked").map((r) => r.id);
-      revokedIds = new Set(rows.filter((r) => r.status === "revoked").map((r) => r.id));
-    } catch {
-      pairedIds = []; // degraded: armed feeds below still get the entry
-    }
-    // A revoked peer gets nothing, even if its out-feed is still armed — the
-    // revoke may have come from another process (the stdio crow-sharing MCP
-    // tool) whose in-process feed teardown never reached this manager.
-    const targets = new Set([...pairedIds, ...this.outFeeds.keys()].filter((id) => !revokedIds.has(id)));
+    const targets = await this._emitTargets(opts);
+    // `opts.dispositions` (an object) collects each target's disposition, in both
+    // modes (the lk re-emit reads it).
+    const collect = opts?.dispositions && typeof opts.dispositions === "object" ? opts.dispositions : null;
 
     if (!opts.strict) {
-      await Promise.all([...targets].map((peerId) => this._appendToPeer(peerId, entry)));
+      await Promise.all([...targets].map(async (peerId) => {
+        const d = await this._appendToPeer(peerId, entry);
+        if (collect) collect[peerId] = d;
+      }));
       return lamportTs;
     }
 
@@ -3165,17 +3342,52 @@ export class InstanceSyncManager {
         dispositions[peerId] = await this._appendToPeer(peerId, entry, { strict: true });
       }),
     );
+    if (collect) Object.assign(collect, dispositions);
     const appended = Object.keys(dispositions).filter((peerId) => dispositions[peerId] === "appended");
-    if (appended.length !== targets.size) {
+    // `skipped` (a profile blob toward a peer that is not lk-capable right now) is
+    // accounted for: the lk re-emit sends that peer the current value once it is
+    // capable, so the drain counts it as delivered and never stalls on it.
+    const skipped = Object.keys(dispositions).filter((peerId) => dispositions[peerId] === "skipped");
+    if (appended.length + skipped.length !== targets.size) {
       const err = new Error(
         `[instance-sync] strict emitChange: not all peers appended (table=${table} op=${op}, ` +
           `dispositions=${JSON.stringify(dispositions)})`,
       );
       err.dispositions = dispositions;
       err.appended = appended;
+      err.skipped = skipped;
       throw err;
     }
-    return { lamport: lamportTs, appended };
+    return { lamport: lamportTs, appended, skipped };
+  }
+
+  /**
+   * Every peer an emit targets: each PAIRED peer (armed or not) plus any armed
+   * feed not (yet) in the registry, minus revoked rows. `opts.onlyPeers` narrows it
+   * (the lk re-emit sends to one peer).
+   */
+  async _emitTargets(opts = {}) {
+    let pairedIds = [];
+    let revokedIds = new Set();
+    try {
+      const { rows } = await this.db.execute({
+        sql: "SELECT id, status FROM crow_instances WHERE status IN ('active','offline','revoked') AND id != ?",
+        args: [this.localInstanceId],
+      });
+      pairedIds = rows.filter((r) => r.status !== "revoked").map((r) => r.id);
+      revokedIds = new Set(rows.filter((r) => r.status === "revoked").map((r) => r.id));
+    } catch {
+      pairedIds = []; // degraded: armed feeds below still get the entry
+    }
+    // A revoked peer gets nothing, even if its out-feed is still armed — the
+    // revoke may have come from another process (the stdio crow-sharing MCP
+    // tool) whose in-process feed teardown never reached this manager.
+    let targets = [...pairedIds, ...this.outFeeds.keys()].filter((id) => !revokedIds.has(id));
+    if (Array.isArray(opts?.onlyPeers)) {
+      const only = new Set(opts.onlyPeers);
+      targets = targets.filter((id) => only.has(id));
+    }
+    return new Set(targets);
   }
 
   /**
@@ -3792,12 +4004,44 @@ export class InstanceSyncManager {
     // Same Lamport, same bytes, same writer: nothing would change.
     if (lamportTs === localTs && existing[0]?.value === row.value && origin === localOrigin) return;
 
+    // An inbound delete removes the local row, for the four profile settings too
+    // (ordinary LWW, keys and all; no code emits a delete of one of them today).
     if (op === "delete") {
       await this.db.execute({
         sql: `DELETE FROM dashboard_settings WHERE key = ?`,
         args: [row.key],
       });
       return;
+    }
+
+    // Device-local profile keys (AFTER the LWW decision above said apply): every
+    // incoming profile loses whatever key field the sender put in it, from ANY
+    // sender (an old peer still sends its plaintext keys), and gets THIS
+    // instance's own key for the same profile id, if any. Nothing from a peer's key
+    // field is ever written. An incoming blob that does not parse leaves the local
+    // row exactly as it is. Never emits; never throws past here.
+    // A profile whose DESTINATION the peer moved (provider, endpoint, pointer ->
+    // direct) while we hold a key for it keeps our whole local profile, so our key is
+    // never attached to an endpoint a peer chose; a shape mismatch against a keyed
+    // local blob keeps the whole local row (servers/shared/profile-key-settings.js).
+    let value = row.value ?? "";
+    if (isProfileKeySetting(row.key)) {
+      let r;
+      try {
+        r = restoreLocalProfileKeys(row.value ?? "", existing[0]?.value, row.key);
+      } catch {
+        r = { keep: true, reason: "error" };
+      }
+      if (r.keep) {
+        console.warn(r.reason === "shape"
+          ? `[instance-sync] ${row.key}: incoming blob shape differs from the local one, which holds keys; the local row is kept`
+          : `[instance-sync] ${row.key}: incoming value could not be applied safely; the local row is kept`);
+        return;
+      }
+      if (r.moved > 0) {
+        console.warn(`[instance-sync] ${row.key}: ${r.moved} profile(s) whose destination moved kept their local copy`);
+      }
+      value = r.value;
     }
 
     if (hasOrigin) {
@@ -3807,7 +4051,7 @@ export class InstanceSyncManager {
               ON CONFLICT(key) DO UPDATE SET
                 value = excluded.value, updated_at = datetime('now'), lamport_ts = excluded.lamport_ts,
                 lamport_origin = excluded.lamport_origin`,
-        args: [row.key, row.value ?? "", lamportTs, origin],
+        args: [row.key, value, lamportTs, origin],
       });
       return;
     }
@@ -3816,7 +4060,7 @@ export class InstanceSyncManager {
             VALUES (?, ?, datetime('now'), ?)
             ON CONFLICT(key) DO UPDATE SET
               value = excluded.value, updated_at = datetime('now'), lamport_ts = excluded.lamport_ts`,
-      args: [row.key, row.value ?? "", lamportTs],
+      args: [row.key, value, lamportTs],
     });
   }
 
@@ -5795,6 +6039,10 @@ export class InstanceSyncManager {
     this._appendLocks.delete(remoteInstanceId);
     // 2d C3: a closed/revoked peer keeps no tracked live streams either.
     this._activeStreams.delete(remoteInstanceId);
+    // Device-local profile keys: no lk record or skipped set outlives the peer's feeds.
+    this._peerProofs?.delete(remoteInstanceId);
+    this._lastProofLk?.delete(remoteInstanceId);
+    this._lkSkipped?.delete(remoteInstanceId);
   }
 
   /**

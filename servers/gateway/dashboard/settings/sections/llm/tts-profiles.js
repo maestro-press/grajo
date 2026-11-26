@@ -17,6 +17,7 @@ import { escapeHtml } from "../../../shared/components.js";
 import { upsertSetting } from "../../registry.js";
 import { PROVIDER_INFO } from "../../../../ai/tts/index.js";
 import { renderScopeToggle, scopeToggleScript } from "../../../shared/scope-toggle.js";
+import { withOpenedProfileKeys } from "../../../../../shared/profile-key-reader.js";
 
 /** Write a profile's voice into the compat mirror. */
 async function mirrorVoice(db, voice) {
@@ -85,6 +86,9 @@ export default {
     });
     let profiles = [];
     try { profiles = JSON.parse(result.rows[0]?.value || "[]"); } catch {}
+    // Display only (never written back): a key stored sealed (`apiKeySealed`) is
+    // opened by the gateway keyring so the masked last-4 shows it.
+    profiles = withOpenedProfileKeys(profiles, "tts");
 
     const providerOptions = Object.entries(PROVIDER_INFO)
       .map(([id, info]) => `<option value="${id}">${escapeHtml(info.name)}</option>`)
@@ -164,7 +168,7 @@ export default {
       </div>
 
       <script>
-      var _ttsProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined })))};
+      var _ttsProfileData = ${JSON.stringify(profiles.map(p => ({ ...p, apiKey: undefined, apiKeySealed: undefined })))};
 
       function editTtsProfile(id) {
         var p = _ttsProfileData.find(function(x){return x.id===id});
@@ -359,7 +363,8 @@ export default {
       if (!profile) { res.json({ ok: false, error: "Profile not found" }); return true; }
       try {
         const { testTtsProfile } = await import("../../../../ai/tts/index.js");
-        const result = await testTtsProfile(profile);
+        // A key stored sealed is opened for the test exactly as the reader does.
+        const result = await testTtsProfile(withOpenedProfileKeys([profile], "tts")[0]);
         res.json(result);
       } catch (err) {
         res.json({ ok: false, error: err.message });

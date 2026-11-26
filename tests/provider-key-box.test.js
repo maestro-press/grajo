@@ -138,7 +138,7 @@ test("seal: HKDF info is the documented one, and a wrong purpose refuses", () =>
   const envelope = seal({ slotId: SLOT, plaintext: sentinel(), key: keyA });
   // Only the provider and profile purposes are implemented, so an open for any other
   // purpose refuses as well rather than guessing at a prefix (the profile purpose has
-  // its own tests in tests/profile-key-transport.test.js).
+  // its own tests in tests/profile-key-sk1.test.js).
   assert.throws(() => open({ purpose: "other", slotId: SLOT, stored: envelope, key: keyA }),
     (err) => err.code === "PROVIDER_KEY_PURPOSE_UNSUPPORTED");
 });

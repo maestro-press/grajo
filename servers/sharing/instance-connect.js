@@ -32,7 +32,7 @@ import { ENROLL_ID_RE } from "../shared/enroll-guard.js";
  * @param {string|null} [p.remoteInstanceId]
  * @returns {Promise<string[]>} the instance ids replicated over `conn`
  */
-export async function handleInstanceConnection({ db, instanceSyncManager, crowId, conn, remoteInstanceId = null }) {
+export async function handleInstanceConnection({ db, instanceSyncManager, crowId, conn, remoteInstanceId = null, beforeReplicate = null }) {
   // Accept status='active' or 'offline' — a live Hyperswarm connection IS
   // the signal the peer is up (an offline-but-connected peer must still
   // initialize). Revoked/paused peers stay excluded.
@@ -50,6 +50,13 @@ export async function handleInstanceConnection({ db, instanceSyncManager, crowId
     // closed, so an unreadable pin keeps the row off this connection).
     targets = [];
     for (const id of liveIds) if (!(await isPairPinned(db, localId, id))) targets.push(id);
+  }
+
+  // Called once the carried rows are known and BEFORE any replicate starts, so what
+  // the caller records about this connection (the `lk` flag) is in place before the
+  // first entry toward it is judged. Never fails the link.
+  if (typeof beforeReplicate === "function") {
+    try { await beforeReplicate(targets); } catch { /* best effort */ }
   }
 
   for (const id of targets) {
@@ -183,7 +190,7 @@ export function wireInstanceSync(peerManager, { db, instanceSyncManager, pairKey
   const peerMuxSeen = new WeakMap();
 
   // Wire instance-to-instance connections for Hypercore replication
-  peerManager.onInstanceConnected = async (crowId, conn, remoteInstanceId = null, { peerMuxEarly = true } = {}) => {
+  peerManager.onInstanceConnected = async (crowId, conn, remoteInstanceId = null, { peerMuxEarly = true, lk = false } = {}) => {
     console.log(`[sharing] Instance peer connected: ${crowId}`);
 
     // A sibling from before the admission-time muxer (no `mux: 1` on its
@@ -197,7 +204,18 @@ export function wireInstanceSync(peerManager, { db, instanceSyncManager, pairKey
     // One connection = one instance when the peer advertised its id
     // (servers/sharing/instance-connect.js, review I2).
     try {
-      await handleInstanceConnection({ db, instanceSyncManager, crowId, conn, remoteInstanceId });
+      await handleInstanceConnection({
+        db, instanceSyncManager, crowId, conn, remoteInstanceId,
+        // Device-local profile keys: this connection's sibling proof already
+        // succeeded (PeerManager admitted it), so its `lk` may now count, only for the
+        // ONE instance it named and this connection carries, never for an anonymous
+        // one. Recorded BEFORE replicate starts, as tailnet does.
+        beforeReplicate: (carried) => {
+          if (remoteInstanceId && carried.includes(remoteInstanceId)) {
+            instanceSyncManager.notePeerProof?.(remoteInstanceId, conn, { lk: lk === true });
+          }
+        },
+      });
     } catch (err) {
       console.warn(`[sharing] Instance connection handling failed for ${crowId}:`, err.message);
     }

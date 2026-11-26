@@ -18,6 +18,8 @@
  * decide whether to advertise `transcript_partial` frames on its WebSocket.
  */
 
+import { withOpenedProfileKeys, withoutProfileKeys } from "../../../shared/profile-key-reader.js";
+
 const ADAPTER_LOADERS = {
   openai:        () => import("./adapters/openai.js"),
   groq:          () => import("./adapters/groq.js"),
@@ -45,8 +47,10 @@ export async function getSttProfiles(db, { includeKeys = false } = {}) {
   if (!result.rows[0]?.value) return [];
   try {
     const profiles = JSON.parse(result.rows[0].value);
-    if (!includeKeys) return profiles.map(({ apiKey, ...rest }) => rest);
-    return profiles;
+    if (!includeKeys) return withoutProfileKeys(profiles);
+    // A sealed key (`apiKeySealed: sk1:`, the at-rest form) opens only
+    // through the gateway's installed profile keyring; a plaintext one is unchanged.
+    return withOpenedProfileKeys(profiles, "stt");
   } catch { return []; }
 }
 

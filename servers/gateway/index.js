@@ -440,6 +440,15 @@ try {
   console.error("[provider-keys] keyring install failed:", err.message);
 }
 
+// The profile keyring for the speech/AI/vision profile readers and settings pages
+// (a key sealed at rest as `sk1:`). Load only, after the mint above.
+try {
+  const { installGatewayProfileKeys } = await import("./keychain/profile-keys-install.js");
+  installGatewayProfileKeys({ crowHome: process.env.CROW_HOME || undefined });
+} catch (err) {
+  console.error("[profile-keys] keyring install failed:", err.message);
+}
+
 // The ONE seal pass that may REBUILD crow.db (design §3.5, round 2): plaintext
 // bytes an earlier write left in a freed page are cleared with
 // `secure_delete = ON; VACUUM` plus a truncated WAL checkpoint, which rewrites the
