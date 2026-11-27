@@ -316,6 +316,11 @@ export const translations = {
   "login.resetInvalidToken": { en: "Invalid or expired reset link. Please request a new one.", es: "Enlace de restablecimiento inválido o expirado. Solicita uno nuevo." },
   "login.resetNotAvailable": { en: "Password reset is not available for this instance.", es: "El restablecimiento de contraseña no está disponible para esta instancia." },
   "login.lockoutSupport": { en: "Need help? Contact support", es: "¿Necesitas ayuda? Contacta soporte" },
+  // DRAFT TEXT awaiting the owner's approval (P1b PR 3b): the whole wording lives in this one key.
+  "login.keyUnavailable": {
+    en: "Crow can't check your password right now because its security key is missing or unreadable. On this computer, stop Crow, run these two commands, then start Crow again and sign in:",
+    es: "Crow no puede comprobar tu contraseña en este momento porque falta su clave de seguridad o no se puede leer. En este equipo, detén Crow, ejecuta estos dos comandos y luego vuelve a iniciar Crow e inicia sesión:",
+  },
   "login.lockoutSelfHosted": { en: "You can reset your password from the command line:", es: "Puedes restablecer tu contraseña desde la línea de comandos:" },
 
   // ─── OAuth consent (servers/gateway/oauth-consent.js) ───

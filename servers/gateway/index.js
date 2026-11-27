@@ -679,6 +679,23 @@ try {
   console.error("[token-hmac] report-link boot conversion failed:", err.message);
 }
 
+// Keyed token verifiers, the DASHBOARD PASSWORD (P1b PR 3b): convert the legacy scrypt `salt:key` in
+// `dashboard_settings.password_hash` to its keyed `p2$` form before listen, so a value a contained bot
+// writes to that row can never sign in. A lost or invalid key logs one line and never stops the boot; a
+// failed conversion refuses an old-style password in this process (forceRefusePasswordLegacy) and the
+// next boot resumes it.
+try {
+  const { runPasswordPepperBoot } = await import("./boot/password-pepper.js");
+  const _pwDb = createDbClient();
+  try {
+    await runPasswordPepperBoot({ db: _pwDb });
+  } finally {
+    _pwDb.close();
+  }
+} catch (err) {
+  console.error("[token-hmac] password boot conversion failed:", err.message);
+}
+
 // Stamp the moment the new/classic shell first existed on this instance, before
 // listen, so a device whose session predates it opens classic (shell/mode.js).
 try {

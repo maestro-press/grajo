@@ -11,8 +11,12 @@
  * WHAT IT DOES
  *   1. Moves the key file aside — never deletes it (`token-hmac.key.lost-<stamp>`).
  *   2. Deletes EVERY `oauth_tokens` row: every OAuth grant (access and refresh) and every
- *      dashboard session is revoked. The dashboard password is NOT touched, so the owner
- *      signs in again with the password (or the first-run / 2FA flow) and gets a new session.
+ *      dashboard session is revoked.
+ *   2e. CLEARS the dashboard password (P1b PR 3b): its stored `p2$` value is keyed under the key
+ *      this run retires and carries no key id, so under the new key it could only ever read as a
+ *      wrong password. The `password_hash` row is DELETED; the secrets marker (`dashboard-password-set`,
+ *      written first if it was somehow missing) keeps the box LOCKED, never first-run, so the owner
+ *      sets a new password with `npm run reset-password` and then signs in.
  *   2b. Deletes the stored verifiers of the SETTINGS-BACKED static tokens (§1a: local MCP,
  *      board, phone, artifacts, models, peer relay, cloud door, the path-scoped loopback
  *      families and kiosk announce) from BOTH settings stores. They are keyed under the key
@@ -34,8 +38,8 @@
  *      already holds NULL and is untouched.
  *   3. Creates a new key and reports its id.
  *   4. Re-marks EVERY family CONVERTED (no rows behind them) — the three `oauth_tokens`
- *      families, the thirteen settings-backed ones AND the paired-instance family
- *      (`peer:inbound`) — in the state file AND the `token_hmac_era:*` mirror. Every family is
+ *      families, the thirteen settings-backed ones, the paired-instance family
+ *      (`peer:inbound`), the report links AND the dashboard password (`password`) — in the state file AND the `token_hmac_era:*` mirror. Every family is
  *      marked even on a box whose key was lost BEFORE its conversion ever ran, and that is the
  *      point: with no marker of its own, a bare sha256 something without the key plants while
  *      the gateway is stopped (its units keep running) would be laundered into a valid `h1.`
@@ -48,8 +52,8 @@
  *      of being laundered by that boot. Every sibling family's era and `password_set_at` stay in
  *      the state file, which is never moved aside.
  *
- * Net effect: a new key, an empty `oauth_tokens`, no static-token verifiers, and every family
- * converted.
+ * Net effect: a new key, an empty `oauth_tokens`, no static-token verifiers, no dashboard password
+ * (locked until `npm run reset-password`), and every family converted.
  *
  * Run it with the gateway STOPPED (it opens crow.db directly and replaces the key underneath
  * it). The tool probes `/health` first, on the gateway's OWN two expressions —
@@ -64,7 +68,8 @@
  * ─── --rollback: the deploy-day undo of EVERY keyed family ─────────────────
  * One run restores all four conversions the previous release cannot read: the three `oauth_tokens`
  * families, the sixteen settings-backed static-token families, the paired-instance bearer verifiers
- * (`crow_instances.auth_token_hash`) and the report-link verifiers (`report_link_tokens.token_hash`).
+ * (`crow_instances.auth_token_hash`), the report-link verifiers (`report_link_tokens.token_hash`) and the
+ * dashboard password (`dashboard_settings.password_hash`).
  * The `oauth_tokens` mechanics are described first (steps 1-5), because the other families follow the
  * same shape; "FAMILIES BEYOND oauth_tokens" below says what each of them does differently.
  *
@@ -168,7 +173,15 @@
  *     family and counted as "removed"; uppercase 64-hex counts as legacy). A family whose era state
  *     records `rollback_file: null` (an adopted era, a `--reset` box) has nothing to restore, so its
  *     `h1.` rows are all "minted after" and are handled per family as above.
- *   - Every `token_hmac_era:<family>` mirror row, all 21 families, both stores.
+ *   - THE DASHBOARD PASSWORD (`dashboard_settings.password_hash`, family `password`; snapshot
+ *     `secrets/password-pepper-rollback-*.json`, `{legacy: "<salt>:<scrypt key>"}`): a `p2$` value
+ *     is restored to the snapshot's legacy value with CAS, only when `pepperFromLegacy(legacy)` IS
+ *     the current value (the same password, no re-entry). A `p2$` nothing in a snapshot proves — a
+ *     password set AFTER the conversion, which has no previous form — is DELETED: the box stays
+ *     LOCKED (the secrets marker is untouched, never first-run) and the previous release's
+ *     `npm run reset-password` sets a `salt:key` again; the run says so. A bare `salt:key` this run
+ *     did not restore (the journal names the ones it did) is a forgery and is removed (the 5b rule).
+ *   - Every `token_hmac_era:<family>` mirror row, all 22 families, both stores.
  *   - bot:def is NOT a token family and is not rolled back. Its MACs are keyed under the key this run
  *     moves aside, and `secrets/bot-def-era.json` (not touched here) still says "converted", so after
  *     a re-upgrade mints a new key every bot definition reads as foreign and is refused until it is
@@ -238,8 +251,8 @@ import { request } from "node:http";
 import { createInterface } from "node:readline";
 import { createDbClient } from "../servers/db.js";
 import {
-  TokenMacKeyError, adoptOperatorKey, ensureKey, eraSettingKey, familyConverted, macFromLegacy, markConverted,
-  readState, tokenMacKeyPath, tokenMacStatePath,
+  PASSWORD_FAMILY, TokenMacKeyError, adoptOperatorKey, ensureKey, eraSettingKey, familyConverted, macFromLegacy,
+  markConverted, pepperFromLegacy, readState, tokenMacKeyPath, tokenMacStatePath,
 } from "../servers/shared/token-mac.js";
 import { gatewayListenHost } from "../servers/gateway/listen-host.js";
 import { gatewayListenPort } from "../servers/gateway/listen-port.js";
@@ -256,6 +269,10 @@ import { PEER_ROLLBACK_PREFIX } from "../servers/gateway/boot/token-hmac-peers.j
 import { getInboundBearerSha256 } from "../servers/shared/peer-credentials.js";
 import { REPORT_LINK_FAMILY } from "../servers/gateway/reports/link-token.js";
 import { REPORT_LINK_ROLLBACK_PREFIX } from "../servers/gateway/boot/token-hmac-reports.js";
+import { PASSWORD_ROLLBACK_PREFIX } from "../servers/gateway/boot/password-pepper.js";
+import { isLegacyPasswordHash, isPepperedPasswordHash } from "../servers/gateway/dashboard/password-pepper.js";
+import { passwordSetMarkerPath, writePasswordSetMarker } from "../servers/gateway/dashboard/password-set-marker.js";
+import { resolveCrowHome } from "../servers/shared/crow-home.js";
 
 /** The health probe's budget: a live gateway answers long before this. */
 const HEALTH_PROBE_TIMEOUT_MS = 1500;
@@ -287,10 +304,10 @@ const RESTORABLE = new Set(TOKEN_STORE_FAMILIES);
  * would CONVERT a bare sha256 something without the key planted while the gateway was stopped.
  */
 const CONVERTED_FAMILIES = Object.freeze([
-  ...TOKEN_STORE_FAMILIES, ...SETTINGS_TOKEN_FAMILIES, PEER_INBOUND_FAMILY, REPORT_LINK_FAMILY,
+  ...TOKEN_STORE_FAMILIES, ...SETTINGS_TOKEN_FAMILIES, PEER_INBOUND_FAMILY, REPORT_LINK_FAMILY, PASSWORD_FAMILY,
 ]);
 
-/** Every family a rollback visits: the same twenty-one `--reset` re-marks converted. */
+/** Every family a rollback visits: the same twenty-two `--reset` re-marks converted. */
 const ROLLBACK_FAMILIES = CONVERTED_FAMILIES;
 
 /**
@@ -466,6 +483,30 @@ async function revokeReportLinks(db) {
   }
 }
 
+/**
+ * Clear the dashboard password (`--reset` step 2e).
+ *
+ * A `p2$` value is keyed under the key this run retires: it has no key id, so under the new key it
+ * would just read as a wrong password forever. The row is DELETED, and the box stays LOCKED, never
+ * first-run: the password-set marker in `secrets/` is written first when a row was there (it is
+ * normally already), so `isPasswordSet()` keeps answering yes. The owner sets a new one with
+ * `npm run reset-password`.
+ *
+ * @returns {Promise<number>} rows deleted
+ */
+async function clearPassword(db) {
+  try {
+    const { rows } = await db.execute({ sql: "SELECT 1 AS present FROM dashboard_settings WHERE key = 'password_hash'", args: [] });
+    if (!rows.length) return 0;
+    if (!existsSync(passwordSetMarkerPath())) writePasswordSetMarker({ crowHome: resolveCrowHome() });
+    const res = await db.execute({ sql: "DELETE FROM dashboard_settings WHERE key = 'password_hash'", args: [] });
+    return Number(res?.rowsAffected ?? 0) || 0;
+  } catch (err) {
+    if (/no such table/i.test(String(err?.message || ""))) return 0;
+    throw err;
+  }
+}
+
 async function reset({ yes, force }) {
   const keyPath = tokenMacKeyPath();
 
@@ -499,7 +540,7 @@ async function reset({ yes, force }) {
     console.log("    inbound bearer verifier (each peer then has to re-pair)");
     console.log("  - revoke every report link (nothing is sent; recipients get new links on the next scheduled run)");
     console.log("  - move the token HMAC key aside and create a new one");
-    console.log("  - keep the dashboard password (you sign in again afterwards)");
+    console.log("  - clear the dashboard password (the box stays locked; set it again with: npm run reset-password)");
     const ok = await confirm("Continue? [y/N] ");
     if (!ok) {
       console.log("Nothing was changed.");
@@ -563,6 +604,10 @@ async function reset({ yes, force }) {
     //     this run retires. Nothing is sent from here; the next scheduled run mails new links.
     revokedLinks = await revokeReportLinks(db);
 
+    // 2e. The dashboard password is cleared: its `p2$` value is keyed under the key this run retires and
+    //     could never verify again. The secrets marker keeps the box LOCKED (not first-run).
+    await clearPassword(db);
+
     // 3. A fresh key, so the box is immediately coherent (no login has to mint it). This is
     //    the one place a key may be created over an existing state file: the operator retired
     //    the old key on purpose, and every other field of the state stays as it is.
@@ -607,8 +652,8 @@ async function reset({ yes, force }) {
   console.log(`  key file:      ${movedKey ? `moved aside → ${movedKey}` : "none (already absent)"}`);
   console.log(`  new key id:    ${key.id} (${keyPath})`);
   console.log(`  era state:     re-marked converted, never cleared: the ${TOKEN_STORE_FAMILIES.length} oauth_tokens`);
-  console.log(`                 families, the ${SETTINGS_TOKEN_FAMILIES.length} settings-backed ones and the paired-instance`);
-  console.log("                 family (no rows behind them)");
+  console.log(`                 families, the ${SETTINGS_TOKEN_FAMILIES.length} settings-backed ones, the paired-instance family,`);
+  console.log("                 the report links and the dashboard password (no rows behind them)");
   console.log(`  oauth_tokens:  ${revoked} row(s) deleted — every OAuth grant and dashboard session is revoked`);
   console.log(`  static tokens: ${droppedStatic} stored verifier(s) deleted — board, phone, artifacts, models,`);
   console.log("                 peer relay, cloud door, services, satellite tools, secrets, sharing bot, reports");
@@ -646,8 +691,8 @@ async function reset({ yes, force }) {
     );
   }
   console.log("");
-  console.log("Start the gateway again. Existing MCP clients must re-authorize, and every browser");
-  console.log("must sign in again with the dashboard password.");
+  console.log("Existing MCP clients must re-authorize once the gateway is running again.");
+  console.log("dashboard password cleared — set it again with: npm run reset-password, then start the gateway");
   console.log("Restart the separate bot bridge process(es) too (pibot-bridge, the gateway's own bot");
   console.log("runtime, or both): each one holds the retired key in memory until it restarts.");
   return 0;
@@ -665,6 +710,8 @@ const SNAPSHOT_KINDS = Object.freeze([
   { prefix: SETTINGS_ROLLBACK_PREFIX, families: new Set(SETTINGS_TOKEN_FAMILIES), shape: "token", field: "token" },
   { prefix: PEER_ROLLBACK_PREFIX, families: new Set([PEER_INBOUND_FAMILY]), shape: "id", field: "token" },
   { prefix: REPORT_LINK_ROLLBACK_PREFIX, families: new Set([REPORT_LINK_FAMILY]), shape: "id", field: "legacy" },
+  // The dashboard password: `{legacy: "<salt>:<scrypt key>"}`, one row at most.
+  { prefix: PASSWORD_ROLLBACK_PREFIX, families: new Set([PASSWORD_FAMILY]), shape: "password", field: "legacy" },
 ]);
 
 /** Either hex case: the peer and report-link converters count an uppercase 64-hex as legacy too. */
@@ -743,7 +790,7 @@ function readJournals(dir, keyId) {
       if (!spare.has(family)) spare.set(family, new Set());
       for (const item of list) {
         const ok = typeof item === "string"
-          ? LEGACY_ANY_CASE.test(item)
+          ? (family === PASSWORD_FAMILY ? isLegacyPasswordHash(item) : LEGACY_ANY_CASE.test(item))
           : typeof item?.id === "string" && typeof item?.legacy === "string" && LEGACY_ANY_CASE.test(item.legacy);
         if (!ok) return { ok: false, reason: `secrets/${name} is not a rollback journal.` };
         spare.get(family).add(spareKey(item));
@@ -845,6 +892,8 @@ function readSnapshots(dir, keyId) {
       const value = typeof row?.[kind.field] === "string" ? row[kind.field] : "";
       if (kind.shape === "token") {
         if (LEGACY_STORED.test(value.toLowerCase())) rows.push(value.toLowerCase());
+      } else if (kind.shape === "password") {
+        if (isLegacyPasswordHash(value)) rows.push(value);
       } else if (typeof row?.id === "string" && row.id && LEGACY_ANY_CASE.test(value)) {
         rows.push({ id: row.id, legacy: value });
       }
@@ -1176,6 +1225,67 @@ function restoreReportLinks(run, ctx) {
   return count;
 }
 
+/**
+ * The DASHBOARD PASSWORD (`dashboard_settings.password_hash`, family `password`), inside the rollback
+ * transaction.
+ *
+ *   - A legacy `salt:key` in a converted family that no earlier run of THIS rollback restored (not in
+ *     its journal) was written after the conversion — a forgery the alarm refused, or the replant of a
+ *     value the operator replaced. It is DELETED (the box stays LOCKED; the marker in `secrets/` is
+ *     untouched) and counted as "removed".
+ *   - A `p2$` value is restored to the snapshot's legacy value with CAS, and only when
+ *     `pepperFromLegacy(legacy)` IS the current value (the keyed form of exactly that scrypt hash).
+ *   - Any other `p2$` value (a password set AFTER the conversion, which has no pre-conversion form, or
+ *     one minted under another key) is DELETED: the previous release's `npm run reset-password` sets a
+ *     `salt:key` again.
+ *
+ * @returns {{restored: number, deleted: number, removed: number} | null} null when this DB has no
+ *          `dashboard_settings`.
+ */
+function restorePassword(run, ctx) {
+  if (!txHasTable(run, "dashboard_settings")) return null;
+  const count = { restored: 0, deleted: 0, removed: 0 };
+  const isConverted = Boolean(ctx.converted.get(PASSWORD_FAMILY));
+  const entries = ctx.snapshotRows.get(PASSWORD_FAMILY) ?? [];
+  const current = () => run({
+    sql: "SELECT value AS value FROM dashboard_settings WHERE key = 'password_hash'", args: [],
+  }).rows[0]?.value ?? null;
+  const drop = (value) => changesOf(run({
+    sql: "DELETE FROM dashboard_settings WHERE key = 'password_hash' AND value = ?", args: [value],
+  }));
+
+  // 3a. A bare value in a converted family that this rollback did not restore is a forgery.
+  let value = current();
+  if (value !== null && isConverted && !isPepperedPasswordHash(value)
+    && !spareHas(ctx, PASSWORD_FAMILY, spareKey(String(value)))) {
+    count.removed += drop(value);
+    value = null;
+  }
+  if (value === null) return count;
+
+  // 3b. The restore: CAS on the keyed value.
+  if (isPepperedPasswordHash(value)) {
+    for (const legacy of entries) {
+      if (pepperFromLegacy(legacy) !== value) continue;
+      const res = run({
+        sql: "UPDATE dashboard_settings SET value = ?, updated_at = datetime('now') WHERE key = 'password_hash' AND value = ?",
+        args: [legacy, value],
+      });
+      if (changesOf(res) > 0) {
+        count.restored += 1;
+        noteRestored(ctx, PASSWORD_FAMILY, legacy);
+        return count;
+      }
+    }
+    // 3c. A `p2$` nothing in a snapshot proves was set after the conversion: it has no previous form.
+    count.deleted += drop(value);
+    return count;
+  }
+  // Already a bare value this rollback's own earlier run put there (the journal names it).
+  if (isLegacyPasswordHash(value) && spareHas(ctx, PASSWORD_FAMILY, spareKey(String(value)))) count.restored += 1;
+  return count;
+}
+
 /** Settings, peer and report-link family names are longer than the oauth_tokens ones. */
 const padFamily = (family) => family.padEnd(32);
 
@@ -1319,10 +1429,19 @@ async function rollback({ yes, force }) {
   let settings = new Map();
   let peers = null;
   let links = null;
+  let passwordCounts = null;
   let journalPath = null;
   let realCtx = null;
   const db = createDbClient();
   try {
+    // The rollback may DELETE the password row (a value set after the conversion, a planted one). The
+    // secrets marker must exist first so the box is then LOCKED, never first-run (same as `--reset`).
+    try {
+      const { rows } = await db.execute({ sql: "SELECT 1 AS present FROM dashboard_settings WHERE key = 'password_hash'", args: [] });
+      if (rows.length && !existsSync(passwordSetMarkerPath())) writePasswordSetMarker({ crowHome: resolveCrowHome() });
+    } catch (err) {
+      if (!/no such table/i.test(String(err?.message || ""))) throw err;
+    }
     // Does the ERA say this family is converted? (state file OR the DB mirror, failing closed).
     // Computed outside the transaction because a transaction callback must not await.
     const converted = new Map();
@@ -1330,7 +1449,7 @@ async function rollback({ yes, force }) {
       // eslint-disable-next-line no-await-in-loop -- three families, one operator run
       converted.set(family, await tokenFamilyConverted(family, db));
     }
-    for (const family of [...SETTINGS_TOKEN_FAMILIES, PEER_INBOUND_FAMILY, REPORT_LINK_FAMILY]) {
+    for (const family of [...SETTINGS_TOKEN_FAMILIES, PEER_INBOUND_FAMILY, REPORT_LINK_FAMILY, PASSWORD_FAMILY]) {
       // eslint-disable-next-line no-await-in-loop -- one operator run
       converted.set(family, await familyConverted(family, { readSetting: (k) => mirrorReader(db, k) }));
     }
@@ -1417,6 +1536,7 @@ async function rollback({ yes, force }) {
       settings = restoreSettingsFamilies(run, ctx);
       peers = restorePeers(run, ctx);
       links = restoreReportLinks(run, ctx);
+      passwordCounts = restorePassword(run, ctx);
 
       // 3d. The one-way era mirror, in the SAME transaction (R1) — see the header for why it must
       //     go, and R5 for why a missing settings table skips only itself.
@@ -1518,6 +1638,18 @@ async function rollback({ yes, force }) {
       + `${links.revoked} revoked (minted after conversion), `
       + `${links.removed} removed (written after conversion, never valid)`,
     );
+  }
+  if (passwordCounts) {
+    console.log(
+      `  ${padFamily(PASSWORD_FAMILY)} ${passwordCounts.restored} restored, ${passwordCounts.deleted} deleted `
+      + `(a password set after conversion has no previous form), ${passwordCounts.removed} removed (written after conversion, never valid)`,
+    );
+    if (passwordCounts.deleted || passwordCounts.removed) {
+      console.log(
+        "                     the dashboard password row is gone and the box stays LOCKED (not first-run): run the "
+        + "previous release's `npm run reset-password` to set a password again",
+      );
+    }
   }
   if (scan.snapshots.length === 0) {
     console.log("  conversion:        no usable snapshot, so no row was restored; every keyed row was revoked");

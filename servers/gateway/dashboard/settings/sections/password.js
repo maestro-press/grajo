@@ -39,7 +39,8 @@ export default {
   async handleAction({ req, res, db, action }) {
     if (action !== "change_password") return false;
 
-    const { setPassword, validatePasswordStrength, verifyPassword } = await import("../../auth.js");
+    const { setPassword, validatePasswordStrength } = await import("../../auth.js");
+    const { checkPassword } = await import("../../password-pepper.js");
     const { current_password, password, confirm } = req.body;
 
     // Verify current password
@@ -54,7 +55,9 @@ export default {
       res.redirectAfterPost("/dashboard/settings?section=password&error=wrong_current");
       return true;
     }
-    const valid = await verifyPassword(current_password, result.rows[0].value);
+    // A lost key also answers "wrong current password": this form has no message for "key unavailable"
+    // without new user-visible text, and the sign-in page tells the owner what to do.
+    const valid = (await checkPassword(current_password, result.rows[0].value, { db })).ok === true;
     if (!valid) {
       res.redirectAfterPost("/dashboard/settings?section=password&error=wrong_current");
       return true;
@@ -71,7 +74,14 @@ export default {
     }
     // Keeping THIS session (the one making the change) revokes every other
     // dashboard session: changing the password signs the other devices out.
-    await setPassword(password, { keepSession: req?.dashboardSession || null });
+    try {
+      await setPassword(password, { keepSession: req?.dashboardSession || null });
+    } catch (err) {
+      // The key went missing between the check above and the write: never an unhandled rejection.
+      if (err?.code !== "PASSWORD_KEY_UNAVAILABLE") throw err;
+      res.redirectAfterPost("/dashboard/settings?section=password&error=wrong_current");
+      return true;
+    }
     res.redirectAfterPost("/dashboard/settings?section=password&success=password");
     return true;
   },

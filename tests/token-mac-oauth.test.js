@@ -573,9 +573,15 @@ test("a lost key still boots, refuses everything, and the operator reset restore
       assert.equal(readdirSync(s.secrets).filter((n) => n.includes(".reset-")).length, 0,
         "the era state file is re-marked in place, never renamed aside (sibling eras survive)");
 
-      // Password login works again — the password was never peppered in this release.
+      // The dashboard password is peppered now (P1b PR 3b): its `p2$` value was keyed under the key the
+      // reset retired, so the reset CLEARED it and the box is LOCKED (marker, no row). The owner sets it
+      // again with reset-password, and password login works again.
       forgetTokenMacKey();
       forgetTokenStoreEvidence();
+      const locked = await attemptLogin("still-the-password", "127.0.0.1", null, null, { onHost: false });
+      assert.deepEqual(locked, { error: "No password set." });
+      const { makePasswordHash, writePasswordRecord } = await import("../scripts/reset-password.js");
+      await writePasswordRecord(process.env.CROW_DB_PATH, await makePasswordHash(process.env.CROW_DB_PATH, "still-the-password"));
       const again = await attemptLogin("still-the-password", "127.0.0.1", null, null, { onHost: false });
       assert.ok(again.token, `login after reset: ${JSON.stringify(again)}`);
       assert.equal(await verifySession(again.token), true);
