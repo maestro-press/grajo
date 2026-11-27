@@ -58,6 +58,15 @@ import { SUPPORTED_LANGS, t } from "./shared/i18n.js";
 import { allowFirstRun, clearSetupToken, isDirectLoopback } from "./setup-token.js";
 import { isSameOriginRequest, isSameOriginNavigation, isLoopbackHost, FIRST_RUN_CROSS_ORIGIN_MESSAGE } from "./same-origin.js";
 import { resolve } from "node:path";
+
+/** The two recovery commands under the key-unavailable sign-in text (`login.keyUnavailable`). */
+const KEY_UNAVAILABLE_COMMANDS = "node scripts/token-hmac.mjs --reset\nnpm run reset-password";
+
+/** The sign-in page block for a lost password key: text 1 and the two recovery commands. */
+const keyUnavailableHelp = (lang) => `<div style="margin-top:1rem;padding:1rem;background:var(--crow-bg-deep,#1a1a1a);border:1px solid var(--crow-border,#333);border-radius:8px;font-size:0.85rem">
+            <p style="color:var(--crow-text-secondary,#aaa)">${t("login.keyUnavailable", lang)}</p>
+            <pre style="margin-top:0.5rem;font-size:0.8rem;color:var(--crow-text-primary)">${KEY_UNAVAILABLE_COMMANDS}</pre>
+          </div>`;
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { execFileSync } from "node:child_process";
@@ -289,7 +298,13 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
       if (password !== confirm) {
         return res.type("html").send(renderLogin({ isSetup: true, setupToken: retryToken, error: "Passwords don't match.", lang }));
       }
-      await setPassword(password);
+      try {
+        await setPassword(password);
+      } catch (err) {
+        // No usable key: nothing was written. Render the page (never an unhandled rejection).
+        if (err?.code !== "PASSWORD_KEY_UNAVAILABLE") throw err;
+        return res.type("html").send(renderLogin({ isSetup: true, setupToken: retryToken, error: "", lockoutHelp: keyUnavailableHelp(lang), lang }));
+      }
       // The first password exists: the one-time token has done its job.
       clearSetupToken();
     }
@@ -308,6 +323,12 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
             <p style="color:var(--crow-text-secondary,#aaa)">${t("login.lockoutSelfHosted", lang)}</p>
             <pre style="margin-top:0.5rem;font-size:0.8rem;color:var(--crow-text-primary)">npm run reset-password</pre>
           </div>`;
+      if (result.keyUnavailable) {
+        // The password cannot be checked (its key is missing or unreadable): not a wrong password.
+        // The text and the two recovery commands, in the same <pre> styling the reset hint uses.
+        lockoutHelp = keyUnavailableHelp(lang);
+        return res.type("html").send(renderLogin({ isSetup: false, error: "", lockoutHelp, lang, next }));
+      }
       if (result.locked) {
         if (hostedMode) {
           const instanceId = process.env.CROW_GATEWAY_URL || "your instance";
@@ -662,7 +683,12 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
     }
 
     // Set new password
-    await setPassword(password);
+    try {
+      await setPassword(password);
+    } catch (err) {
+      if (err?.code !== "PASSWORD_KEY_UNAVAILABLE") throw err;
+      return res.type("html").send(renderLogin({ isSetup: false, error: "", lockoutHelp: keyUnavailableHelp(lang), lang }));
+    }
 
     // Mark token as used
     try {

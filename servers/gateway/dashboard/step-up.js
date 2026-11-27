@@ -18,7 +18,7 @@
  */
 import { createDbClient } from "../../db.js";
 import { createReauthGate } from "../keychain/reauth.js";
-import { verifyPassword } from "./auth.js";
+import { checkPassword } from "./password-pepper.js";
 import { getTotpSecret, is2faEnabled, verifyTotpStep } from "./totp.js";
 
 /** The dashboard's password hash, or null when no password is set. */
@@ -41,8 +41,12 @@ async function dashboardPasswordMatches(password) {
     return false;
   }
   if (!stored) return false;
+  // checkPassword refuses a lost key and a legacy value written after the conversion (alarmed; its
+  // audit row is awaited before its own client closes). A lost key answers "not correct" here: the
+  // re-auth gate has no message path for "key unavailable" without new user-visible text, and the
+  // sign-in page (which has one) is where the owner is told what to do.
   try {
-    return (await verifyPassword(password, stored)) === true;
+    return (await checkPassword(password, stored)).ok === true;
   } catch {
     return false;
   }

@@ -8,7 +8,6 @@
  */
 
 import { createInterface } from "node:readline";
-import { scrypt, randomBytes } from "node:crypto";
 import { createClient } from "@libsql/client";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +15,15 @@ import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolveCrowHome } from "../servers/shared/crow-home.js";
 import { writePasswordSetMarker } from "../servers/gateway/dashboard/password-set-marker.js";
+import { PasswordKeyUnavailableError, ensurePasswordKey, mintPasswordHash } from "../servers/gateway/dashboard/password-pepper.js";
+
+/**
+ * Printed when the dashboard password key is missing or unreadable (nothing is written).
+ * DRAFT TEXT awaiting the owner's approval (P1b PR 3b): the whole wording lives in this one constant.
+ */
+export const KEY_UNAVAILABLE_MESSAGE =
+  "The security key is missing or unreadable, so a new password can't be saved yet. "
+  + "Stop Crow, run `node scripts/token-hmac.mjs --reset` first, then run this command again and start Crow.";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -29,14 +37,28 @@ function resolveDbPath() {
   process.exit(1);
 }
 
-function hashPassword(password) {
-  return new Promise((resolve, reject) => {
-    const salt = randomBytes(16).toString("hex");
-    scrypt(password, salt, 64, (err, key) => {
-      if (err) reject(err);
-      else resolve(`${salt}:${key.toString("hex")}`);
-    });
-  });
+/**
+ * Scrypt the password and return its stored `p2$` (keyed) form. The key is checked through the same
+ * rule the gateway uses: never created over an existing era, a lost key throws
+ * PasswordKeyUnavailableError and nothing is written. Exported for tests.
+ */
+export async function makePasswordHash(dbPath, password) {
+  const db = createClient({ url: `file:${dbPath}` });
+  try {
+    return await mintPasswordHash(password, { db });
+  } finally {
+    db.close();
+  }
+}
+
+/** Fails early (before the prompts) when the key cannot be used. Exported for tests. */
+export async function assertPasswordKeyReady(dbPath) {
+  const db = createClient({ url: `file:${dbPath}` });
+  try {
+    await ensurePasswordKey(db);
+  } finally {
+    db.close();
+  }
 }
 
 function prompt(question, hidden = false) {
@@ -82,6 +104,16 @@ async function main() {
   const dbPath = resolveDbPath();
   console.log(`Database: ${dbPath}\n`);
 
+  try {
+    await assertPasswordKeyReady(dbPath);
+  } catch (err) {
+    if (err instanceof PasswordKeyUnavailableError) {
+      console.error(KEY_UNAVAILABLE_MESSAGE);
+      process.exit(1);
+    }
+    throw err;
+  }
+
   const password = await prompt("New password (12+ characters): ", true);
   if (!password || password.length < 12) {
     console.error("Password must be at least 12 characters.");
@@ -94,7 +126,16 @@ async function main() {
     process.exit(1);
   }
 
-  const hash = await hashPassword(password);
+  let hash;
+  try {
+    hash = await makePasswordHash(dbPath, password);
+  } catch (err) {
+    if (err instanceof PasswordKeyUnavailableError) {
+      console.error(KEY_UNAVAILABLE_MESSAGE);
+      process.exit(1);
+    }
+    throw err;
+  }
 
   await writePasswordRecord(dbPath, hash);
   console.log("\nPassword reset successfully. You can now log in.");

@@ -24,9 +24,10 @@
  * Secure cookie exists) keeps `crow_session` exactly as it was.
  */
 
-import { scrypt, randomBytes, timingSafeEqual, createHash } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 import { createDbClient, auditLog } from "../../db.js";
 import { is2faEnabled, verifyDeviceTrust, createPending2faToken } from "./totp.js";
+import { KEY_LOST_LOGIN_ERROR, checkPassword, mintPasswordHash } from "./password-pepper.js";
 import { forwardedAddrs, classifyPeer, isOverlayAddr, normalizeAddr } from "../../shared/peer-class.js";
 import { peerTrust } from "../../shared/peer-trust.js";
 import { SUPPORTED_LANGS, t } from "./shared/i18n.js";
@@ -136,29 +137,14 @@ export function validatePasswordStrength(password) {
 }
 
 /**
- * Hash a password with scrypt.
+ * Verify a password against a stored `password_hash` value: true only when
+ * `checkPassword` (password-pepper.js) accepts it. Sign-in, step-up and the
+ * settings password change use `checkPassword` directly so a lost key is told
+ * apart from a wrong password; this is the boolean form for callers that only
+ * need yes/no.
  */
-function hashPassword(password) {
-  return new Promise((resolve, reject) => {
-    const salt = randomBytes(16).toString("hex");
-    scrypt(password, salt, 64, (err, key) => {
-      if (err) reject(err);
-      else resolve(`${salt}:${key.toString("hex")}`);
-    });
-  });
-}
-
-/**
- * Verify a password against a hash.
- */
-export function verifyPassword(password, stored) {
-  return new Promise((resolve, reject) => {
-    const [salt, hash] = stored.split(":");
-    scrypt(password, salt, 64, (err, key) => {
-      if (err) reject(err);
-      else resolve(timingSafeEqual(Buffer.from(hash, "hex"), key));
-    });
-  });
+export async function verifyPassword(password, stored, opts = {}) {
+  return (await checkPassword(password, stored, opts)).ok === true;
 }
 
 /**
@@ -356,9 +342,11 @@ export async function isPasswordSet() {
  * apps sessions bound to the dashboard sessions it deleted).
  */
 export async function setPassword(password, { keepSession = null } = {}) {
-  const hash = await hashPassword(password);
   const db = createDbClient();
   try {
+    // The stored value is the keyed `p2$` form (password-pepper.js). A lost or unusable key throws
+    // PasswordKeyUnavailableError here, before anything is written.
+    const hash = await mintPasswordHash(password, { db });
     await db.execute({
       sql: "INSERT INTO dashboard_settings (key, value, updated_at) VALUES ('password_hash', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = datetime('now')",
       args: [hash, hash],
@@ -464,7 +452,14 @@ export async function attemptLogin(password, ip, deviceTrustToken = null, userAg
     });
     if (result.rows.length === 0) return { error: NO_PASSWORD_SET_ERROR };
 
-    const valid = await verifyPassword(password, result.rows[0].value);
+    const checked = await checkPassword(password, result.rows[0].value, { db });
+    // The key is missing or unreadable: the password cannot be checked at all. That is not a wrong
+    // password, so it is neither counted toward the lockout nor reported as a failed login.
+    if (checked.keyUnavailable) return { error: KEY_LOST_LOGIN_ERROR, keyUnavailable: true };
+    // A forced refusal (the boot's conversion did not finish) is not a wrong password and not a forgery:
+    // never counted toward the lockout, no failed-login row. The page still says "Invalid password.".
+    if (checked.forced) return { error: "Invalid password.", forced: true };
+    const valid = checked.ok === true;
     if (!valid) {
       // Track failed attempt in DB
       const a = lockout || { count: 0, lockedUntil: null };
