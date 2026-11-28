@@ -1954,7 +1954,7 @@ export async function isKnownLocalModelTarget(url, deps = {}) {
       // ONE table read for this pass, shared by the self-ownership check and the
       // listener verdict below (L1: the two used to read and parse both tables each).
       const tables = tablesOnce(d);
-      if (!vouchSourceFor(port, addresses, snap, { isProcessAlive: d.isProcessAlive }) && !await selfOwnsListener(port, addresses, d, tables)) {
+      if (!vouchSourceFor(port, addresses, snap, { isProcessAlive: d.isProcessAlive }) && !ownNativeHandleVouches(port, addresses, d) && !await selfOwnsListener(port, addresses, d, tables)) {
         return { local: false, reason: "not-vouched", address };
       }
       return { ...await listenerVerdict({ port, addresses, snapshot: snap, d, tables }), address };
@@ -2014,10 +2014,61 @@ async function refreshVouchFor(d) {
  * per-candidate judgement the ordered selection above walks. */
 async function addressVerdict(port, address, snapshot, d, tables = null) {
   const addresses = [address];
-  if (!vouchSourceFor(port, addresses, snapshot, { isProcessAlive: d.isProcessAlive }) && !await selfOwnsListener(port, addresses, d, tables)) {
+  if (!vouchSourceFor(port, addresses, snapshot, { isProcessAlive: d.isProcessAlive }) && !ownNativeHandleVouches(port, addresses, d) && !await selfOwnsListener(port, addresses, d, tables)) {
     return { local: false, reason: "not-vouched", address };
   }
   return { ...await listenerVerdict({ port, addresses, snapshot, d, tables }), address };
+}
+
+/**
+ * Vouch source (d): THE LIVE NATIVE HANDLE THIS GATEWAY STARTED FOR THE PROVIDER
+ * BEING FORWARDED (`deps.ownNativeHandle`, the `status()` of the orchestrator's
+ * handle for exactly that provider id — the caller looks it up by provider, never
+ * by port). The state-file reservation (source c) records the pid of the gateway
+ * that ALLOCATED the port, at registration, and survives every restart while the
+ * provider row exists (state.js reconcileOnBoot) — so after the first gateway
+ * restart it names a dead pid and vouches nothing, and a model this gateway has
+ * just started was refused as not-vouched. The handle is the live fact instead.
+ * It vouches only when it is live (not a tombstone), its port IS the target port,
+ * the address it binds covers the target, and it is one of the handles THIS
+ * process supervises (same pid and port in `nativeHandlesOf`). It is a vouch only:
+ * the listener rule still runs after it (in-process: the socket's pid must be the
+ * handle's pid; unit: the exact unit uid), so a bot cannot borrow it.
+ */
+function ownNativeHandleVouches(port, addresses, d) {
+  const own = d.ownNativeHandle;
+  if (!own || typeof own !== "object") return false;
+  const pid = Number(own.pid);
+  if (own.live !== true || own.tombstone || !Number.isInteger(pid) || pid <= 1) return false;
+  if (Number(own.port) !== port) return false;
+  if (!bindingCovers(nativeHandleHost(own), addresses)) return false;
+  return nativeHandlesOf(d).some((h) => h.live && !h.tombstone && h.pid === pid && h.port === port);
+}
+
+/** The orchestrator's handle-by-provider lookup, registered by gpu-orchestrator.js
+ * when it loads. Only the gateway process loads the orchestrator, so a process
+ * that does not (the memory MCP child's embeddings/rerank, a pi-bots host) has no
+ * lookup and no handle vouch: it fails closed. */
+let _nativeHandleLookup = null;
+export function setNativeHandleLookup(fn) { _nativeHandleLookup = typeof fn === "function" ? fn : null; }
+
+/**
+ * THE ONE PLACE THE NATIVE-HANDLE VOUCH DEP IS BUILT (the model door, the voice
+ * path, `completeText` and the adapter guard all call it): `{ ownNativeHandle }`,
+ * the `status()` of the live native handle held for EXACTLY `providerId` (looked
+ * up by provider id, never by port), or `{}` when there is no provider id, no
+ * lookup, no handle, or the lookup throws. `ownNativeHandleVouches` then binds it
+ * to the target's port and address and to a handle this process supervises.
+ */
+export function nativeHandleVouchDeps(providerId, { nativeHandleFn } = {}) {
+  const fn = typeof nativeHandleFn === "function" ? nativeHandleFn : _nativeHandleLookup;
+  if (typeof providerId !== "string" || !providerId || !fn) return {};
+  try {
+    const h = fn(providerId);
+    const status = h && typeof h.status === "function" ? h.status() : null;
+    if (status && typeof status === "object") return { ownNativeHandle: status };
+  } catch { /* no handle: no vouch from it */ }
+  return {};
 }
 
 /** The exact addresses the caller says it will dial, or null (derive them from the

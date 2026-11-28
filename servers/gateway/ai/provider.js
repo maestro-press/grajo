@@ -247,6 +247,11 @@ export async function createAdapterFromProfile(profile, model, db = null) {
   if (providerLabel === "meta" && !baseUrl) {
     adapterConfig.baseUrl = "https://api.llama.com/compat/v1/";
   }
+  // A pointer-mode profile names its provider row: the adapter guard looks up the
+  // live native handle for EXACTLY that id (adapter-guard.js), so a native model
+  // this gateway started is vouched after a restart. A direct-mode profile names
+  // no provider and gets no handle vouch (fails closed).
+  if (profile.provider_id && db) adapterConfig.guard = { providerId: String(profile.provider_id) };
 
   const adapter = mod.default(adapterConfig);
   return { adapter, config: { provider: providerLabel, model: resolvedModel, baseUrl } };
@@ -311,6 +316,8 @@ export async function getEmbedding(text, { guard } = {}) {
 
   const { provider, apiKey, baseUrl } = config;
 
+  // The env-configured provider has no providers-row id, so these requests carry
+  // no `guard.providerId` and get no native-handle vouch (fails closed).
   try {
     if (provider === "openai" || provider === "openrouter") {
       const url = baseUrl || "https://api.openai.com/v1";
