@@ -265,6 +265,14 @@ test("malformed requests are 400 and sign nothing", async () => {
   assert.equal(g.status, 404, "POST only");
 });
 
+test("the addon kind is unknown to the relay (in-process only): 400, nothing signed", async () => {
+  for (const kinds of [["addon"], ["bot", "addon"]]) {
+    const r = await ask({ ...LIVE(), kinds });
+    assert.equal(r.status, 400, JSON.stringify(kinds) + " " + r.text);
+    assert.ok(!/"sigs"|[0-9a-f]{64}/.test(r.text), "no signature in the answer");
+  }
+});
+
 test("without a key in the gateway the relay signs nothing (503)", async () => {
   _resetActorKeyForTest();
   try {

@@ -122,6 +122,10 @@ export const ACTOR_SIGN_PATH = "/internal/actor-sign";
  * project tools through those doors when the bot opted in, and the doors admit only a signed actor.
  * Step 6 binds the tuple exactly as for "sharing"; the door itself also requires the verified
  * definition's opt-in, so a signature alone opens nothing.
+ *
+ * "addon" (the add-on broker door, /addon-bot/:id/mcp, design D3b) is NOT here: its actor is
+ * signed in-process only (crow-server-catalog.mjs, in a process holding the key), so a key-less
+ * bot host leaves add-ons out rather than asking this relay. Naming it is an unknown kind (400).
  */
 export const ACTOR_SIGN_KINDS = Object.freeze(["bot", "board", "artifacts", "board-thread", "sharing", "reports", "memory", "projects", ...SESSION_ACTOR_KINDS, ...SCOPE_ACTOR_KINDS]);
 

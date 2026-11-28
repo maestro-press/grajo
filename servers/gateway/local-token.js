@@ -687,6 +687,9 @@ export const MEMORY_BOT_TOKEN = pathScopedToken({ name: "memory-bot", hashKey: "
 const MEMORY_BOT_PATH_RE = /^\/memory-bot\/(?:mcp|sse|messages)$/;
 export const PROJECTS_BOT_TOKEN = pathScopedToken({ name: "projects-bot", hashKey: "mcp_projects_bot_token_hash", createdKey: "mcp_projects_bot_token_created" });
 const PROJECTS_BOT_PATH_RE = /^\/projects-bot\/(?:mcp|sse|messages)$/;
+// The add-on broker door (D3b): one mount per add-on id, so the path carries the id.
+export const ADDON_BOT_TOKEN = pathScopedToken({ name: "addon-bot", hashKey: "mcp_addon_bot_token_hash", createdKey: "mcp_addon_bot_token_created" });
+export const ADDON_BOT_PATH_RE = /^\/addon-bot\/[a-z0-9-]{1,64}\/(?:mcp|sse|messages)$/;
 
 // Mail sync hook (Crow Mail, CLI add): the token the terminal's `crow mail add` presents to the
 // running gateway so its sync supervisor starts the account it just stored, instead of waiting for a
@@ -839,6 +842,9 @@ export function localTokenAuthMiddleware(db) {
       }
       if (!req.localTokenAuth && PROJECTS_BOT_PATH_RE.test(req.path) && await PROJECTS_BOT_TOKEN.validate(db, token)) {
         req.localTokenAuth = { token: "local-mcp", scope: "projects-bot" };
+      }
+      if (!req.localTokenAuth && ADDON_BOT_PATH_RE.test(req.path) && await ADDON_BOT_TOKEN.validate(db, token)) {
+        req.localTokenAuth = { token: "local-mcp", scope: "addon-bot" };
       }
     } catch (err) {
       // Treat a DB/read error as non-fatal: log and fall through to the other

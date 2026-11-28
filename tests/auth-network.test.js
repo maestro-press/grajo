@@ -1496,3 +1496,13 @@ test("Crow Mail's OAuth callback refuses Funnel and a peer-SSO session before ta
     if (prev.public === undefined) delete process.env.CROW_DASHBOARD_PUBLIC; else process.env.CROW_DASHBOARD_PUBLIC = prev.public;
   }
 });
+
+// The add-on broker door (/addon-bot/:id/mcp): a bot arrives over the egress relay, but never over Funnel.
+test("funnel: the add-on broker door is never funnel-exposed", async () => {
+  const { PUBLIC_FUNNEL_PREFIXES } = await import("../servers/gateway/funnel.js");
+  for (const path of ["/addon-bot/notion/mcp", "/addon-bot/notion/sse", "/addon-bot/notion/messages"]) {
+    assert.equal(runFunnelMw(path).statusCode, 403, path);
+    assert.equal(runFunnelMw(path, { funnel: false }).nexted, true, `${path} without the Funnel header passes this layer`);
+    assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => path.startsWith(p)), path);
+  }
+});

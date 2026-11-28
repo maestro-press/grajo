@@ -25,9 +25,9 @@
  * tailscale status, the interface table, the listener identification, the spawn
  * wrapper) has a test seam in `deps`.
  */
-import { closeSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
 import { tailscaleStatusAsync } from "../../servers/shared/self-dial-address.js";
 import { openCheckedBindSource } from "./bind-fd.mjs";
@@ -69,6 +69,8 @@ const INSTALLED_DIFFERS = "installed manifest differs";
 const NETWORK_LABEL_KINDS = new Set(["internet", "local-host", "network-host"]);
 /** A project-service child's own folder: the same rule the plan applies. */
 const SERVICE_SUBDIR_RE = /^services\/[0-9a-f][0-9a-f-]{7,63}$/;
+/** One broker child's folder below the add-on's data folder: `bots/<16 lowercase hex>`. */
+const BOT_SUBDIR_RE = /^bots\/[0-9a-f]{16}$/;
 /** An add-on id names folders, a relay dir and a data folder: one slug or nothing. */
 const ADDON_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 
@@ -121,6 +123,29 @@ function hostOfUrl(raw) {
 }
 
 /** `err` as an AddonWallRefused, keeping its message and any code it already carries. */
+/**
+ * Validate the extra read-write directories a caller asks for: each an absolute path that is its
+ * own realpath (no symlink anywhere), an existing directory, owned by this process's uid.
+ * Throws an Error with `code: "ADDON_BAD_WRITE_DIR"`; returns the list otherwise.
+ */
+export function checkWriteDirs(dirs) {
+  if (dirs === undefined || dirs === null) return [];
+  const bad = (why) => Object.assign(new Error("add-on refused: a write directory is not usable (" + why + ")"), { code: "ADDON_BAD_WRITE_DIR" });
+  if (!Array.isArray(dirs)) throw bad("not a list");
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  for (const d of dirs) {
+    if (typeof d !== "string" || !isAbsolute(d)) throw bad("not an absolute path");
+    let real;
+    try { real = realpathSync(d); } catch { throw bad("does not exist"); }
+    if (real !== d) throw bad("a symlink or non-canonical path");
+    let st;
+    try { st = statSync(real); } catch { throw bad("does not exist"); }
+    if (!st.isDirectory()) throw bad("not a directory");
+    if (uid !== null && st.uid !== uid) throw bad("not owned by this user");
+  }
+  return [...dirs];
+}
+
 function asRefused(err) {
   if (err instanceof AddonWallRefused) return err;
   const text = err && typeof err.message === "string" && err.message ? err.message : "the wall could not be built";
@@ -498,20 +523,20 @@ export function createWallContext({
    * when the next one is opened. Both fds are closed here.
    */
   function createServiceSubdir(base, subdir) {
-    const uuid = String(subdir).slice("services/".length);
+    const [level, leaf] = String(subdir).split("/");
     let baseFd = null;
     let servicesFd = null;
     try {
       baseFd = openCheckedBindSource(base, { expect: "dir", home }).fd;
       try {
-        mkdirSync("/proc/self/fd/" + baseFd + "/services", { mode: 0o700 });
+        mkdirSync("/proc/self/fd/" + baseFd + "/" + level, { mode: 0o700 });
       } catch (err) {
         if (!err || err.code !== "EEXIST") throw err;
       }
-      if (typeof seam.afterServicesDir === "function") seam.afterServicesDir(join(base, "services"));
-      servicesFd = openCheckedBindSource(join(base, "services"), { expect: "dir", home }).fd;
+      if (typeof seam.afterServicesDir === "function") seam.afterServicesDir(join(base, level));
+      servicesFd = openCheckedBindSource(join(base, level), { expect: "dir", home }).fd;
       try {
-        mkdirSync("/proc/self/fd/" + servicesFd + "/" + uuid, { mode: 0o700 });
+        mkdirSync("/proc/self/fd/" + servicesFd + "/" + leaf, { mode: 0o700 });
       } catch (err) {
         if (!err || err.code !== "EEXIST") throw err;
       }
@@ -539,9 +564,16 @@ export function createWallContext({
    * @param {string} [o.dataSubdir]  `services/<uuid>`, a project-service child only
    * @param {"run"|"warmup"} [o.purpose]  a real start, or the one prepare run before it
    * @param {string[]} [o.warmupHosts]  a prepare run's egress: registry names, port 443 only
+   * @param {boolean} [o.noDb]  force `crowDb: false` whatever the code scan said (a broker child
+   *                            that must never see the database); applied after the refusal checks
+   * @param {boolean} [o.noStorage]  a broker child: no object-storage passthrough, every S3_ or MINIO_
+   *                            name removed, CROW_STORAGE_FROM_HOST="0"
+   * @param {boolean} [o.stripActor]  a broker child: no CROW_ACTOR_* / CROW_BOT_SESSION from the base layers
+   * @param {string[]} [o.writeDirs]  absolute real directories bound read-write on top of the
+   *                            profile (each must be a plain directory this user owns)
    * @returns {Promise<object>} a WallResult
    */
-  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts } = {}) {
+  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts, noDb = false, noStorage = false, stripActor = false, writeDirs = [] } = {}) {
     try {
       // The id names folders below the data dir and, for a built-in, the
       // checkout's own bundle: checked before anything touches the filesystem.
@@ -591,12 +623,43 @@ export function createWallContext({
         profile = await withGatewayTtsHosts(profile, { id, appRoot, installedIds, snapshot: await snapshotOrNull() });
       }
 
+      if (noDb === true && purpose !== "warmup") profile = { ...profile, crowDb: false };
+      // A broker child (an add-on spawn with its own `bots/<tag>` folder) gets NO add-on door: the
+      // door token is one hash per add-on id, so a mint here would replace the owner's live child's
+      // token (and this child's exit would clear it), and the bot would hold owner-level doors.
+      // Its prepare run already has none (above).
+      if (kind === "addon" && dataSubdir !== undefined && dataSubdir !== null) profile = { ...profile, doors: [] };
+      const extraWrite = checkWriteDirs(writeDirs);
+      if (extraWrite.length > 0 && purpose !== "warmup") {
+        const files = profile.files && typeof profile.files === "object" ? profile.files : {};
+        profile = {
+          ...profile,
+          files: {
+            ...files,
+            write: [...(Array.isArray(files.write) ? files.write : []), ...extraWrite.map((path) => ({ path, source: "owner" }))],
+          },
+        };
+      }
+
       let installDir;
       if (kind === "builtin") {
         // A built-in runs the checkout's own copy of its bundle, and its data
         // folder is Crow's to create (the install did it for an add-on).
         installDir = join(appRoot, "bundles", id);
         ensureDir(join(dataDir, id));
+      } else if (kind === "addon" && dataSubdir !== undefined && dataSubdir !== null) {
+        // A broker child gets its own folder below the add-on's data folder (`bots/<tag>`),
+        // made the same checked way as a service child's; the owner's own data is never bound.
+        if (typeof dataSubdir !== "string" || !BOT_SUBDIR_RE.test(dataSubdir)) {
+          throw new AddonWallRefused("add-on refused: invalid data subfolder");
+        }
+        let dataReal = dataDir;
+        try { dataReal = realpathSync(dataDir); } catch { /* missing: the check below refuses */ }
+        const base = join(dataReal, id);
+        realDirOrRefuse(base, "the add-on's data folder is missing");
+        createServiceSubdir(base, dataSubdir);
+        realDirOrRefuse(join(base, "bots"), "the bots folder is not a plain folder");
+        realDirOrRefuse(join(base, dataSubdir), "the broker child's folder is not a plain folder");
       } else if (kind === "service") {
         // One project-service child gets its own folder below the add-on's
         // data folder, so two projects' children never share a writable tree.
@@ -631,6 +694,8 @@ export function createWallContext({
         // declared key from the gateway env, no storage passthrough. Its plan env
         // is the only own env it carries.
         envKind: purpose === "warmup" ? "service" : kind,
+        noStorage: noStorage === true,
+        stripActor: stripActor === true,
         profile,
         entry: { ...(entry && typeof entry === "object" ? entry : {}), command },
         crowHome,

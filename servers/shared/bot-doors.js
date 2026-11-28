@@ -71,6 +71,7 @@ export const BOT_DOOR_PREFIXES = Object.freeze([
   "/reports/mcp",  // the reports door (report proposals only), under the reports token and a signed `reports` actor
   "/memory-bot/mcp",  // the core memory door (D2), under the memory-bot token, a signed `memory` actor and a verified, opted-in definition
   "/projects-bot/mcp",  // the core projects door (D2), under the projects-bot token, a signed `projects` actor and a verified, opted-in definition
+  "/addon-bot/",  // the add-on broker door (D3b): /addon-bot/<addon-id>/mcp, under the addon-bot token, a signed `addon` actor and a verified, opted-in definition
   "/mail-draft/mcp",  // Crow Mail's drafting mount: a per-turn `mdt_` token and a `mail-draft` actor signature
   "/report-pickup/mcp",  // a report pickup's mount: a per-turn `rpk_` token and a `report-pickup` actor signature
   "/peer-relay/",  // the relay to paired peers, under the relay token

@@ -554,6 +554,17 @@ A sticky ancestor is not a finding for the world or group rules: Linux refuses t
 
 The gateway prints one boot line (`[isolation] secrets dir ancestors: ok`, `<n> findings`, or `refused (<n> findings)`), Settings → Bot Runtime lists each finding, and Phase 1 only **warns**: behaviour is unchanged while `CROW_BOT_UID` is unset. With `CROW_BOT_UID` set (Phase 3's launcher) any finding makes `anchorSecretsDir` return `null`, so every caller that already fails closed on no anchor refuses to use the secrets dir at all. `CROW_BOT_GIDS` (comma-separated) is read alongside it when the launcher knows the bot's groups.
 
+## Add-on broker opt-in and grants
+
+A contained bot reaches an installed add-on through the gateway's add-on broker only when two halves agree: the instance env `CROW_BOT_ADDON_BROKER` is on (off by default) and the bot's definition opts in. Both live in the MAC'd definition and are written through `writeBotDef` by the Bot Builder, never by a raw `UPDATE`.
+
+- `addon_broker: true` is the bot's opt-in (Advanced tab, "Run this bot's add-ons outside its sandbox"). Turning it on takes two saves: the first lists the bot's selected local add-ons and changes nothing; the second carries `addon_broker_confirm=yes`. Turning it off needs no confirm and removes the key.
+- `addon_grants: [<add-on id>, ...]` lists the add-ons whose owner account the bot may use. The Abilities tab shows one checkbox (`addon_grant_<id>`) per selected local stdio add-on that carries credentials, unchecked until the owner ticks it. A save stores the ticked ids sorted, unique and valid (`ADDON_ID_RE`); an add-on the bot no longer selects loses its grant. A save keeps a stored grant for a still-selected add-on whose box was not rendered (a failed probe, say) and drops a grant only for an add-on the bot no longer selects or whose rendered box was unticked; a save with no grant boxes and no stored grants leaves the key absent.
+- "Selected" is the broker door's own rule: the id appears in `tools.crow_mcp` (`<id>` or `<id>/<tool>`). "Local" means an installed entry with a launch command whose transport is not `http` or `satellite`.
+- The voice-bot editor keeps both keys on a save of a verified row; the wizard creates neither.
+
+The door, the broker's caps (8 per box, 2 per bot, 10 minutes idle) and the no-database, no-object-storage rule are covered by `tests/addon-broker-*.test.js`; the builder half by `tests/addon-broker-builder.test.js`.
+
 ## See also
 
 - [Self-Hosted Bundles](./bundles) — the general bundle contract this bundle follows.

@@ -1462,7 +1462,11 @@ async function gracefulShutdown() {
   // Step 5 — session + proxy shutdown, same semantics as before
   const { shutdownAll } = await import("./proxy.js");
   await Promise.race([
-    Promise.allSettled([sessionManager.closeAll(), shutdownAll()]),
+    Promise.allSettled([
+      sessionManager.closeAll(),
+      shutdownAll(),
+      import("./addon-broker/mount.js").then((m) => m.shutdownAddonBroker()),
+    ]),
     new Promise((resolve) => setTimeout(resolve, 10_000)),
   ]);
 

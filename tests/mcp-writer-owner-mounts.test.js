@@ -104,6 +104,12 @@ test("every unsigned gateway mount prefix is an owner mount, every signed one is
 
   // The drafting turn's door is not the operator's: its token opens exactly one draft.
   assert.equal(isOwnerProjectUrl("http://127.0.0.1:3001/mail-draft/mcp"), false);
+  // The add-on broker door (/addon-bot/:id) is a bot door: its own path-scoped token, a signed `addon`
+  // actor and a verified definition (servers/gateway/addon-broker/door.js), never an owner mount.
+  for (const suffix of SUFFIXES) {
+    assert.equal(isOwnerProjectUrl(`http://127.0.0.1:3001/addon-bot/notion/${suffix}`), false,
+      `the add-on door is never classified as an owner mount (${suffix})`);
+  }
   // A report pickup's door is the same kind: a per-turn token scoped to one report and one comment
   // batch, never the owner's. It is not mounted yet, so it is named here rather than derived.
   for (const suffix of SUFFIXES) {

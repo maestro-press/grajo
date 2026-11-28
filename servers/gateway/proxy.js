@@ -36,7 +36,7 @@ import { getOrCreateLocalInstanceId, LOCAL_INSTANCE_ID_RE } from "./instance-reg
 import { addonWallMode } from "../../scripts/addon-sandbox/spawn.mjs";
 import { AddonStdioTransport, createStderrPrefixer } from "../../scripts/addon-sandbox/transport.mjs";
 import { clearWallFailures, recordWallFailure, wallFailureByRef, wallFailureReason, wallFailureReasonCode, WARMUP_REASON } from "../../scripts/addon-sandbox/failures.mjs";
-import { createWallContext } from "../../scripts/addon-sandbox/gateway-wall.mjs";
+import { checkWriteDirs, createWallContext } from "../../scripts/addon-sandbox/gateway-wall.mjs";
 import { warmAddon } from "../../scripts/addon-sandbox/warmup.mjs";
 import { isApproved, approvalNotFromThisMachine, approvalForAnotherBackend, hasApproval, isLegacyApproval, LEGACY_APPROVAL_MESSAGE, MACHINE_APPROVAL_MESSAGE, NOT_FOR_THIS_BACKEND_MESSAGE, verifyBackendLaunch, backendEnv, parseStoredSpec, prepareSpawn, PENDING_STATUS } from "../shared/data-backend-approval.js";
 import { pruneApprovalNonces } from "../shared/data-backend-approval-key.js";
@@ -531,6 +531,15 @@ function readAddonEntryForShares(id) {
   }
 }
 
+/** How long an add-on child gets to answer `initialize` (the owner path and the broker alike). */
+const ADDON_CONNECT_TIMEOUT_MS = 60_000;
+
+/** The only env names a broker caller may add to a child: the bot actor and its session. */
+const BROKER_EXTRA_ENV_KEYS = new Set([
+  "CROW_ACTOR_KIND", "CROW_ACTOR_BOT_ID", "CROW_ACTOR_BOT_NAME", "CROW_ACTOR_THREAD", "CROW_BOT_SESSION",
+]);
+const BOT_DATA_TAG_RE = /^[0-9a-f]{16}$/;
+
 /**
  * The env an add-on's child is spawned with (task 1.7): `config` hydrated from the keychain plus
  * another add-on's shared settings (R6). Throws AddonKeysUnavailableError when a listed secret
@@ -539,7 +548,7 @@ function readAddonEntryForShares(id) {
  * to the wall as its `entry` (a secret must not travel where the entry travels).
  */
 function addonRunConfig(id, config) {
-  const runConfig = hydrateAddonEntry(id, config, { unsealer: "gateway", ...gatewayKeychainPaths() });
+  const runConfig = dep("hydrateAddonEntry", hydrateAddonEntry)(id, config, { unsealer: "gateway", ...gatewayKeychainPaths() });
   const shares = dep("addonSecretShares", null); // test seam for the frozen R6 table
   const shared = sharedAddonEnv(id, readAddonEntryForShares, {
     unsealer: "gateway",
@@ -553,9 +562,9 @@ function addonRunConfig(id, config) {
 }
 
 /** A walled add-on's own env: its entry env, its derived keys, and the gateway host mark. */
-export function addonOwnEnv(config = {}, base = process.env, id = null) {
+export function addonOwnEnv(config = {}, base = process.env, id = null, { addonHost = "gateway" } = {}) {
   const derived = id ? addonDerivedEnv(id, config.env, undefined, withoutCredentialKeys(base)) : {};
-  return withLocalInstanceId({ ...withoutLoaderEnv(config.env), ...withoutLoaderEnv(derived), CROW_ADDON_HOST: "gateway" });
+  return withLocalInstanceId({ ...withoutLoaderEnv(config.env), ...withoutLoaderEnv(derived), CROW_ADDON_HOST: addonHost });
 }
 
 /**
@@ -608,7 +617,7 @@ export function addonStdioEnv(config = {}, base = process.env, id = null, opts =
     ...storagePassthrough(id, gate),
     ...withoutLoaderEnv(config.env),
     ...withoutLoaderEnv(derived),
-    CROW_ADDON_HOST: "gateway",
+    CROW_ADDON_HOST: opts.addonHost || "gateway",
   });
 }
 
@@ -632,17 +641,18 @@ export function remoteBotActorForCwd(cwd) {
  * same spawn as before plus the stderr prefixer.
  */
 export async function connectAddonServer(id, config) {
-  const CONNECT_TIMEOUT_MS = 60_000;
   const transportMode = (config.transport || "stdio").toLowerCase();
   // The add-on's own code folder: the entry may name one, else the installed copy.
   const installDir = config.cwd || join(resolveCrowHome(), "bundles", id);
   let wall = null;
   let wallInfo = null;
   let transport = null;
+  let client = null;
+  let tools = null;
+  let remoteBotActor = false;
 
   try {
     // Only a stdio add-on whose own manifest opts in gets the remote bot form; HTTP add-ons never do.
-    let remoteBotActor = false;
     if (transportMode === "http") {
       // Remote HTTP MCP server (e.g. Google's gmailmcp.googleapis.com).
       // OAuth flow is handled by the SDK via authProvider; see
@@ -668,153 +678,21 @@ export async function connectAddonServer(id, config) {
       transport = new StreamableHTTPClientTransport(new URL(config.url), {
         authProvider,
       });
+      client = new Client({ name: `crow-addon-${id}`, version: "0.1.0" });
+      tools = await connectAndList(client, transport);
     } else {
-      // stdio (default, backward-compatible)
-      const cwd = installDir;
-      // 0.4/0.5: the listed secrets are unsealed HERE, before anything is built or spawned.
-      let runConfig;
-      try {
-        runConfig = addonRunConfig(id, config);
-      } catch (err) {
-        if (!(err instanceof AddonKeysUnavailableError)) throw err;
-        // Fixed sentence, add-on id, error code and key NAMES only — never a value.
-        console.error(`  [proxy] addon ${id}: not started, its saved keys could not be read from the keychain (${err.code}: ${err.names.join(", ")})`);
-        connectedServers.set(id, {
-          client: null,
-          tools: [],
-          status: "error",
-          error: ADDON_KEYS_UNREADABLE,
-          isAddon: true,
-          keysUnreadable: err.names,
-        });
-        // The Fix-it card is wired in PR3; a reporter failure must not change this outcome.
-        try { await dep("reportAddonKeysUnreadable", () => {})(id, err); } catch { /* PR3 wires it */ }
-        return null;
-      }
-      const env = addonStdioEnv(runConfig, process.env, id);
-      remoteBotActor = remoteBotActorForCwd(cwd);
-      // Bare command names (uvx, uv, npx) resolve against the gateway PATH,
-      // then the per-user install dirs systemd's PATH lacks.
-      const rc = resolveAddonCommand(config.command, { sha256: config.command_sha256, cwd });
-      const argProblem = rc.missing ? null : checkLauncherArgs(rc.command, config.args);
-      if (argProblem) throw new Error(`command '${config.command}' not usable: ${argProblem}`);
-      if (rc.missing) {
-        throw new Error(`command '${config.command}' not usable: ${rc.reason || "not found"} (searched the gateway PATH, ~/.local/bin, ~/.cargo/bin, ~/bin, /usr/local/bin)`);
-      }
-
-      // The mode comes from the gateway's env and `<CROW_HOME>/addon-walls.json`
-      // only; nothing the add-on can write is read here.
-      const wm = dep("addonWallMode", addonWallMode)({ id, gatewayEnv: process.env, crowHome: resolveCrowHome() });
-      if (wm.mode === "walled") {
-        // The prepare run comes first, inside the same wall: a walled child
-        // reaches no registry of its own, so its cache is filled before the
-        // first real start, or the add-on stays off. It gets no env of the
-        // add-on's: the wall hands it the plan's fixed settings only.
-        const warm = await dep("warmAddon", warmAddon)({
-          id,
-          kind: "addon",
-          // The STORED entry, never the hydrated one: the wall's plan/profile is built from it and
-          // must not see a secret value (review item 8). Only the child env below carries them.
-          entry: config,
-          command: rc.command,
-          args: config.args || [],
-          installDir,
-          dataDir: join(resolveDataDir(), id),
-          nodeBin: process.execPath,
-          wallCtx: getWallContext(),
-          baseEnv: process.env,
-          ownEnv: {},
-        });
-        if (!warm || warm.ok !== true) {
-          // The entry and the card carry a fixed reason: the prepare run's own
-          // words (a child's stderr can name a path) stay on the console line.
-          const message = warm?.refused ? wallFailureReason({ refused: warm.code || true }) : WARMUP_REASON;
-          console.error(`  [proxy] addon ${id}: not started, its packages could not be prepared — ${warm?.reason || message}`);
-          connectedServers.set(id, {
-            client: null,
-            tools: [],
-            status: "error",
-            error: message,
-            isAddon: true,
-            wall: { mode: "refused", reason: message },
-          });
-          // A wall the prepare run could not even get is that wall's refusal (its own
-          // code, e.g. installed-changed); a prepare run that ran and failed is "warmup".
-          reportWallFailure(id, warm?.refused
-            ? { refused: warm.code || true, cwd: installDir }
-            : { refused: "warmup", warmup: warm, cwd: installDir });
-          return null;
-        }
-        try {
-          wall = await dep("startAddonWall", (o) => getWallContext().startAddonWall(o))({
-            id,
-            // The STORED entry: the profile is built from it, so it never sees a secret value
-            // (review item 8). The hydrated env reaches the child only through `ownEnv`.
-            entry: config,
-            command: rc.command,
-            args: config.args || [],
-            // The wall builds the child env itself: the gateway env is read only
-            // through its allowlist, never spread (defence in depth over Phase 0).
-            baseEnv: process.env,
-            // The keychain values (and R6 shares), derived keys included: this is the one place
-            // a secret reaches a walled child.
-            ownEnv: addonOwnEnv(runConfig, process.env, id),
-            kind: "addon",
-          });
-        } catch (err) {
-          const message = err?.message || "the wall could not be built";
-          console.error(`  [proxy] addon ${id}: not started, its wall was refused — ${message}`);
-          connectedServers.set(id, {
-            client: null,
-            tools: [],
-            status: "error",
-            error: message,
-            isAddon: true,
-            wall: { mode: "refused", reason: message },
-          });
-          reportWallFailure(id, { refused: err?.code || true, cwd: installDir });
-          return null;
-        }
-      }
-
-      if (wall && wall.walled) {
-        transport = new AddonStdioTransport({
-          id,
-          command: wall.cmd,
-          args: wall.args,
-          env: wall.env,
-          stdioExtra: wall.stdioExtra,
-          onExit: wall.cleanup,
-        });
-      } else if (wall && wall.tier === "nnp") {
-        // No usable bwrap here: the child runs under setpriv, and its stderr goes
-        // through the same prefixer (the process hygiene applies to every tier).
-        // The env is the wall's own build, never the spawn site's.
-        transport = new StdioClientTransport({ command: wall.cmd, args: wall.args, env: wall.env, cwd, stderr: "pipe" });
-        attachStderrPrefixer(transport, id);
-      } else {
-        // Seam only (a test proves an unreadable key list creates no transport at all).
-        transport = dep("createStdioTransport", (o) => new StdioClientTransport(o))({
-          command: rc.command, args: config.args || [], env, cwd, stderr: "pipe",
-        });
-        attachStderrPrefixer(transport, id);
-      }
-      wallInfo = wallInfoFor(wall, wm);
+      // stdio (default, backward-compatible): the walled spawn (or, for the owner, its unwalled
+      // fallbacks) lives in spawnWalledAddonChild; the cards and map entries stay here.
+      const spawned = await spawnWalledAddonChild(id, config, {
+        ownerMode: true,
+        onFailure: ({ wall: w, transport: t }) => {
+          // Recorded BEFORE the cleanup: the relay's denials are still readable here.
+          if (w && w.walled) reportWallFailure(id, { wall: w, transport: t, cwd: installDir });
+        },
+      });
+      ({ wall, client, tools, wallInfo, remoteBotActor } = spawned);
+      transport = spawned.transport;
     }
-
-    const client = new Client({
-      name: `crow-addon-${id}`,
-      version: "0.1.0",
-    });
-
-    await Promise.race([
-      client.connect(transport),
-      new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("Connection timed out (60s)")), CONNECT_TIMEOUT_MS).unref()
-      ),
-    ]);
-
-    const { tools } = await client.listTools();
 
     console.log(`  [proxy] addon ${id}: connected, ${tools.length} tools discovered`);
 
@@ -864,15 +742,59 @@ export async function connectAddonServer(id, config) {
 
     return { client, tools };
   } catch (error) {
-    // A wall that was built but whose child never connected still owns a relay,
-    // bind fds and a door token: cleanup is idempotent and covers a spawn that
-    // never happened too. Never retried unwalled. A walled child that started
-    // but never answered is stopped too: its relay is gone with the cleanup.
-    // The failure is recorded BEFORE the cleanup: the relay's denials are still
-    // readable here (and stay readable after it, harmlessly).
-    if (wall && wall.walled) reportWallFailure(id, { wall, transport, cwd: installDir });
-    if (wall && wall.walled && transport) { try { await transport.close(); } catch { /* already gone */ } }
-    try { wall?.cleanup?.(); } catch { /* nothing left to close */ }
+    // The spawn helper already stopped a walled child that never answered and closed its wall (after
+    // `onFailure` recorded the relay's denials), so only the map entry and the cards are left here.
+    if (error instanceof AddonKeysUnavailableError) {
+      // Fixed sentence, add-on id, error code and key NAMES only — never a value.
+      console.error(`  [proxy] addon ${id}: not started, its saved keys could not be read from the keychain (${error.code}: ${error.names.join(", ")})`);
+      connectedServers.set(id, {
+        client: null,
+        tools: [],
+        status: "error",
+        error: ADDON_KEYS_UNREADABLE,
+        isAddon: true,
+        keysUnreadable: error.names,
+      });
+      // The Fix-it card is wired in PR3; a reporter failure must not change this outcome.
+      try { await dep("reportAddonKeysUnreadable", () => {})(id, error); } catch { /* PR3 wires it */ }
+      return null;
+    }
+    if (error?.addonStage === "warmup") {
+      const warm = error.addonWarm;
+      // The entry and the card carry a fixed reason: the prepare run's own
+      // words (a child's stderr can name a path) stay on the console line.
+      const message = warm?.refused ? wallFailureReason({ refused: warm.code || true }) : WARMUP_REASON;
+      console.error(`  [proxy] addon ${id}: not started, its packages could not be prepared — ${warm?.reason || message}`);
+      connectedServers.set(id, {
+        client: null,
+        tools: [],
+        status: "error",
+        error: message,
+        isAddon: true,
+        wall: { mode: "refused", reason: message },
+      });
+      // A wall the prepare run could not even get is that wall's refusal (its own
+      // code, e.g. installed-changed); a prepare run that ran and failed is "warmup".
+      reportWallFailure(id, warm?.refused
+        ? { refused: warm.code || true, cwd: installDir }
+        : { refused: "warmup", warmup: warm, cwd: installDir });
+      return null;
+    }
+    if (error?.addonStage === "wall") {
+      const message = error?.message || "the wall could not be built";
+      console.error(`  [proxy] addon ${id}: not started, its wall was refused — ${message}`);
+      connectedServers.set(id, {
+        client: null,
+        tools: [],
+        status: "error",
+        error: message,
+        isAddon: true,
+        wall: { mode: "refused", reason: message },
+      });
+      reportWallFailure(id, { refused: error?.code || true, cwd: installDir });
+      return null;
+    }
+    const failedWall = error?.addonWall || wall;
     console.error(`  [proxy] addon ${id}: failed to connect — ${error.message}`);
     connectedServers.set(id, {
       client: null,
@@ -880,9 +802,192 @@ export async function connectAddonServer(id, config) {
       status: "error",
       error: error.message,
       isAddon: true,
-      ...(wall && wall.walled ? { wall: { mode: "walled", tier: wall.tier, reason: null } } : {}),
+      ...(failedWall && failedWall.walled ? { wall: { mode: "walled", tier: failedWall.tier, reason: null } } : {}),
     });
     return null;
+  }
+}
+
+/** Connect `client` to `transport` (raced against the 60 s timeout) and list its tools. */
+async function connectAndList(client, transport) {
+  const CONNECT_TIMEOUT_MS = ADDON_CONNECT_TIMEOUT_MS;
+  await Promise.race([
+    client.connect(transport),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("Connection timed out (60s)")), CONNECT_TIMEOUT_MS).unref()
+    ),
+  ]);
+  const { tools } = await client.listTools();
+  return tools;
+}
+
+/**
+ * The child's own env for a spawn: the add-on's env with every actor name stripped (its entry,
+ * keychain values, shares and derived env must never decide who the actor is), then the caller's
+ * actor keys last. CROW_ADDON_HOST and the instance id stay the gateway's.
+ */
+function brokerOwnEnv(own, extraEnv, ownerMode) {
+  if (ownerMode) return { ...(extraEnv || {}), ...own };
+  const out = { ...own };
+  for (const k of Object.keys(out)) if (k.startsWith("CROW_ACTOR_") || k === "CROW_BOT_SESSION") delete out[k];
+  return { ...out, ...(extraEnv || {}) };
+}
+
+/**
+ * Start ONE walled stdio child of an installed add-on and connect an MCP client to it. It is the
+ * walled branch `connectAddonServer` runs for the owner, lifted out so the add-on broker can run
+ * the same child once per (bot, thread, add-on).
+ *
+ * `extraEnv` (broker mode: ONLY CROW_ACTOR_KIND/BOT_ID/BOT_NAME/THREAD and CROW_BOT_SESSION, else
+ * ADDON_BAD_EXTRA_ENV) is applied LAST, after every actor name the add-on's own env carried is stripped.
+ * `botDataTag` (16 hex, required in broker mode, else ADDON_BAD_DATA_TAG) names the child's own data
+ * folder `<data>/<id>/bots/<tag>`; a broker child also gets no object storage. `addonHost` is the `CROW_ADDON_HOST`
+ * value ("gateway" for the owner, "bot" for a broker child). `noDb` binds no crow.db whatever the
+ * code scan said. `writeDirs` are extra read-write binds, each validated (ADDON_BAD_WRITE_DIR).
+ *
+ * A mode or wall that is not a real wall throws `ADDON_NOT_WALLED` BEFORE any process is spawned.
+ * On any failure after the wall is built it closes the transport and the wall, then throws.
+ *
+ * Internal (owner path): `ownerMode: true` keeps the owner's unwalled fallbacks (walls off, no
+ * usable bwrap, the `nnp` tier) instead of refusing, and `onFailure({wall, transport})` runs before
+ * the cleanup. Thrown errors carry `addonStage` ("warmup" | "wall"), `addonWarm` and `addonWall`
+ * so the owner can raise its cards.
+ */
+export async function spawnWalledAddonChild(id, config, {
+  extraEnv = {}, addonHost = "gateway", noDb = false, writeDirs = [], purpose, botDataTag, ownerMode = false, onFailure,
+} = {}) {
+  const installDir = config.cwd || join(resolveCrowHome(), "bundles", id);
+  const cwd = installDir;
+  const notWalled = (why) => Object.assign(new Error(`addon ${id}: not walled (${why})`), { code: "ADDON_NOT_WALLED" });
+  const bad = (code, msg) => Object.assign(new Error(`addon ${id}: ${msg}`), { code });
+  const dirs = checkWriteDirs(writeDirs);
+  if (!ownerMode) {
+    // A broker caller may add ONLY the bot actor and its session, as strings: never a loader,
+    // proxy or storage name (this is the one place a caller's env joins the child's).
+    const extra = extraEnv && typeof extraEnv === "object" ? extraEnv : {};
+    for (const [k, v] of Object.entries(extra)) {
+      if (!BROKER_EXTRA_ENV_KEYS.has(k) || typeof v !== "string") throw bad("ADDON_BAD_EXTRA_ENV", "a child env name or value is not allowed");
+    }
+    if (typeof botDataTag !== "string" || !BOT_DATA_TAG_RE.test(botDataTag)) throw bad("ADDON_BAD_DATA_TAG", "a broker child needs a 16-hex data tag");
+    if (dirs.length > 0 && purpose === "warmup") throw bad("ADDON_BAD_WRITE_DIR", "a prepare run takes no write directory");
+  }
+
+  // The mode comes from the gateway's env and `<CROW_HOME>/addon-walls.json`
+  // only; nothing the add-on can write is read here. A broker refuses before any key is unsealed.
+  const wm = dep("addonWallMode", addonWallMode)({ id, gatewayEnv: process.env, crowHome: resolveCrowHome() });
+  if (wm.mode !== "walled" && !ownerMode) throw notWalled(wm.reason || "walls are off");
+
+  // 0.4/0.5: the listed secrets are unsealed HERE, before anything is built or spawned. An
+  // AddonKeysUnavailableError propagates: nothing is started.
+  const runConfig = addonRunConfig(id, config);
+  const remoteBotActor = remoteBotActorForCwd(cwd);
+  // Bare command names (uvx, uv, npx) resolve against the gateway PATH,
+  // then the per-user install dirs systemd's PATH lacks.
+  const rc = resolveAddonCommand(config.command, { sha256: config.command_sha256, cwd });
+  const argProblem = rc.missing ? null : checkLauncherArgs(rc.command, config.args);
+  if (argProblem) throw new Error(`command '${config.command}' not usable: ${argProblem}`);
+  if (rc.missing) {
+    throw new Error(`command '${config.command}' not usable: ${rc.reason || "not found"} (searched the gateway PATH, ~/.local/bin, ~/.cargo/bin, ~/bin, /usr/local/bin)`);
+  }
+
+  let wall = null;
+  let transport = null;
+  const fail = async (err) => {
+    // Recorded BEFORE the cleanup: the relay's denials are still readable in the hook.
+    try { onFailure?.({ wall, transport }); } catch { /* a reporter must not change the outcome */ }
+    if (wall && wall.walled && transport) { try { await transport.close(); } catch { /* already gone */ } }
+    try { wall?.cleanup?.(); } catch { /* nothing left to close */ }
+    if (err && typeof err === "object" && wall && err.addonWall === undefined) err.addonWall = wall;
+    throw err;
+  };
+
+  if (wm.mode === "walled") {
+    // The prepare run comes first, inside the same wall: a walled child
+    // reaches no registry of its own, so its cache is filled before the
+    // first real start, or the add-on stays off. It gets no env of the
+    // add-on's: the wall hands it the plan's fixed settings only.
+    const warm = await dep("warmAddon", warmAddon)({
+      id,
+      kind: "addon",
+      // The STORED entry, never the hydrated one: the wall's plan/profile is built from it and
+      // must not see a secret value (review item 8). Only the child env below carries them.
+      entry: config,
+      command: rc.command,
+      args: config.args || [],
+      installDir,
+      dataDir: join(resolveDataDir(), id),
+      nodeBin: process.execPath,
+      wallCtx: getWallContext(),
+      baseEnv: process.env,
+      ownEnv: {},
+    });
+    if (!warm || warm.ok !== true) {
+      throw Object.assign(new Error(WARMUP_REASON), { addonStage: "warmup", addonWarm: warm });
+    }
+    try {
+      wall = await dep("startAddonWall", (o) => getWallContext().startAddonWall(o))({
+        id,
+        // The STORED entry: the profile is built from it, so it never sees a secret value
+        // (review item 8). The hydrated env reaches the child only through `ownEnv`.
+        entry: config,
+        command: rc.command,
+        args: config.args || [],
+        // The wall builds the child env itself: the gateway env is read only
+        // through its allowlist, never spread (defence in depth over Phase 0).
+        baseEnv: process.env,
+        // The keychain values (and R6 shares), derived keys included: this is the one place
+        // a secret reaches a walled child. In broker mode the add-on's own actor names are
+        // stripped and the caller's (validated) actor keys are applied LAST (brokerOwnEnv); the
+        // host mark and the instance id stay the gateway's because extraEnv cannot name them.
+        ownEnv: brokerOwnEnv(addonOwnEnv(runConfig, process.env, id, { addonHost }), extraEnv, ownerMode),
+        kind: "addon",
+        ...(purpose ? { purpose } : {}),
+        ...(noDb ? { noDb: true } : {}),
+        ...(dirs.length > 0 ? { writeDirs: dirs } : {}),
+        ...(ownerMode ? {} : { noStorage: true, stripActor: true, dataSubdir: `bots/${botDataTag}` }),
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && !err.addonStage) err.addonStage = "wall";
+      throw err;
+    }
+  }
+
+  try {
+    if (!ownerMode && wall && wall.walled) {
+      // A write directory the plan refused is not a silent skip: the child would run unbound.
+      const refusedPaths = new Set((Array.isArray(wall.refused) ? wall.refused : []).map((r) => r && r.path));
+      if (dirs.some((d) => refusedPaths.has(d))) throw bad("ADDON_BAD_WRITE_DIR", "a write directory was refused by the wall");
+    }
+    if (wall && wall.walled) {
+      transport = new AddonStdioTransport({
+        id,
+        command: wall.cmd,
+        args: wall.args,
+        env: wall.env,
+        stdioExtra: wall.stdioExtra,
+        onExit: wall.cleanup,
+      });
+    } else if (!ownerMode) {
+      throw notWalled(wall?.reason || "no usable wall here");
+    } else if (wall && wall.tier === "nnp") {
+      // No usable bwrap here: the child runs under setpriv, and its stderr goes
+      // through the same prefixer (the process hygiene applies to every tier).
+      // The env is the wall's own build, never the spawn site's.
+      transport = new StdioClientTransport({ command: wall.cmd, args: wall.args, env: wall.env, cwd, stderr: "pipe" });
+      attachStderrPrefixer(transport, id);
+    } else {
+      // Seam only (a test proves an unreadable key list creates no transport at all).
+      transport = dep("createStdioTransport", (o) => new StdioClientTransport(o))({
+        command: rc.command, args: config.args || [], env: addonStdioEnv(runConfig, process.env, id, { addonHost }), cwd, stderr: "pipe",
+      });
+      attachStderrPrefixer(transport, id);
+    }
+    const wallInfo = wallInfoFor(wall, wm);
+    const client = new Client({ name: `crow-addon-${id}`, version: "0.1.0" });
+    const tools = await connectAndList(client, transport);
+    return { client, transport, wall, tools, wallInfo, remoteBotActor };
+  } catch (err) {
+    return fail(err);
   }
 }
 

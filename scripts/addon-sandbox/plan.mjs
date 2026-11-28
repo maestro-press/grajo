@@ -40,7 +40,7 @@
  *
  * Two optional inputs narrow the same wall: `installDir` (a built-in's own copy
  * of a bundle, `<appRoot>/bundles/<id>` or `<crowHome>/bundles/<id>`) and
- * `dataSubdir` (`services/<uuid>`, one project-service child's folder below the
+ * `dataSubdir` (`services/<uuid>` or `bots/<16 hex>`, one project-service or broker child's folder below the
  * add-on's data folder). Both are validated before anything is opened.
  */
 import { closeSync, existsSync, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
@@ -89,7 +89,7 @@ const ADDON_SECRET_NAMES = [".mcp.json"];
 /** An add-on id is one lowercase slug: it names a folder, so never a path. */
 const ADDON_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
 /** A service child's own folder below the add-on's data folder: one `services/<uuid>` segment. */
-const DATA_SUBDIR_RE = /^services\/[0-9a-f][0-9a-f-]{7,63}$/;
+const DATA_SUBDIR_RE = /^(?:services\/[0-9a-f][0-9a-f-]{7,63}|bots\/[0-9a-f]{16})$/;
 const INVALID_SUBDIR = "add-on refused: invalid data subfolder";
 const INSTALL_NOT_ALLOWED = "add-on refused: install folder not allowed";
 /** Refused for writing: a hidden top-level entry of the home is the operator's. */

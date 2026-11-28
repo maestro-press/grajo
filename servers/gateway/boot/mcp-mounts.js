@@ -22,7 +22,7 @@ import { mountMcpServer } from "../routes/mcp.js";
 import { enforcePeerExposure } from "../peer-exposure.js";
 import { connectedServers } from "../proxy.js";
 import { createBoardMcpServer } from "../board-mcp.js";
-import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
+import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
 import { peerRelayRouter } from "../routes/peer-relay.js";
 import { addonDoorsRouter } from "../routes/addon-doors.js";
 import { actorSignRouter } from "../routes/actor-sign.js";
@@ -31,6 +31,7 @@ import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { mailEnabled } from "../mail/flag.js";
+import { addonBrokerFlagOn } from "../../shared/addon-broker-flag.js";
 import { createNotification } from "../../shared/notifications.js";
 import { keptSkillNotification } from "../bundle-skill-sync.js";
 import { startOutboxDrain } from "../../sharing/sync-outbox-drain.js";
@@ -93,13 +94,16 @@ export async function rotateCloudDoorTokenAtBoot({
  * Boot step: rotate every loopback-mount family token (pathScopedToken), each
  * with its own DB client. A failed rotation has already deleted that family's
  * stored hash (fail closed: not even the previous boot's token validates), so
- * the log says the family is off until the next boot. Never throws.
+ * the log says the family is off until the next boot. Never throws. The add-on broker
+ * door's token is rotated (and written) only when its instance flag is on: with the flag off
+ * the door is not mounted, so no token file is made for it.
  */
 export async function rotateFamilyTokensAtBoot({
-  createDb = createDbClient, log = console,
-  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
+  createDb = createDbClient, log = console, env = process.env,
+  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
 } = {}) {
   for (const [tok, label] of tokens) {
+    if (tok === ADDON_BOT_TOKEN && !addonBrokerFlagOn(env)) continue;
     try {
       const tokenDb = createDb();
       try {
@@ -529,6 +533,18 @@ export async function mountMcpServers(app, deps) {
     console.log("[gateway] core bot doors mounted at /memory-bot/mcp and /projects-bot/mcp");
   } catch (err) {
     console.warn(`[gateway] core bot doors skipped: ${err.message}`);
+  }
+
+  // Add-on broker door (design D3b): /addon-bot/:id/mcp, ONE installed add-on served to a contained bot
+  // from a walled host-side child. Mounted only when CROW_BOT_ADDON_BROKER is on (flag off: the path
+  // is not mounted at all). Behind its own guard (addon-bot token + signed `addon` actor + a verified
+  // definition that opted in and selects the add-on), not an owner mount. A failure never blocks boot.
+  try {
+    const { installAddonBrokerDoor } = await import("../addon-broker/mount.js");
+    const broker = await installAddonBrokerDoor(app, { sessionManager });
+    if (broker) console.log("[gateway] add-on broker door mounted at /addon-bot/:id/mcp");
+  } catch (err) {
+    console.warn(`[gateway] add-on broker door skipped: ${err.message}`);
   }
 
   // A report pickup's door: /report-pickup/mcp, the THREE tools a pickup turn may call — a reply in one

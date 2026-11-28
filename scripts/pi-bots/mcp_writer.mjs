@@ -42,7 +42,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { botsDbPath } from "./instance-paths.mjs";
 import { mintRemoteBlocks } from "./remote-blocks.mjs";
-import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks } from "./crow-server-catalog.mjs";
+import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, addonBrokerWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks } from "./crow-server-catalog.mjs";
 // The reviewed, code-held storage-consumer table (STORAGE_ENV_CONSUMERS): a bundle manifest's
 // `needs` only ASKS — the grant also needs the id on this list, so a store add-on can never
 // take this instance's storage credentials by declaring a need in its (operator-writable)
@@ -1172,16 +1172,31 @@ function writeBotMcpPass(def, opts, doorsOn) {
   // today's stdio blocks. `opts.env` is the test seam for the flag.
   // `doorsOn` is decided by writeBotMcp (all-or-nothing, decideCoreDoors), never here.
   const wantDoors = doorsOn === true;
-  const { servers: catalog, unconfigured, needsKeys: catalogNeedsKeys, needsSharedStorage: catalogSharedStorage, sharedStorageUnreviewed: catalogStorageUnreviewed, coreDoors } = crowServerCatalog(crowHome, {
+  const { servers: catalog, unconfigured, needsKeys: catalogNeedsKeys, needsSharedStorage: catalogSharedStorage, sharedStorageUnreviewed: catalogStorageUnreviewed, coreDoors, addonBroker: brokerInfo } = crowServerCatalog(crowHome, {
     binding, botId: opts.botId, jobId: opts.jobId, threadId: opts.threadId, gatewayType: opts.gatewayType,
     coreDoors: wantDoors,
+    // Add-on broker (D3b): independent of the core doors decision above.
+    addonBroker: addonBrokerWanted(def, opts.env || process.env), def,
   });
+  // A brokered or left-out add-on never comes back as a stdio block from mcp-addons.json (no keys, no storage).
+  if (brokerInfo) {
+    const gone = new Set([...brokerInfo.brokered, ...brokerInfo.leftOut]);
+    const dropFrom = (o) => Object.fromEntries(Object.entries(o || {}).filter(([k]) => !gone.has(k)));
+    extra.servers = dropFrom(extra.servers);
+    extra.needsKeys = dropFrom(extra.needsKeys);
+    for (const k of ["needsSharedStorage", "sharedStorageUnreviewed"]) extra[k] = (extra[k] || []).filter((n) => !gone.has(n));
+  }
   const built = buildBotMcp(def, canonical, {
     extraServers: extra.servers, catalog, unconfigured, binding, crowHome,
     ensureServers: opts.ensureServers,
     interactive: opts.interactive === true,
     actor: actorOf(opts) || undefined,
   });
+  // Only SELECTED add-ons are named in the log.
+  if (brokerInfo) {
+    const sel = new Set(serversForBot(def));
+    for (const [id, line] of Object.entries(brokerInfo.lines)) if (sel.has(id)) built.warnings.push(line);
+  }
   // F4a L2b: merge cross-instance forward-proxy blocks when the caller has
   // confirmed feature_flags.remote_invocation is on (the DB read is done by the
   // caller — bridge/panel/CLI — since this module is DB-agnostic). Default
@@ -1247,7 +1262,7 @@ function writeBotMcpPass(def, opts, doorsOn) {
   const owedKeys = [];
   for (const [name, names] of Object.entries({ ...catalogNeedsKeys, ...extra.needsKeys })) {
     const block = built.json.mcpServers[name];
-    if (block && block.disabled !== true && Array.isArray(names) && names.length > 0) owedKeys.push([name, names]);
+    if (block && block.disabled !== true && block.command && Array.isArray(names) && names.length > 0) owedKeys.push([name, names]);
   }
   if (owedKeys.length > 0) {
     // The unseal paths: the DB this process's bridge/panel resolves, and the keychain key read
@@ -1334,7 +1349,8 @@ function writeBotMcpPass(def, opts, doorsOn) {
   const sharedStorageIds = [];
   for (const name of [...(catalogSharedStorage || []), ...(extra.needsSharedStorage || [])]) {
     const block = built.json.mcpServers[name];
-    if (block && block.disabled !== true && !sharedStorageIds.includes(name)) sharedStorageIds.push(name);
+    // A {url, headers} door block carries no env: only a stdio block is ever hydrated.
+    if (block && block.disabled !== true && block.command && !sharedStorageIds.includes(name)) sharedStorageIds.push(name);
   }
   // The bundles that DECLARED the need and were refused because they are not reviewed storage
   // consumers. They are deliberately NOT in sharedStorageIds, so the marker-0 pass at the end
@@ -1444,7 +1460,8 @@ function writeBotMcpPass(def, opts, doorsOn) {
   for (const [name, names] of Object.entries({ ...catalogNeedsKeys, ...extra.needsKeys })) {
     if (hydratedAddons.has(name)) continue;
     const block = built.json.mcpServers[name];
-    if (block && block.disabled !== true && Array.isArray(names) && names.length > 0) needsKeys[name] = names;
+    // A url block (no command) spawns no child of ours: it owes nothing (the same rule as owedKeys).
+    if (block && block.disabled !== true && block.command && Array.isArray(names) && names.length > 0) needsKeys[name] = names;
   }
   // Only a validate-only turn owes the hydration (the same rule as needsKeys): a hydrated
   // block already carries the settings, and an off one is decided.
