@@ -292,6 +292,7 @@ import { fileURLToPath } from "node:url";
 import { resolveCrowHome, resolveInstanceDataDir } from "../../shared/crow-home.js";
 import { isDoorUrl, isForbiddenTarget, isLocalClassTarget } from "./door-resolve.js";
 import { getStatusSnapshot } from "./runtime.js";
+import { cgroupIsUnit, isDynamicUid, nativeRuntimeUnit } from "./native-unit.js";
 import { isOwnHostAddress, gatewayListenPorts, targetAddresses, targetHost, targetPort } from "./self-target.js";
 
 /** How long a vouch snapshot (this module's own cache) stays usable. */
@@ -475,6 +476,8 @@ function resolveDeps(deps = {}) {
     crowHome: readCrowHome(deps),
     isProcessAlive: deps.isProcessAlive || defaultIsProcessAlive,
     dockerRunner: deps.dockerRunner || defaultDockerRunner,
+    // C6: the native runtime runs in its own DynamicUser unit (CROW_NATIVE_RUNTIME_UNIT=1).
+    nativeRuntimeUnit: deps.nativeRuntimeUnit !== undefined ? !!deps.nativeRuntimeUnit : nativeRuntimeUnit(),
   };
 }
 
@@ -1606,7 +1609,7 @@ function defaultNativeHandles() {
   try {
     const snapshot = getStatusSnapshot();
     if (!Array.isArray(snapshot)) return [];
-    return snapshot.map((s) => ({ pid: Number(s && s.pid), port: Number(s && s.port), host: nativeHandleHost(s), live: !(s && s.live === false) }));
+    return snapshot.map((s) => ({ pid: Number(s && s.pid), port: Number(s && s.port), host: nativeHandleHost(s), live: !(s && s.live === false), uid: s && s.uid, tombstone: !!(s && s.tombstone) }));
   } catch {
     return [];
   }
@@ -1622,7 +1625,76 @@ function nativeHandlesOf(d) {
     port: Number(h && h.port),
     host: nativeHandleHost(h),
     live: !(h && h.live === false),
+    // A native UNIT handle (C6) carries its unit's transient uid; an in-process one none.
+    uid: Number.isInteger(h && h.uid) ? h.uid : null,
+    // A unit whose stop failed and whose MainPID is not 0 yet (I4): refuses, never trusts.
+    tombstone: !!(h && h.tombstone),
   })).filter((h) => Number.isInteger(h.pid) && h.pid > 0 && Number.isInteger(h.port));
+}
+
+/**
+ * THE OWN-USER RULE (C6, only with CROW_NATIVE_RUNTIME_UNIT=1). The native UNIT
+ * handles (`crow-native@<port>.service`, a `uid` on the handle) for this port on
+ * this address — live ones AND tombstones (a stop that failed, MainPID not 0 yet).
+ * When there is one, it decides the port outright:
+ *   - every listening / accepted socket there must be owned by a LIVE handle's
+ *     exact uid — a socket of the gateway's uid (a bot in the reuseport group, or
+ *     anything else of ours) is refused, and so is any other uid (root, another
+ *     unit's transient uid);
+ *   - a TOMBSTONE never trusts anything: its port refuses every socket until the
+ *     handle is gone;
+ *   - and the socket must be the unit's (`unitHolds`).
+ * The kernel lets a socket join a SO_REUSEPORT group only with the group's uid, and
+ * DynamicUser= gives every unit a uid of its own, so no gateway-uid process — and no
+ * other unit — can share the port; this rule is what makes the gateway refuse one
+ * that tries anyway.
+ */
+function unitHandlesFor(port, addresses, d) {
+  if (!d.nativeRuntimeUnit) return [];
+  return nativeHandlesOf(d).filter((h) => (h.live || h.tombstone) && h.uid != null && h.port === port && bindingCovers(h.host, addresses));
+}
+
+/** The LIVE (never a tombstone) unit handle that accounts for a socket of `uid`, or null. */
+function liveUnitFor(units, uid, d) {
+  if (uid === d.uid) return null;
+  return units.find((u) => u.live && !u.tombstone && u.uid === uid) || null;
+}
+
+/**
+ * C2: a uid in systemd's DYNAMIC range (DYNAMIC_UID_MIN..MAX, native-unit.js) is a
+ * DynamicUser= unit — on this box, possibly a crow-native unit started by a
+ * gateway-uid process through the polkit rule. Outside the own-user rule (flag off,
+ * or no unit handle for this port), such a socket is never "another service, so not
+ * a bot": it is refused, flag on or off.
+ */
+const dynamicUnaccounted = (uid, d) => uid !== d.uid && isDynamicUid(uid);
+
+/**
+ * Is `socket:[inode]` the unit's? `/proc/<MainPID>` must be owned by the handle's
+ * uid and sit in the unit's own cgroup (`/proc/<pid>/cgroup` is world-readable),
+ * and, WHERE ITS FD TABLE IS READABLE, MainPID must hold the inode.
+ *
+ * The gateway cannot read another uid's fd table (EACCES: ptrace access), which is
+ * the normal case here; then the socket row's uid (checked by the caller to be the
+ * handle's EXACT uid) plus MainPID's uid and cgroup decide — and that is sufficient
+ * now: DynamicUser= allocates a uid to ONE unit for as long as it runs, so a socket
+ * of that uid belongs to a process of that unit, and MainPID still running as that
+ * uid inside `crow-native@<port>.service` proves the allocation is this unit's and
+ * still current (not a recycled uid). Any other read failure (the pid is gone)
+ * refuses.
+ */
+async function unitHolds(h, inode, d) {
+  if (procOwnerUid(h.pid, d) !== h.uid) return false;
+  if (!cgroupIsUnit(readText(procPath(d, h.pid, "cgroup"), d) || "", h.port)) return false;
+  const dir = procPath(d, h.pid, "fd");
+  try {
+    const p = d.fs && d.fs.promises;
+    if (p && typeof p.readdir === "function") await p.readdir(dir);
+    else d.fs.readdirSync(dir);
+  } catch (err) {
+    return !!err && (err.code === "EACCES" || err.code === "EPERM");
+  }
+  return pidHoldsSocketInode(h.pid, inode, d);
 }
 
 /** The user namespace a pid runs in (`user:[4026531837]`), or null. */
@@ -2002,6 +2074,17 @@ async function selfOwnsListener(port, addresses, d, tables = null) {
 async function listenerVerdict({ port, addresses, snapshot, d, tables = null }) {
   const rows = await listenerRows(port, addresses, d, tables);
   if (!rows.length) return { local: false, reason: "no-listener" };
+  // C6: a native unit serves this port — its uid and MainPID decide every row.
+  const units = unitHandlesFor(port, addresses, d);
+  if (units.length) {
+    for (const row of rows) {
+      const h = liveUnitFor(units, row.uid, d);
+      if (!h || !await unitHolds(h, row.inode, d)) return { local: false, reason: "listener-not-trusted" };
+    }
+    return { local: true, reason: "vouched" };
+  }
+  // C2 (flag on OR off): a dynamic-range uid no unit handle accounts for is refused.
+  if (rows.some((r) => dynamicUnaccounted(r.uid, d))) return { local: false, reason: "listener-not-trusted" };
   // A uid that is not ours is not a bot (contain maps only the gateway's uid):
   // this is docker-proxy running as root, or another service.
   const mine = rows.filter((r) => r.uid === d.uid);
@@ -2088,7 +2171,20 @@ export async function verifyAcceptedConnection({ address, port, clientAddress, c
     if (rows.length) {
       let pending = false;
       let refused = false;
+      // C6: a native unit serves this port — only its uid, held by its MainPID.
+      const units = unitHandlesFor(port, serverAddresses, d);
       for (const row of rows) {
+        if (units.length) {
+          const h = liveUnitFor(units, row.uid, d);
+          if (!h) { refused = true; break; }
+          if (row.state === SYN_RECV_STATE) { pending = true; continue; }
+          if (row.state !== ESTABLISHED_STATE) { refused = true; break; }
+          if (!row.inode || row.inode === "0") { pending = true; continue; }
+          if (!await unitHolds(h, row.inode, d)) { refused = true; break; }
+          continue;
+        }
+        // C2 (flag on OR off): a dynamic-range uid no unit handle accounts for.
+        if (dynamicUnaccounted(row.uid, d)) { refused = true; break; }
         // A uid that is not ours is not a bot: docker-proxy (root), another service.
         if (row.uid !== d.uid) continue;
         // A row still in SYN_RECV is PENDING (N1): the kernel has this connection, and

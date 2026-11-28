@@ -1238,7 +1238,10 @@ async function startNativeAndAwaitReady(providerName, p, opts = {}) {
   else if (catalogEntry?.task === "rerank") extraArgs.push("--reranking");
 
   console.log(`[gpu-orchestrator] starting native ${providerName} (alias=${alias}, port=${port}, readinessTimeoutMs=${readinessTimeoutMs}) requested-by=${opts.requester || "-"}`);
-  const handle = startModelFn({ binPath, ggufPath, alias, port, launch, spawn: spawnFn, onTerminal: wrappedOnTerminal, extraArgs });
+  // `await`: with CROW_NATIVE_RUNTIME_UNIT=1, startModel starts a systemd unit
+  // and resolves its handle (and rejects, fail closed, when it cannot); unset, it
+  // returns the in-process handle itself and the await changes nothing.
+  const handle = await startModelFn({ binPath, ggufPath, alias, port, launch, spawn: spawnFn, onTerminal: wrappedOnTerminal, extraArgs });
   _nativeHandles.set(providerName, handle);
   console.log(`[gpu-orchestrator] native ${providerName} argv=${JSON.stringify(handle.argv || [])}`);
 

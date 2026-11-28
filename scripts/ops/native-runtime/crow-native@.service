@@ -1,0 +1,71 @@
+# crow-native@<port>.service: Crow's native model runtime (llama-server) under a
+# transient user of its own. TEMPLATE — rendered by render-unit.mjs (placeholders
+# @CROW_HOME@, @WRAPPER@, @GATEWAY_UNIT@); never install this file as-is.
+#
+# The instance name is the port (the native pool 18100-18199). DynamicUser=yes
+# gives EVERY instance its own uid, so no gateway-uid process and no other
+# instance can join its SO_REUSEPORT group. The gateway writes the request file
+# (0600) and starts/stops/restarts the unit through 50-crow-native.rules; it
+# supervises the unit itself (Restart=no). The request reaches the wrapper as a
+# credential, never as environment. The process sees only the two read-only
+# trees bound below, never crow.db or the secrets.
+[Unit]
+Description=Crow native model runtime on port %i
+# A gateway crash (or stop) stops the model with it.
+BindsTo=@GATEWAY_UNIT@
+After=@GATEWAY_UNIT@
+
+[Service]
+Type=exec
+DynamicUser=yes
+SupplementaryGroups=render
+LoadCredential=args:@CROW_HOME@/native-units/%i.args
+UnsetEnvironment=LD_PRELOAD LD_AUDIT LD_LIBRARY_PATH
+ExecStart=@WRAPPER@ %i
+Restart=no
+UMask=0077
+# Mesa's shader cache (the wrapper sets MESA_SHADER_CACHE_DIR to it).
+CacheDirectory=crow-native/%i
+
+# The model blobs and the runtime binaries, read-only, and nothing else of the
+# home: ProtectHome=tmpfs empties /home, /root and /run/user, and the binds
+# (sources resolved on the host side) are what makes the two trees visible.
+BindReadOnlyPaths=@CROW_HOME@/data/models/blobs:/run/crow-native/blobs
+BindReadOnlyPaths=@CROW_HOME@/data/runtimes/llamacpp:/run/crow-native/runtimes
+ProtectHome=tmpfs
+TemporaryFileSystem=/mnt /media /srv
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+PrivateIPC=yes
+LimitCORE=0
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# The GPU: the KFD node and the RENDER nodes only (never the primary card*
+# nodes). DeviceAllow= takes no globs, so the first four render minors are
+# listed; a node that does not exist is skipped by systemd.
+DevicePolicy=closed
+DeviceAllow=/dev/kfd rw
+DeviceAllow=/dev/dri/renderD128 rw
+DeviceAllow=/dev/dri/renderD129 rw
+DeviceAllow=/dev/dri/renderD130 rw
+DeviceAllow=/dev/dri/renderD131 rw

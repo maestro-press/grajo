@@ -51,6 +51,7 @@ import { join, relative } from "node:path";
 
 import { superviseProcess } from "../process-supervisor.js";
 import { renderLaunchArgs } from "./launch.js";
+import { nativeRuntimeUnit, startNativeUnit } from "./native-unit.js";
 
 // ---------------------------------------------------------------------------
 // Typed errors
@@ -1013,6 +1014,16 @@ export function getStatusSnapshot() {
  *
  * `spawn`/`setTimeoutFn`/`clearTimeoutFn`/`setprivAvailable`/`onTerminal`
  * are all injectable so tests never touch a real process or a real clock.
+ *
+ * OWN USER (C6, flag `CROW_NATIVE_RUNTIME_UNIT=1`, `nativeUnit` here): with the
+ * flag set, nothing is spawned in-process. `startNativeUnit` (native-unit.js)
+ * writes `<CROW_HOME>/native-units/<port>.args`, runs `systemctl restart
+ * crow-native@<port>.service` (DynamicUser=yes) through `execFile`, verifies the
+ * MainPID's uid, cgroup and command line, and resolves a handle whose `pid` is
+ * that MainPID and whose `uid` is the unit's transient uid — so this returns a
+ * PROMISE in that mode (callers `await` it). A failing systemctl or verification
+ * rejects: there is no in-process fallback. With the flag unset, this function is
+ * exactly what it was (a synchronous handle).
  */
 export function startModel({
   binPath,
@@ -1032,7 +1043,23 @@ export function startModel({
   setTimeoutFn = setTimeout,
   clearTimeoutFn = clearTimeout,
   onTerminal = () => {},
+  nativeUnit = nativeRuntimeUnit(),
+  execFile,
+  crowHome,
+  gatewayUid,
+  procRoot,
+  readFile,
+  sleepFn,
+  cmdlineTimeoutMs,
 }) {
+  if (nativeUnit) {
+    return startNativeUnit({
+      binPath, ggufPath, alias, port, host, launch, extraArgs,
+      execFile, crowHome, gatewayUid, procRoot, readFile, sleepFn, cmdlineTimeoutMs,
+      keepWarm, alwaysResident, idleMinutes, maxRestarts, backoffMs,
+      setTimeoutFn, clearTimeoutFn, onTerminal, registry: activeHandles,
+    });
+  }
   const args = buildLlamaServerArgs({ ggufPath, alias, port, host, launch, extraArgs });
 
   // Generic spawn/restart/idle/kill supervision lives in

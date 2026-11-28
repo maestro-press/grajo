@@ -1506,6 +1506,17 @@ async function gracefulShutdown() {
     // Never block the exit on it.
   }
 
+  // Step 5d — native model units (CROW_NATIVE_RUNTIME_UNIT=1): a crow-native@<port>
+  // unit is not our child, so neither pdeathsig nor our cgroup stops it; stop each
+  // one this process started with `systemctl stop`. No-op with the flag unset.
+  // Bounded like 5b.
+  try {
+    const { stopAllNativeUnits } = await import("./models/native-unit.js");
+    await Promise.race([stopAllNativeUnits(), new Promise((resolve) => setTimeout(resolve, 10_000))]);
+  } catch {
+    // Never block the exit on it.
+  }
+
   // Step 6 — best-effort WAL checkpoint
   try {
     const _walDb = createDbClient();
