@@ -130,9 +130,10 @@ export const RESERVED_STATE_KEYS = Object.freeze([
  * and settings hash, and `revision_author:` is where one recipe revision's owner-author seal is stored
  * (revision-author.js), keyed by revision number. A bot-authored recipe that could write either could try
  * to look approved or to look owner-written, so the block write path refuses the whole prefix rather than
- * one key name.
+ * one key name. `step_state:` is a custom step's own stored state, keyed by block id (step-state.js): only
+ * the run executor's own `writeStepState` may write it, so no other block or bot can forge it.
  */
-export const RESERVED_STATE_PREFIXES = Object.freeze(["source_approval:", "revision_author:"]);
+export const RESERVED_STATE_PREFIXES = Object.freeze(["source_approval:", "revision_author:", "step_state:"]);
 
 /**
  * Is this `report_state` key one the bridge owns?

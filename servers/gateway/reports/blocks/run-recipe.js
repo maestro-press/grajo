@@ -27,6 +27,7 @@
  *     of the document, the block log or the version.
  *
  * `ctx` is what one block gets: `{db, deps, report, run, live, block, blockId, getState, setState,
+ * writeStepState,
  * fetch, mail, workspaceDir, log, extraStepClaim, extraStepClaimToken, sources}`.
  *   - `run` is the SERVER-SIDE run row the engine was handed (its `trigger` decides cap spending, its
  *     `recipeRev` is the revision the gate judges when it names one, and its `requestedBy` and the
@@ -52,6 +53,9 @@
  *     anything under `source_approval:` or
  *     `revision_author:`. A recipe is bot-authorable, and the bridge trusts those keys to decide where a
  *     run writes while the approval rails trust theirs to say what the owner approved.
+ *   - `writeStepState(value)` (bound per block; the id is the calling block's own) buffers a custom step's own `step_state:<blockId>` write (the only
+ *     writer of that reserved prefix; see step-state.js). It commits exactly like any other buffered
+ *     write: the run engine applies the list only when the run ends not-failed and is not a preview.
  *   - `extraStepClaim` is a function that takes this run's ONE `extra_step_runs` on the block's behalf
  *     (see THE EXTRA STEP CAP below), and `extraStepClaimToken` is the executor's own
  *     `CLAIMED_BY_EXECUTOR` token (claim-token.js). A block calls the function where the spend really
@@ -130,6 +134,7 @@
  * arguments (including the `db` and the engine's own `deps`) and calls `runRecipe`.
  */
 import { isReservedStateKey } from "../artifact-bridge.js";
+import { STEP_STATE_WRITE, stepStateKey } from "../step-state.js";
 import { claimExtraStepRun, dayInTz, getCaps } from "../caps.js";
 import { CLAIMED_BY_EXECUTOR } from "../claim-token.js";
 import { assembleDocument, isAiSection } from "../document.js";
@@ -308,7 +313,17 @@ export function makeStateAccess(parts = {}) {
     stateWrites.push({ key, value });
   }
 
-  return { getState, setState };
+  // The ONE way a `step_state:<blockId>` write is buffered (step-state.js): the key is built here from the
+  // block id, never taken from a caller, and the entry carries the marker the run engine's apply filter
+  // requires. Same buffer as `setState`, so it commits with the run's other writes or not at all.
+  function writeStepState(blockId, value) {
+    if (typeof blockId !== "string" || !blockId) throw fail("bad_state_key");
+    const key = stepStateKey(blockId);
+    buffered.set(key, value);
+    stateWrites.push({ key, value, [STEP_STATE_WRITE]: true });
+  }
+
+  return { getState, setState, writeStepState };
 }
 
 /**
@@ -347,7 +362,7 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
   const stateWrites = [];
   const buffered = new Map();
   const seed = isPlainObject(state) ? new Map(Object.entries(state)) : new Map();
-  const { getState, setState } = makeStateAccess({
+  const { getState, setState, writeStepState } = makeStateAccess({
     db,
     reportId: report && typeof report.id === "string" ? report.id : null,
     seed,
@@ -376,6 +391,7 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
     live,
     getState,
     setState,
+    writeStepState,
     // The guarded request, or a test's fake under the test flag; never a caller's `deps.fetch`.
     fetch: testSeams && typeof seam.testFetch === "function" ? seam.testFetch : guardedFetch,
     // No production adapter exists yet: a build with no seam answers `mail_not_available`.
@@ -454,7 +470,11 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
     }
 
     const isMailAlerts = block != null && block.type === "mail_alerts";
-    const blockCtx = { ...ctx, block, blockId, blockUnapproved };
+    // The block's own step-state writer: takes only the value, the id is this block's (never a caller's).
+    const blockCtx = {
+      ...ctx, block, blockId, blockUnapproved,
+      writeStepState: (value) => ctx.writeStepState(blockId, value),
+    };
     if (isMailAlerts) {
       // The account a mail block is measured against, from the approval rails and never from a row this
       // module reads: only a mail block needs it, and it never takes a run down.

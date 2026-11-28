@@ -49,9 +49,27 @@
  * nothing: without the function the step takes its own claim, so nothing but the executor can hand a
  * claim away.
  *
- * A STEP'S `state` OUTPUT IS NOT STORED IN THIS ROUND: `output.state` is ignored here. `report_state` is
- * written only through the executor's buffered `setState`, and the round that decides what a step's own
- * state means (and under which key) has not shipped.
+ * A STEP'S OWN STATE (step-state.js): a step that compares this run with the last (a diff of this week's
+ * listings against last week's) needs what it answered last time, so each custom block has ONE
+ * `report_state` key, `step_state:<blockId>` (the block id survives a step revision and keeps two blocks
+ * that share a step apart; see step-state.js).
+ *   - READ: this block reads the key through the executor's `ctx.getState` and hands it to the step as
+ *     `state`, which reaches the step's stdin. Never written is `null`. Every trigger reads.
+ *   - WRITE: `output.state` is stored only when ALL hold: the step succeeded; the value is JSON and at
+ *     most `MAX_STEP_STATE_BYTES` (1 MB) once serialised; and the run is the SCHEDULED one, judged by
+ *     `ctx.run.trigger` (the run row, as for the cap). A preview, a manual run and a bot-requested
+ *     preview never write, because a run that consumed the changes without delivering them would make
+ *     the next scheduled run miss them. A value that is not JSON or is over the cap is not stored, the
+ *     stored value is unchanged and the advisory note `custom_state_invalid` is recorded.
+ *     `undefined` (no `state` key) leaves the stored value unchanged; an explicit `null` clears it
+ *     (a stored `null` reads back as null). A step runner only accepts an object for `state`, so `null`
+ *     reaches here only from a stubbed runner.
+ *   - COMMIT: the write goes through the executor's `ctx.writeStepState`, a buffered write that the run
+ *     engine applies in its own transaction AFTER delivery and the guarded finish (run.js step 9), only
+ *     when the run ends not-failed and delivery did not throw (never for a preview). A run that fails
+ *     later (another block's source error, a failed version write, a throwing delivery) therefore stores
+ *     nothing. The value is validated on every trigger (a preview shows `custom_state_invalid`). `report_state` is shared,
+ *     but the key prefix is reserved: no other block or bot can write it.
  *
  * `custom-step.js` is imported on first use, not at module load: the sandbox runner and the steps
  * module sit behind it, and the registry is loaded by the store on every recipe save of every server.
@@ -59,6 +77,7 @@
 import { itemLinks } from "../document.js";
 import { neutralizeLinks } from "../email/neutralize-links.js";
 import { markUntrusted } from "../untrusted-items.js";
+import { checkedStateJson, stepStateKey } from "../step-state.js";
 
 const STEP_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 
@@ -166,6 +185,10 @@ function sanitizeSections(sections, items, blockId) {
 async function run(ctx, input) {
   const settings = isPlainObject(ctx.block?.settings) ? ctx.block.settings : {};
   const { runCustomStepForReport } = await loadCustomStep();
+  // The step's own stored state: never written reads as null, and so does a run with no state reader.
+  const storedState = typeof ctx.getState === "function" && ctx.blockId
+    ? await ctx.getState(stepStateKey(ctx.blockId))
+    : null;
   const answer = await runCustomStepForReport(ctx.db, ctx.deps ?? {}, {
     report: ctx.report,
     stepKey: settings.step,
@@ -177,6 +200,7 @@ async function run(ctx, input) {
     // `custom-step.js` honours the pair and nothing else, and an unpaired half is not a pass.
     claimToken: ctx.extraStepClaimToken,
     claimExtraStep: ctx.extraStepClaim,
+    state: storedState === undefined ? null : storedState,
   });
   if (answer == null || answer.ok !== true) {
     const message = typeof answer?.error === "string" && answer.error
@@ -207,7 +231,17 @@ async function run(ctx, input) {
     if (email) out.email = email;
     else out.warnings = [{ message: "custom_email_invalid" }];
   }
-  // `output.state` is deliberately not carried: see the header.
+  // A step's own state, stored last so nothing above (a bad section throws) can leave a half-answer
+  // behind. See the header's A STEP'S OWN STATE for when it is written.
+  // Validated on EVERY trigger (so a preview shows the note), written only on a scheduled run.
+  const scheduled = ctx.run != null && ctx.run.trigger === "schedule";
+  if (output.state !== undefined) {
+    if (checkedStateJson(output.state) === null) {
+      out.warnings = [...(out.warnings ?? []), { message: "custom_state_invalid" }];
+    } else if (scheduled && typeof ctx.writeStepState === "function") {
+      ctx.writeStepState(output.state);
+    }
+  }
   return out;
 }
 
