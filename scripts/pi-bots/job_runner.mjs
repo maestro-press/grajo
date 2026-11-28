@@ -705,19 +705,40 @@ const DAY_MS = 86400000;
 // dropped on insert.
 const notifiedJobFailures = new Map();
 
-/** Default owner notifier: one in-app bell. Fixed title, EMPTY body — never the error text. */
+/**
+ * The dashboard language, read straight from dashboard_settings; "en" when unreadable.
+ * Copied from readLanguage in servers/gateway/bundle-first-admin.js: this runner lives
+ * outside the gateway and bot-reachable scripts do not import gateway code.
+ */
+async function readNoticeLanguage(db) {
+  try {
+    const { rows } = await db.execute({ sql: "SELECT value FROM dashboard_settings WHERE key = 'language'", args: [] });
+    const v = rows?.[0]?.value;
+    return v === "es" || v === "en" ? v : "en";
+  } catch {
+    return "en";
+  }
+}
+
+/**
+ * Default owner notifier: one in-app bell. Fixed title and a fixed body sentence (EN/ES by the
+ * dashboard language) — never the error text, never job details.
+ */
 async function defaultNotifyJobFailure({ bot_id, job_id }) {
   const { createDbClient } = await import("../../servers/db.js");
   const { createNotification } = await import("../../servers/shared/notifications.js");
   let db;
   try {
     db = createDbClient();
+    const es = (await readNoticeLanguage(db)) === "es";
     await createNotification(db, {
       type: "attention",
       source: "pi-bots",
       priority: "normal",
-      title: `${bot_id}'s turn failed`,
-      body: "",
+      title: es ? `El turno de ${bot_id} falló` : `${bot_id}'s turn failed`,
+      body: es
+        ? "Una tarea programada de este bot no terminó. Se ejecutará de nuevo en su próxima hora programada."
+        : "A scheduled job for this bot did not finish. It will run again at its next scheduled time.",
       action_url: `/dashboard/bot-builder?bot=${encodeURIComponent(bot_id)}`,
       metadata: { bot_id, kind: "job-failed", job_id },
     });

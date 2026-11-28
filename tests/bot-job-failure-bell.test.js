@@ -1,7 +1,7 @@
 /**
  * A failed scheduled/heartbeat job (no board card) rings ONE owner bell per bot
  * per UTC day. A card job's failure shows on its card, so it rings none. The bell
- * carries a fixed title and an EMPTY body: never the error text.
+ * carries a fixed title and a fixed body sentence: never the error text.
  *
  * Nothing spawns pi: the bridge is injected, the notifier and clock are seams,
  * and CROW_DB_PATH is pinned to a throwaway dir.
@@ -59,7 +59,9 @@ test("(a2) the default notifier writes the exact notification shape", async () =
   const body = src.slice(src.indexOf("async function defaultNotifyJobFailure"), src.indexOf("/** Never throws"));
   for (const frag of [
     'type: "attention"', 'source: "pi-bots"', 'priority: "normal"',
-    "title: `${bot_id}'s turn failed`", 'body: ""',
+    "A scheduled job for this bot did not finish. It will run again at its next scheduled time.",
+    "Una tarea programada de este bot no terminó. Se ejecutará de nuevo en su próxima hora programada.",
+    "`${bot_id}'s turn failed`", "`El turno de ${bot_id} falló`",
     "action_url: `/dashboard/bot-builder?bot=${encodeURIComponent(bot_id)}`",
     'metadata: { bot_id, kind: "job-failed", job_id }',
   ]) assert.ok(body.includes(frag), "missing " + frag);
