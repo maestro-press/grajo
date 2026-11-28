@@ -240,7 +240,7 @@ test("F2: the diff reports every field, and flags a changed security field with 
   assert.match(text, /[+-]\s*"sharing\/crow_send_message"/);
   assert.match(text, /-\s*"~\/a"/);
   assert.match(text, /^\s*\+\s*"\/"$/m);
-  assert.deepEqual([...SECURITY_FIELDS].filter((f) => !["tools", "permission_policy", "enabled", "project_id"].includes(f)).length, 10,
+  assert.deepEqual([...SECURITY_FIELDS].filter((f) => !["tools", "permission_policy", "enabled", "project_id"].includes(f)).length, 14,
     "the flagged list is the one the operator was promised");
 
   // A key that only the approved copy has is reported removed.
@@ -249,6 +249,22 @@ test("F2: the diff reports every field, and flags a changed security field with 
     approvedOf({ ...DEF, triggers: [{ on: "mail" }] }),
   ).join("\n");
   assert.match(removed, /triggers\s+removed/);
+
+  // The opt-in containment keys are flagged BY NAME: dropping one widens what the bot can reach.
+  for (const key of ["core_doors", "addon_broker", "addon_grants", "contain_net"]) {
+    assert.ok(SECURITY_FIELDS.includes(key), key + " is a security field");
+    const value = key === "addon_grants" ? ["home-assistant"] : true;
+    const gone = approvedDiffLines(
+      { definition: JSON.stringify(DEF), enabled: 1, project_id: null },
+      approvedOf({ ...DEF, [key]: value }),
+    ).join("\n");
+    assert.match(gone, new RegExp("!! " + key + "\\s+removed"), key + " removed is flagged: " + gone);
+    const added = approvedDiffLines(
+      { definition: JSON.stringify({ ...DEF, [key]: value }), enabled: 1, project_id: null },
+      approvedOf(DEF),
+    ).join("\n");
+    assert.match(added, new RegExp("!! " + key + "\\s+added"), key + " added is flagged");
+  }
 });
 
 test("F2: a credential-named value inside spawn_env/gateways is never printed", () => {
