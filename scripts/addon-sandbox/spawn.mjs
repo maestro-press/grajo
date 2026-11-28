@@ -27,6 +27,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { ADDON_DOORS, clearAddonDoorToken, doorPredicateFor, mintAddonDoorToken } from "../../servers/shared/addon-doors.js";
+import {
+  brokerDoorPredicateFor, clearBrokerDoorToken, isBrokerDoorAddon, mintBrokerDoorToken,
+} from "../../servers/shared/addon-broker-doors.js";
 import { wallModeOverride } from "../../servers/shared/addon-walls-file.js";
 import { createEgressRelay } from "../pi-bots/pi_egress.mjs";
 import { probePiSandbox, scrubSandboxEnv } from "../pi-bots/pi_sandbox.mjs";
@@ -231,6 +234,8 @@ export async function wrapAddonSpawn(o = {}) {
   const buildProgram = typeof deps.buildSeccompProgram === "function" ? deps.buildSeccompProgram : buildSeccompProgram;
   const mintToken = typeof deps.mintToken === "function" ? deps.mintToken : mintAddonDoorToken;
   const clearToken = typeof deps.clearToken === "function" ? deps.clearToken : clearAddonDoorToken;
+  const mintBrokerToken = typeof deps.mintBrokerToken === "function" ? deps.mintBrokerToken : mintBrokerDoorToken;
+  const clearBrokerToken = typeof deps.clearBrokerToken === "function" ? deps.clearBrokerToken : clearBrokerDoorToken;
   const tmpdirFn = typeof deps.tmpdir === "function" ? deps.tmpdir : osTmpdir;
 
   const profile = o.profile && typeof o.profile === "object" ? o.profile : {};
@@ -245,6 +250,9 @@ export async function wrapAddonSpawn(o = {}) {
   let relayDir = null;
   let relay = null;
   let token = null;
+  // "owner" = the add-on's own door slot (addon-doors.js); "broker" = a broker child's own
+  // credential (addon-broker-doors.js). Never both.
+  let tokenKind = null;
   let cleaned = false;
 
   /** Close every host fd still in `stdioExtra` (the number is dropped first). */
@@ -268,7 +276,9 @@ export async function wrapAddonSpawn(o = {}) {
         if (done && typeof done.then === "function") done.catch(() => {});
       } catch { /* the relay may already be down */ }
     }
-    if (token) {
+    if (token && tokenKind === "broker") {
+      try { clearBrokerToken(token); } catch { /* nothing held */ }
+    } else if (token) {
       try { clearToken(id, token); } catch { /* nothing held */ }
     }
     if (relayDir) {
@@ -287,7 +297,17 @@ export async function wrapAddonSpawn(o = {}) {
     const doors = Array.isArray(profile.doors) ? profile.doors : [];
     if (doors.includes(id) && Object.prototype.hasOwnProperty.call(ADDON_DOORS, id)) {
       token = mintToken(id);
+      tokenKind = "owner";
       if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) {
+        throw new AddonWallRefused("add-on refused: the door token could not be minted");
+      }
+    } else if (doors.length === 0 && profile.brokerDoor === id && isBrokerDoorAddon(id)
+      && o.brokerDoor && typeof o.brokerDoor === "object") {
+      // A broker child's own credential, carrying its fixed bot actor (never the owner's slot).
+      try { token = mintBrokerToken(id, o.brokerDoor); } catch { token = null; }
+      tokenKind = "broker";
+      if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) {
+        token = null;
         throw new AddonWallRefused("add-on refused: the door token could not be minted");
       }
     }
@@ -376,7 +396,7 @@ export async function wrapAddonSpawn(o = {}) {
         egressPorts: [443],
         addon: {
           id,
-          isDoor: token ? doorPredicateFor(id) : () => false,
+          isDoor: token && tokenKind === "broker" ? brokerDoorPredicateFor(id) : token ? doorPredicateFor(id) : () => false,
           internet: net.internet === true,
           loopback,
           hosts: listed,

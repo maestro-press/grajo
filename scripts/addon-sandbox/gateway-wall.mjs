@@ -35,6 +35,7 @@ import { containerProject, createDockerView } from "./docker-view.mjs";
 import { bridgeSubnetsFromInterfaces, identifyContainerAddr, identifyListener, localOnlySubnets, TTS_PORT_EXCEPTION } from "./listener-owner.mjs";
 import { composePortsFrom, profileFor } from "./profile.mjs";
 import { AddonWallRefused, wrapAddonSpawn } from "./spawn.mjs";
+import { isBrokerDoorAddon } from "../../servers/shared/addon-broker-doors.js";
 import { labelPhrase } from "./words.mjs";
 
 /** Another Crow home beside this one (`~/.crow`, `~/.crow-r2`, …). */
@@ -571,9 +572,11 @@ export function createWallContext({
    * @param {boolean} [o.stripActor]  a broker child: no CROW_ACTOR_* / CROW_BOT_SESSION from the base layers
    * @param {string[]} [o.writeDirs]  absolute real directories bound read-write on top of the
    *                            profile (each must be a plain directory this user owns)
+   * @param {object} [o.brokerDoor]  a broker child's fixed actor {botId, botName, threadId,
+   *                            projectId}; honoured only for a broker child of a reviewed broker-door add-on
    * @returns {Promise<object>} a WallResult
    */
-  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts, noDb = false, noStorage = false, stripActor = false, writeDirs = [] } = {}) {
+  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts, noDb = false, noStorage = false, stripActor = false, writeDirs = [], brokerDoor = null } = {}) {
     try {
       // The id names folders below the data dir and, for a built-in, the
       // checkout's own bundle: checked before anything touches the filesystem.
@@ -628,7 +631,18 @@ export function createWallContext({
       // door token is one hash per add-on id, so a mint here would replace the owner's live child's
       // token (and this child's exit would clear it), and the bot would hold owner-level doors.
       // Its prepare run already has none (above).
-      if (kind === "addon" && dataSubdir !== undefined && dataSubdir !== null) profile = { ...profile, doors: [] };
+      const brokerChild = kind === "addon" && dataSubdir !== undefined && dataSubdir !== null;
+      if (brokerChild) profile = { ...profile, doors: [] };
+      // ...except a REVIEWED broker door (servers/shared/addon-broker-doors.js, studio only): the
+      // child gets a credential of its own, minted for its fixed bot actor in a store separate
+      // from the owner's slot, admitting only the reviewed routes. Never for a prepare run.
+      let brokerActor = null;
+      if (brokerChild && purpose !== "warmup" && isBrokerDoorAddon(id) && brokerDoor && typeof brokerDoor === "object") {
+        profile = { ...profile, brokerDoor: id };
+        brokerActor = {
+          botId: brokerDoor.botId, botName: brokerDoor.botName, threadId: brokerDoor.threadId, projectId: brokerDoor.projectId,
+        };
+      }
       const extraWrite = checkWriteDirs(writeDirs);
       if (extraWrite.length > 0 && purpose !== "warmup") {
         const files = profile.files && typeof profile.files === "object" ? profile.files : {};
@@ -706,6 +720,7 @@ export function createWallContext({
         gatewayPort,
         installDir,
         dataSubdir,
+        ...(brokerActor ? { brokerDoor: brokerActor } : {}),
         selfTargets: await selfTargets(),
         listenerOwner: listenerOwnerFor(id),
         containerOwner: containerOwnerFor(id),

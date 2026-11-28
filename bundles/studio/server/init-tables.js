@@ -34,12 +34,25 @@ export async function initStudioTables(db) {
       created_at TEXT,
       updated_at TEXT,
       snapshot BLOB,
-      snapshot_seq INTEGER NOT NULL DEFAULT 0
+      snapshot_seq INTEGER NOT NULL DEFAULT 0,
+      created_by_bot TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_studio_songs_project
       ON studio_songs(project_id, updated_at DESC);
   `);
+
+  // A table made before songs recorded their creating bot: add the column. Existing songs
+  // keep NULL, "not created by any bot", so no bot owns them (the bot door is creator-only).
+  const info = await db.execute("PRAGMA table_info(studio_songs)");
+  if (!info.rows.some((row) => row.name === "created_by_bot")) {
+    try {
+      await db.execute("ALTER TABLE studio_songs ADD COLUMN created_by_bot TEXT");
+    } catch (err) {
+      // A concurrent init may have added it first; anything else is a real failure.
+      if (!/duplicate column/i.test(String(err?.message ?? ""))) throw err;
+    }
+  }
 
   // --- Updates: the Yjs update log, one row per applied command ---
 

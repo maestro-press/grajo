@@ -2099,7 +2099,7 @@ export function createHub({
    */
   async function createSong(request) {
     await ensureTables();
-    const { project_id, title, author } = request ?? {};
+    const { project_id, title, author, created_by_bot } = request ?? {};
     const actor = normalizeAuthor(author);
 
     const projectId = Number(project_id);
@@ -2142,6 +2142,7 @@ export function createHub({
         project_id: projectId,
         title: songTitle,
         update,
+        created_by_bot: typeof created_by_bot === "string" && created_by_bot !== "" ? created_by_bot : null,
       });
     } catch (err) {
       if (err instanceof StudioError || err?.name === ACL_ERROR_NAME) return toRefusal(err);

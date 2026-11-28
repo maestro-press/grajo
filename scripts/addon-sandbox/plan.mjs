@@ -696,7 +696,10 @@ export function buildAddonPlan(o = {}) {
     } else {
       const ports = new Set();
       const gatewayPort = Number(o.gatewayPort);
-      if (doors.length > 0 && Number.isInteger(gatewayPort) && gatewayPort > 0 && gatewayPort < 65536) ports.add(gatewayPort);
+      // A broker child's reviewed bot door (profile.brokerDoor, its own id only) reaches the
+      // gateway port the same way an owner door does; the relay's predicate decides the routes.
+      const brokerDoor = typeof profile.brokerDoor === "string" && profile.brokerDoor === id;
+      if ((doors.length > 0 || brokerDoor) && Number.isInteger(gatewayPort) && gatewayPort > 0 && gatewayPort < 65536) ports.add(gatewayPort);
       for (const h of hosts) {
         if (!isLoopbackHost(h.host)) continue;
         const port = Number(h.port);
