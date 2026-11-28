@@ -316,7 +316,8 @@ test("a plan that is not the thing it names is refused, never weakened", () => {
 test("uv runs with UV_PYTHON_DOWNLOADS=never and the system python, and only the three registries are reachable", () => {
   const python = warmupStepsFor({ language: "python", buildDir: "/build", uvBin: "/usr/bin/uv" });
   assert.equal(python.steps.length, 2);
-  assert.deepEqual(python.steps[0].args.slice(0, 4), ["venv", "--quiet", "--python", SYSTEM_PYTHON]);
+  assert.deepEqual(python.steps[0].args.slice(0, 5), ["venv", "--quiet", "--allow-existing", "--python", SYSTEM_PYTHON]);
+  assert.equal(python.steps[0].args.includes("--clear"), false, "the venv never clears the build folder's requirements.txt");
   assert.equal(python.steps[1].args.includes("--no-build"), true, "no source distribution is built");
   assert.equal(python.steps[1].args.includes("-r"), true);
   assert.equal(python.env.UV_PYTHON_DOWNLOADS, "never");

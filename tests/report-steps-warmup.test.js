@@ -99,7 +99,7 @@ test("a python warm-up spawns the probed bwrap, never node, and the argv ends wi
     assert.equal(call.opts.env.HOME, f.home);
     assert.equal(String(call.opts.env.HTTPS_PROXY).startsWith("http://127.0.0.1:"), true);
   }
-  assert.deepEqual(stepCommand(calls[0].args), [UV, "venv", "--quiet", "--python", "/usr/bin/python3", "/build"]);
+  assert.deepEqual(stepCommand(calls[0].args), [UV, "venv", "--quiet", "--allow-existing", "--python", "/usr/bin/python3", "/build"]);
   assert.deepEqual(stepCommand(calls[1].args).slice(0, 5), [UV, "pip", "install", "--quiet", "--no-build"]);
   assert.equal(stepCommand(calls[1].args).includes("-r"), true, "the requirements file is what is installed");
 });
