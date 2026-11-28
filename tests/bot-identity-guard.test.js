@@ -222,6 +222,34 @@ test("bwrap WITHOUT its own PID namespace FAILS: host /proc reaches the file", (
   assert.ok(r.findings.some((f) => /without its own PID namespace .*\/proc\/<pid>\/root/.test(f)), r.findings.join(" | "));
 });
 
+test("bwrap WITHOUT a PID namespace whose /proc/<pid>/root probe answered `denied` PASSES (C2 option A)", () => {
+  const r = checkBotIdentityExposure(base({
+    bots: [{ botId: "plain", def: {} }],
+    seams: { probe: { ...DRY_PROBE, pidns: false, procRoot: "denied", pidnsReason: "bwrap cannot create a PID namespace with a fresh /proc here" } },
+  }));
+  assert.equal(r.ok, true, r.findings.join(" | "));
+  assert.deepEqual(r.tierFindings, []);
+  assert.ok(r.checked > 0, "the default tier's plan was still dry-built and judged");
+  assert.equal(formatBotIdentityLine(r), "[containment] Bots can't read Crow's identity file: pass");
+});
+
+test("bwrap WITHOUT a PID namespace still FAILS for every other probe answer (reachable, error, odd, none)", () => {
+  for (const procRoot of ["reachable", "error", "garbage", null, undefined]) {
+    const r = checkBotIdentityExposure(base({
+      bots: [{ botId: "plain", def: {} }],
+      seams: { probe: { ...DRY_PROBE, pidns: false, procRoot, pidnsReason: "no pidns here" } },
+    }));
+    assert.equal(r.ok, false, String(procRoot));
+    assert.ok(r.findings.some((f) => /without its own PID namespace .*\/proc\/<pid>\/root/.test(f)), String(procRoot) + ": " + r.findings.join(" | "));
+  }
+  // A `denied` answer never rescues a probe with no pidns answer at all.
+  const r = checkBotIdentityExposure(base({
+    bots: [{ botId: "plain", def: {} }],
+    seams: { probe: { ...DRY_PROBE, pidns: undefined, procRoot: "denied" } },
+  }));
+  assert.equal(r.ok, false);
+});
+
 test("a FAILING line names the restart step for separate bot hosts (item-70)", () => {
   const line = formatBotIdentityLine({ ok: false, findings: ["plain: the default tier would leave /x/identity.json readable"], notes: [] });
   assert.ok(line.endsWith("; " + RESTART_HOSTS_HINT), line);

@@ -788,7 +788,8 @@ export function _resetIdentityTierWarningsForTest() { warnedIdentityTier.clear()
  * identity file exists, but this spawn's tier is not bwrap with its own PID
  * namespace (the setpriv/plain fallbacks mask nothing at all, and bwrap without
  * a PID namespace leaves the host /proc reachable through
- * /proc/<pid>/root/...). The spawn is NOT refused — running uncontained is the
+ * /proc/<pid>/root/... — unless its /proc/<pid>/root probe answered `denied`,
+ * in which case this is not called). The spawn is NOT refused — running uncontained is the
  * operator's call (CROW_PI_SANDBOX is their switch) — so the line says what is
  * exposed, names the switch, and the same fact is on the [containment] line and
  * in Settings → Bot Runtime. Nothing here names a file's content.
@@ -1542,11 +1543,13 @@ export class PiRpc {
     }
     // An identity file exists and this launch cannot hold its mask (the setpriv
     // or plain fallback masks nothing, and bwrap without a PID namespace leaves
-    // host /proc reachable): one loud line, and the [containment] line names the
-    // exposure. NOT a refusal — running this way is the operator's switch to
-    // make (docs/developers/bot-engine.md says so).
+    // host /proc reachable unless that tier's /proc/<pid>/root probe answered
+    // `denied`, which wrapPiSpawn reports as `masksHold`): one loud line, and the
+    // [containment] line names the exposure. NOT a refusal — running this way is
+    // the operator's switch to make (docs/developers/bot-engine.md says so).
     identityUnmasked = Boolean(hiddenCandidates && hiddenCandidates.identityPresent) &&
-      !(launch.tier === "pidns" || String(launch.tier).startsWith("contain"));
+      !(launch.tier === "pidns" || String(launch.tier).startsWith("contain") ||
+        (launch.tier === "userns" && launch.masksHold === true));
     if (identityUnmasked) warnIdentityTierOnce(launch.tier);
     reportContainment(launch.tier);
     // Under bwrap every found dir must really be masked (wrapPiSpawn drops a
