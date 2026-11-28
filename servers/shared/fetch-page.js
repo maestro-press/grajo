@@ -40,6 +40,11 @@
  * ETIMEDOUT, or the DNS/socket code (ENOTFOUND, ECONNREFUSED, ...). Non-2xx responses resolve; the
  * caller decides.
  *
+ * Transport seam: `request` (optional, tests only) replaces the one-hop GET. It is called as
+ * `request(url, {accept, lookup, signal, headers})` with the GUARDED lookup, and must resolve with a
+ * response-shaped readable (statusCode, headers). Every scheme, credential, address, redirect, size
+ * and time rule above still runs around it.
+ *
  * `allowPrivate` exists only for the reader's operator opt-out. The research server never passes
  * it: bots choose its URLs.
  */
@@ -207,6 +212,7 @@ export async function guardedRequest(url, opts = {}) {
     allowPrivate = false,
     lookup = dns.lookup,
     onHop = null,
+    request = requestOnce,
   } = opts;
   const isAllowedAddress = allowPrivate ? () => true : (opts.isAllowedAddress || isPublicEgressIp);
   const signal = AbortSignal.timeout(timeoutMs); // ONE deadline for every hop and body read
@@ -217,7 +223,7 @@ export async function guardedRequest(url, opts = {}) {
     // The caller's headers ride the first hop; a redirect that leaves this origin drops them for good.
     let hopHeaders = callerHeaders(opts.headers);
     for (let hop = 0; ; hop++) {
-      const res = await requestOnce(current, { accept, lookup: connectLookup, signal, headers: hopHeaders });
+      const res = await request(current, { accept, lookup: connectLookup, signal, headers: hopHeaders });
       const status = res.statusCode;
       const location = res.headers.location;
       if (status >= 300 && status < 400 && location) {

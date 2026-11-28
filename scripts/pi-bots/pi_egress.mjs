@@ -40,9 +40,10 @@ import { request as httpsRequest } from "node:https";
 import { isDoorPath, RELAY_SOURCE_V4, ADDON_RELAY_SOURCE_V4 } from "../../servers/shared/bot-doors.js";
 import { createStreamRedactor, createTaintDetector, redactHeaderValues } from "./pi_inject_redact.mjs";
 import { TTS_PORT_EXCEPTION, addrInCidr, bridgeSubnetsFromInterfaces } from "../addon-sandbox/listener-owner.mjs";
-import { spawnSync } from "node:child_process";
+import { spawnSync, execFile } from "node:child_process";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { readFile as readFileAsync } from "node:fs/promises";
 import { join } from "node:path";
 
 // The closed network (the operator's ruling, spec §10): a CONNECT reaches a
@@ -113,6 +114,22 @@ function ipJson(args) {
   const v = JSON.parse(r.stdout || "null");
   if (!Array.isArray(v)) throw new Error("ip " + args.join(" ") + ": not a list");
   return v;
+}
+
+/** ipJson without blocking the event loop (execFile, same timeout, same parse and errors). */
+function ipJsonAsync(args) {
+  return new Promise((resolve, reject) => {
+    const ip = IP_CANDIDATES.find((p) => existsSync(p));
+    if (!ip) return reject(new Error("ip(8) not found"));
+    execFile(ip, ["-j", ...args], { encoding: "utf8", timeout: 2000 }, (err, stdout, stderr) => {
+      if (err) return reject(Object.assign(new Error("ip " + args.join(" ") + ": exit " + (err.code ?? "?")), { stderr: String(stderr || "") }));
+      try {
+        const v = JSON.parse(stdout || "null");
+        if (!Array.isArray(v)) return reject(new Error("ip " + args.join(" ") + ": not a list"));
+        resolve(v);
+      } catch (e) { reject(e); }
+    });
+  });
 }
 
 /** The dst of every local-table row: that table is about this host alone. */
@@ -341,6 +358,29 @@ export function readLocalTable(o = {}) {
   };
 }
 
+/** Every `ip` read and procfs file readLocalTable may consult. */
+const LOCAL_TABLE_IP_READS = [
+  ["route", "show", "table", "local"], ["-6", "route", "show", "table", "local"],
+  ["route", "show", "table", "main"], ["-6", "route", "show", "table", "main"],
+];
+const LOCAL_TABLE_FILES = ["/proc/net/fib_trie", "/proc/net/ipv6_route", "/proc/net/route"];
+
+/**
+ * readLocalTable without blocking the event loop, for the gateway (the relay process keeps the sync
+ * read). Every source is read asynchronously first, then the SAME readLocalTable parses and judges
+ * them, so the result (and every fail-closed flag) is exactly what the sync read would give.
+ * o.runAsync / o.readFileAsync are test seams.
+ */
+export async function readLocalTableAsync(o = {}) {
+  const runAsync = o.runAsync || ipJsonAsync;
+  const readAsync = o.readFileAsync || ((p) => readFileAsync(p, "utf8"));
+  const settle = (p) => Promise.resolve().then(p).then((v) => ({ v }), (e) => ({ e }));
+  const ran = new Map(await Promise.all(LOCAL_TABLE_IP_READS.map(async (a) => [a.join(" "), await settle(() => runAsync(a))])));
+  const read = new Map(await Promise.all(LOCAL_TABLE_FILES.map(async (f) => [f, await settle(() => readAsync(f))])));
+  const take = (r) => { if (!r) throw new Error("not read"); if (r.e) throw r.e; return r.v; };
+  return readLocalTable({ run: (args) => take(ran.get(args.join(" "))), readFile: (p) => take(read.get(p)) });
+}
+
 /** The local table is cached briefly (addresses come and go; a spawn makes many decisions). */
 const LOCAL_TTL_MS = 5000;
 let localCache = null; // { at, value }
@@ -526,6 +566,17 @@ export function egressDenyReason(addr, o = {}) {
   return fam === 4 ? v4Reason(a, L) : v6Reason(a, L);
 }
 
+/**
+ * The CONNECT ports a bot's relay opens when its spawner names none (bridge.mjs passes none): 443.
+ * Exported so the gateway's relayed door fetch (servers/gateway/door-page-fetch.js) reads the same rule.
+ */
+export const DEFAULT_EGRESS_PORTS = Object.freeze([443]);
+
+/** The operator's deny list (CROW_PI_EGRESS_DENY_NETS, comma-separated CIDRs) out of an env. */
+export function egressDenyNetsFromEnv(env = process.env) {
+  return String((env && env.CROW_PI_EGRESS_DENY_NETS) || "").split(",").map((x) => x.trim()).filter(Boolean);
+}
+
 const norm = (h) => String(h || "").trim().toLowerCase().replace(/\.$/, "");
 /** No list: any host. A list: exact names and "*.suffix" (not the bare suffix). */
 export function hostAllowed(host, list) {
@@ -541,6 +592,16 @@ export function hostAllowed(host, list) {
 const MAX_HEAD = 16 * 1024;
 const MAX_LOGGED = 1000;
 const HOSTNAME_RE = /^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+/**
+ * A CONNECT host as the bot relay judges it (handleProxy): normalized (trimmed, lower-cased, one
+ * trailing dot dropped) and then an IP literal or a HOSTNAME_RE name; null when the relay would
+ * answer 400. Exported for the gateway's relayed door fetch.
+ */
+export function relayConnectHost(raw) {
+  const host = norm(raw);
+  return host && (isIP(host) || HOSTNAME_RE.test(host)) ? host : null;
+}
 
 // ---- add-on mode: per-add-on allow lists -----------------------------------
 // A walled add-on gets its own relay: no bot doors, a list of loopback ports
@@ -1080,7 +1141,7 @@ export function createEgressRelay(o) {
   const doorFilter = o.doorFilter !== false;
   // CONNECT is for TLS; plain http:// needs an absolute-form GET, which this
   // relay does not proxy. 443 by default.
-  const ports = new Set((o.egressPorts || [443]).map(Number));
+  const ports = new Set((o.egressPorts || DEFAULT_EGRESS_PORTS).map(Number));
   const allow = Array.isArray(o.egressAllow) ? o.egressAllow : null;
   // A walled add-on's relay. Absent for a bot: every `if (addon)` branch below
   // is then unreachable and the bot path is unchanged.
@@ -1091,7 +1152,7 @@ export function createEgressRelay(o) {
   const injectOn = injectRules.size > 0 && !addon;
   const log = o.log || ((l) => console.error(l));
   const local = { local: o.local, hostAddrs: o.hostAddrs,
-    denyNets: o.denyNets || String(process.env.CROW_PI_EGRESS_DENY_NETS || "").split(",").map((x) => x.trim()).filter(Boolean) };
+    denyNets: o.denyNets || egressDenyNetsFromEnv(process.env) };
   // In add-on mode the wall's own selfTargets are own addresses TOO: a
   // destination that resolves to this host in a wrapped form (NAT64, 6to4,
   // v4-mapped) or in another IPv6 spelling must read as "this host", which is
