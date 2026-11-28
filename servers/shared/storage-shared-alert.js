@@ -9,8 +9,8 @@
  * it: one spool file per UTC day per instance through `writeAlertFile`, which the gateway turns
  * into one bell at boot (servers/gateway/boot/post-listen.js).
  *
- * NO NEW WORDS. The alert uses the spool's default title and carries no body: its explanatory
- * sentence waits for the owner's copy pass. The file name carries a stable code and the day, and
+ * The alert uses the spool's default title; its body is the approved sentence, carried as the
+ * dashboard i18n key below (the drain shows it in the owner's language). The file name carries a stable code and the day, and
  * the file name IS the dedupe key, so a second refusal the same day (in any process) finds the
  * file and does nothing. Nothing here ever logs or writes a value, plaintext, endpoint or blob.
  *
@@ -21,6 +21,12 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { alertsDirs, writeAlertFile } from "./alert-spool.js";
+
+/** The dashboard i18n key of the approved bell sentence (EN + ES live in dashboard/shared/i18n.js). */
+export const STORAGE_ALERT_BODY_KEY = "storage.alert.stopped";
+/** The approved English sentence: the spool file's fallback body. */
+export const STORAGE_ALERT_BODY_EN =
+  "Shared Storage stopped working because its address or security setting changed after the keys were saved. If you didn't change it, a bot may have. Check the address, then enter both keys again in Settings.";
 
 /** The stable code in the spool file's name (and the notification's metadata). */
 export const STORAGE_ALERT_CODE = "storage_credentials_unbound";
@@ -74,8 +80,8 @@ export function noteStorageCredentialRefusal(reason, { now = new Date() } = {}) 
     for (const dir of [dirs.pending, dirs.delivered, dirs.bad]) {
       if (existsSync(join(dir, name))) return "already";
     }
-    // Default title ("Crow alert"), no body: nothing but the code and the day.
-    const written = writeAlertFile({ code: STORAGE_ALERT_CODE, at });
+    // Default title ("Crow alert"); the body is the approved sentence.
+    const written = writeAlertFile({ code: STORAGE_ALERT_CODE, at, body: STORAGE_ALERT_BODY_EN, bodyKey: STORAGE_ALERT_BODY_KEY });
     if (written) {
       console.warn(`[storage] shared credentials refused (${reason}); owner alert spooled`);
       return "rang";

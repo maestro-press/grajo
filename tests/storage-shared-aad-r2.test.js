@@ -309,7 +309,7 @@ test("a bot's raw endpoint rewrite: the first reader rings the alert (once), and
   assert.equal(openStorageSharedValue(get(KEY_SECRET), { settingKey: KEY_SECRET, endpoint: a.endpoint, useSSL: false, identity }).ok, true);
 });
 
-test("the alert is the bare spool alert: default title, no body, only the code and the day", async () => {
+test("the alert is the spool alert: default title, the approved sentence as body (key + English fallback), the code and the day", async () => {
   const a = await stub();
   await eraOnWithPair(a.endpoint);
   put("storage.shared.endpoint", "127.0.0.1:1");
@@ -317,7 +317,8 @@ test("the alert is the bare spool alert: default title, no body, only the code a
   const [name] = pendingAlerts();
   const body = JSON.parse(readFileSync(join(alertsDirs().pending, name), "utf8"));
   assert.equal(body.title, "Crow alert");
-  assert.equal(body.body, null);
+  assert.equal(body.body, "Shared Storage stopped working because its address or security setting changed after the keys were saved. If you didn't change it, a bot may have. Check the address, then enter both keys again in Settings.");
+  assert.equal(body.bodyKey, "storage.alert.stopped");
   assert.equal(body.code, "storage_credentials_unbound");
 });
 

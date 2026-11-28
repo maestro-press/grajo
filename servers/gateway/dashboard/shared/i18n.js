@@ -3543,6 +3543,14 @@ export const translations = {
   // ─── Settings Section Labels ───
   "settings.section.unifiedDashboard": { en: "Unified Dashboard", es: "Panel unificado" },
   "settings.section.sharedStorage": { en: "Shared Storage", es: "Almacenamiento compartido" },
+  "storage.alert.stopped": {
+    en: "Shared Storage stopped working because its address or security setting changed after the keys were saved. If you didn't change it, a bot may have. Check the address, then enter both keys again in Settings.",
+    es: "El almacenamiento compartido dejó de funcionar porque su dirección o su ajuste de seguridad cambió después de guardar las claves. Si no lo cambiaste tú, puede haberlo hecho un bot. Revisa la dirección y vuelve a escribir ambas claves en Ajustes.",
+  },
+  "storage.error.endpointUnsupported": {
+    en: "This address can't be used for shared storage. Use a host name or an IPv4 address with a port, without a path.",
+    es: "Esta dirección no se puede usar para el almacenamiento compartido. Usa un nombre de host o una dirección IPv4 con puerto, sin ruta.",
+  },
   "settings.section.theme": { en: "Theme", es: "Tema" },
   "settings.section.blogTheme": { en: "Blog theme", es: "Tema del blog" },
   "settings.section.language": { en: "Language", es: "Idioma" },

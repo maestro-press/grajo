@@ -21,13 +21,19 @@
  * --show prints one line per satellite known to the pin store or the db:
  *   <satellite-id> <pinned_host|none> [revoked] [row-differs]
  * `row-differs` means the row's tailnet_host does not normalize to the pin — the row's address is
- * NEVER printed, and no runnable command is built from it (a bot can write that row).
+ * NEVER printed, and no runnable command is built from it (a bot can write that row). The line is
+ * followed by one indented line holding the approved "address changed" sentence.
  *
  * This CLI NEVER writes crow.db: it opens it read-only (and only to decide whether an id is a
  * satellite this instance knows). It resolves Crow home through servers/shared/crow-home.js, so
  * under `node --test` with no CROW_HOME it refuses instead of touching a real ~/.crow.
  */
 import { pathToFileURL } from "node:url";
+
+/** The approved sentence shown under a `row-differs` line (English only: approved in English). */
+export const SATELLITE_MOVED_TEXT =
+  "This satellite's address changed. Re-pin it with `node scripts/cli/satellite-pin.js <id> <host>`, or unpair and pair it again.";
+
 import Database from "better-sqlite3";
 import { resolveCrowHome } from "../../servers/shared/crow-home.js";
 import { resolveDbPath } from "../../servers/db.js";
@@ -89,6 +95,7 @@ export async function main({ argv = process.argv.slice(2), stdout = process.stdo
       // A row that points somewhere else is named, but its address is not: a bot can write it.
       if (pin !== "none" && row && normalizeSatelliteHost(row.tailnet_host) !== pin) parts.push("row-differs");
       out(`${parts.join(" ")}\n`);
+      if (parts.includes("row-differs")) out(`  ${SATELLITE_MOVED_TEXT}\n`);
     }
     return 0;
   }

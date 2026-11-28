@@ -82,6 +82,10 @@ Afterwards, put the restored `crow.db` in place by hand: stop Crow, move the old
 The restore reads a file that sits on the satellite, so you need *some* way to log in there that does not depend on the primary machine — an ssh key kept with the keychain export, or the hosting provider's console. Keep it wherever you keep the export, and test it once before you need it.
 :::
 
+## When a satellite's address changes
+
+This satellite's address changed. Re-pin it with `node scripts/cli/satellite-pin.js <id> <host>`, or unpair and pair it again.
+
 ## Before you turn on the off-site timers
 
 Before enabling the off-site timers on a machine, check that its systemd can sandbox a user service: `systemd-run --user --wait -p PrivateTmp=yes -p ProtectSystem=strict -p ReadWritePaths=$HOME/.crow "$(command -v node)" -e 1` must exit 0. If it fails (some kernels restrict unprivileged user namespaces), the timers would never start and never warn you.

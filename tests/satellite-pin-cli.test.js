@@ -32,6 +32,8 @@ const { SATELLITE_DDL } = await import("../servers/shared/satellite-schema.js");
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
+// The operator-approved sentence, verbatim (D7): shown under a row-differs line and in the guide.
+const MOVED_TEXT = "This satellite's address changed. Re-pin it with `node scripts/cli/satellite-pin.js <id> <host>`, or unpair and pair it again.";
 const HOST_A = "sat-a.example.ts.net";
 const HOST_B = "sat-b.example.ts.net";
 const HOST_C = "sat-c.example.ts.net";
@@ -127,6 +129,7 @@ test("--show lists the pin store and the db, flags row-differs and revoked, and 
     `${SAT_A} ${HOST_A}`,
     `${SAT_B} none`,
     `${SAT_C} ${PIN_C} row-differs`,
+    `  ${MOVED_TEXT}`,
     `${SAT_D} ${HOST_D} revoked`,
     `${SAT_E} ${PIN_E}`,
   ], show.stdout);
@@ -171,4 +174,7 @@ test("an id that already has a pin may be re-pinned even when the db holds no su
   const again = run(s.env, SAT_A, HOST_B);
   assert.equal(again.code, 0, again.out);
   assert.equal(pinStore(s.pins)[SAT_A].pinned_host, HOST_B);
+});
+test("the approved moved-address sentence is in the guide verbatim", () => {
+  assert.ok(readFileSync(join(REPO, "docs", "guide", "satellites.md"), "utf8").includes(MOVED_TEXT));
 });
