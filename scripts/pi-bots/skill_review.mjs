@@ -39,6 +39,7 @@ import { resolveSkills } from "./skill_resolver.mjs";
 import { proposalsDir, normalizeSkillName, flagGuardrailPhrases } from "./skill_proposals.mjs";
 import { promoteSkill } from "./skill_promote.mjs";
 import { recordSkillEvent, botAuthoredSkill, countAuthoredSkills } from "./skill_provenance.mjs";
+import { defOptsIntoContainNet } from "../../servers/shared/contain-net-flag.js";
 
 const REVIEW_TIMEOUT_MS = Number(process.env.PIBOT_REVIEW_TIMEOUT_MS || 180000); // cheap, short
 const MAX_AUTO_SKILLS = Number(process.env.PIBOT_MAX_AUTO_SKILLS || 12);          // B3 per-bot cap
@@ -168,6 +169,20 @@ export function routeOne({ bot_id, def, crowHome, name, text, mode, model, log }
 }
 
 /**
+ * The minimal review def. A bot that asked for the closed network (`contain_net: true`, from its
+ * verified definition) keeps that ask in its review spawn too, so the review is refused rather than
+ * run on the host network when it would not be contained (bridge.mjs PiRpc).
+ */
+export function buildReviewDef(def, reviewDir) {
+  return {
+    tools: { pi_builtin: ["read", "write", "list", "glob", "grep"] },
+    permission_policy: { bash: "deny", write_paths: [reviewDir] },
+    spawn_env: def.spawn_env,
+    ...(defOptsIntoContainNet(def) ? { contain_net: true } : {}),
+  };
+}
+
+/**
  * Run the post-turn review. Fire-and-forget from the bridge (returns a promise
  * but the bridge does NOT await it). Never throws.
  * @param {{ bot_id, def, crowHome, sessionDir, transcript:{user,assistant,toolNames}, log? }} opts
@@ -202,11 +217,7 @@ export async function runSkillReview(opts) {
     // Minimal review def: read/write/list/glob/grep, writes confined to reviewDir,
     // no crow_mcp (so no MCP servers, no crow.db touch). cwd=reviewDir means no
     // per-bot .mcp.json is present to auto-load.
-    const reviewDef = {
-      tools: { pi_builtin: ["read", "write", "list", "glob", "grep"] },
-      permission_policy: { bash: "deny", write_paths: [reviewDir] },
-      spawn_env: def.spawn_env,
-    };
+    const reviewDef = buildReviewDef(def, reviewDir);
 
     const { spawnPiRpc } = await import("./bridge.mjs"); // lazy — avoids static import cycle
     // A contained review spawn decides its provider door from the vouch cache, which starts

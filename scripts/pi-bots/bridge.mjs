@@ -187,6 +187,7 @@ export function resolveSandboxedPiPid(rpc, initPid, opts = {}) {
   step(initPid);
 }
 import { TRUSTED_PEER_SQL } from "../../servers/shared/peer-trust.js";
+import { containNetDecision, defOptsIntoContainNet } from "../../servers/shared/contain-net-flag.js";
 import { roleSnapshotPath } from "../../servers/shared/model-roles-env.js";
 
 const HOME = process.env.HOME || homedir();
@@ -427,6 +428,14 @@ function containInputs({ nodeBin, cliPath, sessionDir, spawnCwd, piPolicy, opts,
   }
   const botStateDir = ownWorldRoot;
   const netIn = containNetInputs({ def });
+  {
+    // Operator log only: with the env keeping the host network, say which network this bot got.
+    const nd = containNetDecision(def, process.env);
+    if (nd.reason !== "default") {
+      console.error("[pi-bots] contain: " + String(sandboxBotId || "bot").slice(0, 80) + " network: " +
+        (nd.closed ? "closed (contain_net)" : "host (CROW_PI_CONTAIN_NET=off)"));
+    }
+  }
   let relay = null;
   if (netIn) {
     // The relay dir holds only the socket; it stays in /tmp (unix socket
@@ -484,11 +493,14 @@ function containInputs({ nodeBin, cliPath, sessionDir, spawnCwd, piPolicy, opts,
  * hosts are reached only through the CONNECT proxy, on 443, never a private or
  * own-host address; the def's `egress` list narrows that further.
  * CROW_PI_CONTAIN_NET=off (operator env) keeps the host network: null, no relay
- * and no network namespace (the tier then says so: `-hostnet`).
+ * and no network namespace (the tier then says so: `-hostnet`) — except for a bot
+ * whose definition carries `contain_net: true`, which keeps the closed network.
  * Exported for the argv test that proves the off switch (tests/pi-contain-net).
  */
 export function containNetInputs({ def }) {
-  if (String(process.env.CROW_PI_CONTAIN_NET || "").toLowerCase() === "off") return null;
+  // A bot whose VERIFIED definition (loadBot) carries `contain_net: true` keeps the closed network
+  // even with the env off (servers/shared/contain-net-flag.js); strictly `true`, nothing else.
+  if (!containNetDecision(def, process.env).closed) return null;
   const listed = def && def.permission_policy && Array.isArray(def.permission_policy.egress) ? def.permission_policy.egress.slice() : null;
   const gatewayPort = gatewayListenPort();
   return { gatewayPort, loopbackPorts: [gatewayPort], egressAllow: listed };
@@ -1064,6 +1076,13 @@ export class PiRpc {
     // the generated agent dir.
     const sandboxBotId = opts.botId || (def && (def.bot_id || def.id)) || null;
     const containedSpawn = piSandboxMode(process.env) !== "off" && containSelected(process.env, sandboxBotId);
+    // A definition that asked for the closed network (`contain_net: true`, read from the VERIFIED
+    // definition) never runs uncontained: sandbox off, not selected, or exempted is a REFUSAL, before
+    // anything is written or spawned — never a quiet host-network run, and never a forced contain tier.
+    if (!containedSpawn && defOptsIntoContainNet(def)) {
+      console.error("[pi-bots] contain: " + String(sandboxBotId || "bot").slice(0, 80) + " asked for contain_net but is not contained; spawn refused");
+      throw new ContainRefused("contain refused: contain_net is set but this bot is not contained");
+    }
     const containModels = containedSpawn ? containModelInputs(resolved, piProvider, opts.lockedPin || null) : null;
     if (piPolicy.bash === "auto") {
       let block = classifierPolicyBlock(opts.botClassifier);

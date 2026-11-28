@@ -95,6 +95,8 @@ import { readApprovedBotDef } from "../../servers/shared/bot-def-approved.js";
 export const SECURITY_FIELDS = Object.freeze([
   "tools", "permission_policy", "write_paths", "read_paths", "project_id", "enabled",
   "spawn_env", "gateways", "models", "engine", "session_dir", "skills", "triggers", "voice",
+  // Opt-in containment keys: removing one widens what the bot can reach.
+  "core_doors", "addon_broker", "addon_grants", "contain_net",
 ]);
 
 const SECURITY = new Set(SECURITY_FIELDS);
