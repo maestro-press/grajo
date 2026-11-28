@@ -336,7 +336,13 @@ test("the deadman: a SIGKILLed run (no rollback at all) is undone out of process
   assert.ok(calls.lastIndexOf("start crow-browser") > calls.lastIndexOf("update --restart=unless-stopped crow-browser"), "and started the old container");
   for (let i = 0; i < 50 && !calls.includes("rmi " + NEXT); i++) { await new Promise((r) => setTimeout(r, 100)); calls.splice(0, calls.length, ...s.calls()); }
   assert.ok(calls.includes("rmi " + NEXT), "and dropped the temporary tag");
-  assert.equal(readFileSync(join(s.home, "browser-profile-backup", "20261029-120000", "state"), "utf8").trim(), "fired");
+  // The deadman writes "fired" AFTER the rmi call above (`echo fired > state`, which
+  // truncates first), so reading the file the moment rmi appears can see "" on a
+  // loaded runner (suite task 1915). Wait for the state itself; 15 s is a backstop.
+  const stateFile = join(s.home, "browser-profile-backup", "20261029-120000", "state");
+  const readState = () => { try { return readFileSync(stateFile, "utf8").trim(); } catch { return ""; } };
+  for (let i = 0; i < 150 && readState() !== "fired"; i++) await new Promise((r) => setTimeout(r, 100));
+  assert.equal(readState(), "fired");
 
   // The deadman never touches a container that is already running, or a replaced one.
   const dm = readFileSync(join(s.home, "browser-profile-backup", "20261029-120000", "deadman.sh"), "utf8");
@@ -347,7 +353,7 @@ test("the deadman: a SIGKILLed run (no rollback at all) is undone out of process
   // A finished run disarms it before it fires.
   const ok = setup({ deadmanSecs: "2" });
   ok.run(ARGS);
-  await new Promise((r) => setTimeout(r, 3000));
+  await new Promise((r) => setTimeout(r, 3000)); // past the 2 s deadman: a disarmed one must not fire
   assert.ok(ok.calls().includes("systemctl --user stop crow-browser-deadman-browser-20261029-120000.timer"));
   assert.equal(readFileSync(join(ok.home, "browser-profile-backup", "20261029-120000", "state"), "utf8").trim(), "done");
   assert.ok(!ok.calls().includes("start crow-browser"), "a disarmed deadman never starts the old container");

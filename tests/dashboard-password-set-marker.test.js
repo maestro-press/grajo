@@ -18,7 +18,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
-import { mkdtempSync, mkdirSync, existsSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, existsSync, readFileSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -296,8 +296,24 @@ test("the owner's recovery path still works: `npm run reset-password` rewrites t
   assert.equal(hasPasswordSetMarker(), false, "a lockout with no marker, as after a wiped secrets dir");
   await deletePasswordRow();
 
-  const { writePasswordRecord } = await import("../scripts/reset-password.js");
-  await writePasswordRecord(DB_FILE, `deadbeef:${"0".repeat(128)}`);
+  // In a CHILD process, never in this one: reset-password.js writes through
+  // @libsql/client, and this test process already holds better-sqlite3
+  // connections to DB_FILE. Two SQLite builds in one PID is the 2026-08-04
+  // corruption mechanism (same-PID POSIX locks never conflict, so libsql's close
+  // may checkpoint and unlink the live WAL): it corrupted this scratch DB on a
+  // loaded CI runner (suite task 1920, SQLITE_CORRUPT in the tests below). The
+  // real CLI is its own process too, so a child is also the faithful shape.
+  // A real script FILE, not `node -e`: reset-password.js runs its interactive main()
+  // whenever process.argv[1] is not itself (and with `-e` there is no argv[1], so its
+  // guard says "run"). A helper file makes argv[1] the helper, so only the seam runs.
+  const scriptUrl = new URL("../scripts/reset-password.js", import.meta.url).href;
+  const helper = join(dir, "write-password-record.mjs");
+  writeFileSync(helper, `import { writePasswordRecord } from ${JSON.stringify(scriptUrl)};
+await writePasswordRecord(${JSON.stringify(DB_FILE)}, ${JSON.stringify(`deadbeef:${"0".repeat(128)}`)});
+`);
+  const child = spawnSync(process.execPath, [helper], { env: process.env, encoding: "utf8", input: "" });
+  assert.doesNotMatch(child.stdout + child.stderr, /Password Reset|New password/, "only the seam ran, never the prompts");
+  assert.equal(child.status, 0, child.stderr);
 
   assert.equal(await hasPasswordRow(), true, "the row is back");
   assert.equal(existsSync(MARKER), true, "the reset recorded the marker");

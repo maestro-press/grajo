@@ -180,11 +180,13 @@ async function rawTo(t, pm, { pmInitiator = true } = {}) {
   let buf = "";
   let closed = false;
   const closedP = new Promise((res) => r.once("close", () => { closed = true; res(); }));
+  const waiters = new Set(); // next(type) waiters, woken by the frame's own arrival (not a poll)
   r.on("data", (d) => {
     buf += d.toString();
     const ls = buf.split("\n");
     buf = ls.pop();
     for (const l of ls) if (l.trim()) { try { frames.push(JSON.parse(l)); } catch {} }
+    for (const w of [...waiters]) w();
   });
   t.after(() => { p.destroy(); r.destroy(); });
   return {
@@ -193,8 +195,16 @@ async function rawTo(t, pm, { pmInitiator = true } = {}) {
     send: (...objs) => r.write(objs.map((o) => JSON.stringify(o) + "\n").join("")),
     write: (s) => r.write(s),
     async next(type, ms = 3000) {
-      await until(() => frames.some((f) => f.type === type), ms, 5);
-      return frames.find((f) => f.type === type) || null;
+      const found = () => frames.find((f) => f.type === type) || null;
+      if (found()) return found();
+      await new Promise((res) => {
+        const done = () => { clearTimeout(timer); waiters.delete(check); res(); };
+        const check = () => { if (found()) done(); };
+        const timer = setTimeout(done, ms); // backstop only: the frame's arrival resolves it
+        waiters.add(check);
+        r.once("close", done);
+      });
+      return found();
     },
     hash: () => hashHex(r),
   };
@@ -497,39 +507,59 @@ test("H-C7 race: an old contact's share sent in the same tick as its response is
 });
 
 // ================================================================ H-C8
-test("H-C8 pre-admission caps (4 lines, 1024 bytes, 200 ms): 5 lines, 1025 bytes with no newline, or silence each destroy; a normal handshake under the same caps is admitted", T, async (t) => {
-  const caps = { preAuthMaxLines: 4, preAuthMaxBytes: 1024, preAuthMs: 200 };
+// H-C8 was one test that ran ~14 sequential bounded waits plus nine side/peer boots
+// under one 30 s budget, and timed out on a loaded CI runner (task 1904, 2026-11-26).
+// Split per case; every wait resolves on the real event (frame arrival, socket close,
+// onPeerConnected) and its `ms` is only a backstop, so a correct run is as fast as before.
+const HC8_CAPS = { preAuthMaxLines: 4, preAuthMaxBytes: 1024, preAuthMs: 200 };
+const HC8_T = { timeout: 60_000 };
+const HC8_CLOSE_BACKSTOP = 10_000;
+
+/** True once `pm` has admitted `crowId` (polled at 5 ms; `ms` is only a backstop). */
+async function connectedEvent(pm, crowId, ms) {
+  if (pm.isConnected(crowId)) return true;
+  return until(() => pm.isConnected(crowId), ms, 5);
+}
+
+test("H-C8a pre-admission caps (4 lines, 1024 bytes, 200 ms): a normal handshake under the caps is admitted", HC8_T, async (t) => {
   const A = await makeSide(t, "A"), B = await makeSide(t, "B");
   await befriend(A, B);
-  {
-    const pa = await newPeer(A, { opts: caps }), pb = await newPeer(B, { opts: caps });
-    await link(t, pa.pm, pb.pm);
-    assert.ok(await until(() => pa.pm.isConnected(B.identity.crowId) && pb.pm.isConnected(A.identity.crowId), 3000), "control: admitted under the caps");
-  }
-  // The caps fire on their own (not the timer): checked with a long timer too.
-  for (const ms of [200, 10_000]) {
-    const capsMs = { ...caps, preAuthMs: ms };
+  const pa = await newPeer(A, { opts: HC8_CAPS }), pb = await newPeer(B, { opts: HC8_CAPS });
+  await link(t, pa.pm, pb.pm);
+  assert.ok(await connectedEvent(pa.pm, B.identity.crowId, HC8_CLOSE_BACKSTOP), "control: A admitted B under the caps");
+  assert.ok(await connectedEvent(pb.pm, A.identity.crowId, HC8_CLOSE_BACKSTOP), "control: B admitted A under the caps");
+});
+
+// The caps fire on their own (not the timer): checked with a long timer too.
+for (const ms of [200, 10_000]) {
+  test(`H-C8b pre-admission caps (timer ${ms} ms): 5 lines, or 1025 bytes with no newline, each destroy`, HC8_T, async (t) => {
+    const A = await makeSide(t, "A"), B = await makeSide(t, "B");
+    await befriend(A, B);
+    const capsMs = { ...HC8_CAPS, preAuthMs: ms };
     {
       const pa = await newPeer(A, { opts: capsMs });
       const R = await rawTo(t, pa.pm);
-      await R.next("challenge");
+      assert.ok(await R.next("challenge", HC8_CLOSE_BACKSTOP), "pm sent its challenge");
       R.write('{"type":"noise"}\n'.repeat(5));
-      assert.equal(await closedWithin(R, 2000), true, `5 lines (timer ${ms})`);
+      assert.equal(await closedWithin(R, HC8_CLOSE_BACKSTOP), true, `5 lines (timer ${ms})`);
     }
     {
       const pa = await newPeer(A, { opts: capsMs });
       const R = await rawTo(t, pa.pm);
-      await R.next("challenge");
+      assert.ok(await R.next("challenge", HC8_CLOSE_BACKSTOP), "pm sent its challenge");
       R.write("x".repeat(1025));
-      assert.equal(await closedWithin(R, 2000), true, `1025 bytes, no newline (timer ${ms})`);
+      assert.equal(await closedWithin(R, HC8_CLOSE_BACKSTOP), true, `1025 bytes, no newline (timer ${ms})`);
     }
-  }
-  {
-    const pa = await newPeer(A, { opts: caps });
-    const R = await rawTo(t, pa.pm);
-    await R.next("challenge");
-    assert.equal(await closedWithin(R, 2000), true, "silence");
-  }
+  });
+}
+
+test("H-C8c pre-admission caps (200 ms): silence destroys", HC8_T, async (t) => {
+  const A = await makeSide(t, "A"), B = await makeSide(t, "B");
+  await befriend(A, B);
+  const pa = await newPeer(A, { opts: HC8_CAPS });
+  const R = await rawTo(t, pa.pm);
+  await R.next("challenge", HC8_CLOSE_BACKSTOP);
+  assert.equal(await closedWithin(R, HC8_CLOSE_BACKSTOP), true, "silence");
 });
 
 // ================================================================ H-C9

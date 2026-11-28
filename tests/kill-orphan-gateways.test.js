@@ -142,12 +142,14 @@ function makeFakeTree() {
   writeFileSync(
     gwScript,
     `const { spawn } = require("node:child_process");
-const { writeFileSync } = require("node:fs");
+const { writeFileSync, renameSync } = require("node:fs");
 const child = spawn(process.execPath, [${JSON.stringify(bundleScript)}], {
   cwd: ${JSON.stringify(bundleDir)},
   stdio: "ignore",
 });
-writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+// Atomic: write then rename, so a reader never sees an empty or partial pid.
+writeFileSync(${JSON.stringify(childPidFile + ".tmp")}, String(child.pid));
+renameSync(${JSON.stringify(childPidFile + ".tmp")}, ${JSON.stringify(childPidFile)});
 setInterval(() => {}, 1000);
 `
   );
@@ -352,6 +354,24 @@ function trackedKill(pids) {
  * reading childPidFile into `spawned`, the pidfile (written by the fake
  * gateway) is read here and its pid killed explicitly.
  */
+/**
+ * Wait until the fake gateway's bundle child is REGISTERED and RUNNING: its pid file
+ * holds a whole pid, and /proc shows that pid alive with the bundle script in its
+ * cmdline (exec done). Task 1904 (2026-11-26) read the pid file the moment it existed,
+ * which on a loaded runner can be before the pid is written, so the test then judged
+ * a non-existent pid "killed". Returns the pid.
+ */
+async function waitForBundleChild(childPidFile, bundleScript) {
+  let pid = NaN;
+  await waitFor(() => {
+    if (!existsSync(childPidFile)) return false;
+    pid = parseInt(readFileSync(childPidFile, "utf8"), 10);
+    if (!Number.isFinite(pid) || pid <= 1 || !isAlive(pid)) return false;
+    try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes(bundleScript); } catch { return false; }
+  }, 15000, "bundle child registered and running");
+  return pid;
+}
+
 function cleanupTree(spawned, T, childPidFile) {
   if (childPidFile && existsSync(childPidFile)) {
     const pid = parseInt(readFileSync(childPidFile, "utf8"), 10);
@@ -380,14 +400,13 @@ test("reaps an orphaned fake gateway AND its bundle child (subtree reaping)", as
   if (prod.length === 0) return t.skip("no crow gateway units on this host");
   if (inServiceCgroup()) return t.skip("suite runs inside a *.service cgroup — fixtures would be systemd-protected");
 
-  const { T, gwScript, childPidFile } = makeFakeTree();
+  const { T, gwScript, bundleScript, childPidFile } = makeFakeTree();
   const spawned = [];
   t.after(() => cleanupTree(spawned, T, childPidFile));
 
   const gwPid = await spawnOrphaned(gwScript);
   spawned.push(gwPid);
-  await waitFor(() => existsSync(childPidFile), 5000, "bundle child pid file");
-  const childPid = parseInt(readFileSync(childPidFile, "utf8"), 10);
+  const childPid = await waitForBundleChild(childPidFile, bundleScript);
   spawned.push(childPid);
   assert.ok(isAlive(gwPid) && isAlive(childPid), "fake tree must be alive pre-run");
 
@@ -444,15 +463,14 @@ test("second sweep reaps an ALREADY-orphaned bundle child (ppid==1, cwd under /b
 test("ORPHAN_DRY_RUN=1 reports victims but kills nothing", async (t) => {
   if (inServiceCgroup()) return t.skip("suite runs inside a *.service cgroup — fixtures would be systemd-protected (never named as victims)");
   const prod = await prodMainPids();
-  const { T, gwScript, childPidFile } = makeFakeTree();
+  const { T, gwScript, bundleScript, childPidFile } = makeFakeTree();
   const spawned = [];
   // explicit-PID cleanup of the deliberately-survived tree
   t.after(() => cleanupTree(spawned, T, childPidFile));
 
   const gwPid = await spawnOrphaned(gwScript);
   spawned.push(gwPid);
-  await waitFor(() => existsSync(childPidFile), 5000, "bundle child pid file");
-  const childPid = parseInt(readFileSync(childPidFile, "utf8"), 10);
+  const childPid = await waitForBundleChild(childPidFile, bundleScript);
   spawned.push(childPid);
 
   const { stdout } = await runScript({
@@ -525,14 +543,13 @@ test("CROW_ALLOW_ORPHAN=1 orphan survives a REAL (non-dry) sweep", async (t) => 
   // protection instead of the opt-out — a vacuous pass; skip honestly.
   if (inServiceCgroup()) return t.skip("suite runs inside a *.service cgroup — survival would not prove the opt-out");
   const prod = await prodMainPids();
-  const { T, gwScript, childPidFile } = makeFakeTree();
+  const { T, gwScript, bundleScript, childPidFile } = makeFakeTree();
   const spawned = [];
   t.after(() => cleanupTree(spawned, T, childPidFile));
 
   const gwPid = await spawnOrphaned(gwScript, { env: { CROW_ALLOW_ORPHAN: "1" } });
   spawned.push(gwPid);
-  await waitFor(() => existsSync(childPidFile), 5000, "bundle child pid file");
-  spawned.push(parseInt(readFileSync(childPidFile, "utf8"), 10));
+  spawned.push(await waitForBundleChild(childPidFile, bundleScript));
 
   const { stdout } = await runScript({
     ORPHAN_MATCH_PATTERN: `${escRe(T)}/servers/gateway/fixture-index\\.js`,
