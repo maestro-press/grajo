@@ -263,9 +263,14 @@ test("era: an enc:v1 row is refused after the conversion, recorded and belled on
   assert.throws(() => addonRead(ctx, "addon-a", ["FOO"]), rowsMissing, "a v1 seal of the bot's own value is refused");
   const auditAfterOwn = ctx.raw.prepare("SELECT COUNT(*) AS n FROM audit_log WHERE event_type = 'keychain_legacy_form'").get().n;
   assert.ok(auditAfterOwn > 0, "the refusal is recorded as keychain_legacy_form");
-  const bells = ctx.raw.prepare("SELECT source, title FROM notifications WHERE source = 'security'").all();
+  const bells = ctx.raw.prepare("SELECT source, title, body FROM notifications WHERE source = 'security'").all();
   assert.equal(bells.length, 1, "one bell");
-  assert.equal(bells[0].title, ERA.LEGACY_FORM_BELL, "with the bare alert title");
+  assert.equal(bells[0].title, ERA.LEGACY_FORM_BELL, "with the alert title");
+  assert.equal(
+    bells[0].body,
+    "Something wrote an old-style saved password into Crow's database. It was refused. This usually means a bot or script changed Crow's database.",
+    "and the owner-approved sentence, verbatim",
+  );
 
   // A SECOND refused row in the same day must not ring again.
   ctx.raw.prepare("UPDATE crow_keychain SET secret_sealed = ? WHERE bundle_id = 'addon-a' AND env_key = 'FOO'").run(preConversionBlob);
@@ -940,6 +945,25 @@ test("RED M1′: a mirror planted before the first boot converts nothing — eve
   const audits = ctx.raw.prepare("SELECT details FROM audit_log WHERE event_type = ?").all(ERA.LEGACY_FORM_EVENT).map((r) => JSON.parse(r.details));
   assert.ok(audits.some((d) => d && d.mirror === ERA.AAD_ERA_SETTING), "the mirror is recorded once");
   assert.equal(ctx.raw.prepare("SELECT COUNT(*) AS n FROM notifications WHERE source = 'security'").get().n, 1, "and rings the one bell");
+  assert.equal(ctx.raw.prepare("SELECT body FROM notifications WHERE source = 'security'").get().body, null, "the mirror bell stays bare (the sentence names a saved password)");
+});
+
+test("the libsql-shaped alarm rings the same bell with the owner-approved sentence", async () => {
+  const raw = new Database(":memory:");
+  raw.exec("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, event_type TEXT, details TEXT);" +
+    "CREATE TABLE notifications (id INTEGER PRIMARY KEY, type TEXT, source TEXT, title TEXT, body TEXT, priority TEXT, created_at TEXT DEFAULT (datetime('now')));");
+  const db = { execute: async ({ sql, args }) => {
+    const st = raw.prepare(sql);
+    return st.reader ? { rows: st.all(...(args || [])) } : (st.run(...(args || [])), { rows: [] });
+  } };
+  await ERA.raiseLegacyFormAlarmAsync(db, { id: 987654, kind: "entry" });
+  const bells = raw.prepare("SELECT title, body FROM notifications WHERE source = 'security'").all();
+  assert.equal(bells.length, 1);
+  assert.equal(bells[0].title, ERA.LEGACY_FORM_BELL);
+  assert.equal(bells[0].body, ERA.LEGACY_FORM_BELL_BODY);
+  assert.equal(ERA.LEGACY_FORM_BELL_BODY,
+    "Something wrote an old-style saved password into Crow's database. It was refused. This usually means a bot or script changed Crow's database.");
+  raw.close();
 });
 
 test("RED L3′: an entry an Export could not open is not recorded as exported — and the answer counts it", async (t) => {
