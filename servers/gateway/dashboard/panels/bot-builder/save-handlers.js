@@ -28,6 +28,8 @@ import { addCompanionsGuarded, grantsArtifactUpdate } from "../../../../../scrip
 import { skillRequiredTools, skillDeclaredRepoTools, withSkillRequiredTools, addSkillToolsGuarded, unionMayGrant } from "../../../../../scripts/pi-bots/skill-tools.mjs";
 import { isVoiceBotDef } from "../../../../shared/voice-bot.js";
 import { resolveCrowHome } from "../../../../shared/crow-home.js";
+import { ADDON_BROKER_DEF_KEY, ADDON_GRANTS_DEF_KEY, ADDON_ID_RE, addonBrokerFlagOn, defOptsIntoAddonBroker } from "../../../../shared/addon-broker-flag.js";
+import { selectedAddonIds } from "./addon-broker-ui.js";
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const arr = (v) => (v == null ? [] : [].concat(v)).filter((x) => typeof x === "string");
@@ -204,7 +206,30 @@ export async function saveAbilities(def, b, { lang, changed, companionBudget = n
     try { await applySkillTools(def, { prevMcp, prevHadMcp, prevSkills, posted, catalog, priorRefused, skillOpts, budgetFor, lang, out }); }
     catch (e) { def.tools = tools0; console.warn("[bot-builder] skill tools skipped on save: " + ((e && e.message) || e)); }
   }
+  applyAddonGrants(def, b);
   return out;
+}
+
+/**
+ * The per-add-on account grants (`addon_grants`, MAC'd with the definition). Only a form that
+ * rendered grant boxes touches them: the posted list is the rendered ids (`addon_grant_ids`), a
+ * checked box among them is a grant, and an id this bot no longer selects is dropped. A grant for
+ * an id the form did not render is kept as it is (if still selected). Saved sorted, unique, valid
+ * ids only; an untouched save leaves the stored value byte-identical. With the instance flag off
+ * no grant box is rendered, so the posted fields are ignored and the stored value kept as it is.
+ */
+function applyAddonGrants(def, b) {
+  if (!addonBrokerFlagOn(process.env)) return;
+  const posted = Object.keys(b).filter((k) => k.startsWith("addon_grant_") && k !== "addon_grant_ids").map((k) => k.slice("addon_grant_".length));
+  const rendered = typeof b.addon_grant_ids === "string" ? b.addon_grant_ids.split(",").filter(Boolean) : posted;
+  const stored = Array.isArray(def[ADDON_GRANTS_DEF_KEY]) ? def[ADDON_GRANTS_DEF_KEY] : [];
+  const selected = new Set(selectedAddonIds(def));
+  if (!rendered.length && !stored.length) return;
+  const renderedSet = new Set(rendered);
+  const checked = posted.filter((id) => renderedSet.has(id) && b[`addon_grant_${id}`]);
+  const next = [...new Set([...stored.filter((id) => !renderedSet.has(id)), ...checked])]
+    .filter((id) => typeof id === "string" && ADDON_ID_RE.test(id) && selected.has(id)).sort();
+  if (!same(next, stored) && !(def[ADDON_GRANTS_DEF_KEY] === undefined && next.length === 0)) def[ADDON_GRANTS_DEF_KEY] = next;
 }
 
 /** Was `entry` ticked in the posted services row (per its mode)? null = the row could not show it. */
@@ -377,6 +402,19 @@ export async function saveAdvanced(def, b, { db, lang, remoteInvocationOn, row, 
     const mode = wantList ? "list" : (was === "list" ? "off" : was);
     const r = applyCommandsMode(def, { mode, was, allowText: typeof b.pp_bash_allow === "string" ? b.pp_bash_allow : undefined });
     if (!r.ok) return { error: t("botbuilder.abCmdNotAvailable", lang) };
+  } else if (sec === "addon_broker") {
+    // Turning it ON asks first: the first save without the confirm changes nothing and the page
+    // lists what will run without the database. Turning it OFF needs no confirm. With the instance
+    // flag off the section is not rendered, so a post naming it changes nothing.
+    if (!addonBrokerFlagOn(process.env)) return {};
+    const now = b.addon_broker === "on" || b.addon_broker === "true";
+    const was = defOptsIntoAddonBroker(def);
+    if (now && !was) {
+      if (b.addon_broker_confirm !== "yes") return { confirmAddonBroker: true };
+      def[ADDON_BROKER_DEF_KEY] = true;
+    } else if (!now && was) {
+      delete def[ADDON_BROKER_DEF_KEY];
+    }
   } else if (sec === "peers") {
     if (await remoteInvocationOn(db)) {
       const next = [...new Set(arr(b.remote_mcp).filter((x) => x.includes("::")))];

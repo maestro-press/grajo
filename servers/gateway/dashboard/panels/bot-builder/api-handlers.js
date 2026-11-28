@@ -449,6 +449,10 @@ export async function handleBotBuilderPost(req, res, { db }) {
       if (r.error) {
         return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=${backTab}&error=` + encodeURIComponent(r.error));
       }
+      // Opting into the add-on broker asks first: nothing is written, the page lists what will change.
+      if (r.confirmAddonBroker) {
+        return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=advanced&confirm_addon_broker=1`);
+      }
       if (!hadProjectKey) delete def.project_id; else def.project_id = origDef.project_id;
       // containers a save created but left empty were not there before: drop them
       for (const k of ["tools", "permission_policy", "models"]) {

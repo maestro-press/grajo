@@ -19,6 +19,10 @@ import { learningMode } from "./def-adapter.js";
 import { trackerOn, trackerIsCustom } from "./tracker-choice.js";
 import { storedToBashUi } from "./bash-mode.js";
 import { segGroup, scriptJson } from "./ui.js";
+import { loadSources, sourceDisplay } from "./sources.js";
+import { selectedLocalAddonIds } from "./addon-broker-ui.js";
+import { addonBrokerFlagOn, defOptsIntoAddonBroker } from "../../../../shared/addon-broker-flag.js";
+import { resolveCrowHome } from "../../../../../scripts/pi-bots/ext_registry.mjs";
 import { activeProjectWhere } from "../../../../shared/shell-items.js";
 
 // Board / project: the former Project / Tracker tab, unchanged in behaviour.
@@ -416,12 +420,41 @@ function renderDelete(ctx) {
     `<p><a class="btb-danger-link" href="/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&amp;confirm_delete=1">${t("botbuilder.deleteBotLink", lang)}</a></p>`, false);
 }
 
+/**
+ * The add-on broker switch. Turning it on is a two-step save: the first (no `addon_broker_confirm`)
+ * changes nothing and comes back here with `confirm_addon_broker=1`, listing the bot's selected
+ * local add-ons; the form then posts the confirm. Exported so the markup can be tested directly.
+ * Nothing at all while the instance flag (CROW_BOT_ADDON_BROKER) is off.
+ */
+export async function renderAddonBroker(ctx) {
+  if (!addonBrokerFlagOn(process.env)) return "";
+  const { def, lang, q } = ctx;
+  const on = defOptsIntoAddonBroker(def);
+  const confirming = !on && !!(q && q.confirm_addon_broker);
+  let list = "";
+  if (confirming) {
+    const home = ctx.crowHome || resolveCrowHome();
+    const ids = selectedLocalAddonIds(def, { crowHome: home });
+    let sources = [];
+    try { sources = (await loadSources({ db: ctx.db, projectId: def.project_id ?? null, crowHome: home })).sources || []; } catch { sources = []; }
+    const nameOf = (id) => { const s = sources.find((x) => x.server === id); return s ? sourceDisplay(s, lang).name : id; };
+    list = `<div data-testid="addon-broker-confirm">` +
+      (ids.length ? `<ul class="btb-plain-list">${ids.map((id) => `<li>${escapeHtml(nameOf(id))}</li>`).join("")}</ul>` : "") +
+      `<p class="btb-notice-warn">${escapeHtml(t("botbuilder.avAddonBrokerConfirm", lang))}</p>` +
+      `<input type="hidden" name="addon_broker_confirm" value="yes"></div>`;
+  }
+  const label = t("botbuilder.avAddonBroker", lang);
+  const body = `<label class="btb-checkbox btb-check-row"><input type="checkbox" name="addon_broker"${on || confirming ? " checked" : ""}> ${escapeHtml(label)}</label>` +
+    `<p class="btb-hint">${escapeHtml(t("botbuilder.avAddonBrokerHint", lang))}</p>` + list;
+  return section("addon_broker", label, "", advForm(ctx, "addon_broker", body, t("botbuilder.avSave", lang)), confirming);
+}
+
 export async function renderAdvanced(ctx) {
   const { lang } = ctx;
   const board = section("board", t("botbuilder.avBoardTitle", ctx.lang), "", await renderBoard(ctx), ctx.q.open === "board");
   return `<p class="btb-hint">${escapeHtml(t("botbuilder.avLead", lang))}</p>` +
     renderLearning(ctx) + await renderHelpers(ctx) + renderCommandList(ctx) + board +
-    await renderPeers(ctx) + renderCheck(ctx) + await renderRaw(ctx) + renderDelete(ctx) +
+    await renderPeers(ctx) + await renderAddonBroker(ctx) + renderCheck(ctx) + await renderRaw(ctx) + renderDelete(ctx) +
     // a #fragment (bot-board's "set up" link lands on #board) opens its section
     `<script>(function(){var h=(location.hash||'').slice(1);if(!h)return;var d=document.getElementById(h);if(d&&d.tagName==='DETAILS'){d.open=true;}})();</script>`;
 }

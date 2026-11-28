@@ -32,11 +32,15 @@ const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  * @param {"addon"|"service"|"builtin"} [o.kind="addon"]
  * @param {object} [o.baseEnv]         the gateway's env: only read through Phase 0's rules
  * @param {object} [o.ownEnv]          the add-on's own env, used as given
+ * @param {boolean} [o.noStorage]      a broker child: no storage passthrough, no S3_ or MINIO_ name from ANY
+ *                                     source, and CROW_STORAGE_FROM_HOST="0"
+ * @param {boolean} [o.stripActor]      a broker child: every CROW_ACTOR_* and CROW_BOT_SESSION name is removed from the
+ *                                     base and passthrough layers (only the caller's own env may set them)
  * @param {string[]} [o.credentialKeys] test seam; default: the names applied from credentials
  * @param {Function} [o.registryFor]   test seam for addon-env.js's registry lookup
  * @returns {object}
  */
-export function wallChildEnv({ id, kind = "addon", baseEnv = {}, ownEnv = {}, credentialKeys = credentialKeyNames(), registryFor } = {}) {
+export function wallChildEnv({ id, kind = "addon", baseEnv = {}, ownEnv = {}, credentialKeys = credentialKeyNames(), registryFor, noStorage = false, stripActor = false } = {}) {
   const base = { ...(baseEnv && typeof baseEnv === "object" ? baseEnv : {}) };
   for (const k of Array.isArray(credentialKeys) ? credentialKeys : []) delete base[k];
   delete base.CREDENTIALS_DIRECTORY;
@@ -50,12 +54,20 @@ export function wallChildEnv({ id, kind = "addon", baseEnv = {}, ownEnv = {}, cr
     // behaviour; per-bundle scoped credentials come with the Phase 2 door): the
     // wall marks such an add-on with the `storage` residual (wallResiduals) so
     // no status line can call it fully walled.
-    Object.assign(env, declaredPassthrough(id, base, opts), storagePassthrough(id, base, opts));
+    Object.assign(env, declaredPassthrough(id, base, opts));
+    if (!noStorage) Object.assign(env, storagePassthrough(id, base, opts));
+  }
+  if (stripActor) {
+    for (const k of Object.keys(env)) if (k.startsWith("CROW_ACTOR_") || k === "CROW_BOT_SESSION") delete env[k];
   }
   for (const [k, v] of Object.entries(own)) {
     if (ENV_NAME_RE.test(k) && typeof v === "string") env[k] = v;
   }
   delete env.CREDENTIALS_DIRECTORY;
+  if (noStorage) {
+    for (const k of Object.keys(env)) if (/^(?:S3_|MINIO_)/.test(k)) delete env[k];
+    env.CROW_STORAGE_FROM_HOST = "0";
+  }
   return env;
 }
 
@@ -67,6 +79,6 @@ export const STORAGE_RESIDUAL = Object.freeze({ kind: "storage", label: "can use
  * surfaces. Today one entry: a bundle add-on in Phase 0's STORAGE_ENV_CONSUMERS
  * holds the root object-storage credentials (LEDGER N1b-13).
  */
-export function wallResiduals({ id, kind = "addon" } = {}) {
-  return kind === "addon" && isStorageEnvConsumer(id) ? [{ ...STORAGE_RESIDUAL }] : [];
+export function wallResiduals({ id, kind = "addon", noStorage = false } = {}) {
+  return kind === "addon" && !noStorage && isStorageEnvConsumer(id) ? [{ ...STORAGE_RESIDUAL }] : [];
 }

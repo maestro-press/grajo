@@ -100,7 +100,7 @@ test("path spellings", () => {
 
 test("the door list is exactly the doors the operator's ruling fixed, frozen", () => {
   assert.deepEqual([...BOT_DOOR_PREFIXES],
-    ["/llm/v1/", "/llm/p/", "/llm/c/", "/board/mcp", "/phone/mcp", "/artifacts/mcp", "/artifacts/upload/", "/secrets/mcp", "/sharing-bot/mcp", "/reports/mcp", "/memory-bot/mcp", "/projects-bot/mcp", "/mail-draft/mcp", "/report-pickup/mcp", "/peer-relay/"]);
+    ["/llm/v1/", "/llm/p/", "/llm/c/", "/board/mcp", "/phone/mcp", "/artifacts/mcp", "/artifacts/upload/", "/secrets/mcp", "/sharing-bot/mcp", "/reports/mcp", "/memory-bot/mcp", "/projects-bot/mcp", "/addon-bot/", "/mail-draft/mcp", "/report-pickup/mcp", "/peer-relay/"]);
   assert.equal(Object.isFrozen(BOT_DOOR_PREFIXES), true);
   assert.equal(RELAY_SOURCE_V4, "127.0.77.1");
 });

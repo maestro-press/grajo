@@ -29,9 +29,11 @@ import {
   resolveEnvValue,
 } from "../server-registry.js";
 import { botsDbPath, resolveSqlitePath } from "./instance-paths.mjs";
-import { signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor } from "./actor-sig.mjs";
+import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor } from "./actor-sig.mjs";
 // Leaf module (no imports): the core bot doors' rollout rule, shared with the gateway's door guard.
 import { coreDoorsRequested } from "../../servers/shared/core-doors-flag.js";
+import { addonBrokerRequested, defGrantsAddon, encodeAddonThread, ADDON_ID_RE } from "../../servers/shared/addon-broker-flag.js";
+import { carriesCredentials } from "../../servers/gateway/addon-broker/policy.js";
 // Leaf module (registry read only): no path back to ext_registry.mjs or mcp_writer.mjs.
 import { isLegacyConfiguredAddon, addonDerivedEnv } from "../../servers/gateway/services/legacy-sources.js";
 // Leaf module (no imports): loader/injection names a child must never inherit from the
@@ -414,7 +416,9 @@ const DOOR_LOOPBACK_HOSTS = Object.freeze(["127.0.0.1", "[::1]", "localhost"]);
 
 /** True when `block` is the door block `name` is served by: http, loopback, the gateway's port, the exact path. */
 export function isDoorServedBlock(name, block, gatewayPort) {
-  const path = DOOR_PATHS[name];
+  // (Recognised whatever the broker flag says: the URL shape alone decides, and only the broker emits it.)
+  // An add-on door block (D3b) is named by the add-on id and sits at exactly /addon-bot/<id>/mcp.
+  const path = DOOR_PATHS[name] || (typeof name === "string" && ADDON_ID_RE.test(name) ? `/addon-bot/${name}/mcp` : null);
   if (!path || !block || typeof block !== "object" || block.command) return false;
   if (typeof block.url !== "string" || block.url === "") return false;
   let u;
@@ -559,6 +563,47 @@ function coreDoorBlock(crowHome, name, { botId, threadId, gatewayType, port } = 
   if (threadId) headers["X-Crow-Actor-Thread"] = String(threadId);
   if (gatewayType) headers["X-Crow-Actor-Gateway"] = String(gatewayType);
   return { block: { url: `http://127.0.0.1:${gatewayPort}${door.path}`, headers }, reason: null };
+}
+
+/**
+ * Should THIS bot's local add-ons be served through the add-on broker door? The instance flag
+ * (`CROW_BOT_ADDON_BROKER`) AND the definition's own `addon_broker: true`. Independent of core doors.
+ */
+export function addonBrokerWanted(def, env = process.env) {
+  return addonBrokerRequested(def, env);
+}
+
+/**
+ * One add-on door block: `{url, headers}` for `/addon-bot/<id>/mcp` at this instance's loopback gateway,
+ * signed in-process as an `addon` actor whose thread slot is `<id>|<threadId>`. `{block: null, reason}`
+ * when the id is invalid, the token file is missing, or no signed actor can be made.
+ */
+export function addonDoorBlock(crowHome, id, { botId, threadId, gatewayType, port } = {}) {
+  if (typeof id !== "string" || !ADDON_ID_RE.test(id)) return { block: null, reason: "is not a valid add-on id for the broker" };
+  if (botId == null || String(botId).trim() === "") return { block: null, reason: "no bot was named for its door" };
+  // The door's own thread rule (door.js threadUsable): 1-256 chars, no control characters.
+  if (typeof threadId !== "string" || threadId.length < 1 || threadId.length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(threadId)) {
+    return { block: null, reason: "its thread id is not usable for its door" };
+  }
+  let token;
+  try {
+    token = readFileSync(join(crowHome, "secrets", "addon-bot-token"), "utf8").trim();
+  } catch {
+    return { block: null, reason: "its door has no token on this instance yet" };
+  }
+  if (!token) return { block: null, reason: "its door has no token on this instance yet" };
+  const sig = signAddonActor({ botId, addonId: id, threadId, gatewayType });
+  if (!sig) return { block: null, reason: "this build holds no signed actor for its door" };
+  const gatewayPort = port || process.env.CROW_GATEWAY_PORT || 3001;
+  const headers = {
+    Authorization: "Bearer " + token,
+    "x-crow-actor-kind": "addon",
+    "x-crow-actor-id": String(botId),
+    "x-crow-actor-thread": encodeAddonThread(id, threadId),
+    "x-crow-actor-sig": sig,
+  };
+  if (gatewayType) headers["x-crow-actor-gateway"] = String(gatewayType);
+  return { block: { url: `http://127.0.0.1:${gatewayPort}/addon-bot/${id}/mcp`, headers }, reason: null };
 }
 
 /**
@@ -863,6 +908,10 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
   // Read once: a SHARE name is owed only when the SOURCE add-on's own entry lists it
   // (addonKeychainNeeds), which needs the whole map, not this entry.
   const addons = readAddons(crowHome);
+  const brokerLog = [];
+  const brokerLines = {};
+  const brokered = [];
+  const brokerLeftOut = [];
   for (const [id, addon] of Object.entries(addons)) {
     // Satellite-hosted bundles have no local MCP server to spawn: crow reaches them through its
     // own satellite tool entry (spec §8, §9.1), so they are never catalog blocks here.
@@ -880,6 +929,35 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
     const cwd = resolve(addon.cwd || join(crowHome, "bundles", id));
     if (!existsSync(cwd)) {
       unconfigured[id] = `bundle not installed on this instance (${cwd})`;
+      continue;
+    }
+    // The add-on broker (D3b): a LOCAL stdio add-on becomes a door block, with no stdio child, no
+    // keychain names and no storage hydration. Independent of the core doors decision.
+    // Same rule as the door (door.js localStdio): http / satellite transports are never brokered.
+    if (opts.addonBroker === true && typeof addon?.command === "string" && !addon.url
+      && !["http", "satellite"].includes(String(addon.transport || "stdio").toLowerCase())) {
+      const label = opts.botId || "bot";
+      if (carriesCredentials(id) && !defGrantsAddon(opts.def, id)) {
+        const why = "no account grant";
+        brokerLog.push(`[addon-broker] ${label}: ${id} left out (${why})`);
+        brokerLines[id] = brokerLog[brokerLog.length - 1];
+        brokerLeftOut.push(id);
+        // Never falls through to a stdio block built from mcp-addons.json by the writer.
+        unconfigured[id] = `left out of the add-on broker (${why})`;
+        continue;
+      }
+      const { block, reason } = addonDoorBlock(crowHome, id, { botId: opts.botId, threadId: opts.threadId, gatewayType: opts.gatewayType, port: opts.gatewayPort });
+      if (!block) {
+        brokerLog.push(`[addon-broker] ${label}: ${id} left out (${reason})`);
+        brokerLines[id] = brokerLog[brokerLog.length - 1];
+        brokerLeftOut.push(id);
+        unconfigured[id] = `left out of the add-on broker (${reason})`;
+        continue;
+      }
+      servers[id] = block;
+      brokerLog.push(`[addon-broker] ${label}: ${id} brokered (no database)`);
+      brokerLines[id] = brokerLog[brokerLog.length - 1];
+      brokered.push(id);
       continue;
     }
     const r = rebindBlock(id, { ...addon, cwd }, binding, crowHome);
@@ -945,5 +1023,5 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
       }
     }
   }
-  return { servers, unconfigured, coreNames, needsKeys, needsSharedStorage, sharedStorageUnreviewed, coreDoors };
+  return { servers, unconfigured, coreNames, needsKeys, needsSharedStorage, sharedStorageUnreviewed, coreDoors, ...(brokerLog.length ? { brokerLog, addonBroker: { brokered, leftOut: brokerLeftOut, lines: brokerLines } } : {}) };
 }

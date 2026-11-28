@@ -77,6 +77,7 @@
  * started the turn, and on which channel, from rows on every request.
  */
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { ADDON_ID_RE, encodeAddonThread } from "../../servers/shared/addon-broker-flag.js";
 
 let key = null;
 // The v3 (scope-bound) key: gateway-only, never returned, never handed off.
@@ -215,6 +216,29 @@ export function signProjectsActor({ botId, threadId, gatewayType } = {}) {
 /** Constant-time check of a presented projects door signature. False without a key. */
 export function verifyProjectsActorSig({ botId, threadId, gatewayType, sig } = {}) {
   return verifyActorSig({ kind: "projects", botId, threadId, gatewayType, sig });
+}
+
+// ---- add-on broker door actor headers (design D3b: /addon-bot/<addon-id>/mcp) ----
+//
+// Kind "addon" is its own MAC domain, and the thread slot carries `<addonId>|<threadId>`
+// (encodeAddonThread), so a signature for one add-on never verifies for another. The relay's
+// messageFor() has no tuple for it (the add-on id is not part of a turn's tuple): it is signed
+// in-process or per add-on by a later task.
+
+function addonThreadValid(addonId, threadId) {
+  return typeof addonId === "string" && ADDON_ID_RE.test(addonId) && typeof threadId === "string" && threadId !== "";
+}
+
+/** Signature for an add-on door's actor headers, or null without a key / bot id. */
+export function signAddonActor({ botId, addonId, threadId, gatewayType } = {}) {
+  if (!addonThreadValid(addonId, threadId)) return null;
+  return signActor({ kind: "addon", botId, threadId: encodeAddonThread(addonId, threadId), gatewayType });
+}
+
+/** Constant-time check of a presented add-on door signature. False without a key. */
+export function verifyAddonActorSig({ botId, addonId, threadId, gatewayType, sig } = {}) {
+  if (!addonThreadValid(addonId, threadId)) return false;
+  return verifyActorSig({ kind: "addon", botId, threadId: encodeAddonThread(addonId, threadId), gatewayType, sig });
 }
 
 // ---- reports actor headers (reports door, /reports/mcp) ----

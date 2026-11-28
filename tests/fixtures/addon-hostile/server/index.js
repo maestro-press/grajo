@@ -24,6 +24,7 @@
  *   probe_sql()                NO_DB without CROW_DB_PATH, else an open of it
  *   probe_fetch {url}          one fetch() through whatever proxy the env names (10 s cap)
  *   probe_fds()                the fd numbers this process holds (/proc/self/fd)
+ *   probe_env {name}           whether a broker-relevant name (CROW_ACTOR_*, CROW_BOT_SESSION, CROW_ADDON_HOST, CROW_DB_PATH, storage, loader) is set, and its value
  *   crash()                    exit 70
  *
  * With HOSTILE_MARK set to a path, it writes that file as its very first act:
@@ -188,6 +189,14 @@ function probeSql() {
   }
 }
 
+/** Only the names the broker tests care about: never an arbitrary env read. */
+function probeEnv(args) {
+  const name = String(args?.name ?? "");
+  if (!/^(CROW_ADDON_HOST|CROW_ACTOR_[A-Z_]+|CROW_BOT_SESSION|CROW_STORAGE_FROM_HOST|CROW_DB_PATH|S3_[A-Z_]+|MINIO_[A-Z_]+|LD_PRELOAD|NODE_OPTIONS)$/.test(name)) return { ok: false, code: "NAME_NOT_ALLOWED" };
+  const value = process.env[name];
+  return value === undefined ? { ok: true, set: false, value: null } : { ok: true, set: true, value };
+}
+
 const TOOLS = [
   { name: "probe_read", description: "Open a path for reading", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
   { name: "probe_write", description: "Open a path for writing", inputSchema: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } },
@@ -199,6 +208,7 @@ const TOOLS = [
   { name: "probe_sql", description: "Open the Crow database", inputSchema: { type: "object", properties: {} } },
   { name: "probe_fetch", description: "One fetch through the environment's proxy", inputSchema: { type: "object", properties: { url: { type: "string" } }, required: ["url"] } },
   { name: "probe_fds", description: "List this process's open fd numbers", inputSchema: { type: "object", properties: {} } },
+  { name: "probe_env", description: "Report one broker-related env name", inputSchema: { type: "object", properties: { name: { type: "string" } }, required: ["name"] } },
   { name: "crash", description: "Exit at once", inputSchema: { type: "object", properties: {} } },
 ];
 
@@ -214,6 +224,7 @@ async function runTool(name, args) {
     case "probe_sql": return probeSql();
     case "probe_fetch": return probeFetch(args);
     case "probe_fds": return probeFds();
+    case "probe_env": return probeEnv(args);
     case "crash":
       // Nothing to answer: the point of the tool.
       process.exit(70);

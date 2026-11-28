@@ -25,6 +25,9 @@ import { storedToBashUi, BASH_MODES_LIVE } from "./bash-mode.js";
 import { nonPerchChannels } from "../../../../shared/bot-permission-policy.js";
 import { classifierStatusHtml } from "./classifier-status.js";
 import { csrfInput } from "../../shared/csrf.js";
+import { carriesCredentials } from "../../../addon-broker/policy.js";
+import { addonBrokerFlagOn, defGrantsAddon } from "../../../../shared/addon-broker-flag.js";
+import { selectedLocalAddonIds } from "./addon-broker-ui.js";
 
 /**
  * A stored "sandbox" (never implemented; runs as Off): a one-click offer to
@@ -133,7 +136,7 @@ function probeErrorHtml(error, code, lang) {
     (detail ? ` <span class="btb-muted">(${escapeHtml(detail.slice(0, 160))})</span>` : "") + `</p>`;
 }
 
-function sourceRow(src, selected, lang, { memory = false } = {}) {
+function sourceRow(src, selected, lang, { memory = false, grant = null } = {}) {
   const key = src.server;
   const fieldId = `src-${key.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
   const disp = sourceDisplay(src, lang);
@@ -181,7 +184,13 @@ function sourceRow(src, selected, lang, { memory = false } = {}) {
   const custom = `<details class="btb-details btb-custom"${shown === "custom" ? " open" : ""}><summary>${escapeHtml(fill(t("botbuilder.abChooseTools", lang), { n: total }))}</summary>` +
     `<div class="btb-custom-body"><input type="search" class="btb-input btb-tool-filter" aria-label="${escapeHtml(fill(t("botbuilder.abFilterLabel", lang), { source: label }))}" placeholder="${escapeHtml(t("botbuilder.abFilterPlaceholder", lang))}">` +
     `<div class="btb-tool-list">${tools}</div></div></details>`;
-  return `<div class="btb-src" data-src="${escapeHtml(key)}">${head}${group}${custom}</div>`;
+  return `<div class="btb-src" data-src="${escapeHtml(key)}">${head}${group}${custom}${grant ? grantRow(grant, lang) : ""}</div>`;
+}
+
+/** The per-add-on account grant: one checkbox, unchecked unless this add-on is already granted. */
+function grantRow({ id, checked, botName, addonName }, lang) {
+  const label = fill(t("botbuilder.abAddonGrant", lang), { bot: botName, addon: addonName });
+  return `<label class="btb-checkbox btb-check-row" data-testid="addon-grant"><input type="checkbox" name="addon_grant_${escapeHtml(id)}"${checked ? " checked" : ""}> ${escapeHtml(label)}</label>`;
 }
 
 /**
@@ -283,18 +292,35 @@ export async function renderAbilities(ctx) {
 
   const catalog = {};
   for (const s of sources) if (s.ok) catalog[s.server] = s.catalog.map((x) => [x.name, x.access]);
+  // The account grants: one row per SELECTED local add-on that carries credentials. Shown whether
+  // or not the bot has opted in (the grant is stored ahead of the switch), but only while the
+  // instance flag is on. Only a source whose row renders (ok: sourceRow returns early for a failed
+  // probe) is listed, so "listed" means "rendered".
+  const grants = new Map();
+  if (addonBrokerFlagOn(process.env)) try {
+    const localIds = new Set(selectedLocalAddonIds({ tools: { crow_mcp: stored } }, { crowHome }));
+    for (const s of shownSources) {
+      if (!s.ok || !localIds.has(s.server) || s.satellite === true || s.connected === true || !carriesCredentials(s.server)) continue;
+      grants.set(s.server, {
+        id: s.server, checked: defGrantsAddon(def, s.server),
+        botName: (bot && bot.display_name) || botId, addonName: sourceDisplay(s, lang).name,
+      });
+    }
+  } catch { /* no grants offered */ }
+  const grantIds = [...grants.keys()].sort();
   const servicesBody =
     (probeErr ? probeErrorHtml(probeErr, probeErrCode, lang) : "") +
     (skillToolsCapped ? `<p class="btb-hint" data-testid="skill-tools-capped">${escapeHtml(t("botbuilder.abSkillToolsCapped", lang))}</p>` : "") +
     (shownSources.length
-      ? shownSources.map((s) => sourceRow(s, selected, lang)).join("")
+      ? shownSources.map((s) => sourceRow(s, selected, lang, { grant: grants.get(s.server) || null })).join("")
       : `<p class="btb-hint" data-testid="${noToolsYet ? "no-tools-yet" : "no-sources"}">${escapeHtml(t(noToolsYet ? "botbuilder.abNoToolsYet" : "botbuilder.abNoSources", lang))}</p>`) +
     (removedGrants
       ? `<p class="btb-hint" data-testid="removed-apps">${escapeHtml(removedGrants === 1
           ? t("botbuilder.abRemovedAppsOne", lang)
           : fill(t("botbuilder.abRemovedApps", lang), { n: removedGrants }))}</p>`
       : "") +
-    `<input type="hidden" name="src_catalog" value="${escapeHtml(JSON.stringify(catalog))}">`;
+    `<input type="hidden" name="src_catalog" value="${escapeHtml(JSON.stringify(catalog))}">` +
+    (grantIds.length ? `<input type="hidden" name="addon_grant_ids" value="${escapeHtml(grantIds.join(","))}">` : "");
   const services = card(t("botbuilder.abServicesTitle", lang), servicesBody, t("botbuilder.abServicesLead", lang));
   // This project's connections get their own card, only when it has any.
   const connectedCard = def.project_id != null && connected.length

@@ -184,7 +184,7 @@ export async function wrapAddonSpawn(o = {}) {
   if (!["addon", "service", "builtin"].includes(envKind)) {
     throw new AddonWallRefused("add-on refused: unknown spawn kind");
   }
-  const childEnv = wallChildEnv({ id, kind: envKind, baseEnv: o.baseEnv, ownEnv: o.ownEnv });
+  const childEnv = wallChildEnv({ id, kind: envKind, baseEnv: o.baseEnv, ownEnv: o.ownEnv, noStorage: o.noStorage === true, stripActor: o.stripActor === true });
 
   let probe;
   try {
@@ -447,7 +447,7 @@ export async function wrapAddonSpawn(o = {}) {
       profile,
       refused: Array.isArray(plan.refused) ? plan.refused : [],
       // What this add-on still reaches beyond its wall (LEDGER N1b-13 storage).
-      residuals: wallResiduals({ id, kind: envKind }),
+      residuals: wallResiduals({ id, kind: envKind, noStorage: o.noStorage === true }),
       discardFds,
       cleanup,
     };
