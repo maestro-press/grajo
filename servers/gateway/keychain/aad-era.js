@@ -74,10 +74,14 @@ export function noteSecurityWriteFailure(what, err) {
 /** A state file bigger than this is not one this instance wrote (it holds four fields). */
 export const MAX_STATE_BYTES = 8192;
 /**
- * The one bell: the same bare "Crow alert" title the provider-key alerts use (no body). Its
- * explanatory sentence waits for the owner's copy pass; the audit row carries the detail.
+ * The one bell: the same "Crow alert" title the provider-key alerts use. A refused legacy row
+ * carries the owner-approved sentence (2026-11-27) as its body; the audit row carries the detail.
  */
 export const LEGACY_FORM_BELL = "Crow alert";
+/** The owner-approved body of the legacy-form bell (copy approved 2026-11-27, verbatim). */
+export const LEGACY_FORM_BELL_BODY =
+  "Something wrote an old-style saved password into Crow's database. It was refused. " +
+  "This usually means a bot or script changed Crow's database.";
 /** The audit event every refused legacy row is recorded under. */
 export const LEGACY_FORM_EVENT = "keychain_legacy_form";
 
@@ -382,6 +386,9 @@ let mirrorUntrustedAlarmed = false;
 /** One bell per 24 h, `source = "security"`: the fixed sentence, nothing else. */
 const BELL_SQL_ASYNC =
   "INSERT INTO notifications (type, source, title, body, priority) VALUES ('system', 'security', ?, NULL, 'normal')";
+/** The same bell with a body: a refused legacy row (the mirror alarm stays bare). */
+const BELL_SQL_WITH_BODY =
+  "INSERT INTO notifications (type, source, title, body, priority) VALUES ('system', 'security', ?, ?, 'normal')";
 const BELL_EXISTS_ASYNC =
   "SELECT 1 AS hit FROM notifications WHERE source = 'security' AND title = ? AND created_at > datetime('now', '-1 day') LIMIT 1";
 
@@ -399,7 +406,7 @@ export function raiseLegacyFormAlarmSync(rawDb, row) {
   } catch (err) { noteSecurityWriteFailure("alarm audit row", err); }
   try {
     const q = rawDb.prepare("SELECT 1 AS hit FROM notifications WHERE source = 'security' AND title = ? AND created_at > datetime('now', '-1 day') LIMIT 1");
-    if (!q.get(LEGACY_FORM_BELL)) rawDb.prepare(BELL_SQL_ASYNC).run(LEGACY_FORM_BELL);
+    if (!q.get(LEGACY_FORM_BELL)) rawDb.prepare(BELL_SQL_WITH_BODY).run(LEGACY_FORM_BELL, LEGACY_FORM_BELL_BODY);
   } catch (err) { noteSecurityWriteFailure("alarm bell", err); }
 }
 
@@ -412,7 +419,7 @@ export async function raiseLegacyFormAlarmAsync(db, row) {
   } catch (err) { noteSecurityWriteFailure("alarm audit row", err); }
   try {
     const { rows } = await db.execute({ sql: BELL_EXISTS_ASYNC, args: [LEGACY_FORM_BELL] });
-    if (!rows || rows.length === 0) await db.execute({ sql: BELL_SQL_ASYNC, args: [LEGACY_FORM_BELL] });
+    if (!rows || rows.length === 0) await db.execute({ sql: BELL_SQL_WITH_BODY, args: [LEGACY_FORM_BELL, LEGACY_FORM_BELL_BODY] });
   } catch (err) { noteSecurityWriteFailure("alarm bell", err); }
 }
 
