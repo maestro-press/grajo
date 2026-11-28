@@ -1466,3 +1466,14 @@ test("parseCsv keeps quoted commas and newlines together", () => {
   assert.deepEqual(parseCsv("a,b\n\"x,y\",\"line\nbreak\"\n"), [["a", "b"], ["x,y", "line\nbreak"]]);
   assert.deepEqual(parseCsv("a,b\n\"say \"\"hi\"\"\",2"), [["a", "b"], ["say \"hi\"", "2"]]);
 });
+test("fetchSourceBytes: timeoutMs may only lower the request timeout", async () => {
+  const { fetchSourceBytes, REQUEST_TIMEOUT_MS } = await import("../servers/gateway/reports/blocks/sources/http-json.js");
+  const seenTimeouts = [];
+  const ctx = { fetch: async (url, req) => { seenTimeouts.push(req.timeoutMs); return {}; } };
+  for (const opts of [{}, { timeoutMs: 999999 }, { timeoutMs: 2500 }, { timeoutMs: 0 }, { timeoutMs: -5 }, { timeoutMs: NaN }, { timeoutMs: "1" }]) {
+    await fetchSourceBytes(ctx, "https://example.com/x", opts);
+  }
+  assert.deepEqual(seenTimeouts, [
+    REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS, 2500, REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS, REQUEST_TIMEOUT_MS,
+  ]);
+});
