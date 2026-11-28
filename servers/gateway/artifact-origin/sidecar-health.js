@@ -8,7 +8,19 @@
  * quietly go wrong there:
  *   - the node is logged out or its key expires: every artifact frame breaks;
  *   - its Serve config gains Funnel or another mapping: more than the origin
- *     is exposed (public links are a later step and bring their own rule).
+ *     is exposed. The ONE exception is the approved public-links shape (below).
+ *
+ * Public links (report listener) add exactly one approved mapping: Funnel on
+ * port 8443, `/` proxied to `http://<the origin target's host>:<public port>`
+ * (port 3093, or CROW_ARTIFACT_PUBLIC_PORT). The audit accepts that and only
+ * that: TCP is exactly {443, 8443} (each `{HTTPS:true}`), Web is exactly
+ * `<H>:443` (one `/` -> origin target) and `<H>:8443` (one `/` -> public
+ * target) on the same H, AllowFunnel is exactly `{"<H>:8443": true}`, and no
+ * other top-level key. Anything else with Funnel is `funnel-on`, and any
+ * mapping that is neither the base shape nor this one is `unexpected-mapping`.
+ * An 8443 listener WITHOUT Funnel is not approved either (it is not the base
+ * shape, so `unexpected-mapping`). A loopback Proxy anywhere still wins as
+ * `host-loopback`.
  *
  * The third, worse failure is a sidecar sharing the HOST's network namespace
  * (`network_mode: host` — or `service:<x>` / `container:<x>`, which borrow
@@ -281,6 +293,51 @@ function proxyIsLoopback(proxy) {
   return isLoopbackOrWildcardHost(proxyHostOf(s));
 }
 
+export const DEFAULT_PUBLIC_PORT = 3093;
+
+/** The public-link listener's port: env value when a valid port, else the default. */
+export function publicLinksPort(value) {
+  // Parsed like the listener (scripts/artifact-public/server.mjs): trimmed first.
+  return validPort(typeof value === "string" ? value.trim() : value) ?? DEFAULT_PUBLIC_PORT;
+}
+
+/** `http://<host of target>:<port>` (same bridge address as the origin target), or null. */
+export function publicTargetFor(target, port) {
+  const t = parseOriginTarget(target);
+  const p = validPort(port);
+  if (!t || !p) return null;
+  return parseOriginTarget(`http://${t.host.includes(":") ? `[${t.host}]` : t.host}:${p}`)?.url ?? null;
+}
+
+/** Handlers are exactly one "/" whose only key is Proxy === `target`. */
+function onlySlashProxy(webEntry, target) {
+  const handlers = isObj(webEntry) && isObj(webEntry.Handlers) ? webEntry.Handlers : null;
+  if (!handlers || Object.keys(handlers).length !== 1 || !Object.hasOwn(handlers, "/")) return false;
+  const h = handlers["/"];
+  return isObj(h) && Object.keys(h).length === 1 && h.Proxy === target;
+}
+
+const isHttpsListener = (l) => isObj(l) && l.HTTPS === true && Object.keys(l).length === 1;
+
+/** True only for the approved public-links shape (see the header). */
+function publicLinksShapeIsExpected(cfg, target, publicTarget) {
+  if (typeof target !== "string" || !target || typeof publicTarget !== "string" || !publicTarget) return false;
+  if (!isObj(cfg)) return false;
+  for (const k of Object.keys(cfg)) if (!["TCP", "Web", "AllowFunnel"].includes(k)) return false;
+  const tcp = isObj(cfg.TCP) ? cfg.TCP : null;
+  if (!tcp || Object.keys(tcp).length !== 2 || !isHttpsListener(tcp["443"]) || !isHttpsListener(tcp["8443"])) return false;
+  const web = isObj(cfg.Web) ? cfg.Web : null;
+  const hosts = web ? Object.keys(web) : [];
+  if (hosts.length !== 2) return false;
+  const h443 = hosts.find((k) => k.endsWith(":443"));
+  if (!h443) return false;
+  const H = h443.slice(0, -":443".length);
+  if (!H || !Object.hasOwn(web, `${H}:8443`)) return false;
+  if (!onlySlashProxy(web[h443], target) || !onlySlashProxy(web[`${H}:8443`], publicTarget)) return false;
+  const f = isObj(cfg.AllowFunnel) ? cfg.AllowFunnel : null;
+  return !!f && Object.keys(f).length === 1 && f[`${H}:8443`] === true;
+}
+
 /** True only for exactly one 443 HTTPS listener whose one "/" handler proxies to `target`. */
 function mappingIsExpected(cfg, target) {
   if (typeof target !== "string" || !target) return false;
@@ -301,7 +358,9 @@ function mappingIsExpected(cfg, target) {
 
 /**
  * @param {{ statusJson: any, serveConfig: any, target?: string|null, bind?: string|null,
- *           originPort?: number|string|null, sharedLoopback?: boolean, now?: number }} o
+ *           originPort?: number|string|null, publicPort?: number|string|null,
+ *           gatewayPort?: number|string|null,
+ *           sharedLoopback?: boolean, now?: number }} o
  *   statusJson: `tailscale status --json` of the sidecar; serveConfig: its
  *   `serve status -json` (the TS_SERVE_CONFIG shape: TCP / Web / AllowFunnel);
  *   target/bind/originPort are the instance's settings (expectedSidecarTarget);
@@ -311,7 +370,7 @@ function mappingIsExpected(cfg, target) {
  *   (`"skipped-gateway-bind"`), so an inconclusive audit is never read as
  *   "the sidecar has a namespace of its own".
  */
-export function sidecarHealth({ statusJson, serveConfig, target = null, bind = null, originPort = null, sharedLoopback = false, probe = null, now = Date.now() }) {
+export function sidecarHealth({ statusJson, serveConfig, target = null, bind = null, originPort = null, publicPort = null, gatewayPort = 3001, sharedLoopback = false, probe = null, now = Date.now() }) {
   if (!isObj(statusJson) || serveConfig == null) return { ok: false, problems: ["unreachable"], keyExpiry: null };
   const problems = [];
   if (statusJson.BackendState !== "Running") problems.push("logged-out");
@@ -325,19 +384,28 @@ export function sidecarHealth({ statusJson, serveConfig, target = null, bind = n
     if (at - now <= KEY_EXPIRY_WARN_MS) problems.push("key-expiring");
   }
 
+  const expected = expectedSidecarTarget({ target, bind, originPort });
+  // The public port may never be the origin's port or this gateway's HTTP port:
+  // that would put the origin or the dashboard on Funnel.
+  const pubPort = publicLinksPort(publicPort);
+  const originTargetPort = expected.target ? parseOriginTarget(expected.target)?.port : null;
+  // The public port is never the origin's (as the sidecar targets it, or as it binds) nor the gateway's.
+  const publicPortOk = pubPort !== originTargetPort && pubPort !== validPort(originPort) && pubPort !== validPort(gatewayPort);
+  const publicTarget = expected.target && publicPortOk ? publicTargetFor(expected.target, pubPort) : null;
+  const publicShape = !!publicTarget && publicLinksShapeIsExpected(serveConfig, expected.target, publicTarget);
+
   const funnel = isObj(serveConfig) && isObj(serveConfig.AllowFunnel) ? serveConfig.AllowFunnel : {};
-  if (Object.values(funnel).some((v) => v === true)) problems.push("funnel-on");
+  if (!publicShape && Object.values(funnel).some((v) => v === true)) problems.push("funnel-on");
 
   // Order matters: a loopback Proxy is the host-networking shape and says more
   // than "some other mapping" would, so it is reported INSTEAD of it. The same
   // finding comes from the active probe (the sidecar's own tailnet address
   // answered this gateway's loopback port) and from a loopback bind (or a
   // wildcard/unknown one), where no reachable target exists at all.
-  const expected = expectedSidecarTarget({ target, bind, originPort });
   const liveLoopback = liveProxyTargets(serveConfig).some(proxyIsLoopback);
   if (liveLoopback || sharedLoopback === true) problems.push("host-loopback");
   else if (expected.problem) problems.push(expected.problem);
-  else if (!mappingIsExpected(serveConfig, expected.target)) problems.push("unexpected-mapping");
+  else if (!publicShape && !mappingIsExpected(serveConfig, expected.target)) problems.push("unexpected-mapping");
 
   const result = { ok: problems.length === 0, problems, keyExpiry };
   if (probe) result.probe = probe;
@@ -356,13 +424,30 @@ export function sidecarHealth({ statusJson, serveConfig, target = null, bind = n
  * ${TS_CERT_DOMAIN} is left for tailscaled, which substitutes its own MagicDNS
  * name when it loads TS_SERVE_CONFIG.
  */
-export function renderServeConfig(tmpl, { target } = {}) {
+export function renderServeConfig(tmpl, { target, publicTarget, gatewayPort = 3001 } = {}) {
   const t = parseOriginTarget(target);
   if (!t) throw new Error("renderServeConfig: target must be http://<hostname|IPv4>:<port> (no path, userinfo or query)");
   if (isLoopbackOrWildcardHost(t.host)) {
     throw new Error("renderServeConfig: target must not be loopback or a wildcard address — the sidecar needs its own network namespace (see docs/architecture/artifacts.md)");
   }
-  return String(tmpl).replaceAll("{{ORIGIN_TARGET}}", t.url);
+  const base = String(tmpl).replaceAll("{{ORIGIN_TARGET}}", t.url);
+  if (publicTarget == null) return base;
+  // Public links: one extra Funnel listener on 8443 to the report listener on
+  // the SAME bridge address. Validated like `target`, and the host must match.
+  const pt = parseOriginTarget(publicTarget);
+  if (!pt) throw new Error("renderServeConfig: publicTarget must be http://<hostname|IPv4>:<port> (no path, userinfo or query)");
+  if (isLoopbackOrWildcardHost(pt.host)) {
+    throw new Error("renderServeConfig: publicTarget must not be loopback or a wildcard address");
+  }
+  if (pt.host !== t.host) throw new Error("renderServeConfig: publicTarget must use the same host as target");
+  if (pt.port === t.port) throw new Error("renderServeConfig: publicTarget's port must differ from target's port (that would put the origin on Funnel)");
+  if (pt.port === validPort(gatewayPort)) throw new Error("renderServeConfig: publicTarget's port must differ from the gateway's port (that would put the dashboard on Funnel)");
+  const cfg = JSON.parse(base);
+  const key = "${TS_CERT_DOMAIN}:8443";
+  cfg.TCP = { ...cfg.TCP, 8443: { HTTPS: true } };
+  cfg.Web = { ...cfg.Web, [key]: { Handlers: { "/": { Proxy: pt.url } } } };
+  cfg.AllowFunnel = { [key]: true };
+  return JSON.stringify(cfg, null, 2);
 }
 
 const defaultExec = (file, args) => new Promise((resolve, reject) => {
@@ -463,6 +548,8 @@ export function createSidecarHealthReader({ env = process.env, exec = defaultExe
         target: env.CROW_ARTIFACT_SIDECAR_TARGET || null,
         bind: env.CROW_ARTIFACT_ORIGIN_BIND || null,
         originPort,
+        publicPort: env.CROW_ARTIFACT_PUBLIC_PORT || null,
+        gatewayPort: gatewayListenPort(env),
         sharedLoopback,
         probe,
         now: t,

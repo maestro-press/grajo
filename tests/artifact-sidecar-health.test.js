@@ -22,6 +22,7 @@ import {
   isLoopbackOrWildcardHost,
   isCgnatIpv4,
   sidecarSharesHostLoopback,
+  publicLinksPort,
 } from "../servers/gateway/artifact-origin/sidecar-health.js";
 
 const NOW = Date.parse("2026-10-08T12:00:00Z");
@@ -245,6 +246,11 @@ test("parseOriginTarget accepts only http://<hostname|IPv4>:<port> (IPv6 bracket
 
 test("the shipped serve.json.tmpl, rendered for the main instance, passes the audit (no AllowFunnel, one mapping)", () => {
   const tmpl = readFileSync(new URL("../bundles/artifacts/sidecar/serve.json.tmpl", import.meta.url), "utf8");
+  // the public port may never be the origin's or the gateway's port
+  assert.throws(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: TARGET }), /publicTarget's port must differ from target/);
+  assert.throws(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: PUB, gatewayPort: 3093 }), /gateway's port/);
+  assert.throws(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: PUB, gatewayPort: "3093" }), /gateway's port/);
+  assert.doesNotThrow(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: PUB, gatewayPort: 3001 }));
   assert.doesNotMatch(tmpl, /AllowFunnel/, "no Funnel key at all before public links (step 6)");
   assert.match(tmpl, /\{\{ORIGIN_TARGET\}\}/, "the template carries the target placeholder");
   assert.doesNotMatch(tmpl, /127\.0\.0\.1|localhost/, "the shipped template never points at loopback");
@@ -648,4 +654,137 @@ test("reader: concurrent reads share one CLI run and one probe (in-flight dedupe
   await read();
   assert.equal(statusCalls, 2);
   assert.equal(serveCalls, 2);
+});
+// ---- public links: the one approved Funnel shape (8443 -> report listener) ----
+const PUB = `http://${BRIDGE}:3093`;
+const pubServe = ({ funnel = { [`${HOST}:8443`]: true }, pubProxy = PUB, web8443 = true, extraHandler = false, third = false, tcp8443 = true, proxy443 = TARGET } = {}) => {
+  const cfg = serve(proxy443);
+  if (tcp8443) cfg.TCP[8443] = { HTTPS: true };
+  if (web8443) {
+    cfg.Web[`${HOST}:8443`] = { Handlers: { "/": { Proxy: pubProxy }, ...(extraHandler ? { "/x": { Proxy: pubProxy } } : {}) } };
+  }
+  if (third) cfg.Web[`${HOST}:9443`] = { Handlers: { "/": { Proxy: pubProxy } } };
+  if (funnel) cfg.AllowFunnel = funnel;
+  return cfg;
+};
+const audit = (serveConfig, extra = {}) => sidecarHealth({ statusJson: status(), serveConfig, target: TARGET, now: NOW, ...extra });
+const tmplPath = new URL("../bundles/artifacts/sidecar/serve.json.tmpl", import.meta.url);
+
+test("public links: the exact approved shape passes; the rendered config passes", () => {
+  assert.deepEqual(audit(pubServe()), { ok: true, problems: [], keyExpiry: null });
+  assert.equal(audit(serve()).ok, true, "base shape still passes");
+  const tmpl = readFileSync(tmplPath, "utf8");
+  const live = JSON.parse(renderServeConfig(tmpl, { target: TARGET, publicTarget: PUB }).replaceAll("${TS_CERT_DOMAIN}", HOST));
+  assert.deepEqual(audit(live), { ok: true, problems: [], keyExpiry: null });
+});
+
+test("public links: everything but the exact shape still flags", () => {
+  const f = audit;
+  // Funnel on 443, with or without 8443
+  assert.deepEqual(f({ ...serve(), AllowFunnel: { [`${HOST}:443`]: true } }).problems, ["funnel-on"]);
+  assert.deepEqual(f(pubServe({ funnel: { [`${HOST}:443`]: true, [`${HOST}:8443`]: true } })).problems, ["funnel-on", "unexpected-mapping"]);
+  // 8443 proxy: other target, other port, other host
+  for (const bad of [`http://${BRIDGE}:3094`, `http://172.30.0.9:3093`, `http://${BRIDGE}:${PORT}`]) {
+    const r = f(pubServe({ pubProxy: bad }));
+    assert.equal(r.ok, false, bad);
+    assert.deepEqual(r.problems, ["funnel-on", "unexpected-mapping"], bad);
+  }
+  // Funnel on another port with the same handler
+  assert.deepEqual(f(pubServe({ funnel: { [`${HOST}:8444`]: true } })).problems, ["funnel-on", "unexpected-mapping"]);
+  // Un-funnelled 8443: not the base shape and not the approved one
+  assert.deepEqual(f(pubServe({ funnel: null })).problems, ["unexpected-mapping"]);
+  // Extra handler path, third host
+  assert.equal(f(pubServe({ extraHandler: true })).ok, false);
+  assert.deepEqual(f(pubServe({ third: true })).problems, ["funnel-on", "unexpected-mapping"]);
+  // AllowFunnel names 8443 but there is no 8443 Web entry
+  assert.deepEqual(f(pubServe({ web8443: false })).problems, ["funnel-on", "unexpected-mapping"]);
+  // 8443 without its TCP listener, or an extra TCP key
+  assert.equal(f(pubServe({ tcp8443: false })).ok, false);
+  const extraTcp = pubServe(); extraTcp.TCP[9443] = { HTTPS: true };
+  assert.equal(f(extraTcp).ok, false);
+  // 443 proxying elsewhere
+  assert.equal(f(pubServe({ proxy443: "http://172.30.0.9:3090" })).ok, false);
+  // An extra top-level key
+  assert.equal(f({ ...pubServe(), Services: {} }).ok, false);
+  // 8443 proxy to loopback is host-loopback
+  for (const lo of ["http://127.0.0.1:3093", "3093"]) {
+    assert.ok(f(pubServe({ pubProxy: lo })).problems.includes("host-loopback"), lo);
+  }
+});
+
+test("public links: CROW_ARTIFACT_PUBLIC_PORT is respected; junk falls back to 3093", () => {
+  const p3094 = pubServe({ pubProxy: `http://${BRIDGE}:3094` });
+  assert.equal(audit(p3094, { publicPort: "3094" }).ok, true);
+  assert.equal(audit(p3094, { publicPort: 3094 }).ok, true);
+  assert.equal(audit(pubServe(), { publicPort: "3094" }).ok, false, "a configured port makes 3093 the wrong one");
+  for (const junk of ["abc", "0", "70000", "", null, "30 93"]) {
+    assert.equal(audit(pubServe(), { publicPort: junk }).ok, true, String(junk));
+    assert.equal(audit(p3094, { publicPort: junk }).ok, false, String(junk));
+  }
+});
+
+test("public links: the public port may not be the origin's or the gateway's port", () => {
+  const FLAGGED = ["funnel-on", "unexpected-mapping"];
+  const atOrigin = pubServe({ pubProxy: TARGET });
+  // explicit-target path, public port = origin port
+  assert.deepEqual(audit(atOrigin, { publicPort: String(PORT) }).problems, FLAGGED);
+  assert.deepEqual(audit(atOrigin, { publicPort: PORT }).problems, FLAGGED);
+  // bind-derived path, public port = origin port
+  const viaBind = (cfg, extra) => sidecarHealth({ statusJson: status(), serveConfig: cfg, target: null, bind: BRIDGE, originPort: PORT, now: NOW, ...extra });
+  assert.deepEqual(viaBind(atOrigin, { publicPort: PORT }).problems, FLAGGED);
+  // public port = this gateway's port (default 3001, or the one passed)
+  const atGw = pubServe({ pubProxy: `http://${BRIDGE}:3001` });
+  assert.deepEqual(audit(atGw, { publicPort: "3001" }).problems, FLAGGED);
+  assert.deepEqual(audit(atGw, { publicPort: "3001", gatewayPort: 3001 }).problems, FLAGGED);
+  const atGw2 = pubServe({ pubProxy: `http://${BRIDGE}:3055` });
+  assert.deepEqual(audit(atGw2, { publicPort: "3055", gatewayPort: 3055 }).problems, FLAGGED);
+  assert.deepEqual(audit(atGw2, { publicPort: "3055", gatewayPort: 3001 }), { ok: true, problems: [], keyExpiry: null });
+});
+
+test("public links: the public port is trimmed like the listener's", () => {
+  assert.equal(publicLinksPort(" 3093 "), 3093);
+  assert.equal(publicLinksPort(" 3094 "), 3094);
+  assert.equal(publicLinksPort("  "), 3093);
+  assert.deepEqual(audit(pubServe(), { publicPort: " 3093 " }), { ok: true, problems: [], keyExpiry: null });
+  assert.deepEqual(audit(pubServe({ pubProxy: `http://${BRIDGE}:3094` }), { publicPort: " 3094 " }), { ok: true, problems: [], keyExpiry: null });
+});
+
+test("public links: the reader threads CROW_ARTIFACT_PUBLIC_PORT through", async () => {
+  const exec = async (_f, args) => (args.includes("serve")
+    ? JSON.stringify(pubServe({ pubProxy: `http://${BRIDGE}:3094` }))
+    : JSON.stringify(status()));
+  const mk = (extra) => createSidecarHealthReader({
+    env: { CROW_ARTIFACT_SIDECAR_SOCKET: "/s", CROW_ARTIFACT_ORIGIN_PORT: String(PORT), CROW_ARTIFACT_SIDECAR_TARGET: TARGET, CROW_GATEWAY_BIND: BRIDGE, ...extra },
+    exec, now: () => NOW,
+  });
+  assert.equal((await mk({ CROW_ARTIFACT_PUBLIC_PORT: "3094" })())?.ok, true);
+  assert.equal((await mk({})())?.ok, false);
+});
+
+test("renderServeConfig with publicTarget: refuses another host, loopback, path/query; no publicTarget is byte-identical", () => {
+  const tmpl = readFileSync(tmplPath, "utf8");
+  for (const bad of ["http://172.30.0.9:3093", "http://127.0.0.1:3093", "http://0.0.0.0:3093", `${PUB}/x`, `${PUB}?a=1`, "https://172.30.0.1:3093", "junk", ""]) {
+    assert.throws(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: bad }), /publicTarget/, String(bad));
+  }
+  assert.equal(renderServeConfig(tmpl, { target: TARGET, publicTarget: undefined }), tmpl.replaceAll("{{ORIGIN_TARGET}}", TARGET));
+  assert.equal(renderServeConfig(tmpl, { target: TARGET }), tmpl.replaceAll("{{ORIGIN_TARGET}}", TARGET));
+  assert.doesNotMatch(tmpl, /AllowFunnel/, "the template itself stays Funnel-free");
+  const out = renderServeConfig(tmpl, { target: TARGET, publicTarget: PUB });
+  const cfg = JSON.parse(out);
+  assert.deepEqual(cfg.AllowFunnel, { "${TS_CERT_DOMAIN}:8443": true });
+  assert.deepEqual(cfg.TCP["8443"], { HTTPS: true });
+  assert.equal(cfg.Web["${TS_CERT_DOMAIN}:8443"].Handlers["/"].Proxy, PUB);
+  assert.equal(cfg.Web["${TS_CERT_DOMAIN}:443"].Handlers["/"].Proxy, TARGET);
+  assert.match(out, /^\{\n  "TCP"/);
+});
+
+test("the public port is never the origin's bind port even when an explicit target names another port, and renderServeConfig refuses the default gateway port", () => {
+  const tmpl = readFileSync(new URL("../bundles/artifacts/sidecar/serve.json.tmpl", import.meta.url), "utf8");
+  const host = new URL(TARGET).hostname;
+  const pub = `http://${host}:3077`;
+  const cfg = JSON.parse(renderServeConfig(tmpl, { target: TARGET, publicTarget: pub }).replaceAll("${TS_CERT_DOMAIN}", HOST));
+  // the origin binds 3077 while the sidecar reaches it through another published port: still refused
+  const r = sidecarHealth({ statusJson: status(), serveConfig: cfg, target: TARGET, originPort: 3077, publicPort: 3077, now: NOW });
+  assert.deepEqual(r.problems, ["funnel-on", "unexpected-mapping"]);
+  assert.throws(() => renderServeConfig(tmpl, { target: TARGET, publicTarget: `http://${host}:3001` }), /gateway/);
 });
