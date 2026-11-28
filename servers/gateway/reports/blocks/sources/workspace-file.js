@@ -41,10 +41,11 @@ import {
   closeSync, constants, fstatSync, openSync, readSync, readlinkSync, realpathSync, statSync,
 } from "node:fs";
 import { isAbsolute, join, sep } from "node:path";
+import { MAX_ITEMS, itemsOfCsv, parseCsv } from "./csv.js";
 import { isPlainObject, redactWith } from "./http-json.js";
 
 /** How many items one file may contribute. */
-export const MAX_ITEMS = 5000;
+export { MAX_ITEMS, parseCsv };
 
 /** The bytes one file may hold. */
 export const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -189,88 +190,6 @@ function fail(code) {
   const err = new Error(code);
   err.code = code;
   return err;
-}
-
-/**
- * One CSV document as rows of cells. Quoted fields keep their commas and newlines (a doubled quote
- * inside a quoted field is one quote), CRLF and LF both end a record, a last record with no line end is
- * still a record, and an empty line is no record at all.
- */
-export function parseCsv(input) {
-  const rows = [];
-  let row = [];
-  let cell = "";
-  let quoted = false;
-  let cellStarted = false;
-  let i = 0;
-  while (i < input.length) {
-    const ch = input[i];
-    if (quoted) {
-      if (ch === "\"") {
-        if (input[i + 1] === "\"") {
-          cell += "\"";
-          i += 2;
-          continue;
-        }
-        quoted = false;
-        i += 1;
-        continue;
-      }
-      cell += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === "\"" && !cellStarted) {
-      quoted = true;
-      cellStarted = true;
-      i += 1;
-      continue;
-    }
-    if (ch === ",") {
-      row.push(cell);
-      cell = "";
-      cellStarted = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-      cellStarted = false;
-      i += ch === "\r" && input[i + 1] === "\n" ? 2 : 1;
-      continue;
-    }
-    cell += ch;
-    cellStarted = true;
-    i += 1;
-  }
-  if (cellStarted || cell !== "" || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows.filter((cells) => !(cells.length === 1 && cells[0] === ""));
-}
-
-/** A CSV document as items, the first row naming the fields. */
-function itemsOfCsv(textValue) {
-  const rows = parseCsv(textValue);
-  if (rows.length === 0) throw fail("empty_file");
-  const headers = rows[0].map((name) => name.trim());
-  if (!headers.length || headers.every((name) => !name)) throw fail("bad_csv");
-  const items = [];
-  for (const row of rows.slice(1)) {
-    if (row.length > headers.length) throw fail("bad_csv");
-    const item = {};
-    headers.forEach((name, index) => {
-      if (!name) return;
-      item[name] = index < row.length ? row[index] : "";
-    });
-    items.push(item);
-    if (items.length >= MAX_ITEMS) break;
-  }
-  return items;
 }
 
 /** A JSON document as items: an array, or an object holding an `items` array. */

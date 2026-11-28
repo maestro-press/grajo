@@ -45,6 +45,7 @@ import { chartBlock } from "./present/chart.js";
 import { mapBlock } from "./present/map.js";
 import { tableBlock } from "./present/table.js";
 import { textBlock } from "./present/text.js";
+import { httpCsvBlock } from "./sources/http-csv.js";
 import { httpJsonBlock } from "./sources/http-json.js";
 import { mailAlertsBlock } from "./sources/mail-alerts.js";
 import { rssBlock } from "./sources/rss.js";
@@ -92,6 +93,7 @@ const MISSING_MODEL_BLOCKS = MODEL_BLOCK_TYPES
 const REGISTERED = [
   // Sources: each one reads something the owner approved, and each one refuses on its own terms.
   httpJsonBlock,
+  httpCsvBlock,
   rssBlock,
   mailAlertsBlock,
   workspaceFileBlock,
