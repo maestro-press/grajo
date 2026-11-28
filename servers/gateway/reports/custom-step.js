@@ -30,10 +30,15 @@
  *      per day (a `report_state` row keyed by the day is the dedupe), because one broken computer is one
  *      notice and not one per run.
  *
- * PR 4a: `trigger` is a caller's word today, and it decides whether a run counts against the day's
- * `extra_step_runs` cap. PR 4a MUST derive it from the server-side run row (the run it is executing for
- * the report's own row, never an argument a caller shapes); until then nothing else in this module can
- * tell a scheduled run from a manual one.
+ * `trigger` decides whether a run counts against the day's `extra_step_runs` cap. This module cannot
+ * tell a scheduled run from a manual one itself: its one caller, the `custom` block (blocks/custom.js),
+ * passes the trigger of the SERVER-SIDE run row (`ctx.run.trigger`), never a recipe's or caller's word.
+ *
+ * THE STEP'S STATE (step-state.js): the caller hands the step's stored state as `state` and it reaches
+ * the step's stdin `{input, state, params}`; a step that has none stored gets `null`. This module only
+ * carries the value in. What the step answers as `output.state` is returned untouched in `output`, and
+ * whether it is stored (scheduled runs only, successful step, JSON within the byte cap, under
+ * `step_state:<blockId>`) is the custom block's decision, not this module's.
  *
  * Every error text this module returns passes through `redactSecrets` with this instance's secret
  * values, and no branch of it ever answers with a message from a child process.
@@ -197,13 +202,13 @@ function executorClaimOf(claimToken, claimExtraStep) {
  *   `now`, `crowHome`, `getSecrets`, plus everything the approvals and the runner take (`loadSeed`,
  *   `secrets`, `extraSecrets`, `nodeBin`, `prlimit`, ...). `relayOptions` and `testSeams` are NOT
  *   forwarded to the runner: they belong to a test harness that calls `runCustomStep` directly.
- * @param {{report: object, stepKey: string, input?: any, params?: any, trigger?: string,
+ * @param {{report: object, stepKey: string, input?: any, params?: any, trigger?: string, state?: any,
  *   claimToken?: symbol|object, claimExtraStep?: function}} run `claimToken` counts only as
  *   `CLAIMED_BY_EXECUTOR`, and only together with `claimExtraStep`
  * @returns {Promise<{ok: true, output: object}|{ok: false, code: string, error: string}>}
  */
 export async function runCustomStepForReport(db, deps = {}, {
-  report, stepKey, input, params, trigger, claimToken, claimExtraStep,
+  report, stepKey, input, params, trigger, claimToken, claimExtraStep, state,
 } = {}) {
   const seam = deps && typeof deps === "object" ? deps : {};
   const reportId = report && typeof report.id === "string" ? report.id : null;
@@ -304,9 +309,8 @@ export async function runCustomStepForReport(db, deps = {}, {
       reportId,
       stepKey,
       input,
-      // The step's own stored state, when PR 4a has one to hand it; a run without one gets null and the
-      // answer's `state` is what the caller writes for the next run.
-      state: seam.state === undefined ? null : seam.state,
+      // The step's own stored state, read by the custom block (never a seam's word); never stored yet is null.
+      state: state === undefined ? null : state,
       params,
       timeoutMs: seam.timeoutMs,
       memoryMb: seam.memoryMb,

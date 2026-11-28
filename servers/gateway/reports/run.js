@@ -72,6 +72,7 @@
 import { randomBytes } from "node:crypto";
 import { getReport, getRevision } from "./store.js";
 import { isReservedStateKey } from "./artifact-bridge.js";
+import { isStepStateWrite } from "./step-state.js";
 import { runRecipeBlocks } from "./blocks/run-recipe.js";
 import { canonicalJson } from "./recipe-hash.js";
 import { verifyLive } from "./approvals.js";
@@ -432,6 +433,10 @@ export async function startRun(db, deps, { reportId, trigger, requestedBy, sched
  *      preview, a refused run and a run whose report was deleted mid-flight send nothing. A delivery
  *      throw keeps the status and is appended to the error text.
  *   8. Finish in one guarded UPDATE, so a run a sweep has already closed is left as the sweep left it.
+ *   9. Only then apply a custom step's own `step_state:<blockId>` writes (held out of step 6), in their
+ *      own transaction, and only when delivery did not throw, the report was there, the finish landed and
+ *      the status is not failed. A failure there adds `state_write_failed` to the stored error text and
+ *      never changes the finished status. (`last:`/`seen:` writes still land in step 6.)
  *
  * @param {object} db
  * @param {object} deps
@@ -614,33 +619,26 @@ async function runClaimed(db, d, runId, processRunId) {
 
   // State: buffered by the blocks, applied here, and only for a run that ends well. A failed run (a
   // source error, a failed version write), and every preview, leave `report_state` as it was. A key the
-  // artifact bridge owns is not written (and does not change the run's status), and every remaining
-  // write lands in one transaction, so a state write that cannot be applied applies none of them.
+  // artifact bridge owns is not written (and does not change the run's status; the one exception is a
+  // custom step's own `step_state:<blockId>` write, which only the executor's `writeStepState` can mark,
+  // step-state.js; those are HELD OUT of this transaction and applied after the guarded finish, see
+  // STEP STATE below), and every remaining write lands in one transaction, so a state write that cannot
+  // be applied applies none of them. (`last:`/`seen:` still land here, before delivery; unchanged.)
+  let stepWrites = [];
+  let otherStateFailed = false;
   const stateWrites = result && Array.isArray(result.stateWrites) ? result.stateWrites : [];
   if (status !== "failed" && run.trigger !== "preview" && report && stateWrites.length) {
-    const writes = stateWrites.filter((write) => write != null
+    const accepted = stateWrites.filter((write) => write != null
       && typeof write.key === "string" && write.key
-      && !isReservedStateKey(write.key));
+      && (!isReservedStateKey(write.key) || isStepStateWrite(write)));
+    stepWrites = accepted.filter((write) => isStepStateWrite(write));
+    const writes = accepted.filter((write) => !isStepStateWrite(write));
     try {
       if (writes.length) {
-        const at = clock(d);
-        await db.runTransaction((runStatement) => {
-          // The report must still be there, the same check the store's own `setState` makes: a report
-          // removed under a run (a direct SQL delete) must not collect rows nobody can reach.
-          const found = runStatement({ sql: "SELECT id FROM reports WHERE id = ?", args: [report.id] });
-          if (!found.rows[0]) throw fail("not_found", "report");
-          for (const write of writes) {
-            runStatement({
-              sql: `INSERT INTO report_state (report_id, key, value_json, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(report_id, key) DO UPDATE SET value_json = excluded.value_json,
-                      updated_at = excluded.updated_at`,
-              args: [report.id, write.key, canonicalJson(write.value === undefined ? null : write.value), at],
-            });
-          }
-        });
+        await applyStateWrites(db, report.id, writes, clock(d));
       }
     } catch {
+      otherStateFailed = true;
       // A state write that cannot land is not a run that did not happen: the version is already written,
       // so the run keeps its status and says what went wrong in a code word.
       errorText = redactedText(errorText ? `${errorText} state_write_failed` : "state_write_failed", secrets);
@@ -656,6 +654,7 @@ async function runClaimed(db, d, runId, processRunId) {
   const deliverTo = run.trigger !== "preview" && live && d.deliver ? d.deliver : null;
   // A report removed while the blocks were working (deleted between the claim and here) is not
   // delivered: the row is read again right before delivery, and the run is finished failed instead.
+  let deliveryThrew = false;
   const reportGone = deliverTo ? !(await reportExists(db, run.reportId)) : false;
   if (reportGone) {
     status = "failed";
@@ -672,6 +671,7 @@ async function runClaimed(db, d, runId, processRunId) {
     try {
       await d.deliver(db, { report, run: finished, live, status, artifactVersion, result });
     } catch (err) {
+      deliveryThrew = true;
       const note = `Delivery failed: ${redactedText(err?.message || "unknown error", secrets, MESSAGE_MAX)}`;
       errorText = redactedText(errorText ? `${errorText} ${note}` : note, secrets);
     }
@@ -702,7 +702,48 @@ async function runClaimed(db, d, runId, processRunId) {
   // A sweep that closed this run while it was working owns the row now: answer what is stored, not what
   // this executor would have written.
   if (finish.rowsAffected !== 1) return answerFor(db, run.id);
+
+  // STEP STATE: a custom step's `step_state:<blockId>` writes are the step's baseline for its next run, so
+  // they advance only for a run that really completed: delivery returned without throwing, the report was
+  // still there, the guarded finish above landed (no sweep closed the row), and the status is not failed.
+  // They get their own transaction. A failure applying them leaves the finished status alone (a delivered
+  // run is not turned into a failed one) and adds `state_write_failed` to the stored error text. If the
+  // run's other state writes failed above, the step's baseline stays put too, so the two never drift.
+  if (stepWrites.length && !otherStateFailed && status !== "failed" && !deliveryThrew && !reportGone) {
+    try {
+      await applyStateWrites(db, report.id, stepWrites, clock(d));
+    } catch {
+      const note = redactedText(errorText ? `${errorText} state_write_failed` : "state_write_failed", secrets);
+      try {
+        await db.execute({
+          sql: "UPDATE report_runs SET error_text = ? WHERE id = ? AND gateway_run_id = ?",
+          args: [note, run.id, processRunId],
+        });
+      } catch {
+        // Bookkeeping only.
+      }
+    }
+  }
   return { status, artifactVersion };
+}
+
+/** One transaction for a list of `report_state` writes; throws `not_found` when the report is gone. */
+async function applyStateWrites(db, reportId, writes, at) {
+  await db.runTransaction((runStatement) => {
+    // The report must still be there, the same check the store's own `setState` makes: a report
+    // removed under a run (a direct SQL delete) must not collect rows nobody can reach.
+    const found = runStatement({ sql: "SELECT id FROM reports WHERE id = ?", args: [reportId] });
+    if (!found.rows[0]) throw fail("not_found", "report");
+    for (const write of writes) {
+      runStatement({
+        sql: `INSERT INTO report_state (report_id, key, value_json, updated_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(report_id, key) DO UPDATE SET value_json = excluded.value_json,
+                updated_at = excluded.updated_at`,
+        args: [reportId, write.key, canonicalJson(write.value === undefined ? null : write.value), at],
+      });
+    }
+  });
 }
 
 /** The run's current status and artifact version, as the row holds them. */
