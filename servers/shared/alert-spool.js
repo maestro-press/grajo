@@ -75,10 +75,10 @@ function slugFor(code) {
 /**
  * Write one alert file atomically (temp file + rename) with mode 0600.
  *
- * @param {{code?:string, title:string, body?:string|null, at?:string}} alert
+ * @param {{code?:string, title:string, body?:string|null, bodyKey?:string|null, at?:string}} alert
  * @returns {string|null} the file path, or null when it could not be written
  */
-export function writeAlertFile({ code = "alert", title, body = null, at = new Date().toISOString() } = {}) {
+export function writeAlertFile({ code = "alert", title, body = null, bodyKey = null, at = new Date().toISOString() } = {}) {
   let tmp = null;
   try {
     const dirs = alertsDirs();
@@ -91,6 +91,8 @@ export function writeAlertFile({ code = "alert", title, body = null, at = new Da
       code: String(code || "alert"),
       title: maskSecrets(String(title ?? "Crow alert")),
       body: body == null ? null : maskSecrets(String(body)),
+      // A dashboard i18n key: the drain shows the body in the owner's language and falls back to `body`.
+      ...(typeof bodyKey === "string" && bodyKey ? { bodyKey } : {}),
       at: String(at),
     };
     tmp = join(dirs.pending, `.${name}.${process.pid}.tmp`);
@@ -184,13 +186,27 @@ export async function drainAlertSpool(db, { createNotification, log = (m) => con
       continue;
     }
 
+    let body = typeof record.body === "string" ? record.body : null;
+    if (typeof record.bodyKey === "string" && record.bodyKey) {
+      try {
+        const { t } = await import("../gateway/dashboard/shared/i18n.js");
+        let lang = "en";
+        try {
+          const r = await db.execute({ sql: "SELECT value FROM dashboard_settings WHERE key = 'language'", args: [] });
+          if (r.rows?.[0]?.value === "es") lang = "es";
+        } catch {}
+        const text = t(record.bodyKey, lang);
+        if (text && text !== record.bodyKey) body = text;
+      } catch {}
+    }
+
     try {
       const row = await createNotification(db, {
         type: "system",
         priority: "high",
         source: ALERTS_NOTIFICATION_SOURCE,
         title: record.title,
-        body: typeof record.body === "string" ? record.body : null,
+        body,
         action_url: ALERTS_ACTION_URL,
         metadata: { spool: name, code: record.code ?? null },
       });

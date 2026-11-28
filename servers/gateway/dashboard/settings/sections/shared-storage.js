@@ -223,6 +223,9 @@ export default {
     (function() {
       const form = document.getElementById('ss-form');
       const status = document.getElementById('ss-status');
+      // Handler error codes that have approved words in the owner's language.
+      const ERR_TEXT = { storage_endpoint_unsupported: '${tJs("storage.error.endpointUnsupported", lang)}' };
+      function errText(e) { return (typeof e === 'string' && Object.prototype.hasOwnProperty.call(ERR_TEXT, e)) ? ERR_TEXT[e] : e; }
       function show(kind, msg) { status.className = 'ss-status ' + kind; status.textContent = msg; }
       function clear() { status.className = 'ss-status'; status.textContent = ''; }
       function payload() {
@@ -260,13 +263,13 @@ export default {
         clear();
         const r = await apiCall('save', payload());
         if (r.ok) show('ok', r.json?.message || '✓ Saved');
-        else show('err', r.json?.error || '✗ Save failed');
+        else show('err', errText(r.json?.error) || '✗ Save failed');
       });
       document.getElementById('ss-test').addEventListener('click', async () => {
         clear();
         const r = await apiCall('test', payload());
         if (r.ok) show('ok', '✓ Connected. ' + (r.json?.buckets?.length || 0) + ' bucket(s): ' + (r.json?.buckets || []).slice(0,6).join(', '));
-        else show('err', r.json?.error || '✗ Connection failed');
+        else show('err', errText(r.json?.error) || '✗ Connection failed');
       });
 
       function mkEl(tag, attrs, text) {
