@@ -20,6 +20,7 @@ import { resolveCrowHome } from "../../shared/crow-home.js";
 import { readWorkspacePin as realReadWorkspacePin } from "../../shared/project-workspace-pins.js";
 import { spawnWalledAddonChild } from "../proxy.js";
 import { brokerSpawnOptions } from "./policy.js";
+import { isBrokerDoorAddon } from "../../shared/addon-broker-doors.js";
 
 export const ADDON_BROKER_LIMITS = Object.freeze({
   perBox: 8, perBot: 2, idleMs: 600000, spawnsPerKeyWindow: 3, spawnWindowMs: 600000,
@@ -145,6 +146,11 @@ export function createAddonBroker({
       botDataTag: createHash("sha256").update(botId).digest("hex").slice(0, 16),
     };
     if (pin) opts.writeDirs = [pin];
+    // A reviewed broker door (servers/shared/addon-broker-doors.js, studio only): the child's own
+    // credential, minted by the wall for THIS key's fixed actor, never the owner's door slot.
+    if (isBrokerDoorAddon(addonId)) {
+      opts.brokerDoor = { botId, botName: String(botName ?? botId), threadId: String(threadId), projectId: projectId == null ? null : projectId };
+    }
     let child;
     try {
       child = await spawnChild(addonId, entry, opts);

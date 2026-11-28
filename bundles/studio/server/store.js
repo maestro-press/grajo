@@ -77,6 +77,7 @@ function songRow(row) {
     updated_at: row.updated_at ?? null,
     snapshot: toBytes(row.snapshot),
     snapshot_seq: Number(row.snapshot_seq ?? 0),
+    created_by_bot: row.created_by_bot ?? null,
   };
 }
 
@@ -141,12 +142,13 @@ export async function createSongRow(db, { project_id, title }) {
  * behind, because a row whose first update is missing is a song nobody can
  * open and nothing can tidy away.
  * @param {object} db
- * @param {{project_id: number, title: string, update: Uint8Array}} song
+ * @param {{project_id: number, title: string, update: Uint8Array, created_by_bot?: string|null}} song
+ *   `created_by_bot` is the id of the Crow bot that made the song, or absent for any other author
  * @returns {Promise<{id: string, seq: number}>} the new song's id and the
  *   sequence number its first update was written with
  * @throws when the cap is reached or the batch fails — nothing is written then
  */
-export async function createSongWithState(db, { project_id, title, update }) {
+export async function createSongWithState(db, { project_id, title, update, created_by_bot = null }) {
   const { rows } = await db.execute({
     sql: "SELECT COUNT(*) AS n FROM studio_songs WHERE project_id = ?",
     args: [project_id],
@@ -162,9 +164,9 @@ export async function createSongWithState(db, { project_id, title, update }) {
   await db.batch(
     [
       {
-        sql: `INSERT INTO studio_songs (id, project_id, title, created_at, updated_at, snapshot, snapshot_seq)
-              VALUES (?, ?, ?, ?, ?, NULL, 0)`,
-        args: [id, project_id, title, now, now],
+        sql: `INSERT INTO studio_songs (id, project_id, title, created_at, updated_at, snapshot, snapshot_seq, created_by_bot)
+              VALUES (?, ?, ?, ?, ?, NULL, 0, ?)`,
+        args: [id, project_id, title, now, now, created_by_bot || null],
       },
       {
         sql: "INSERT INTO studio_updates (song_id, seq, data, created_at) VALUES (?, ?, ?, ?)",
@@ -184,7 +186,7 @@ export async function createSongWithState(db, { project_id, title, update }) {
  */
 export async function listSongs(db, { project_ids } = {}) {
   if (Array.isArray(project_ids) && project_ids.length === 0) return [];
-  const columns = "id, project_id, title, updated_at";
+  const columns = "id, project_id, title, updated_at, created_by_bot";
   let rows;
   if (Array.isArray(project_ids)) {
     const placeholders = project_ids.map(() => "?").join(", ");
@@ -204,6 +206,7 @@ export async function listSongs(db, { project_ids } = {}) {
     project_id: Number(row.project_id),
     title: row.title,
     updated_at: row.updated_at ?? null,
+    created_by_bot: row.created_by_bot ?? null,
   }));
 }
 

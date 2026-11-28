@@ -553,6 +553,15 @@ function agentAuthor(author) {
  * @returns {{kind: "agent", id: string, label: string}}
  */
 function agentAuthorFor(req) {
+  // A bot's broker child: the author is the credential's fixed actor, whatever the request names.
+  const door = req?.studioBotDoor;
+  if (door && typeof door.botId === "string" && door.botId !== "") {
+    return {
+      kind: "agent",
+      id: `${AGENT_BOT_PREFIX}${door.botId}`,
+      label: String(door.botName || door.botId).slice(0, 80),
+    };
+  }
   const body = req?.body?.author;
   if (body && typeof body === "object") return agentAuthor(body);
   const headerId = typeof req?.get === "function" ? String(req.get("x-studio-author") || "") : "";
@@ -1577,20 +1586,44 @@ export function createStudioWeb({
    * the method it names (`auth.isAddonRelayed` + `auth.validateAddonDoor`, both
    * optional). The boot token is never accepted from the mark, and a marked socket
    * never falls through to the peer check below.
+   *
+   * A bot's BROKER child (one bot, thread and project, design D3b) carries no owner door
+   * token: it carries its own broker credential, judged by `auth.validateBrokerDoor` (also
+   * optional, and only ever from the mark). Its answer is the credential's fixed actor, which
+   * is pinned on the request as `studioBotDoor`: the author and the project of every agent
+   * route then come from it, never from the request (see `agentAuthorFor` and `scopeFor`).
    */
   function agentGuard(req, res, next) {
     if (req.headers["tailscale-funnel-request"]) {
       return res.status(403).json({ ok: false, error: "refused" });
     }
     if (typeof auth.isAddonRelayed === "function" && auth.isAddonRelayed(req)) {
+      const presented = req.get("x-studio-token");
+      const target = req.baseUrl + req.path;
       let ok = false;
       try {
         ok = typeof auth.validateAddonDoor === "function"
-          && auth.validateAddonDoor(req.get("x-studio-token"), "studio", req.method, req.baseUrl + req.path) === true;
+          && auth.validateAddonDoor(presented, "studio", req.method, target) === true;
       } catch {
         ok = false;
       }
-      if (!ok) return res.status(401).json({ ok: false, error: "unauthorized" });
+      if (ok) return next();
+      let claims = null;
+      try {
+        claims = typeof auth.validateBrokerDoor === "function"
+          ? auth.validateBrokerDoor(presented, "studio", req.method, target)
+          : null;
+      } catch {
+        claims = null;
+      }
+      if (!claims || claims.addonId !== "studio" || typeof claims.botId !== "string" || claims.botId === "") {
+        return res.status(401).json({ ok: false, error: "unauthorized" });
+      }
+      req.studioBotDoor = Object.freeze({
+        botId: claims.botId,
+        botName: claims.botName,
+        projectId: claims.projectId == null ? null : Number(claims.projectId),
+      });
       return next();
     }
     if (auth.classifyPeer(req)?.via !== "local") {
@@ -1772,6 +1805,34 @@ export function createStudioWeb({
   }
 
   /**
+   * The scope of one agent request: `scopeOf` for every caller, except a bot's broker child,
+   * whose scope is its credential's project — and only while that is still the bot's linked
+   * project (a moved bot sees nothing until its child is replaced). Through the broker door
+   * Crow's voice bot is pinned the same way and stays read-only (`readOnly`), so the door never
+   * hands out another project's songs.
+   * @param {object} req
+   * @param {{id?: string}} author
+   */
+  async function scopeFor(req, author) {
+    const door = req?.studioBotDoor;
+    if (!door) return scopeOf(author);
+    const pinned = Number(door.projectId);
+    let projectId = null;
+    if (Number.isInteger(pinned) && pinned > 0) {
+      try {
+        const linked = Number(await projectOfBot(door.botId));
+        if (linked === pinned) projectId = pinned;
+      } catch {
+        projectId = null;
+      }
+    }
+    // `creatorOnly`: through the door a bot (Crow's voice aside, which writes nothing) names only
+    // the songs it created itself, never the owner's or another bot's in its project.
+    const readOnly = isVoiceBot(door.botId) === true;
+    return { botId: door.botId, projectId, voice: false, readOnly, creatorOnly: !readOnly };
+  }
+
+  /**
    * The song scope of one agent author, or null for an agent that is not a bot.
    *
    * A Crow bot is an agent whose id is `agent:bot:<botId>`. A bot sees the songs
@@ -1825,7 +1886,10 @@ export function createStudioWeb({
     const filter = scope && !scope.voice ? { project_ids: [scope.projectId] } : {};
     const songs = await hub.listSongs(filter);
     if (!Array.isArray(songs)) return null;
-    return songs.find((song) => song && song.id === song_id) ?? null;
+    const row = songs.find((song) => song && song.id === song_id) ?? null;
+    // A song someone else made answers exactly like a missing one.
+    if (row && scope?.creatorOnly && row.created_by_bot !== scope.botId) return null;
+    return row;
   }
 
   /**
@@ -2710,20 +2774,22 @@ export function createStudioWeb({
 
     r.get(`${AGENT}/songs`, agentGuard, handled(async (req, res) => {
       const filter = songFilter(req.query);
-      const scope = await scopeOf(agentAuthorFor(req));
+      const scope = await scopeFor(req, agentAuthorFor(req));
       if (!scope || scope.voice) return res.json(await hub.listSongs(filter));
       if (scope.projectId == null) return res.json([]);
       // Another project's songs are an empty list, never an error: a bot cannot
       // tell a project that has songs from one that does not.
       const asked = filter.project_ids?.[0];
       if (asked != null && asked !== scope.projectId) return res.json([]);
-      return res.json(await hub.listSongs({ project_ids: [scope.projectId] }));
+      const mine = await hub.listSongs({ project_ids: [scope.projectId] });
+      if (!scope.creatorOnly) return res.json(mine);
+      return res.json(Array.isArray(mine) ? mine.filter((song) => song?.created_by_bot === scope.botId) : []);
     }));
 
     r.post(`${AGENT}/songs`, agentGuard, handled(async (req, res) => {
       const author = agentAuthorFor(req);
-      const scope = await scopeOf(author);
-      if (scope?.voice) return sendReadOnly(res);
+      const scope = await scopeFor(req, author);
+      if (scope?.voice || scope?.readOnly) return sendReadOnly(res);
       if (scope) {
         const projectId = Number(req.body?.project_id);
         if (!Number.isInteger(projectId) || projectId !== scope.projectId) {
@@ -2736,13 +2802,15 @@ export function createStudioWeb({
         project_id: req.body?.project_id,
         title: req.body?.title,
         author,
+        // Recorded from the credential's own bot id, never from the request.
+        ...(scope?.creatorOnly ? { created_by_bot: scope.botId } : {}),
       });
       if (result.ok !== true) return sendResult(res, result);
       res.json({ song_id: result.song_id });
     }));
 
     r.get(`${AGENT}/songs/:id/snapshot`, agentGuard, handled(async (req, res) => {
-      const scope = await scopeOf(agentAuthorFor(req));
+      const scope = await scopeFor(req, agentAuthorFor(req));
       const row = await agentSongRow(scope, req.params.id);
       if (!row) return res.status(404).json(noSong(req.params.id));
       const opened = await hub.openSong(req.params.id);
@@ -2753,14 +2821,14 @@ export function createStudioWeb({
         project_id: Number(row.project_id),
         // Crow's voice may read any song but not change one; a render files a
         // WAV into the project's storage, so the MCP side refuses it there.
-        read_only: scope?.voice === true,
+        read_only: scope?.voice === true || scope?.readOnly === true,
         snapshot: opened.snapshot,
         state: toBase64(encodeDocState(opened.doc)),
       });
     }));
 
     r.get(`${AGENT}/songs/:id/history`, agentGuard, handled(async (req, res) => {
-      const scope = await scopeOf(agentAuthorFor(req));
+      const scope = await scopeFor(req, agentAuthorFor(req));
       if (!(await agentSongRow(scope, req.params.id))) {
         return res.status(404).json(noSong(req.params.id));
       }
@@ -2769,8 +2837,8 @@ export function createStudioWeb({
 
     r.post(`${AGENT}/songs/:id/command`, agentGuard, handled(async (req, res) => {
       const author = agentAuthorFor(req);
-      const scope = await scopeOf(author);
-      if (scope?.voice) return sendReadOnly(res);
+      const scope = await scopeFor(req, author);
+      if (scope?.voice || scope?.readOnly) return sendReadOnly(res);
       if (!(await agentSongRow(scope, req.params.id))) {
         return res.status(404).json(noSong(req.params.id));
       }
@@ -2786,8 +2854,8 @@ export function createStudioWeb({
 
     r.post(`${AGENT}/songs/:id/undo`, agentGuard, handled(async (req, res) => {
       const author = agentAuthorFor(req);
-      const scope = await scopeOf(author);
-      if (scope?.voice) return sendReadOnly(res);
+      const scope = await scopeFor(req, author);
+      if (scope?.voice || scope?.readOnly) return sendReadOnly(res);
       if (!(await agentSongRow(scope, req.params.id))) {
         return res.status(404).json(noSong(req.params.id));
       }
@@ -2802,8 +2870,8 @@ export function createStudioWeb({
 
     r.post(`${AGENT}/songs/:id/redo`, agentGuard, handled(async (req, res) => {
       const author = agentAuthorFor(req);
-      const scope = await scopeOf(author);
-      if (scope?.voice) return sendReadOnly(res);
+      const scope = await scopeFor(req, author);
+      if (scope?.voice || scope?.readOnly) return sendReadOnly(res);
       if (!(await agentSongRow(scope, req.params.id))) {
         return res.status(404).json(noSong(req.params.id));
       }

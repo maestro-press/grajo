@@ -855,6 +855,7 @@ function brokerOwnEnv(own, extraEnv, ownerMode) {
  */
 export async function spawnWalledAddonChild(id, config, {
   extraEnv = {}, addonHost = "gateway", noDb = false, writeDirs = [], purpose, botDataTag, ownerMode = false, onFailure,
+  brokerDoor = null,
 } = {}) {
   const installDir = config.cwd || join(resolveCrowHome(), "bundles", id);
   const cwd = installDir;
@@ -945,6 +946,10 @@ export async function spawnWalledAddonChild(id, config, {
         ...(noDb ? { noDb: true } : {}),
         ...(dirs.length > 0 ? { writeDirs: dirs } : {}),
         ...(ownerMode ? {} : { noStorage: true, stripActor: true, dataSubdir: `bots/${botDataTag}` }),
+        // A broker child of a reviewed broker-door add-on (studio): the wall mints the child's OWN
+        // credential for this fixed actor (servers/shared/addon-broker-doors.js). Never on the
+        // owner path, never for a prepare run.
+        ...(!ownerMode && purpose !== "warmup" && brokerDoor && typeof brokerDoor === "object" ? { brokerDoor } : {}),
       });
     } catch (err) {
       if (err && typeof err === "object" && !err.addonStage) err.addonStage = "wall";

@@ -66,6 +66,10 @@ const { classifyPeer } = await appImport("servers/shared/peer-class.js");
 // socket; the mark is answered only with that spawn's door token (core policy).
 const { isAddonRelayAddr } = await appImport("servers/shared/bot-doors.js");
 const { validateAddonDoorToken } = await appImport("servers/shared/addon-doors.js");
+// A bot's BROKER child of Studio carries its own credential (one bot, thread and project),
+// judged here too; its answer is the fixed bot actor the agent routes scope by. A core
+// without the module simply has no broker door, and such a child's calls are refused.
+const brokerDoors = await appImport("servers/shared/addon-broker-doors.js").catch(() => null);
 // The one definition of Crow's voice bot, so the Studio agent API never keeps a
 // second copy of that id: the voice bot reads every song and writes none.
 const { isVoiceBotId } = await appImport("servers/gateway/voice/crow-voice.js");
@@ -221,6 +225,9 @@ web = createStudioWeb({
     // Optional to the web layer: present, a marked socket is judged by the door token.
     isAddonRelayed: (req) => isAddonRelayAddr(req.socket?.remoteAddress),
     validateAddonDoor: validateAddonDoorToken,
+    ...(typeof brokerDoors?.validateBrokerDoorToken === "function"
+      ? { validateBrokerDoor: brokerDoors.validateBrokerDoorToken }
+      : {}),
   },
   crowHome,
   bundleDir: BUNDLE_DIR,
