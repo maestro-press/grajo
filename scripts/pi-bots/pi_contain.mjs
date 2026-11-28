@@ -323,6 +323,18 @@ export const RESERVED_DATA_ENTRIES = Object.freeze([...new Set([
 ])]);
 
 /**
+ * The native model runtime's own trees under the data dir (C6, Tier A): the runtime
+ * binaries (`runtimes/llamacpp/<release>`) and the model blobs (`models/blobs`) that
+ * `crow-native@<port>.service` binds read-only and runs. A contained bot must never
+ * reach either — so beyond the reserved-name mask, NO bind may land at or under them
+ * (a bot's own write_paths/read_paths/workspace included), and the operator's
+ * keep-list (`CROW_PI_CONTAIN_DATA_KEEP`) cannot unmask them. The unit's request file
+ * `<crowHome>/native-units` is refused the same way. tests/native-runtime-contain-guard.test.js.
+ */
+export const NATIVE_RUNTIME_DATA_ENTRIES = Object.freeze(["runtimes", "models"]);
+export const NATIVE_UNITS_HOME_ENTRY = "native-units";
+
+/**
  * The reserved names that are FILES by nature. A missing directory-shaped name is masked
  * with an empty mount point (see maskAbsentEntry); a missing FILE-shaped one is not: bwrap
  * creates the mount point on the HOST, and an empty `<data>/instance-id` makes
@@ -472,6 +484,12 @@ export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot,
   const codeRoots = [appRoot, nodeBin && dirname(dirname(nodeBin)), piLabDir].filter(Boolean)
     .map((p) => real(p, exists, home) || p);
   const dataReal = dataDir ? (real(dataDir, exists, home) || dataDir) : null;
+  // C6 Tier A: never a bind AT or UNDER these (an ancestor — the data dir itself — is
+  // fine: the data-dir mask covers runtimes/ and models/ inside it).
+  const nativeTrees = [
+    ...(dataReal ? NATIVE_RUNTIME_DATA_ENTRIES.map((n) => join(dataReal, n)) : []),
+    ...(crowHomeReal ? [join(crowHomeReal, NATIVE_UNITS_HOME_ENTRY)] : []),
+  ];
 
   function forbidden(p, { write = false, policy = false } = {}) {
     if (p === "/") return "the whole filesystem";
@@ -480,6 +498,7 @@ export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot,
     if (under(home, p)) return "an ancestor of the home";
     if (write) for (const c of closedRw) if (under(c, p)) return "the Crow home (" + c + ") is never writable, and neither is an ancestor of it";
     for (const n of never) if (under(p, n) || under(n, p)) return "a protected path (" + n + ")";
+    for (const n of nativeTrees) if (under(p, n)) return "the native model runtime's own files (" + n + ")";
     // Under, equal to, or an ANCESTOR of a co-hosted home: binding a parent
     // would put that instance's home (and its secrets) inside the sandbox.
     for (const x of others) if (under(p, x) || under(x, p)) return "another Crow instance's home";
@@ -1405,7 +1424,8 @@ export function buildContainPlan(o) {
       // derives from, so no bot definition and no `crow-sharing` entry can ask
       // for it back — and a keep-list naming it (`CROW_PI_CONTAIN_DATA_KEEP`)
       // cannot either.
-      const keep = new Set((o.dataKeep || []).filter((n) => !isIdentityFileName(n)));
+      // Nor can it name the native runtime's trees (C6 Tier A, NATIVE_RUNTIME_DATA_ENTRIES).
+      const keep = new Set((o.dataKeep || []).filter((n) => !isIdentityFileName(n) && !NATIVE_RUNTIME_DATA_ENTRIES.includes(n)));
       let entries = [];
       try { entries = readdirSync(rd); } catch {}
       const present = new Set(entries);
