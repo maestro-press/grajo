@@ -93,7 +93,10 @@ export function warmupStepsFor({ language, buildDir, nodeBin = process.execPath,
     const venvPython = join(WARMUP_BUILD_MOUNT, "bin", "python");
     return {
       steps: [
-        { cmd: uvBin, args: ["venv", "--quiet", "--python", SYSTEM_PYTHON, WARMUP_BUILD_MOUNT] },
+        // `--allow-existing`: the build folder already holds requirements.txt (env.mjs writes it before
+        // the warm-up), and current uv (0.11.13 checked) refuses to make a venv in a folder that has files in it. Never
+        // `--clear`, which would delete that file before the install reads it.
+        { cmd: uvBin, args: ["venv", "--quiet", "--allow-existing", "--python", SYSTEM_PYTHON, WARMUP_BUILD_MOUNT] },
         {
           cmd: uvBin,
           args: ["pip", "install", "--quiet", "--no-build", "--python", venvPython, "-r", WARMUP_BUILD_MOUNT + "/requirements.txt"],
