@@ -92,10 +92,11 @@
  *    database (crow.db) and ~/.claude. The instance's sharing identity
  *    (data/identity.json, the master seed every instance and bot key derives
  *    from) is NOT one of them: it is masked on every spawn in both tiers, with
- *    no opt-out — but only a tier that can hold a mask does so (`pidns`, or
- *    contain). With CROW_PI_SANDBOX=off, without bwrap (the setpriv fallback
- *    masks nothing) or in the `userns` tier (host /proc is visible) the file IS
- *    readable inside; the bridge logs one WARNING per tier and the
+ *    no opt-out — but only a tier that can hold a mask does so (`pidns`,
+ *    contain, or `userns` where its /proc/<pid>/root probe answered `denied`,
+ *    see probeProcRoot). With CROW_PI_SANDBOX=off, without bwrap (the setpriv
+ *    fallback masks nothing) or in a `userns` tier whose probe did not answer
+ *    `denied` (host /proc may reach /proc/<pid>/root) the file IS readable inside; the bridge logs one WARNING per tier and the
  *    `[containment]` line names it, and the boot check fails with that reason
  *    rather than claiming a pass. The storage-using tool servers a bot runs
  *    (crow-storage, studio, sunvox-studio, data-dashboard, artifacts) do not
@@ -149,7 +150,82 @@ export const BWRAP_BASE = Object.freeze(["--dev-bind", "/", "/", "--unshare-user
  *  status "active-no-pidns"). */
 export const BWRAP_BASE_NO_PIDNS = Object.freeze(["--dev-bind", "/", "/", "--unshare-user"]);
 
-let probeCache = null; // { ok, pidns, bwrap, setpriv, reason, pidnsReason, at }
+/**
+ * THE one builder of a default-tier spawn's namespace and /proc flags: what
+ * wrapPiSpawn puts first in a real spawn's argv, and what probePiSandbox runs
+ * its tier probes and its /proc/<pid>/root probe with. One builder, so the
+ * probe tests exactly the /proc and unshare shape the spawn then gets (the
+ * userns tier binds the host's /proc through `--dev-bind / /` and mounts no
+ * fresh one). A fresh array every call.
+ */
+export function bwrapTierBase(pidNamespace) {
+  return [...(pidNamespace ? BWRAP_BASE : BWRAP_BASE_NO_PIDNS)];
+}
+
+/**
+ * The in-sandbox half of the /proc/<pid>/root probe, run by node with the
+ * target pid as its one argument. It opens the target's root DIRECTORY
+ * (O_DIRECTORY, then closes it): it never reads a file, never lists a
+ * directory. One token on stdout: `denied` (EACCES/EPERM on the open: the
+ * kernel refuses the ptrace-read check across the user-namespace boundary),
+ * `reachable` (the open worked), `error` (anything else, including a target
+ * pid that is not visible at all).
+ */
+const PROC_ROOT_CHILD = [
+  "const fs=require('fs');const p='/proc/'+process.argv[1];let t='error';",
+  "try{fs.lstatSync(p);try{fs.closeSync(fs.openSync(p+'/root/',fs.constants.O_RDONLY|fs.constants.O_DIRECTORY));t='reachable';}",
+  "catch(e){t=(e&&(e.code==='EACCES'||e.code==='EPERM'))?'denied':'error';}}catch{}process.stdout.write(t);",
+].join("");
+
+/** The three answers of the /proc/<pid>/root probe. */
+export const PROC_ROOT_ANSWERS = Object.freeze(["denied", "reachable", "error"]);
+
+/**
+ * The argv (after the bwrap binary) of the /proc/<pid>/root probe: the userns
+ * tier's base from bwrapTierBase(false) — the same builder wrapPiSpawn uses —
+ * then node running PROC_ROOT_CHILD against `targetPid`.
+ */
+export function procRootProbeArgs(nodeBin, targetPid) {
+  return [...bwrapTierBase(false), "--", nodeBin, "-e", PROC_ROOT_CHILD, String(targetPid)];
+}
+
+/** The default runner: the raw stdout of the probe child, or null on a failed run. */
+function runProcRootProbe(bin, args) {
+  try {
+    const r = spawnSync(bin, args, { timeout: 5000, stdio: ["ignore", "pipe", "ignore"], env: { PATH: "/usr/bin:/bin" } });
+    if (r.error || r.status !== 0) return null;
+    return String((r.stdout && r.stdout.toString()) || "");
+  } catch { return null; }
+}
+
+/**
+ * Can a userns-tier child reach /proc/<P>/root for P = this process (outside
+ * the sandbox, this uid)? `denied` | `reachable` | `error`. Fail closed: a
+ * failed run, a timeout or any output other than exactly one known token is
+ * `error`, which the identity check treats like `reachable` (the mask does not
+ * hold). `run(bin, args)` returns the child's stdout (or null) — a test seam.
+ */
+export function probeProcRoot(bwrap, { run = runProcRootProbe, nodeBin = process.execPath, targetPid = process.pid } = {}) {
+  let out;
+  try { out = run(bwrap, procRootProbeArgs(nodeBin, targetPid)); } catch { return "error"; }
+  const t = typeof out === "string" ? out.trim() : "";
+  return t === "denied" || t === "reachable" ? t : "error";
+}
+
+/**
+ * Does this probe's DEFAULT tier hold a file mask against a same-uid read
+ * through host /proc? The pidns tier always does (no host process is visible);
+ * the userns tier only when its /proc/<pid>/root probe answered `denied`.
+ * Anything else (no bwrap, a probe without the answer) does not.
+ */
+export function defaultTierHoldsMask(probe) {
+  const p = probe || {};
+  if (p.ok !== true) return false;
+  if (p.pidns !== false) return true;
+  return p.procRoot === "denied";
+}
+
+let probeCache = null; // { ok, pidns, bwrap, setpriv, reason, pidnsReason, procRoot, at }
 let warnedFor = null;
 let warnedNoPidns = false;
 
@@ -277,11 +353,11 @@ export function probePiSandbox(opts = {}) {
   let ok = false, pidns = false, reason, pidnsReason = null;
   if (!bwrap) reason = "bubblewrap (bwrap) is not installed";
   else {
-    const err = run(bwrap, [...BWRAP_BASE, "--", "/bin/true"]);
+    const err = run(bwrap, [...bwrapTierBase(true), "--", "/bin/true"]);
     if (err == null) { ok = true; pidns = true; }
     else {
       pidnsReason = "bwrap cannot create a PID namespace with a fresh /proc here (--unshare-pid / --proc): " + err;
-      const err2 = run(bwrap, [...BWRAP_BASE_NO_PIDNS, "--", "/bin/true"]);
+      const err2 = run(bwrap, [...bwrapTierBase(false), "--", "/bin/true"]);
       if (err2 == null) ok = true;
       else reason = "bwrap cannot create a user namespace here (--unshare-user): " + err2;
     }
@@ -293,8 +369,13 @@ export function probePiSandbox(opts = {}) {
   // whenever the probe is (cached for a full tier, re-probed for a weaker one).
   const help = typeof opts.bwrapHelp === "string" ? opts.bwrapHelp : (bwrap ? runBwrapHelp(bwrap) : "");
   const bindFd = ok && help.includes("--ro-bind-fd");
+  // The userns tier only: can a child reach a host process's /proc/<pid>/root?
+  // Consulted (and re-probed) on the same cadence as the tier itself; null
+  // where it is not consulted (the pidns tier needs no answer, no bwrap has no
+  // userns tier). `runProcRootProbe` is a test seam.
+  const procRoot = ok && !pidns ? probeProcRoot(bwrap, opts.runProcRootProbe ? { run: opts.runProcRootProbe } : {}) : null;
   probeCache = { ok, pidns, bindFd, bwrap: ok ? bwrap : null, setpriv: setprivOk ? setpriv : null, reason: ok ? null : reason,
-    pidnsReason: pidns ? null : pidnsReason, at: now };
+    pidnsReason: pidns ? null : pidnsReason, procRoot, at: now };
   return probeCache;
 }
 
@@ -480,7 +561,9 @@ function validExposed(list, { hideDirs, tmpfs, pidns, bindFd, uid = process.getu
  * point it cannot make refuses the spawn. `ownWorldRoot` is the bot's own pre-project world
  * root this call created (null when it already existed or is not the bot's own), and
  * `droppedWrites` names the configured writable paths it had to drop because they do not exist.
- * @returns {{cmd, args, env, tier:"pidns"|"userns"|"nnp"|"none", sandboxed:boolean, wrapper:"bwrap"|"setpriv"|null, pidNamespace:boolean, reason, masked:string[], exposed:string[], mountPoints?:string[], droppedWrites?:string[], ownWorldRoot?:string|null}}
+ * In the default bwrap tiers `masksHold` says whether its file masks hold against host /proc
+ * (always in pidns; in userns only after a `denied` /proc/<pid>/root probe).
+ * @returns {{cmd, args, env, tier:"pidns"|"userns"|"nnp"|"none", sandboxed:boolean, wrapper:"bwrap"|"setpriv"|null, pidNamespace:boolean, masksHold?:boolean, reason, masked:string[], exposed:string[], mountPoints?:string[], droppedWrites?:string[], ownWorldRoot?:string|null}}
  * @throws when mode is "required" and bwrap is unavailable.
  */
 export function wrapPiSpawn(cmd, args, opts = {}) {
@@ -687,7 +770,9 @@ export function wrapPiSpawn(cmd, args, opts = {}) {
     console.error("[pi-sandbox] WARNING: pi children run in the bubblewrap sandbox WITHOUT a private PID namespace (" +
       (probe.pidnsReason || "unavailable") + "). Bots can see host processes and their /proc entries.");
   }
-  const pre = [...(pidNamespace ? BWRAP_BASE : BWRAP_BASE_NO_PIDNS)];
+  // The same builder the probe uses (bwrapTierBase), so the userns tier's
+  // /proc/<pid>/root answer is about exactly this /proc and unshare shape.
+  const pre = bwrapTierBase(pidNamespace);
   // A bot's OWN git key dir, bound back read-only from an already-open fd; see
   // validExposed for why an fd (--ro-bind-fd) and not a path. `pidNamespace`
   // guards the userns tier; a runtime tmpfs is not ours to expose from.
@@ -713,6 +798,8 @@ export function wrapPiSpawn(cmd, args, opts = {}) {
   if (opts.infoFd != null) pre.push("--info-fd", String(opts.infoFd));
   return { cmd: probe.bwrap, args: [...pre, "--", cmd, ...args], env: scrubSandboxEnv(env),
     tier: pidNamespace ? "pidns" : "userns", sandboxed: true, wrapper: "bwrap", pidNamespace, reason: null,
+    // True when this launch's file masks hold against host /proc (see defaultTierHoldsMask).
+    masksHold: defaultTierHoldsMask({ ...probe, ok: true, pidns: pidNamespace }),
     masked: [...sockets, ...tmpfs, ...hideDirs, ...roDirs, ...maskedFiles], maskedFiles, pinned: pins,
     exposed: exposed.map((e) => e.dir) };
 }

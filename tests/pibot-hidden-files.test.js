@@ -9,6 +9,7 @@ import { symlinkSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSyn
   existsSync, linkSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { secretFilesFor, secretPinDirsFor, unmaskableRefusal, SSH_NOT_HIDDEN_REFUSAL,
   GCLOUD_DIR_REL, GCLOUD_NOT_HIDDEN_REFUSAL, GCLOUD_LINK_REFUSAL, gcloudNotHiddenRefusal,
   BUNDLE_ENV_READABLE, ROOT_SECRET_FILES, isAddonsFileName,
@@ -439,6 +440,57 @@ test("a tier that cannot hold the identity mask says so: one loud warning per ti
     if (prev === undefined) delete process.env.CROW_PI_SANDBOX; else process.env.CROW_PI_SANDBOX = prev;
     _resetIdentityTierWarningsForTest();
     _resetContainmentForTest();
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(dataFile, { force: true });
+  }
+});
+
+test("the userns tier: a `denied` /proc/<pid>/root answer holds the mask (no warning, no open line); `reachable` warns as before", { skip: noSandbox }, async (t) => {
+  // Real bwrap, run in the userns-only shape: the probe cache is primed with a
+  // tier-1 failure and the /proc/<pid>/root answer under test, so the bridge's
+  // own wrapPiSpawn takes exactly the reduced tier.
+  if (spawnSync(SANDBOX.bwrap, ["--dev-bind", "/", "/", "--unshare-user", "--", "/bin/true"], { timeout: 5000 }).status !== 0) {
+    t.skip("bwrap cannot run the userns-only shape here"); return;
+  }
+  const dataFile = join(CROW, "data", "identity.json");
+  mkdirSync(join(CROW, "data"), { recursive: true });
+  writeFileSync(dataFile, JSON.stringify({ version: 1, seed: "d".repeat(64) }), { mode: 0o600 });
+  const dir = mkdtempSync(join(tmpdir(), "crow-identity-userns-"));
+  mkdirSync(join(dir, "sessions"), { recursive: true });
+  const stub = join(dir, "stub-pi.mjs");
+  writeFileSync(stub, 'process.stdout.write(JSON.stringify({ type: "report" }) + "\\n"); setTimeout(() => process.exit(0), 50);');
+  const prev = process.env.CROW_PI_SANDBOX;
+  const lines = [];
+  const orig = console.error;
+  console.error = (...a) => { lines.push(a.map(String).join(" ")); };
+  delete process.env.CROW_PI_SANDBOX;
+  try {
+    for (const [answer, exposed] of [["denied", false], ["reachable", true]]) {
+      lines.length = 0;
+      _resetIdentityTierWarningsForTest();
+      _resetContainmentForTest();
+      _resetPiSandboxForTest();
+      const p = probePiSandbox({ force: true, bwrap: SANDBOX.bwrap,
+        runProbe: (bin, args) => (args.includes("--unshare-pid") ? "no pidns (test)" : null),
+        runProcRootProbe: () => answer });
+      assert.deepEqual([p.ok, p.pidns, p.procRoot], [true, false, answer]);
+      const botId = "userns-" + answer;
+      const pi = new PiRpc({ def: {}, botId, sessionDir: dir, resolved: { provider: "p", model: "m", key: "p/m" },
+        nodeBin: process.execPath, cliPath: stub, diagLog: () => {} });
+      await pi.waitFor((m) => m.type === "report", 10000, "report");
+      await pi.exited;
+      const rec = recordedContainment(botId);
+      assert.equal(rec.tier, "userns", answer);
+      const warned = lines.filter((l) => l.includes("without a bubblewrap PID namespace"));
+      assert.equal(warned.length, exposed ? 1 : 0, answer + ": " + JSON.stringify(warned));
+      assert.equal(rec.open.includes(OPEN_IDENTITY_UNMASKED), exposed, answer + ": " + JSON.stringify(rec.open));
+    }
+  } finally {
+    console.error = orig;
+    if (prev === undefined) delete process.env.CROW_PI_SANDBOX; else process.env.CROW_PI_SANDBOX = prev;
+    _resetIdentityTierWarningsForTest();
+    _resetContainmentForTest();
+    _resetPiSandboxForTest();
     rmSync(dir, { recursive: true, force: true });
     rmSync(dataFile, { force: true });
   }

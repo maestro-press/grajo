@@ -42,10 +42,11 @@ export const OPEN_BROWSER = "the browser is unreachable (no browser door yet)";
 /**
  * Instance-level: this spawn's tier cannot hold the identity-file mask, and an
  * identity file exists. Two shapes, one sentence, because the operator's read is
- * the same either way: `pidns` is the only default tier that makes the mask
- * hold (bwrap without its own PID namespace leaves the host /proc reachable
- * through /proc/<pid>/root/..., and the setpriv/plain fallbacks mask nothing at
- * all). The contain tier always has a PID namespace, so it never carries this
+ * the same either way: `pidns` is the only default tier that always makes the
+ * mask hold (bwrap without its own PID namespace leaves the host /proc
+ * reachable through /proc/<pid>/root/... unless that tier's own probe found it
+ * denied — pi_sandbox.mjs probeProcRoot, the bridge then does not set
+ * identityExposed — and the setpriv/plain fallbacks mask nothing at all). The contain tier always has a PID namespace, so it never carries this
  * line. The bridge does NOT refuse such a spawn (the operator decides); it logs
  * a loud warning and names the exposure here.
  */

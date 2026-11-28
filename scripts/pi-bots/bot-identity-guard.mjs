@@ -24,7 +24,10 @@
  *     real `probePiSandbox()`, and FAILS when the effective tier cannot hold a
  *     file mask at all: `CROW_PI_SANDBOX=off`, no bubblewrap (the setpriv
  *     fallback applies no masks), or bwrap without its own PID namespace (host
- *     /proc reaches `/proc/<pid>/root/...`).
+ *     /proc reaches `/proc/<pid>/root/...`) — unless that tier's own probe
+ *     (`probe.procRoot`, see probeProcRoot in pi_sandbox.mjs) found a child of
+ *     that exact shape DENIED on /proc/<pid>/root, in which case the mask holds
+ *     there and the default tier's plans are judged like the pidns tier's.
  *   - with NO enabled bots it judges nothing: no bot means no spawn, so no
  *     spawn can read the seed. It records one note (NO_BOTS_NOTE, the "no bots"
  *     status) and passes; the boot path therefore raises no bell there, because
@@ -306,7 +309,10 @@ export function checkBotIdentityExposure(o = {}) {
     enforceable = false;
     addTierFinding("bubblewrap is unavailable here (" + (probe.reason || "no bwrap") +
       "), so the setpriv fallback applies no masks and " + named + " is readable");
-  } else if (probe.pidns !== true) {
+  } else if (probe.pidns !== true && !(probe.pidns === false && probe.procRoot === "denied")) {
+    // No PID namespace, and the userns tier's /proc/<pid>/root probe did not
+    // answer `denied` (reachable, error, timeout or no answer): fail closed.
+    // A probe with no pidns answer at all is judged as before (a FAIL here).
     enforceable = false;
     addTierFinding("bubblewrap runs without its own PID namespace here (" + (probe.pidnsReason || "unavailable") +
       "), so host /proc reaches " + named + " through /proc/<pid>/root");
