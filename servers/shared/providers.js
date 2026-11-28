@@ -168,7 +168,8 @@ export async function probeProvider(name, cfg, { timeoutMs = 3000, guard } = {})
       headers,
       signal: AbortSignal.timeout(timeoutMs),
       timeoutMs,
-      guard: { ...guard, kind: "probe" },
+      // `providerId` picks the live native handle that may vouch an own-host port.
+      guard: { providerId: name, ...guard, kind: "probe" },
     });
     const latencyMs = Date.now() - started;
     if (!res.ok) {

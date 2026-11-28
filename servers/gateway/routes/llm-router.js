@@ -75,7 +75,7 @@ import { createHash } from "node:crypto";
 import dns from "node:dns";
 import { createDbClient } from "../../db.js";
 import { resolveProviderConfig } from "../ai/resolve-profile.js";
-import { maybeAcquireLocalProvider, warmProviderByName } from "../gpu-orchestrator.js";
+import { maybeAcquireLocalProvider, warmProviderByName, getNativeHandle } from "../gpu-orchestrator.js";
 import { requesterTag } from "../requester-tag.js";
 import { ReservedError, readReservation } from "../box-reservation.js";
 import { isRelayedSocket } from "../../shared/bot-doors.js";
@@ -95,7 +95,7 @@ import { getOrCreateLocalInstanceId, validateInstanceToken } from "../instance-r
 import { providerDoorUrl } from "../models/door.js";
 import { isIP } from "node:net";
 import { pinnedTargetOf, pinnedLookup, dialAt, isAllowedSelfPath, isAllowedSelfForward, isRebindableHost, gatewayListenPorts, isForbiddenSelfTarget, targetHost } from "../models/self-target.js";
-import { isKnownLocalModelTarget, describeTarget, logOwnHostTargetRefusal } from "../models/local-model-servers.js";
+import { isKnownLocalModelTarget, describeTarget, logOwnHostTargetRefusal, nativeHandleVouchDeps } from "../models/local-model-servers.js";
 import { safeRequest, readJson } from "../models/safe-upstream.js";
 import { createCloudDoor, CLOUD_DOOR_DEFAULTS } from "../models/cloud-door.js";
 import { validateLlmCloudToken } from "../local-token.js";
@@ -124,6 +124,23 @@ function dialAddressesOf(target) {
   if (!target) return undefined;
   if (Array.isArray(target.dialAnswers) && target.dialAnswers.length) return target.dialAnswers.map((a) => a.address);
   return target.dial ? [target.dial.address] : undefined;
+}
+
+/**
+ * THE DEPS OF ONE OWN-HOST VOUCH: the addresses that will be dialled, plus the
+ * `status()` of the live native handle THIS gateway's orchestrator holds for
+ * exactly `ctx.providerId` (looked up by provider id, never by port;
+ * `local-model-servers.js` `nativeHandleVouchDeps`, the one builder of that dep).
+ * A native model's state-file reservation names the pid of the gateway that
+ * registered it, so after a restart only the handle proves the port is ours
+ * (`ownNativeHandleVouches`).
+ */
+export function vouchDepsFor(dialAddresses, ctx, { nativeHandleFn = getNativeHandle } = {}) {
+  const out = {};
+  if (dialAddresses) out.dialAddresses = dialAddresses;
+  const providerId = ctx && typeof ctx.providerId === "string" ? ctx.providerId : null;
+  Object.assign(out, nativeHandleVouchDeps(providerId, { nativeHandleFn }));
+  return Object.keys(out).length ? out : undefined;
 }
 
 // The raw fast/escalate keys are computed once, in servers/shared/voice-keys.js.
@@ -677,7 +694,7 @@ async function forwardDoor(req, res, target, op, deps) {
   // exist. Refusal is this door's existing not-forwardable answer, logged once.
   let known = null;
   if (own.own) {
-    known = await deps.knownLocalTargetFn(url, dialAddressesOf(own));
+    known = await deps.knownLocalTargetFn(url, dialAddressesOf(own), { providerId: target.providerId });
     if (!known.local) {
       const { address, port } = describeTarget(url);
       logOwnHostTargetRefusal({ address: known.address || address, port, providerId: target.providerId, reason: known.reason }, deps.logFn);
@@ -1109,7 +1126,7 @@ export async function completeText({ model, prompt, maxTokens = 400, timeoutMs =
   // The own-host VOUCH (models/local-model-servers.js) and where its one refusal
   // line goes: the same seams the door's forward uses, so a test can furnish its
   // own vouch snapshot exactly as it furnishes lookupFn/requestFn.
-  knownLocalTargetFn = (url, dialAddresses) => isKnownLocalModelTarget(url, dialAddresses ? { dialAddresses } : undefined),
+  knownLocalTargetFn = (url, dialAddresses, ctx) => isKnownLocalModelTarget(url, vouchDepsFor(dialAddresses, ctx)),
   logFn = (line) => console.log(line),
 } = {}) {
   if (!model || typeof prompt !== "string") throw new Error("completeText: model and prompt are required");
@@ -1189,7 +1206,7 @@ export async function completeText({ model, prompt, maxTokens = 400, timeoutMs =
   // the operator gets the one log line the door prints.
   let known = null;
   if (own.own) {
-    known = await knownLocalTargetFn(url, dialAddressesOf(own));
+    known = await knownLocalTargetFn(url, dialAddressesOf(own), { providerId: splitKey(model)[0] });
     if (!known || !known.local) {
       const { address, port } = describeTarget(url);
       logOwnHostTargetRefusal({ address: (known && known.address) || address, port, providerId: splitKey(model)[0], reason: (known && known.reason) || "listener-not-trusted" }, logFn);
@@ -1404,7 +1421,7 @@ async function handleChat(req, res, deps) {
   // listen on the port itself (models/local-model-servers.js).
   let known = null;
   if (guard.own.own) {
-    known = await deps.knownLocalTargetFn(`${up.baseUrl}/chat/completions`, dialAddressesOf(guard.own));
+    known = await deps.knownLocalTargetFn(`${up.baseUrl}/chat/completions`, dialAddressesOf(guard.own), { providerId });
     if (!known.local) {
       const { address, port } = describeTarget(`${up.baseUrl}/chat/completions`);
       logOwnHostTargetRefusal({ address: known.address || address, port, providerId, reason: known.reason }, deps.logFn);
@@ -1593,7 +1610,7 @@ export default function llmRouterRouter(opts = {}) {
     // test can furnish its own vouch snapshot, exactly as lookupFn/requestFn do
     // for the resolver and the transport. The default is the real predicate, told
     // the ONE address that was resolved and will be dialled.
-    knownLocalTargetFn: (url, dialAddresses) => isKnownLocalModelTarget(url, dialAddresses ? { dialAddresses } : undefined),
+    knownLocalTargetFn: (url, dialAddresses, ctx) => isKnownLocalModelTarget(url, vouchDepsFor(dialAddresses, ctx)),
     listenPortsFn: () => gatewayListenPorts(),
     recordUsageFn: (event) => recordUsageEvent(db(), event),
     // The voice keys per request (m6): a seam, so router tests never need the db() singleton.

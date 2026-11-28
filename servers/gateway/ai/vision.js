@@ -72,7 +72,11 @@ export async function analyzeImage({
       max_tokens: maxTokens,
     }),
     signal: AbortSignal.timeout(timeoutMs),
-    guard: providerConfig.guard,
+    // A provider row's id picks the live native handle that may vouch an own-host
+    // port (adapter-guard.js); a direct-mode profile has none and gets no vouch.
+    guard: typeof providerConfig.provider_id === "string" && providerConfig.provider_id
+      ? { providerId: providerConfig.provider_id, ...(providerConfig.guard || {}) }
+      : providerConfig.guard,
   });
 
   if (!resp.ok) {

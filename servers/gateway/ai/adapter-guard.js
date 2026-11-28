@@ -101,7 +101,7 @@ import {
 } from "../models/self-target.js";
 import { safeRequest } from "../models/safe-upstream.js";
 import { CONNECTION_NOT_TRUSTED } from "../models/verified-connect.js";
-import { isKnownLocalModelTarget, logOwnHostTargetRefusal, describeTarget } from "../models/local-model-servers.js";
+import { isKnownLocalModelTarget, logOwnHostTargetRefusal, describeTarget, nativeHandleVouchDeps } from "../models/local-model-servers.js";
 import { LLM_CONNECT_TIMEOUT_MS } from "../../shared/http-timeout.js";
 
 /** The refusal every adapter raises; wording is safe-upstream.js's, unchanged. */
@@ -186,7 +186,8 @@ export function selfPathAllowed(url, kind = "model", { port } = {}) {
  * `selfPathAllowed`). Two more belong to the own-host VOUCH (see
  * `ownHostListenerVouched`): `knownLocalTargetFn` (the predicate, defaulting to
  * `isKnownLocalModelTarget` with the same `ownAddrs`/`lookupFn`) and `logFn`
- * (where the ONE refusal line goes; `providerId` only names it).
+ * (where the ONE refusal line goes). `providerId` names the refusal AND picks the
+ * live native handle that may vouch the port (`nativeHandleFn` is its test seam).
  */
 export async function judgeAdapterTarget(url, guard = {}) {
   const { ownAddrs, lookupFn, kind = "model" } = guard;
@@ -257,10 +258,17 @@ async function ownHostListenerVouched(url, guard = {}, target = null) {
     ? target.dialAnswers.map((a) => a.address)
     : (target && target.dial ? [target.dial.address] : undefined);
   if (dialAddresses) vouchDeps.dialAddresses = dialAddresses;
+  // A NATIVE model THIS gateway supervises is vouched by its live handle, looked
+  // up by the provider id the caller names (`guard.providerId`; the same builder
+  // the door uses, `nativeHandleVouchDeps`). No provider id, or a process with no
+  // orchestrator (the memory MCP child's embeddings/rerank run in a separate
+  // process and stay as they are), adds nothing: it fails closed.
+  Object.assign(vouchDeps, nativeHandleVouchDeps(guard.providerId, { nativeHandleFn: guard.nativeHandleFn }));
+  // A stubbed predicate gets the deps this guard built as its third argument.
   const judge = guard.knownLocalTargetFn
-    || ((u, dials) => isKnownLocalModelTarget(u, dials ? { ...vouchDeps, dialAddresses: dials } : vouchDeps));
+    || ((u, dials, deps) => isKnownLocalModelTarget(u, dials ? { ...deps, dialAddresses: dials } : deps));
   let verdict = null;
-  try { verdict = await judge(url, dialAddresses); } catch { verdict = null; }
+  try { verdict = await judge(url, dialAddresses, vouchDeps); } catch { verdict = null; }
   if (verdict && verdict.local === true) {
     // Only a NAME needs pinning: an IP-literal target's URL already carries the
     // address the socket opens to.

@@ -83,6 +83,7 @@ import { loadState, saveState, reconcileOnBoot, findRegistryEntries, findRegistr
 // `persistLivenessMarker`'s doc below for why this deliberately never
 // calls the bare `resolveDataDir()` on its own.
 import { acquireHostLock } from "./models/native-lock.js";
+import { setNativeHandleLookup } from "./models/local-model-servers.js";
 import { identityProbe, startModel, stopModel, ensureRuntime, nativeReadinessTimeoutMs } from "./models/runtime.js";
 import { getCachedProbe, reprobe } from "./models/probe.js";
 import { readReservation, isStartAllowed, ReservedError, startDecision } from "./box-reservation.js";
@@ -234,6 +235,9 @@ export function _setNativeHandleForTest(name, handle) {
 export function getNativeHandle(providerName) {
   return _nativeHandles.get(providerName) || null;
 }
+// The own-host vouch's handle-by-provider lookup for the adapter guard (which
+// cannot import this module: shared/providers.js -> adapter-guard.js would cycle).
+setNativeHandleLookup(getNativeHandle);
 
 /** Lifecycle API (plan 2 Task 8): a read-only snapshot of a native handle. */
 export function nativeSnapshot(name) {
