@@ -364,7 +364,8 @@ export async function sourceHostApproved(ctx, url) {
  *
  * @param {object} ctx
  * @param {string} url
- * @param {{headers?: object, accept?: string, onHop?: (url: URL) => boolean}} [opts]
+ * @param {{headers?: object, accept?: string, onHop?: (url: URL) => boolean, timeoutMs?: number}} [opts]
+ *   `timeoutMs` may only LOWER the request timeout (a positive finite number below REQUEST_TIMEOUT_MS)
  * @returns {Promise<object>}
  * @throws {Error} `fetch_not_available` when no seam is injected, else the seam's own error
  */
@@ -374,7 +375,10 @@ export async function fetchSourceBytes(ctx, url, opts = {}) {
     err.code = "fetch_not_available";
     throw err;
   }
-  const request = { maxBytes: MAX_RESPONSE_BYTES, timeoutMs: REQUEST_TIMEOUT_MS };
+  const lowered = Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+    ? Math.min(REQUEST_TIMEOUT_MS, opts.timeoutMs)
+    : REQUEST_TIMEOUT_MS;
+  const request = { maxBytes: MAX_RESPONSE_BYTES, timeoutMs: lowered };
   if (opts.accept) request.accept = opts.accept;
   if (opts.headers) request.headers = opts.headers;
   if (typeof opts.onHop === "function") request.onHop = opts.onHop;
