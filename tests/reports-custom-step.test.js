@@ -478,6 +478,7 @@ test("the bundle dir is written fresh, holds the approved files, and is removed 
       entry: args.deps.entry,
       envDir: args.deps.envDir,
       assetsDir: args.deps.assetsDir,
+      assetsDirMode: existsSync(args.deps.assetsDir) ? statSync(args.deps.assetsDir).mode & 0o777 : null,
       egressAllow: args.deps.egressAllow,
       injectRules: args.deps.injectRules,
       stdin: { input: args.input, state: args.state, params: args.params },
@@ -494,6 +495,7 @@ test("the bundle dir is written fresh, holds the approved files, and is removed 
   assert.equal(seen.entry, "run.py");
   assert.equal(seen.envDir, join(HOME, "reports", reportId, "env", "python"));
   assert.equal(seen.assetsDir, join(HOME, "reports", reportId, "assets"));
+  assert.equal(seen.assetsDirMode, 0o700, "a step with no assets still gets an existing, owner-only assets folder to bind");
   assert.deepEqual(seen.egressAllow, [], "no approved host, nothing to reach");
   assert.deepEqual(seen.injectRules, []);
   assert.deepEqual(seen.stdin, { input: { week: 1 }, state: null, params: { limit: 5 } });

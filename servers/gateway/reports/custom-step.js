@@ -297,7 +297,10 @@ export async function runCustomStepForReport(db, deps = {}, {
       return { ok: false, code, error: code };
     }
 
-    // (f) The run.
+    // (f) The run. The sandbox plan binds the report's assets folder and refuses one that does not
+    // exist (scripts/report-steps/plan.mjs realDir), and only an asset upload ever made it, so a step
+    // with no assets could never run: it is made here, empty and owner-only, when it is missing.
+    mkdirSync(assetsDir, { recursive: true, mode: 0o700 });
     const runFn = typeof seam.runStep === "function" ? seam.runStep : runCustomStep;
     // The runner's seams are a test harness's (`relayOptions` can carry a socket override,
     // `testSeams` unlocks the rest): a gateway caller never hands them on, so no caller can widen the
