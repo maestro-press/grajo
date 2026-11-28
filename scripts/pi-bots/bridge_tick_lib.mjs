@@ -45,6 +45,10 @@ import { gmailSenderAllowed } from "./gateways/base.mjs";
 import { botsDbPath } from "./instance-paths.mjs";
 import { botRuntimeEnabledSync } from "./runtime-gate.mjs";
 import { resolvePiCli } from "./pi_resolver.mjs";
+import {
+  FAILURE_REPLY_EN, FAILURE_REPLY_ES, readLanguageSync,
+  claimFailureReply,
+} from "./failure-replies.mjs";
 
 // gmail_io.mjs is dependency-free and lives beside this file — run it with
 // the SAME node running this tick (process.execPath) and derive its path from
@@ -104,6 +108,7 @@ function acquireLock(lockPath) {
  *   defaults to the real resolvePiCli() from pi_resolver.mjs.
  * @param {Function} [opts._handleInbound] test seam, defaults to bridge.mjs handleInbound.
  * @param {Function} [opts._gio] test seam for the gmail_io subprocess runner.
+ * @param {() => number} [opts._now] test seam for the clock (failure-reply 24 h cap).
  * @returns {Promise<{ok:true, skipped?: "runtime_disabled"|"engine_missing"|"locked", bots?: number, handled?: number, errors?: string[], failures?: {bot_id:string, thread_id:string, kind:"turn-error"|"exception"}[]}>}
  */
 export async function runBridgeTick({
@@ -112,6 +117,7 @@ export async function runBridgeTick({
   _resolvePiCli = resolvePiCli,
   _handleInbound = handleInbound,
   _gio = gio,
+  _now = Date.now,
 } = {}) {
   const CROW_DB = botsDbPath();
   const LOCK = lockPathFor(CROW_DB);
@@ -220,11 +226,37 @@ export async function runBridgeTick({
             continue;
           }
 
+          // One automatic "send it again" reply per failed inbound (and per thread per 24 h).
+          // Only the fixed sentence is sent; failures here are logged by ids and never thrown.
+          let replied = false; // set when ANY reply went out during this turn
+          const sendFailureReply = async () => {
+            try {
+              // handleInbound may already have sent its own "(bridge error: ...)" reply: then no apology.
+              if (replied) return;
+              // Gmail message id (`message_id` is the real thread field); falls back to the message date.
+              const messageId = String(newest.message_id || newest.id || newest.messageId || msgDate);
+              const c = claimFailureReply({ botId: row.bot_id, threadId: String(tid), messageId, now: _now() });
+              if (!c.ok) {
+                if (c.reason.startsWith("state-unusable")) log(`[tick] failure reply not sent bot=${row.bot_id} thread=${tid} (${c.reason})`);
+                return;
+              }
+              const res = await _gio(["reply", "--to", replyTo,
+                "--reply-to", alias,
+                "--subject", "Re: " + (newest.subject || (newest.headers && newest.headers.subject) || "pibot"),
+                "--thread", tid,
+                "--body", readLanguageSync(d) === "es" ? FAILURE_REPLY_ES : FAILURE_REPLY_EN]);
+              log(`[tick] failure reply bot=${row.bot_id} thread=${tid} code=${res && res.code}`);
+            } catch {
+              log(`[tick] failure reply not sent bot=${row.bot_id} thread=${tid}`);
+            }
+          };
+
           log(`[tick] bot=${row.bot_id} thread=${tid} from=${replyTo} -> handleInbound (${body.slice(0, 50)})`);
           try {
             const r = await _handleInbound({
               bot_id: row.bot_id, gateway_thread_id: tid, user_message: body,
               sendReply: async (text) => {
+                replied = true;
                 // --reply-to <alias> sets the Reply-To: header on the outbound
                 // so when the user clicks Reply in Gmail, it routes back to the
                 // bot's +alias (which bridge_tick monitors) rather than the
@@ -240,12 +272,14 @@ export async function runBridgeTick({
             });
             processed++;
             if (r && r.action === "error") failures.push({ bot_id: row.bot_id, thread_id: String(tid), kind: "turn-error" });
+            if (r && r.action === "error") await sendFailureReply();
             log(`[tick] done thread=${tid} action=${r && r.action}`);
           } catch (e) {
             const msg = `[tick] handleInbound failed thread=${tid}: ${e.message}`;
             log(msg);
             errors.push(msg);
             failures.push({ bot_id: row.bot_id, thread_id: String(tid), kind: "exception" });
+            await sendFailureReply();
           }
         }
       }
