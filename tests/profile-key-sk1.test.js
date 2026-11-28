@@ -46,7 +46,7 @@ test("sk1: another kind, another profile id, another key id, a tampered body all
   assert.equal(open({ purpose: "profile", slotId: "stt/p2", stored: env, key: keyA }), null);
   assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: env, key: keyB }), null);
   const [pre, id, fp, body] = env.split(":");
-  assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: `${pre}:${id}:${fp}:${body.slice(0, -2)}AA`, key: keyA }), null);
+  assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: `${pre}:${id}:${fp}:${body.slice(0, -2)}${body.slice(-2) === "AA" ? "BB" : "AA"}`, key: keyA }), null);
   assert.equal(open({ purpose: "profile", slotId: "stt/p1", stored: `${pre}:${id}:${"0".repeat(16)}:${body}`, key: keyA }), null);
 });
 

@@ -46,7 +46,13 @@
  * is a contained bot, which has no network of its own; the project tools that fetch a page or run a
  * web search would otherwise fetch FOR it from the gateway. On a relayed session those two seams are
  * replaced by refusals, so a contained bot reaches no more of the network through the door than it
- * did through its stdio child. A host-tier bot (not relayed) keeps them, as it has today.
+ * did through its stdio child. A host-tier bot (not relayed) keeps them, as it has today. With
+ * `CROW_BOT_DOOR_FETCH` on (servers/shared/door-fetch-flag.js, off by default) a relayed session's
+ * page fetch is real instead, under the bot's own egress relay rules on every hop
+ * (servers/gateway/door-page-fetch.js: https on the relay's port, the bot's egress list, every
+ * address passing both fetch-page's and the relay's classifier) and per-bot rate and in-flight caps, so the
+ * gateway fetches nothing for the bot that its relay would refuse. Web search stays refused: it
+ * carries the owner's search API key.
  *
  * HOST-ONLY: imported by the gateway's boot alone. Nothing bot-reachable imports this module.
  */
@@ -57,6 +63,8 @@ import { askerRank, RANK_CLOUD } from "../memory/summary-recall.js";
 import { readVerifiedBotDef } from "../shared/bot-def-store.js";
 import { isRelayedSocket } from "../shared/bot-doors.js";
 import { CORE_DOORS_DEF_KEY, defOptsIntoCoreDoors } from "../shared/core-doors-flag.js";
+import { doorFetchFlagOn } from "../shared/door-fetch-flag.js";
+import { createRelayedDoorFetch, refusedFetch } from "./door-page-fetch.js";
 import { currentCaller } from "./caller-context.js";
 import { MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, localOperatorAuth } from "./local-token.js";
 import { verifyMemoryActorSig, verifyProjectsActorSig } from "../../scripts/pi-bots/actor-sig.mjs";
@@ -139,6 +147,12 @@ function sessionIdOf(req) {
   return q || null;
 }
 
+/** A definition's `permission_policy.egress` list (exact or `*.suffix` names), or null for none. */
+function egressListOf(def) {
+  const list = def && def.permission_policy && def.permission_policy.egress;
+  return Array.isArray(list) ? list.filter((x) => typeof x === "string") : null;
+}
+
 /**
  * The auth wrapper `boot/mcp-mounts.js` installs in front of `mountMcpServer(app, "/memory-bot", …)`
  * (door "memory") or `mountMcpServer(app, "/projects-bot", …)` (door "projects").
@@ -216,6 +230,9 @@ export function coreBotDoorMountAuth(doorName, deps = {}) {
         gatewayType: gatewayType || null,
         projectId: read.row?.project_id == null ? null : Number(read.row.project_id),
         relayed,
+        // The bot's own egress list, from the VERIFIED definition, as admitted: its relay narrows
+        // CONNECT to it. A relayed door fetch re-reads it per call (verifiedEgressReader below).
+        egressAllow: egressListOf(read.def),
       };
       const owner = doorSessionOwner(door.scope, claims);
 
@@ -268,6 +285,7 @@ export function coreBotDoorCaller(doorName) {
       gatewayType: c.gatewayType ?? null,
       projectId: c.projectId ?? null,
       relayed: c.relayed === true,
+      egressAllow: Array.isArray(c.egressAllow) ? c.egressAllow : null,
       peer: false,
       crossHost: false,
       doorScope: door.scope,
@@ -284,18 +302,11 @@ function doorBot(scope, caller = currentCaller()) {
     actor: Object.freeze({ kind: "bot", id: caller.botId, botSession: true }),
     threadId: caller.threadId ?? null,
     relayed: caller.relayed === true,
+    egressAllow: Array.isArray(caller.egressAllow) ? caller.egressAllow : null,
   };
 }
 
 /* --------------------------------------------------------------------- the servers */
-
-/** The refusal a contained bot's page fetch gets on the projects door (no new egress). */
-const NO_EGRESS_REASON = "network fetches are not available to a contained bot";
-
-/** A fetchPage seam that refuses: the shape fetch-page.js answers a failed fetch with. */
-async function refusedFetch(url) {
-  return { ok: false, fetch_status: "failed", reason: NO_EGRESS_REASON, final_url: typeof url === "string" ? url : null, http_status: null };
-}
 
 /** A webSearch seam that refuses: the shape brave-search.js answers a failed search with. */
 async function refusedSearch() {
@@ -352,12 +363,48 @@ export function createMemoryBotServer(options = {}) {
   });
 }
 
+/** The test-seam keys createProjectsBotServer passes on to createRelayedDoorFetch. */
+const DOOR_FETCH_SEAM_KEYS = ["limiter", "localTable", "lookup", "request", "egress", "fetchPage"];
+
+function doorFetchSeams(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object") return out;
+  for (const key of DOOR_FETCH_SEAM_KEYS) if (raw[key] !== undefined) out[key] = raw[key];
+  return out;
+}
+
+/**
+ * The bot's egress list, re-read from its VERIFIED definition for one door fetch: the same three
+ * checks the mount guard made (verifies, opted into the core doors, enabled), else no fetch.
+ */
+function verifiedEgressReader({ botId, createDb, readDef }) {
+  return async () => {
+    let db = null;
+    try {
+      db = createDb();
+      const read = await readDef(db, botId);
+      if (!read || read.ok !== true || !defOptsIntoCoreDoors(read.def) || Number(read.row?.enabled) !== 1) return { ok: false };
+      return { ok: true, list: egressListOf(read.def) };
+    } catch {
+      return { ok: false };
+    } finally {
+      if (db) { try { db.close(); } catch { /* already closed */ } }
+    }
+  };
+}
+
 /**
  * Build the projects server for the bot the door's guard verified (read from the caller context).
- * A relayed (contained) session gets refusing page-fetch and web-search seams; see the header.
+ * A relayed (contained) session gets a refusing web-search seam and, unless CROW_BOT_DOOR_FETCH is
+ * on, a refusing page-fetch seam; see the header.
  *
  * @param {{instructions?: string, verifyActor?: Function, createServer?: Function, caller?: object,
- *   fetchPage?: Function, webSearch?: Function}} [options]
+ *   fetchPage?: Function, webSearch?: Function, env?: object, createDb?: Function, readDef?: Function,
+ *   doorFetch?: object}} [options]
+ *   `doorFetch` is createRelayedDoorFetch's test seam: only its `limiter`, `localTable`, `lookup`,
+ *   `request`, `egress` and `fetchPage` keys are read, never `botId` or the egress list, which come
+ *   from the verified bot (the list re-read from its verified definition on every fetch). The
+ *   production mount (boot/mcp-mounts.js) passes none of these, and nothing in a request reaches them.
  */
 export function createProjectsBotServer(options = {}) {
   if (options.verifyActor !== undefined && typeof options.verifyActor !== "function") {
@@ -366,7 +413,21 @@ export function createProjectsBotServer(options = {}) {
   const { actor, relayed } = doorBot(PROJECTS_BOT_TOKEN_SCOPE, options.caller);
   const build = typeof options.createServer === "function" ? options.createServer : createProjectServer;
   const seams = relayed
-    ? { fetchPage: refusedFetch, webSearch: refusedSearch }
+    ? {
+      fetchPage: doorFetchFlagOn(options.env || process.env)
+        ? createRelayedDoorFetch({
+          ...doorFetchSeams(options.doorFetch),
+          botId: actor.id,
+          readEgress: verifiedEgressReader({
+            botId: actor.id,
+            createDb: typeof options.createDb === "function" ? options.createDb : () => createDbClient(options.dbPath),
+            readDef: typeof options.readDef === "function" ? options.readDef : readVerifiedBotDef,
+          }),
+          env: options.env || process.env,
+        })
+        : refusedFetch,
+      webSearch: refusedSearch,
+    }
     : {
       ...(typeof options.fetchPage === "function" ? { fetchPage: options.fetchPage } : {}),
       ...(typeof options.webSearch === "function" ? { webSearch: options.webSearch } : {}),

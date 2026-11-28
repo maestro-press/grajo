@@ -33,9 +33,10 @@
  *     hashed. A row that moved under the decision answers `credential_changed`, never an approval.
  *
  * The inject rules are validated here with the same rules the egress relay applies to its `inject`
- * option (scripts/pi-bots/pi_egress.mjs): that module cannot be imported from the gateway (it is a bot
- * runtime script), so the rules are duplicated on purpose and a test drives both with the same bad
- * input list. A rule without path prefixes, or with a bare `/` that names no segment, is refused: an
+ * option (scripts/pi-bots/pi_egress.mjs). The gateway can import that module (it already loads it
+ * through the bot runtime, and servers/gateway/door-page-fetch.js imports it directly); these rules
+ * were written as a separate copy before that, and a test drives both with the same bad input list
+ * so they stay equal. A rule without path prefixes, or with a bare `/` that names no segment, is refused: an
  * empty prefix list would put the credential everywhere on the host, which is the thing the list
  * exists to prevent.
  *
