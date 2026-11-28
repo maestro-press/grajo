@@ -104,7 +104,7 @@ const SETTING_KEYS = new Set(["url", "method", "itemsPath", "credential", "userA
 const USER_AGENT_RE = /^[\x20-\x7e]{1,120}$/;
 
 /** Is this a User-Agent this block may send? The shape above, and the value is the words it reads as. */
-function userAgentOk(value) {
+export function userAgentOk(value) {
   return typeof value === "string" && USER_AGENT_RE.test(value) && value.trim() === value;
 }
 
