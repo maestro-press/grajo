@@ -465,11 +465,73 @@ export function databaseLinkProblem(dbPaths) {
 }
 
 /**
+ * Reviewed stdio integrations that never open crow.db or tasks.db, so a block of EXACTLY the
+ * reviewed shape does not make a core-doors bot "need the database" (decideCoreDoors). Such a
+ * block stays a stdio child inside the database-free sandbox; nothing about it is rewritten.
+ * An entry is added only after a review that its server never opens crow.db or tasks.db.
+ *
+ * `env` is the exact allow-set of env NAMES. Besides the integration's own key, it holds only what
+ * the bot writer (mcp_writer.mjs) adds to EVERY stdio block of a contained spawn:
+ *   CROW_ACTOR_KIND / _BOT_ID / _BOT_NAME / _THREAD  applyActorEnv: who the bot is (identity, no path)
+ *   CROW_STORAGE_FROM_HOST  the "no shared storage" marker; pinned to "0" (`envValues`), since "1"
+ *                           means the engine piped storage credentials into the block
+ * Nothing database-related is allowed (no CROW_DB_PATH, CROW_JOURNAL_MODE, CROW_DATA_DIR).
+ * `cwd` is not allowed at all: the writer sets none on a canonical block, and a cwd could point at
+ * the data directory. Any key outside {command, args, env} fails (fail closed: an unknown key is
+ * unreviewed behaviour).
+ *
+ * The match is strict on purpose: `type` and `disabled` are NOT allowed, so a block carrying either
+ * fails closed (a disabled block is skipped before this check anyway). So does a `brave-search`
+ * block derived from mcp-addons.json (addonSpawnBlock: a `cwd` plus an absolute resolved command);
+ * only the canonical `npx` shape matches.
+ *
+ * Limit of `npx -y`: the bot controls its sandbox cwd, home and npm cache, so `npx -y` can be made
+ * to run bot-planted code. That is not new, and under noDb the child gains nothing the bot does not
+ * already hold (no database is bound). A later hardening is to pin an installed absolute bin.
+ *
+ * The env check in isNoDbIntegrationBlock is DEFENCE IN DEPTH. The guarantee that no database
+ * reaches the child is the contain plan's `noDb` (no crow.db / tasks.db bind). Nobody may relax the
+ * plan on the strength of this env check.
+ */
+export const NO_DB_INTEGRATIONS = Object.freeze({
+  "brave-search": Object.freeze({
+    command: "npx",
+    args: Object.freeze(["-y", "@modelcontextprotocol/server-brave-search"]),
+    env: Object.freeze(["BRAVE_API_KEY", "CROW_ACTOR_KIND", "CROW_ACTOR_BOT_ID", "CROW_ACTOR_BOT_NAME", "CROW_ACTOR_THREAD", "CROW_STORAGE_FROM_HOST"]),
+    envValues: Object.freeze({ CROW_STORAGE_FROM_HOST: "0" }),
+  }),
+});
+
+const NO_DB_BLOCK_KEYS = Object.freeze(["command", "args", "env"]);
+
+/** True when `block` is the stdio block the reviewed no-database integration `name` is pinned to. */
+export function isNoDbIntegrationBlock(name, block) {
+  if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(NO_DB_INTEGRATIONS, name)) return false;
+  const spec = NO_DB_INTEGRATIONS[name];
+  if (!block || typeof block !== "object" || Array.isArray(block)) return false;
+  if (!Object.keys(block).every((k) => NO_DB_BLOCK_KEYS.includes(k))) return false; // incl. url, cwd, type, disabled
+  if (block.command !== spec.command) return false;
+  if (!Array.isArray(block.args) || block.args.length !== spec.args.length || !spec.args.every((a, i) => block.args[i] === a)) return false;
+  if (block.env === undefined) return true;
+  if (!block.env || typeof block.env !== "object" || Array.isArray(block.env)) return false;
+  // Resolved database locations: a value naming one is never reviewed-shape.
+  const dbPath = process.env.CROW_DB_PATH ? resolveSqlitePath(process.env.CROW_DB_PATH) : botsDbPath();
+  const dirs = [dirname(dbPath), process.env.CROW_DATA_DIR].filter((d) => typeof d === "string" && d.length > 1);
+  for (const [k, v] of Object.entries(block.env)) {
+    if (!spec.env.includes(k) || typeof v !== "string") return false;
+    if (/\.db/i.test(v) || v.includes(dbPath) || dirs.some((d) => v.includes(d))) return false;
+    if (Object.prototype.hasOwnProperty.call(spec.envValues, k) && v !== spec.envValues[k]) return false;
+  }
+  return true;
+}
+
+/**
  * The all-or-nothing decision for ONE spawn (design D5a): `noDb` is true only when the opt-in is
- * requested AND every active server in the FINAL config is a gateway door block, so the sandbox
+ * requested AND every active server in the FINAL config is a gateway door or a reviewed no-db
+ * integration (NO_DB_INTEGRATIONS), so the sandbox
  * can hold no database at all. Otherwise the whole opt-in is inert (the caller rebuilds without
  * door blocks and keeps the bind). Computed once per spawn by writeBotMcp; the same object feeds
- * the MCP config and the contain plan, so they cannot disagree. Pure.
+ * the MCP config and the contain plan, so they cannot disagree. Not pure: isNoDbIntegrationBlock reads process.env (botsDbPath).
  *
  * @param {{requested: boolean, mcpServers: object, botLabel?: string, gatewayPort?: number}} a
  * @returns {{requested: boolean, noDb: boolean, blockers: string[], doorUnavailable: string[], warning: string|null}}
@@ -481,6 +543,7 @@ export function decideCoreDoors({ requested, mcpServers, botLabel, gatewayPort }
   for (const [name, block] of Object.entries(mcpServers || {})) {
     if (!block || typeof block !== "object" || block.disabled === true) continue;
     if (isDoorServedBlock(name, block, gatewayPort)) continue;
+    if (isNoDbIntegrationBlock(name, block)) continue; // a reviewed integration that never opens the database
     // A listed name as a stdio block (a door with no token yet) is "door unavailable"; a listed name
     // whose http block points anywhere but its door (a collision) needs the database like any other.
     if (DOOR_SERVED_SERVERS.includes(name) && (block.command || typeof block.url !== "string" || block.url === "")) doorUnavailable.push(name);
