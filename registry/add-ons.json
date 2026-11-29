@@ -466,7 +466,7 @@
     {
       "id": "brave-search",
       "name": "Brave Search",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Web search for research and fact-checking",
       "type": "mcp-server",
       "author": "Crow",
@@ -478,10 +478,9 @@
       ],
       "icon": "search",
       "server": {
-        "command": "npx",
+        "command": "node",
         "args": [
-          "-y",
-          "@modelcontextprotocol/server-brave-search"
+          "/usr/local/lib/crow-mcp/brave-search-0.6.2/node_modules/@modelcontextprotocol/server-brave-search/dist/index.js"
         ],
         "envKeys": [
           "BRAVE_API_KEY"

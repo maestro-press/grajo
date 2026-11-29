@@ -26,6 +26,7 @@ function twoInstances() {
     "crow-tasks":   { command: "n", args: ["server/index.js"], cwd: join(A, "bundles", "tasks"), env: { CROW_TASKS_DB_PATH: join(A, "data", "tasks.db") } },
     "crow-rookery": { command: "n", args: ["server/index.js"], cwd: join(A, "bundles", "rookery"), env: {} },
     "brave-search": { command: "npx", args: ["-y", "srv"], cwd: "/home/x", env: { BRAVE_API_KEY: "k" } },
+    "github":       { command: "npx", args: ["-y", "gh"], cwd: "/home/x", env: { GITHUB_PERSONAL_ACCESS_TOKEN: "k" } },
     "gws":          { command: "g", args: [], optIn: true, env: {} },
   } }));
   const sessionDir = join(dir, "session");
@@ -79,7 +80,7 @@ test("a selected core server is rebound to this instance's database", () => {
 test("closed-world: every unselected canonical server is disabled", () => {
   const f = twoInstances();
   const { json, res } = write({ tools: { crow_mcp: ["crow-memory"] } }, f);
-  for (const name of ["crow-tasks", "crow-rookery", "brave-search", "gws"]) {
+  for (const name of ["crow-tasks", "crow-rookery", "brave-search", "github", "gws"]) {
     assert.deepEqual(json.mcpServers[name], { disabled: true }, `${name} must be disabled`);
   }
   assert.ok(res.disabled.includes("brave-search"));
@@ -117,9 +118,16 @@ test("RESOLUTION ORDER: the catalog wins over canonical for the same name", () =
 
 test("a non-Crow server is carried through untouched", () => {
   const f = twoInstances();
-  const { json } = write({ tools: { crow_mcp: ["brave-search"] } }, f);
-  assert.equal(json.mcpServers["brave-search"].env.BRAVE_API_KEY, "k");
-  assert.equal(json.mcpServers["brave-search"].cwd, "/home/x");
+  const { json } = write({ tools: { crow_mcp: ["github"] } }, f);
+  assert.equal(json.mcpServers["github"].env.GITHUB_PERSONAL_ACCESS_TOKEN, "k");
+  assert.equal(json.mcpServers["github"].cwd, "/home/x");
+});
+
+test("a selected brave-search npx block is never carried through for a bot (only the pinned install runs)", () => {
+  const f = twoInstances();
+  const { json, res } = write({ tools: { crow_mcp: ["brave-search"] } }, f);
+  assert.deepEqual(json.mcpServers["brave-search"], { disabled: true });
+  assert.ok(res.warnings.includes("[no-db] brave-search: only the pinned install may run; the npx block was left out"));
 });
 
 test("minted: a catalog server also present in canonical is NOT minted", () => {

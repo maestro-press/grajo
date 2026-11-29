@@ -31,7 +31,9 @@ test("legacy env sources still spawn", () => {
   assert.deepEqual(github.requires, []);
 
   const brave = sources.find((s) => s.id === "brave-search");
-  assert.deepEqual(brave.args, ["-y", "@modelcontextprotocol/server-brave-search"]);
+  // the pinned root-owned install (scripts/pi-bots/brave-pin.mjs), never npx
+  assert.equal(brave.command, "node");
+  assert.deepEqual(brave.args, ["/usr/local/lib/crow-mcp/brave-search-0.6.2/node_modules/@modelcontextprotocol/server-brave-search/dist/index.js"]);
   assert.deepEqual(brave.env, { BRAVE_API_KEY: "test-token-2" });
 
   const arxiv = sources.find((s) => s.id === "arxiv");
