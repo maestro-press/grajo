@@ -29,6 +29,11 @@
  *    Cleared (the key removed) when a boot has no boot notice.
  *    Flags are written through `setAddonWallsFlag`, which takes a fixed
  *    allowlist of keys and keeps every other key of the document.
+ *  - `modelOps: { <id>: { embeddings: "<provider>/<model>" } }` — the owner's
+ *    grant of one model operation through the gateway's model door
+ *    (servers/shared/addon-model-door.js). Only an op that table defines, with
+ *    one exact `<provider>/<model>` value, counts; anything else reads as no
+ *    grant. Written through `setModelOps` (scripts/cli/addon-model-op.js).
  *
  * A change found before Crow's own next write is handed to the one outside
  * listener, or held in a small queue while there is none (the watch starts at
@@ -41,6 +46,8 @@
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+import { isAddonModelGrantValue, isAddonModelOp } from "./addon-model-door.js";
 
 /**
  * The operator's wall switches (the kill switch and the per-host default). They
@@ -101,12 +108,12 @@ export function writeAddonWalls(crowHome, obj) {
   chmodSync(path, 0o600);
   // The bytes just written are the new baseline (no second read, so nothing can
   // slip in between): Crow's own write is never reported as an outside one.
-  knownStates.set(path, { hash: hashOf(body), modes: effectiveModes(doc), other: otherSignature(doc) });
+  knownStates.set(path, { hash: hashOf(body), modes: effectiveModes(doc), modelOps: effectiveModelOps(doc), other: otherSignature(doc) });
 }
 
 // --- the known state, and a change made outside Crow -----------------------
 
-/** The known state per file path: `{ hash, modes, other }`, hash null for a missing file. */
+/** The known state per file path: `{ hash, modes, modelOps, other }`, hash null for a missing file. */
 const knownStates = new Map();
 
 /** Test seam: the listener the store hands an outside change to. */
@@ -141,6 +148,24 @@ function effectiveModes(doc) {
 }
 
 /**
+ * The effective model-op grants of one document: `{ id: { op: "<provider>/<model>" } }`,
+ * only for a slug id, an op the code table defines and a well-formed value.
+ */
+function effectiveModelOps(doc) {
+  const all = doc && typeof doc === "object" && !Array.isArray(doc) ? doc.modelOps : null;
+  if (!all || typeof all !== "object" || Array.isArray(all)) return {};
+  const out = {};
+  for (const [id, ops] of Object.entries(all)) {
+    if (!isAddonId(id) || !ops || typeof ops !== "object" || Array.isArray(ops)) continue;
+    for (const [op, value] of Object.entries(ops)) {
+      if (!isAddonModelOp(op) || !isAddonModelGrantValue(value)) continue;
+      (out[id] ||= {})[op] = value;
+    }
+  }
+  return out;
+}
+
+/**
  * The file as bytes: its sha256 (`null` when missing) and the modes it reads as.
  * A file that cannot be read for another reason throws — the caller then reports
  * nothing rather than inventing a change.
@@ -151,12 +176,13 @@ function fileState(crowHome) {
     bytes = readFileSync(addonWallsPath(crowHome));
   } catch (err) {
     if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") throw err;
-    return { hash: null, modes: {}, other: otherSignature({}) };
+    return { hash: null, modes: {}, modelOps: {}, other: otherSignature({}) };
   }
   const doc = parseDoc(bytes);
   return {
     hash: hashOf(bytes),
     modes: effectiveModes(doc),
+    modelOps: effectiveModelOps(doc),
     other: otherSignature(doc),
   };
 }
@@ -217,7 +243,11 @@ export function rememberAddonWalls(crowHome) {
  * else changed (the flags, `keptData`), and the known state moves to the new
  * content so one change is reported once. Never throws.
  *
- * @returns {{modesChanged: Array<{id:string,from:string|null,to:string|null}>, otherChanged: boolean}|null}
+ * `modelOpsChanged` names every model-op grant that moved, per add-on and op.
+ * A `modelOps` edit also counts in `otherChanged` (the notice's existing
+ * "other settings" line), so the notice reports it with today's wording.
+ *
+ * @returns {{modesChanged: Array<{id:string,from:string|null,to:string|null}>, modelOpsChanged: Array<{id:string,op:string,from:string|null,to:string|null}>, otherChanged: boolean}|null}
  */
 export function checkAddonWallsOutside(crowHome) {
   const path = addonWallsPath(crowHome);
@@ -238,9 +268,21 @@ export function checkAddonWallsOutside(crowHome) {
     if (from === to) continue;
     modesChanged.push({ id, from, to });
   }
+  const opsBefore = known?.modelOps || {};
+  const modelOpsChanged = [];
+  for (const id of [...new Set([...Object.keys(opsBefore), ...Object.keys(next.modelOps)])].sort()) {
+    const a = opsBefore[id] || {};
+    const b = next.modelOps[id] || {};
+    for (const op of [...new Set([...Object.keys(a), ...Object.keys(b)])].sort()) {
+      const from = a[op] ?? null;
+      const to = b[op] ?? null;
+      if (from !== to) modelOpsChanged.push({ id, op, from, to });
+    }
+  }
   // An edit that moves no mode is still somebody else's: the first-walled-boot
-  // flag and the kept-data list are reported as one "other settings" change.
-  return { modesChanged, otherChanged: (known?.other ?? otherSignature({})) !== next.other };
+  // flag, the kept-data list and the model-op grants are reported as one
+  // "other settings" change.
+  return { modesChanged, modelOpsChanged, otherChanged: (known?.other ?? otherSignature({})) !== next.other };
 }
 
 /**
@@ -303,6 +345,71 @@ export function setWallMode(crowHome, id, mode) {
   const modes = doc.modes && typeof doc.modes === "object" && !Array.isArray(doc.modes) ? { ...doc.modes } : {};
   modes[id] = mode;
   doc.modes = modes;
+  writeAddonWalls(crowHome, doc);
+  return true;
+}
+
+/**
+ * The owner's model-op grant for one add-on: the exact `<provider>/<model>` it
+ * may call `op` on, or null. Read from the file on every call (a revoke lands on
+ * the next request); a missing, unreadable or malformed file is no grant.
+ */
+export function addonModelOpGrant(crowHome, id, op) {
+  try {
+    if (!isAddonId(id) || !isAddonModelOp(op)) return null;
+    const ops = effectiveModelOps(readAddonWalls(crowHome))[id];
+    return ops && Object.prototype.hasOwnProperty.call(ops, op) ? ops[op] : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Every effective model-op grant in the file, `{ id: { op: value } }` (for the CLI's `show`). */
+export function addonModelOpGrants(crowHome) {
+  try { return effectiveModelOps(readAddonWalls(crowHome)); } catch { return {}; }
+}
+
+/**
+ * The document for a writer that must keep every key: `{}` for a missing file,
+ * null for a file that exists but cannot be read or does not parse to an object
+ * (writing over it would drop whatever it holds).
+ */
+function readAddonWallsForWrite(crowHome) {
+  let bytes;
+  try {
+    bytes = readFileSync(addonWallsPath(crowHome));
+  } catch (err) {
+    return err?.code === "ENOENT" ? {} : null;
+  }
+  try {
+    const doc = JSON.parse(String(bytes));
+    return doc && typeof doc === "object" && !Array.isArray(doc) ? doc : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Grant (`value` = `<provider>/<model>`) or revoke (`value` = null) one model op
+ * for one add-on, keeping every other key of the document. False for an id, an
+ * op or a value this file may not hold, and for a file that exists but does not
+ * parse (nothing is written over it).
+ */
+export function setModelOps(crowHome, id, op, value) {
+  if (!isAddonId(id) || !isAddonModelOp(op)) return false;
+  if (value !== null && !isAddonModelGrantValue(value)) return false;
+  const doc = readAddonWallsForWrite(crowHome);
+  if (!doc) return false;
+  const all = doc.modelOps && typeof doc.modelOps === "object" && !Array.isArray(doc.modelOps) ? { ...doc.modelOps } : {};
+  const ops = all[id] && typeof all[id] === "object" && !Array.isArray(all[id]) ? { ...all[id] } : {};
+  if (value === null) {
+    if (!Object.prototype.hasOwnProperty.call(ops, op) && !Object.prototype.hasOwnProperty.call(all, id)) return true;
+    delete ops[op];
+  } else {
+    ops[op] = value;
+  }
+  if (Object.keys(ops).length) all[id] = ops; else delete all[id];
+  if (Object.keys(all).length) doc.modelOps = all; else delete doc.modelOps;
   writeAddonWalls(crowHome, doc);
   return true;
 }

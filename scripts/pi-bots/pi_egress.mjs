@@ -38,6 +38,7 @@ import { createServer, connect as netConnect, isIP, BlockList } from "node:net";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isDoorPath, RELAY_SOURCE_V4, ADDON_RELAY_SOURCE_V4 } from "../../servers/shared/bot-doors.js";
+import { ADDON_MODEL_HEADER, ADDON_MODEL_STRIP_HEADERS } from "../../servers/shared/addon-model-door.js";
 import { createStreamRedactor, createTaintDetector, redactHeaderValues } from "./pi_inject_redact.mjs";
 import { TTS_PORT_EXCEPTION, addrInCidr, bridgeSubnetsFromInterfaces } from "../addon-sandbox/listener-owner.mjs";
 import { spawnSync, execFile } from "node:child_process";
@@ -752,6 +753,13 @@ function normalizeAddon(raw) {
   return {
     id: String(raw.id ?? "?"),
     isDoor: typeof raw.isDoor === "function" ? raw.isDoor : () => false,
+    // The owner's model-op grant (servers/shared/addon-model-door.js): its own exact
+    // predicate, ORed with the door predicate, and the spawn's model token, which
+    // the relay injects on a matching request only.
+    modelDoor: raw.modelDoor && typeof raw.modelDoor === "object" && typeof raw.modelDoor.allows === "function"
+      && typeof raw.modelDoor.token === "string" && /^[0-9a-f]{64}$/.test(raw.modelDoor.token)
+      ? { allows: raw.modelDoor.allows, token: raw.modelDoor.token }
+      : null,
     internet: raw.internet === true,
     loopback: splices(raw.loopback),
     hosts: targets(raw.hosts),
@@ -1341,8 +1349,18 @@ export function createEgressRelay(o) {
   }
 
   /** The headers sent upstream: end-to-end only, and a body is always framed. */
-  function upstreamHeaders(req) {
+  function upstreamHeaders(req, modelToken = null) {
     const out = endToEnd(req.headers, { request: true });
+    if (addon) {
+      // The model token header is the relay's alone: a client copy never passes,
+      // and on a model-op request the door's provider/pin/hop headers and any
+      // bearer go too before the spawn's own token is set.
+      delete out[ADDON_MODEL_HEADER];
+      if (modelToken) {
+        for (const name of ADDON_MODEL_STRIP_HEADERS) delete out[name];
+        out[ADDON_MODEL_HEADER] = modelToken;
+      }
+    }
     // The client's own framing is hop-by-hop and was stripped above. A decoded
     // body written after headers with no framing is a SECOND request on the
     // gateway's wire, so re-declare what the client already used.
@@ -1352,7 +1370,7 @@ export function createEgressRelay(o) {
     return out;
   }
 
-  function forwardDoor(req, res) {
+  function forwardDoor(req, res, modelToken = null) {
     // Relay-wide: a flood of bot connections must not become a flood of
     // upstream sockets either.
     if (upstreamLive >= maxUpstream) return refuseUnavailable(req, res, "relay upstream cap " + maxUpstream);
@@ -1360,7 +1378,7 @@ export function createEgressRelay(o) {
     try {
       up = httpRequest({
         host: "127.0.0.1", port: gatewayPort, localAddress: addon ? ADDON_RELAY_SOURCE_V4 : RELAY_SOURCE_V4,
-        method: req.method, path: req.url, headers: upstreamHeaders(req),
+        method: req.method, path: req.url, headers: upstreamHeaders(req, modelToken),
         // No pooling: the mark belongs to this request's socket, and a pooled
         // socket would outlive the request that earned it.
         agent: false,
@@ -2173,13 +2191,19 @@ export function createEgressRelay(o) {
     if (addon) {
       // An add-on gets NO bot doors: only the predicate the wall computed, and
       // only for a target shape that cannot be rewritten into another route.
+      let modelOp = false;
       if (doorFilter) {
         if (!safeDoorTarget(req.url)) return refuseDoor(req, res, "not a door");
-        let door = false;
-        try { door = cfg.isDoor(req.url, req.method) === true; } catch { door = false; }
+        if (cfg.modelDoor) {
+          try { modelOp = cfg.modelDoor.allows(req.url, req.method) === true; } catch { modelOp = false; }
+        }
+        let door = modelOp;
+        if (!door) {
+          try { door = cfg.isDoor(req.url, req.method) === true; } catch { door = false; }
+        }
         if (!door) return refuseDoor(req, res, "not a door");
       }
-      return forwardDoor(req, res);
+      return forwardDoor(req, res, modelOp ? cfg.modelDoor.token : null);
     }
     if (doorFilter && !isDoorPath(req.url)) return refuseDoor(req, res, "not a door");
     forwardDoor(req, res);

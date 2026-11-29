@@ -721,6 +721,8 @@ export function createWallContext({
         installDir,
         dataSubdir,
         ...(brokerActor ? { brokerDoor: brokerActor } : {}),
+        // A prepare run never opens the model door (spawn.mjs reads this).
+        ...(purpose === "warmup" ? { purpose } : {}),
         selfTargets: await selfTargets(),
         listenerOwner: listenerOwnerFor(id),
         containerOwner: containerOwnerFor(id),

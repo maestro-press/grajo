@@ -30,7 +30,10 @@ import { ADDON_DOORS, clearAddonDoorToken, doorPredicateFor, mintAddonDoorToken 
 import {
   brokerDoorPredicateFor, clearBrokerDoorToken, isBrokerDoorAddon, mintBrokerDoorToken,
 } from "../../servers/shared/addon-broker-doors.js";
-import { wallModeOverride } from "../../servers/shared/addon-walls-file.js";
+import { addonModelOpGrant, wallModeOverride } from "../../servers/shared/addon-walls-file.js";
+import {
+  ADDON_MODEL_OPS, addonModelPredicateFor, clearAddonModelToken, mintAddonModelToken,
+} from "../../servers/shared/addon-model-door.js";
 import { createEgressRelay } from "../pi-bots/pi_egress.mjs";
 import { probePiSandbox, scrubSandboxEnv } from "../pi-bots/pi_sandbox.mjs";
 import { buildSeccompProgram, seccompSupported } from "../pi-bots/pi_seccomp.mjs";
@@ -168,7 +171,9 @@ function openSeccompProgram(build, tmpdirFn) {
  * @param {{names: string[], addrs: string[]}} [o.selfTargets]
  * @param {Function} [o.listenerOwner]
  * @param {Function} [o.containerOwner]
- * @param {object} [o.deps] { probe, buildPlan, createRelay, seccompSupported, buildSeccompProgram, mintToken, clearToken, tmpdir }
+ * @param {object} [o.deps] { probe, buildPlan, createRelay, seccompSupported, buildSeccompProgram, mintToken, clearToken,
+ *                            modelGrant, mintModelToken, clearModelToken, log, tmpdir }
+ * @param {"run"|"warmup"} [o.purpose] a prepare run ("warmup") never gets a model token
  * @returns {Promise<object>} a WallResult
  * @throws {AddonWallRefused}
  */
@@ -237,6 +242,10 @@ export async function wrapAddonSpawn(o = {}) {
   const mintBrokerToken = typeof deps.mintBrokerToken === "function" ? deps.mintBrokerToken : mintBrokerDoorToken;
   const clearBrokerToken = typeof deps.clearBrokerToken === "function" ? deps.clearBrokerToken : clearBrokerDoorToken;
   const tmpdirFn = typeof deps.tmpdir === "function" ? deps.tmpdir : osTmpdir;
+  const log = typeof deps.log === "function" ? deps.log : (line) => console.log(line);
+  const modelGrant = typeof deps.modelGrant === "function" ? deps.modelGrant : addonModelOpGrant;
+  const mintModelToken = typeof deps.mintModelToken === "function" ? deps.mintModelToken : mintAddonModelToken;
+  const clearModelToken = typeof deps.clearModelToken === "function" ? deps.clearModelToken : clearAddonModelToken;
 
   const profile = o.profile && typeof o.profile === "object" ? o.profile : {};
   const net = profile.network && typeof profile.network === "object" ? profile.network : {};
@@ -246,6 +255,8 @@ export async function wrapAddonSpawn(o = {}) {
     addrs: Array.isArray(o.selfTargets?.addrs) ? [...o.selfTargets.addrs] : [],
   };
 
+  // The relay (and with it any path to the gateway port) exists only when the add-on reaches something.
+  const needsNet = net.internet === true || hosts.length > 0;
   const stdioExtra = [];
   let relayDir = null;
   let relay = null;
@@ -253,6 +264,9 @@ export async function wrapAddonSpawn(o = {}) {
   // "owner" = the add-on's own door slot (addon-doors.js); "broker" = a broker child's own
   // credential (addon-broker-doors.js). Never both.
   let tokenKind = null;
+  // The model-op token (addon-model-door.js): separate from, and beside, the door token above.
+  let modelToken = null;
+  let modelOps = [];
   let cleaned = false;
 
   /** Close every host fd still in `stdioExtra` (the number is dropped first). */
@@ -281,6 +295,9 @@ export async function wrapAddonSpawn(o = {}) {
     } else if (token) {
       try { clearToken(id, token); } catch { /* nothing held */ }
     }
+    if (modelToken) {
+      try { clearModelToken(modelToken); } catch { /* nothing held */ }
+    }
     if (relayDir) {
       try { rmSync(relayDir, { recursive: true, force: true }); } catch { /* already gone */ }
     }
@@ -288,7 +305,6 @@ export async function wrapAddonSpawn(o = {}) {
 
   try {
     // 1. The relay socket dir, only when this add-on reaches anything.
-    const needsNet = net.internet === true || hosts.length > 0;
     if (needsNet) {
       relayDir = mkdtempSync(join(tmpdirFn(), "crow-addon-net-" + process.pid + "-" + id + "-"));
     }
@@ -312,6 +328,32 @@ export async function wrapAddonSpawn(o = {}) {
       }
     }
 
+    // 2b. The owner's model-op grant (`modelOps` in addon-walls.json), read fail-closed:
+    // an unreadable file or a broken entry is no grant. A grant mints this spawn's own
+    // model token; the gateway reads the grant again on every call.
+    // A prepare run (purpose "warmup") never gets one. The gateway port is reached the
+    // way a door-only add-on reaches it: through the add-on's own network block (the
+    // relay exists only when the profile reaches something). A granted add-on with no
+    // network block gets no token, and the operator gets one line saying so.
+    if (o.purpose !== "warmup") {
+      for (const op of Object.keys(ADDON_MODEL_OPS)) {
+        let granted = null;
+        try { granted = modelGrant(o.crowHome, id, op); } catch { granted = null; }
+        if (typeof granted === "string" && granted) modelOps.push(op);
+      }
+    }
+    if (modelOps.length && !needsNet) {
+      modelOps = [];
+      try { log(`[addon-wall] ${id}: model access is granted, but the add-on has no network block, so the model door stays closed`); } catch { /* logging never changes the wall */ }
+    }
+    if (modelOps.length) {
+      try { modelToken = mintModelToken(id); } catch { modelToken = null; }
+      if (typeof modelToken !== "string" || !/^[0-9a-f]{64}$/.test(modelToken)) {
+        modelToken = null;
+        throw new AddonWallRefused("add-on refused: the door token could not be minted");
+      }
+    }
+
     // 3. The file side of the wall.
     const plan = buildPlan({
       id,
@@ -326,6 +368,7 @@ export async function wrapAddonSpawn(o = {}) {
       selfTargets: [...selfTargets.names, ...selfTargets.addrs],
       relayDir,
       doorTokenFd: token ? -1 : undefined,
+      modelDoor: modelToken !== null,
       fdBase: 5,
       installDir: o.installDir,
       dataSubdir: o.dataSubdir,
@@ -397,6 +440,8 @@ export async function wrapAddonSpawn(o = {}) {
         addon: {
           id,
           isDoor: token && tokenKind === "broker" ? brokerDoorPredicateFor(id) : token ? doorPredicateFor(id) : () => false,
+          // ORed with isDoor in the relay; the token is injected on a matching request only.
+          modelDoor: modelToken ? { allows: addonModelPredicateFor(modelOps), token: modelToken } : null,
           internet: net.internet === true,
           loopback,
           hosts: listed,
