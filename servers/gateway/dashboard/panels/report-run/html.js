@@ -1,13 +1,14 @@
 /**
  * The report run page's markup (R2-1): the report's title, the run's status and (when it failed) its
- * error, the version the run wrote in an inert frame, and the list of the run's own links.
+ * error, the version the run wrote in an inert frame, and the list of the allowed links the document carries.
  *
  * THE FRAME IS THE POINT. The generic artifact viewer must stay link-inert for every artifact, and the
  * artifact origin's sandbox may not name `allow-popups` (tests/artifact-origin.test.js asserts it), so
  * this page carries its own frame: `sandbox="allow-popups allow-popups-to-escape-sandbox"`, no scripts,
  * no same-origin, no forms, a CSP of its own inside the srcdoc, and EVERY href stripped from the
- * document before it goes in. A link in the stored version is text here; the run's real links are listed
- * under the frame, on the page itself, from `report_versions.allowed_links_json`.
+ * document before it goes in. A link in the stored version is text here; the allowed links the document
+ * carries (a target that is in `report_versions.allowed_links_json`, in document order) are listed
+ * under the frame, on the page itself.
  *
  * Every value that came from a row goes through `escapeHtml`, the document included: the whole srcdoc is
  * written as one escaped attribute value.

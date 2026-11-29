@@ -26,7 +26,7 @@ const { createDbClient } = await import("../servers/db.js");
 const panel = (await import("../servers/gateway/dashboard/panels/report-run.js")).default;
 const { frameDocument, FRAME_SANDBOX } = await import("../servers/gateway/dashboard/panels/report-run/html.js");
 const {
-  BACK_TO_PROJECT_LINE, LINKS_IN_RUN_HEADING, RUN_VIEW_MISSING_LINE, VERSION_NOT_AVAILABLE_LINE,
+  BACK_TO_PROJECT_LINE, LINKS_IN_RUN_HEADING, RUN_VIEW_MISSING_LINE, VERSION_NOT_AVAILABLE_LINE, moreLinksLine,
 } = await import("../servers/gateway/reports/email/copy.js");
 const { initArtifactsTables } = await import("../bundles/artifacts/server/init-tables.js");
 const { primeSecretValues } = await import("../servers/shared/secret-values.js");
@@ -94,7 +94,7 @@ async function base(db) {
 
 /** The artifact tables, one document artifact with version 2, and the run's version row for it. */
 async function withVersion(db, {
-  markdown = "# Weekly listings\n\n- one",
+  markdown = "# Weekly listings\n\n- [one](https://ok.example.com/x)",
   allowedLinks = ["https://ok.example.com/x"],
   artifactId = "art-1",
   n = 2,
@@ -342,7 +342,10 @@ test("a markdown link in the version is inert inside the srcdoc", async () => {
 test("the allowed links are listed on the page, not in the frame", async () => {
   const db = await freshDb();
   await base(db);
-  await withVersion(db, { allowedLinks: ["https://ok.example.com/x", "http://also.example.com/y?z=1"] });
+  await withVersion(db, {
+    allowedLinks: ["https://ok.example.com/x", "http://also.example.com/y?z=1"],
+    markdown: "# L\n\n[a](https://ok.example.com/x) and <http://also.example.com/y?z=1>",
+  });
   const { html } = await view(db);
   assert.ok(html.includes(LINKS_IN_RUN_HEADING));
   assert.ok(html.includes(
@@ -358,11 +361,71 @@ test("a javascript: URL in the recorded links is not listed", async () => {
   await base(db);
   await withVersion(db, {
     allowedLinks: ["javascript:alert(1)", "https://ok.example.com/x", "data:text/html,<b>x</b>"],
+    markdown: "[a](javascript:alert(1)) [b](https://ok.example.com/x)",
   });
   const { html } = await view(db);
   assert.ok(!html.includes("javascript:"), "not as an href, not as text");
   assert.ok(!html.includes("data:text/html"), "and no data: URL either");
   assert.ok(html.includes('href="https://ok.example.com/x"'), "the real link is still there");
+});
+
+const listedLinks = (html) => [...html.matchAll(/<li><a href="([^"]*)"/g)].map((m) => m[1]);
+
+test("allowed links the document does not carry are not listed", async () => {
+  const db = await freshDb();
+  await base(db);
+  await withVersion(db, {
+    allowedLinks: ["https://a.example.com/1", "https://b.example.com/2"],
+    markdown: "see [one](https://b.example.com/2)",
+  });
+  const { html } = await view(db);
+  assert.deepEqual(listedLinks(html), ["https://b.example.com/2"]);
+});
+
+test("document order is kept and duplicates are removed", async () => {
+  const db = await freshDb();
+  await base(db);
+  await withVersion(db, {
+    allowedLinks: ["https://a.example.com/1", "https://b.example.com/2", "https://c.example.com/3"],
+    markdown: "[c](https://c.example.com/3) <https://a.example.com/1> [c2](https://c.example.com/3)\n\nhttps://b.example.com/2",
+  });
+  const { html } = await view(db);
+  assert.deepEqual(listedLinks(html), [
+    "https://c.example.com/3", "https://a.example.com/1", "https://b.example.com/2",
+  ]);
+});
+
+test("a document link that is not in the allow-list is not listed", async () => {
+  const db = await freshDb();
+  await base(db);
+  await withVersion(db, {
+    allowedLinks: ["https://a.example.com/1"],
+    markdown: "[x](https://evil.example.com/z) [a](https://a.example.com/1)",
+  });
+  const { html } = await view(db);
+  assert.deepEqual(listedLinks(html), ["https://a.example.com/1"]);
+  assert.ok(!html.includes('href="https://evil.example.com/z"'));
+});
+
+test("the cap and the more line still apply when the document carries more than the cap", async () => {
+  const db = await freshDb();
+  await base(db);
+  const urls = Array.from({ length: 230 }, (_, i) => `https://e.example.com/${i}`);
+  await withVersion(db, {
+    allowedLinks: [...urls, "https://unused.example.com/q"],
+    markdown: urls.map((u, i) => `- [i${i}](${u})`).join("\n"),
+  });
+  const { html } = await view(db);
+  assert.equal(listedLinks(html).length, 200);
+  assert.ok(html.includes(moreLinksLine(30)), "30 more, not counting the uncarried one");
+});
+
+test("the links section is hidden when the document carries no allowed link", async () => {
+  const db = await freshDb();
+  await base(db);
+  await withVersion(db, { allowedLinks: ["https://a.example.com/1"], markdown: "# No links here" });
+  const { html } = await view(db);
+  assert.ok(!html.includes(LINKS_IN_RUN_HEADING));
 });
 
 test("a run's error text is redacted before it is shown", async () => {
