@@ -83,7 +83,7 @@ import { effectiveReadPaths } from "./bot-read-paths.mjs";
 import { MCP_CONFIG_FD, mcpConfigDelivery } from "./mcp-delivery.mjs";
 import { botSessionEnv } from "./actor-env.mjs";
 import { impliedServers, LOCKED_TURN_KINDS, lockedTurnKindOf, isLockedTurnTools, lockedTurnMcpConfig, resolvedLockedTurnDir } from "./mcp_writer.mjs";
-import { SECRETS_SERVER, finalizeCoreDoors } from "./crow-server-catalog.mjs";
+import { SECRETS_SERVER, finalizeCoreDoors, finishPinnedIntegrationEnv } from "./crow-server-catalog.mjs";
 import { gatewayHint as resolveGatewayHint } from "./gateways/index.mjs";
 // C-11: the per-turn world assembly (identity + spawn readiness) lives in
 // bot-world.mjs so P2's interactive engine can build the SAME world without
@@ -1754,6 +1754,20 @@ export class PiRpc {
     // dir. So the fd is closed HERE, before the spawn, and stdio[7] is never
     // set. In every case the fd is closed in the parent once bwrap has it (and
     // on every failure path, through _runContainCleanup).
+    // Pinned reviewed integrations (brave-search): the allowlisted env over pi's FINAL env
+    // (proxy names copied, every other name blanked), right before the config reaches pi. The
+    // values it adds pass the same reviewed-shape check finalizeCoreDoors judged above.
+    if (opts.mcpConfig) {
+      const pinned = finishPinnedIntegrationEnv(opts.mcpConfig, launch.env);
+      if (pinned.changed) {
+        opts = Object.assign({}, opts, { mcpConfig: pinned.mcpConfig });
+        if (!fdMode) {
+          const cfgPath = join(sessionDir, ".mcp.json");
+          try { unlinkSync(cfgPath); } catch { /* absent */ }
+          writeFileSync(cfgPath, JSON.stringify(pinned.mcpConfig, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+        }
+      }
+    }
     let seccompFdHost = null;
     let bindFds = null;
     const gitFdBound = gitFd != null && launch.wrapper === "bwrap" && launch.pidNamespace === true

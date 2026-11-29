@@ -37,7 +37,8 @@ test("every service bundle passes validateManifest with its connect method", () 
 test("new bundles start at 1.0.0; home-assistant and obsidian are 1.1.0", () => {
   for (const id of NEW_IDS) {
     const m = manifest(id);
-    assert.equal(m.version, "1.0.0", id);
+    // brave-search 1.0.1: the launch moved to the pinned root-owned install (installed copies refresh on the bump)
+    assert.equal(m.version, id === "brave-search" ? "1.0.1" : "1.0.0", id);
     assert.equal(m.type, "mcp-server", id);
     assert.equal(m.author, "Crow", id);
   }
@@ -58,7 +59,8 @@ test("server commands match the retired integrations catalog", () => {
     trello: ["npx", ["-y", "mcp-server-trello"]],
     "canvas-lms": ["npx", ["-y", "mcp-canvas-lms"]],
     github: ["npx", ["-y", "@modelcontextprotocol/server-github"]],
-    "brave-search": ["npx", ["-y", "@modelcontextprotocol/server-brave-search"]],
+    // the pinned root-owned install, never npx (scripts/pi-bots/brave-pin.mjs)
+    "brave-search": ["node", ["/usr/local/lib/crow-mcp/brave-search-0.6.2/node_modules/@modelcontextprotocol/server-brave-search/dist/index.js"]],
     notion: ["npx", ["-y", "@notionhq/notion-mcp-server"]],
     discord: ["npx", ["-y", "mcp-discord"]],
     zotero: ["uvx", ["zotero-mcp"]],

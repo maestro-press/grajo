@@ -45,6 +45,7 @@ import { tmpdir } from "node:os";
 import { spawn } from "node:child_process";
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
+import { BRAVE_PIN_ENTRY } from "../scripts/pi-bots/brave-pin.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const BUNDLES = join(ROOT, "bundles");
@@ -125,7 +126,10 @@ function installBundle({ id, srcDir, home }) {
 
   const serverEntry = manifest.server?.command === "node" && typeof manifest.server.args?.[0] === "string"
     && !manifest.server.args[0].startsWith("-") ? manifest.server.args[0] : null;
-  if (serverEntry) add(join(dest, serverEntry), serverEntry, "server");
+  // The one reviewed exception (scripts/lib/bundle-contract.mjs): brave-search's server is the
+  // pinned root-owned install, a system path outside every bundle, not bundle code to scan.
+  const pinnedEntry = id === "brave-search" && serverEntry === BRAVE_PIN_ENTRY && manifest.server.args.length === 1;
+  if (serverEntry && !pinnedEntry) add(join(dest, serverEntry), serverEntry, "server");
 
   const panelRel = panelSourcePath(manifest, id);
   const copiedSources = new Set();

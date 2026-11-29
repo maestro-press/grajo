@@ -42,7 +42,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { botsDbPath } from "./instance-paths.mjs";
 import { mintRemoteBlocks } from "./remote-blocks.mjs";
-import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, addonBrokerWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks } from "./crow-server-catalog.mjs";
+import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, addonBrokerWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks, pinNoDbIntegrations } from "./crow-server-catalog.mjs";
 // The reviewed, code-held storage-consumer table (STORAGE_ENV_CONSUMERS): a bundle manifest's
 // `needs` only ASKS — the grant also needs the id on this list, so a store add-on can never
 // take this instance's storage credentials by declaring a need in its (operator-writable)
@@ -1439,6 +1439,22 @@ function writeBotMcpPass(def, opts, doorsOn) {
     if (!block || block.disabled === true || !block.command) continue;
     if (sharedStorageIds.includes(name)) continue; // decided above (hydrated, or off with a warning)
     block.env = { ...block.env, [STORAGE_FROM_HOST_ENV]: "0" };
+  }
+  // ---- pinned reviewed integrations (brave-search): check the root-owned install, pin the env ----
+  // Last, so the env it pins is the env the child gets. A failed check leaves the block out
+  // (pinNoDbIntegrations); the names it blanks include every npm_config_* name pi could inherit
+  // (this process's env, the def's spawn_env, and the contain plan's npm_config_cache).
+  {
+    const inheritedNames = [...Object.keys(process.env), ...Object.keys((def && def.spawn_env) || {})];
+    const pin = pinNoDbIntegrations(built.json.mcpServers, { inheritedNames, check: opts.noDbPinCheck });
+    for (const name of pin.dropped) {
+      for (const list of [built.servers, built.journalGuarded, built.minted]) {
+        const i = list.indexOf(name);
+        if (i >= 0) list.splice(i, 1);
+      }
+      if (!built.disabled.includes(name)) built.disabled.push(name);
+    }
+    built.warnings.push(...pin.warnings);
   }
   // S6-CROW: opts.write === false is fd delivery (mcp-delivery.mjs) — the
   // config is returned for the bridge to pipe to pi, NOTHING is written, and a

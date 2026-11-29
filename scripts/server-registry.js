@@ -12,6 +12,9 @@ import { readFileSync, existsSync } from "fs";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 
+// Leaf module (node built-ins only): the pinned brave-search entry script.
+import { BRAVE_PIN_ENTRY } from "./pi-bots/brave-pin.mjs";
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 export const ROOT = resolve(__dirname, "..");
 
@@ -273,8 +276,10 @@ export const EXTERNAL_SERVERS = [
   },
   {
     name: "brave-search",
-    command: "npx",
-    args: ["-y", "@modelcontextprotocol/server-brave-search"],
+    // The pinned root-owned install (scripts/ops/brave-pin/install.sh), never npx: see
+    // scripts/pi-bots/brave-pin.mjs and docs/developers/brave-search-pin.md.
+    command: "node",
+    args: [BRAVE_PIN_ENTRY],
     envKeys: ["BRAVE_API_KEY"],
     envMap: { BRAVE_API_KEY: "BRAVE_API_KEY" },
     mcpEnv: { BRAVE_API_KEY: "${BRAVE_API_KEY}" },

@@ -29,6 +29,7 @@ import {
   resolveEnvValue,
 } from "../server-registry.js";
 import { botsDbPath, resolveSqlitePath } from "./instance-paths.mjs";
+import { BRAVE_PIN_DIR, BRAVE_PIN_ENTRY, BRAVE_PIN_ENTRY_REL, isBlankedEnvName, PINNED_CHILD_BLANKED_ENV, PINNED_KEEP_INHERITED, PINNED_PROXY_ENV, verifyPinnedInstall } from "./brave-pin.mjs";
 import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor } from "./actor-sig.mjs";
 // Leaf module (no imports): the core bot doors' rollout rule, shared with the gateway's door guard.
 import { coreDoorsRequested } from "../../servers/shared/core-doors-flag.js";
@@ -467,7 +468,8 @@ export function databaseLinkProblem(dbPaths) {
 /**
  * Reviewed stdio integrations that never open crow.db or tasks.db, so a block of EXACTLY the
  * reviewed shape does not make a core-doors bot "need the database" (decideCoreDoors). Such a
- * block stays a stdio child inside the database-free sandbox; nothing about it is rewritten.
+ * block stays a stdio child inside the database-free sandbox (a pinned one gets its env pinned by
+ * pinNoDbIntegrations, nothing else).
  * An entry is added only after a review that its server never opens crow.db or tasks.db.
  *
  * `env` is the exact allow-set of env NAMES. Besides the integration's own key, it holds only what
@@ -482,47 +484,172 @@ export function databaseLinkProblem(dbPaths) {
  *
  * The match is strict on purpose: `type` and `disabled` are NOT allowed, so a block carrying either
  * fails closed (a disabled block is skipped before this check anyway). So does a `brave-search`
- * block derived from mcp-addons.json (addonSpawnBlock: a `cwd` plus an absolute resolved command);
- * only the canonical `npx` shape matches.
+ * block derived from mcp-addons.json (addonSpawnBlock: a `cwd` plus an absolute resolved command).
  *
- * Limit of `npx -y`: the bot controls its sandbox cwd, home and npm cache, so `npx -y` can be made
- * to run bot-planted code. That is not new, and under noDb the child gains nothing the bot does not
- * already hold (no database is bound). A later hardening is to pin an installed absolute bin.
+ * The reviewed shape is the PINNED install (scripts/pi-bots/brave-pin.mjs): `command` is exactly
+ * the bare string "node" (resolve-command.js's rule: the gateway's own process.execPath; pi finds
+ * it through the PATH the writer pins in the block, see pinNoDbIntegrations) and `args` is exactly
+ * the absolute entry script of the root-owned tree that scripts/ops/brave-pin/install.sh lays out.
+ * No `cwd`: node resolves the script's imports from the script's own directory chain, never from
+ * the working directory. The old `npx -y` shape is never run for a bot any more (npx ran code out
+ * of the bot cache, which every contained bot can write): pinNoDbIntegrations leaves it out.
+ *
+ * A pinned block's env is an allowlist (brave-pin.mjs): `envExact` (exactly `true`; pi-lab then
+ * hands the child only the block's env plus PATH, HOME, TMPDIR), PATH pinned to the gateway node's
+ * own directory, the proxy names (PINNED_PROXY_ENV) copied from the spawn env, the key and the
+ * writer's names above, and every OTHER name set to "" (the fallback for a pi-lab without
+ * envExact). HOME and TMPDIR are inherited, never set by the block.
  *
  * The env check in isNoDbIntegrationBlock is DEFENCE IN DEPTH. The guarantee that no database
  * reaches the child is the contain plan's `noDb` (no crow.db / tasks.db bind). Nobody may relax the
  * plan on the strength of this env check.
  */
+const WRITER_ENV = Object.freeze(["CROW_ACTOR_KIND", "CROW_ACTOR_BOT_ID", "CROW_ACTOR_BOT_NAME", "CROW_ACTOR_THREAD", "CROW_STORAGE_FROM_HOST"]);
 export const NO_DB_INTEGRATIONS = Object.freeze({
   "brave-search": Object.freeze({
-    command: "npx",
-    args: Object.freeze(["-y", "@modelcontextprotocol/server-brave-search"]),
-    env: Object.freeze(["BRAVE_API_KEY", "CROW_ACTOR_KIND", "CROW_ACTOR_BOT_ID", "CROW_ACTOR_BOT_NAME", "CROW_ACTOR_THREAD", "CROW_STORAGE_FROM_HOST"]),
+    command: "node",
+    args: Object.freeze([BRAVE_PIN_ENTRY]),
+    env: Object.freeze(["BRAVE_API_KEY", ...WRITER_ENV]),
     envValues: Object.freeze({ CROW_STORAGE_FROM_HOST: "0" }),
+    pinned: Object.freeze({ dir: BRAVE_PIN_DIR, entryRel: BRAVE_PIN_ENTRY_REL }),
   }),
 });
 
 const NO_DB_BLOCK_KEYS = Object.freeze(["command", "args", "env"]);
+const PINNED_BLOCK_KEYS = Object.freeze(["command", "args", "env", "envExact"]);
+
+/** The directory of the node binary bare "node" resolves to (resolve-command.js: process.execPath). */
+export function pinnedNodeDir() {
+  const rc = resolveAddonCommand("node");
+  return dirname(rc.command);
+}
+
+/** command + args of the reviewed shape only (no env, no key check). */
+function hasReviewedLaunch(spec, block) {
+  return block.command === spec.command && Array.isArray(block.args) && block.args.length === spec.args.length
+    && spec.args.every((a, i) => block.args[i] === a);
+}
 
 /** True when `block` is the stdio block the reviewed no-database integration `name` is pinned to. */
 export function isNoDbIntegrationBlock(name, block) {
   if (typeof name !== "string" || !Object.prototype.hasOwnProperty.call(NO_DB_INTEGRATIONS, name)) return false;
   const spec = NO_DB_INTEGRATIONS[name];
   if (!block || typeof block !== "object" || Array.isArray(block)) return false;
-  if (!Object.keys(block).every((k) => NO_DB_BLOCK_KEYS.includes(k))) return false; // incl. url, cwd, type, disabled
-  if (block.command !== spec.command) return false;
-  if (!Array.isArray(block.args) || block.args.length !== spec.args.length || !spec.args.every((a, i) => block.args[i] === a)) return false;
+  const keys = spec.pinned ? PINNED_BLOCK_KEYS : NO_DB_BLOCK_KEYS;
+  if (!Object.keys(block).every((k) => keys.includes(k))) return false; // incl. url, cwd, type, disabled
+  if ("envExact" in block && block.envExact !== true) return false;
+  if (!hasReviewedLaunch(spec, block)) return false;
   if (block.env === undefined) return true;
   if (!block.env || typeof block.env !== "object" || Array.isArray(block.env)) return false;
   // Resolved database locations: a value naming one is never reviewed-shape.
   const dbPath = process.env.CROW_DB_PATH ? resolveSqlitePath(process.env.CROW_DB_PATH) : botsDbPath();
   const dirs = [dirname(dbPath), process.env.CROW_DATA_DIR].filter((d) => typeof d === "string" && d.length > 1);
+  const namesDb = (v) => /\.db/i.test(v) || v.includes(dbPath) || dirs.some((d) => v.includes(d));
   for (const [k, v] of Object.entries(block.env)) {
-    if (!spec.env.includes(k) || typeof v !== "string") return false;
-    if (/\.db/i.test(v) || v.includes(dbPath) || dirs.some((d) => v.includes(d))) return false;
+    if (typeof v !== "string") return false;
+    if (spec.pinned) {
+      if (PINNED_KEEP_INHERITED.includes(k)) return false; // inherited from pi, never set by the block
+      if (k === "PATH") { if (v !== pinnedNodeDir()) return false; continue; }
+      if (PINNED_PROXY_ENV.includes(k)) { if (namesDb(v)) return false; continue; }
+      if (!spec.env.includes(k)) { if (v !== "") return false; continue; } // every other name: blanked
+    }
+    if (!spec.env.includes(k)) return false;
+    if (namesDb(v)) return false;
     if (Object.prototype.hasOwnProperty.call(spec.envValues, k) && v !== spec.envValues[k]) return false;
   }
   return true;
+}
+
+/** The fixed operator line for a brave-search (or other pinned) block that is not the pinned launch. */
+export const WARN_PINNED_ONLY = (name) => `[no-db] ${name}: only the pinned install may run; the npx block was left out`;
+
+/** The block's env with the allowlist applied over `names`: kept, copied proxy, pinned PATH, else "". */
+function allowlistEnv(spec, env, names, proxySource) {
+  const out = {};
+  for (const [k, v] of Object.entries(env || {})) out[k] = v;
+  const all = new Set([...Object.keys(out), ...PINNED_CHILD_BLANKED_ENV, ...names]);
+  for (const k of all) {
+    if (typeof k !== "string" || k === "" || k === "PATH" || PINNED_KEEP_INHERITED.includes(k)) continue;
+    if (spec.env.includes(k)) continue; // the key and the writer's own names keep their values
+    if (PINNED_PROXY_ENV.includes(k)) {
+      if (proxySource && typeof proxySource[k] === "string") out[k] = proxySource[k];
+      continue; // never blanked: inherited when present, absent otherwise
+    }
+    if (isBlankedEnvName(k) || names.includes(k) || k in out) out[k] = "";
+  }
+  for (const k of PINNED_KEEP_INHERITED) delete out[k];
+  out.PATH = pinnedNodeDir();
+  return out;
+}
+
+/**
+ * The writer's last pass over a BOT config (contained or not) for every pinned reviewed integration.
+ * Mutates `mcpServers`:
+ *   - a block under that name that is not the pinned launch (the old `npx -y` block from the
+ *     operator's pi config, an add-on copy) is left OUT ({disabled: true}) with one fixed line
+ *     (WARN_PINNED_ONLY). Exception: an add-on copy whose command is the gateway node's own resolved
+ *     path (addonSpawnBlock resolves "node" to process.execPath and adds a cwd) and whose args are
+ *     exactly the pinned entry is rewritten to the bare shape (command "node", no cwd, no pin);
+ *   - the pinned install is checked (verifyPinnedInstall, fail closed). A failure leaves the block
+ *     out with one line naming the failed check, never a value;
+ *   - on a pass, `envExact: true` and the allowlisted env (allowlistEnv) over every name the writer
+ *     can see (`inheritedNames`: this process's env, the def's spawn_env) plus the fixed list. The
+ *     proxy names are added at spawn time from the final pi env (finishPinnedIntegrationEnv).
+ *
+ * @param {object} mcpServers
+ * @param {{inheritedNames?: string[], check?: (spec: object) => (string|null)}} [o]
+ * @returns {{warnings: string[], dropped: string[]}}
+ */
+export function pinNoDbIntegrations(mcpServers, o = {}) {
+  const warnings = [];
+  const dropped = [];
+  const check = typeof o.check === "function" ? o.check : (spec) => verifyPinnedInstall(spec.pinned);
+  const nodeExec = resolveAddonCommand("node").command;
+  for (const [name, spec] of Object.entries(NO_DB_INTEGRATIONS)) {
+    if (!spec.pinned) continue;
+    const block = mcpServers && mcpServers[name];
+    if (!block || typeof block !== "object" || block.disabled === true) continue;
+    const launchOk = (block.command === spec.command || (block.command === nodeExec && !block.url))
+      && hasReviewedLaunch({ ...spec, command: block.command }, block);
+    if (!launchOk) {
+      mcpServers[name] = { disabled: true };
+      dropped.push(name);
+      warnings.push(WARN_PINNED_ONLY(name));
+      continue;
+    }
+    let failed;
+    try { failed = check(spec); } catch { failed = "fs"; }
+    if (failed) {
+      mcpServers[name] = { disabled: true };
+      dropped.push(name);
+      warnings.push(`[no-db] ${name}: the pinned install failed its ${String(failed).replace(/[^a-z]/g, "")} check; left out`);
+      continue;
+    }
+    mcpServers[name] = { command: spec.command, args: [...spec.args], envExact: true,
+      env: allowlistEnv(spec, block.env, (o.inheritedNames || []).filter((k) => typeof k === "string"), null) };
+  }
+  return { warnings, dropped };
+}
+
+/**
+ * Spawn time (bridge.mjs, right before pi starts, once its env is final): every pinned block gets
+ * the proxy names the spawn env carries and "" for every other name in that env (the allowlist
+ * over the env pi really has). Returns a NEW config (the input is not mutated) and whether
+ * anything changed. A block that is not the pinned launch is not touched (the writer already left
+ * it out). The result still passes isNoDbIntegrationBlock.
+ */
+export function finishPinnedIntegrationEnv(mcpConfig, spawnEnv) {
+  const servers = (mcpConfig && mcpConfig.mcpServers) || {};
+  let changed = false;
+  const next = { ...servers };
+  for (const [name, spec] of Object.entries(NO_DB_INTEGRATIONS)) {
+    const block = servers[name];
+    if (!spec.pinned || !block || typeof block !== "object" || block.disabled === true || !hasReviewedLaunch(spec, block)) continue;
+    const env = allowlistEnv(spec, block.env, Object.keys(spawnEnv || {}), spawnEnv || {});
+    next[name] = { ...block, envExact: true, env };
+    changed = true;
+  }
+  return { changed, mcpConfig: changed ? { ...mcpConfig, mcpServers: next } : mcpConfig };
 }
 
 /**

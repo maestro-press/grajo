@@ -28,6 +28,8 @@ import { safeSignupUrl } from "../../servers/gateway/dashboard/shared/api-key-ca
 // The loader/injection env names live in one import-free leaf module, shared with
 // routes/bundles.js (which never copies one into an mcp-addons entry).
 import { isLoaderEnvName } from "../../servers/shared/loader-env.js";
+// Leaf module (node built-ins only).
+import { BRAVE_PIN_ENTRY } from "../pi-bots/brave-pin.mjs";
 
 const schema = JSON.parse(
   readFileSync(new URL("../../registry/manifest.schema.json", import.meta.url), "utf8"),
@@ -583,7 +585,10 @@ export function validateManifest(manifest, bundleDir, opts = {}) {
   if (manifest && manifest.server && typeof manifest.server === "object") {
     const command = manifest.server.command;
     const arg0 = Array.isArray(manifest.server.args) ? manifest.server.args[0] : undefined;
-    if (command === "node" && typeof arg0 === "string" && !arg0.startsWith("-") && !fileExists(bundleDir, arg0)) {
+    // One reviewed exception: the pinned root-owned brave-search install (scripts/pi-bots/brave-pin.mjs),
+    // an exact system path outside every bundle, laid out by scripts/ops/brave-pin/install.sh. Only the
+    // brave-search bundle, and only as its single argument.
+    if (command === "node" && typeof arg0 === "string" && !arg0.startsWith("-") && !(manifest.id === "brave-search" && arg0 === BRAVE_PIN_ENTRY && manifest.server.args.length === 1) && !fileExists(bundleDir, arg0)) {
       errors.push(`server entry "${arg0}" not found`);
     }
   }
