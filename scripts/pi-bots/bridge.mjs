@@ -32,7 +32,7 @@ import { NARROWING_LOCK, ALLOW_ONLY_PREFIX, mentionsLock, allowEntryMatches } fr
 import { nonPerchChannels, effectiveShellMode } from "../../servers/shared/bot-permission-policy.js";
 import { createStderrDiag } from "./pi-stderr-diag.mjs";
 import { classifierPolicyBlock, normalizeStoredBashPolicy } from "../../servers/shared/bot-bash-policy.js";
-import { buildBotBaseEnv, botEnvScrubbed, PEER_CREDENTIAL_ENV, stripPeerCredentialEnv } from "../../servers/shared/bot-env.js";
+import { buildBotBaseEnv, botEnvScrubbed, PEER_CREDENTIAL_ENV, stripPeerCredentialEnv, OWNER_ONLY_ADDON_ENV } from "../../servers/shared/bot-env.js";
 import { appendDates } from "../../servers/shared/relative-dates.js";
 import { stripContextEcho } from "../../servers/gateway/voice/context-echo.js";
 import Database from "better-sqlite3";
@@ -535,8 +535,9 @@ export function filterSpawnEnvWithReport(def) {
     // CROW_MODEL_ROLES_FILE names the instance's role snapshot pi reads; a def
     // must not point pi at a file of its choosing.
     // PEER_CREDENTIAL_ENV (item 46 PR-B): no bot process may be pointed at the
-    // peer credential store.
-    if (/^PI_BOT_|^PIBOT_|^CROW_ACTOR_/.test(k) || k === "CROW_BOT_SESSION" || k === "CROW_PI_SANDBOX" || k === "CROW_PI_CONTAIN_BOTS" || k === "CROW_PI_CONTAIN_EXCLUDE" || k === "CROW_PI_CONTAIN_DATA_KEEP" || k === "CROW_PI_CONTAIN_NET" || k === "CROW_MODEL_ROLES_FILE" || PEER_CREDENTIAL_ENV.includes(k)) { stripped.push(k); continue; }
+    // peer credential store. OWNER_ONLY_ADDON_ENV: a def must not put its add-on copies
+    // in the gateway copy's owner mode (CROW_ADDON_HOST) or start pm-workspace's crons.
+    if (/^PI_BOT_|^PIBOT_|^CROW_ACTOR_/.test(k) || k === "CROW_BOT_SESSION" || k === "CROW_PI_SANDBOX" || k === "CROW_PI_CONTAIN_BOTS" || k === "CROW_PI_CONTAIN_EXCLUDE" || k === "CROW_PI_CONTAIN_DATA_KEEP" || k === "CROW_PI_CONTAIN_NET" || k === "CROW_MODEL_ROLES_FILE" || PEER_CREDENTIAL_ENV.includes(k) || OWNER_ONLY_ADDON_ENV.includes(k)) { stripped.push(k); continue; }
     // Loader hooks run code before pi starts (and a bot can edit its own def
     // through its DB-touching tools): never from a def. A NODE_OPTIONS made
     // only of heap-size flags is kept.
@@ -1165,6 +1166,9 @@ export class PiRpc {
     // Item 46 PR-B: whatever was merged above (an operator allow, passthrough,
     // extraEnv), pi never learns where the peer credential store is.
     stripPeerCredentialEnv(env);
+    // Nor does it (or any MCP child it starts) carry the gateway-supervised add-on marker or
+    // pm-workspace's cron switch (an operator allow or passthrough could have copied them).
+    for (const k of OWNER_ONLY_ADDON_ENV) delete env[k];
     // The bot's own project workspace (PI_BOT_WORKSPACE / _PROJECTS_ROOT /
     // _ID) for pi-lab's bash check: commands inside it are not "sensitive"
     // just for sitting under the instance's data dir. INTERACTIVE (Perch)

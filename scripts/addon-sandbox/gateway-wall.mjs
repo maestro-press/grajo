@@ -36,6 +36,7 @@ import { bridgeSubnetsFromInterfaces, identifyContainerAddr, identifyListener, l
 import { composePortsFrom, profileFor } from "./profile.mjs";
 import { AddonWallRefused, wrapAddonSpawn } from "./spawn.mjs";
 import { isBrokerDoorAddon } from "../../servers/shared/addon-broker-doors.js";
+import { OWNER_ONLY_STATE_DIRS } from "../../servers/shared/addon-doors.js";
 import { labelPhrase } from "./words.mjs";
 
 /** Another Crow home beside this one (`~/.crow`, `~/.crow-r2`, …). */
@@ -576,7 +577,7 @@ export function createWallContext({
    *                            projectId}; honoured only for a broker child of a reviewed broker-door add-on
    * @returns {Promise<object>} a WallResult
    */
-  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts, noDb = false, noStorage = false, stripActor = false, writeDirs = [], brokerDoor = null } = {}) {
+  async function startAddonWall({ id, entry, command, args, baseEnv = process.env, ownEnv = {}, kind = "addon", dataSubdir, purpose = "run", warmupHosts, noDb = false, noStorage = false, stripActor = false, writeDirs = [], brokerDoor = null, ownerState = false } = {}) {
     try {
       // The id names folders below the data dir and, for a built-in, the
       // checkout's own bundle: checked before anything touches the filesystem.
@@ -633,6 +634,12 @@ export function createWallContext({
       // Its prepare run already has none (above).
       const brokerChild = kind === "addon" && dataSubdir !== undefined && dataSubdir !== null;
       if (brokerChild) profile = { ...profile, doors: [] };
+      // Nor an owner-only state folder (OWNER_ONLY_STATE_DIRS: pm-workspace's send ledger) for ANY
+      // child but the owner's own copy: a broker child, a project-service child, every caller that
+      // does not pass `ownerState: true` (only spawnWalledAddonChild in owner mode does, proxy.js).
+      if (ownerState !== true && Array.isArray(profile.files?.state)) {
+        profile = { ...profile, files: { ...profile.files, state: profile.files.state.filter((n) => !OWNER_ONLY_STATE_DIRS.includes(n)) } };
+      }
       // ...except a REVIEWED broker door (servers/shared/addon-broker-doors.js, studio only): the
       // child gets a credential of its own, minted for its fixed bot actor in a store separate
       // from the owner's slot, admitting only the reviewed routes. Never for a prepare run.

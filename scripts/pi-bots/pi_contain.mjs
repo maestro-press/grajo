@@ -453,7 +453,7 @@ function otherInstanceHomes(home, crowHome, exists) {
  * `add(map, p, {write, label, policy})` (bind `p` at its resolved path, or
  * record the refusal in `refused`).
  */
-export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot, nodeBin, piLabDir, otherHomes, exists = existsSync, refused = [] } = {}) {
+export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot, nodeBin, piLabDir, otherHomes, exists = existsSync, refused = [], ownerStatePaths = [] } = {}) {
   const instanceSecrets = [];
   if (crowHome) {
     for (const n of ["secrets", "env", "peer-tokens.json", "android-keystore", ".keystore-env"]) instanceSecrets.push(join(crowHome, n));
@@ -462,6 +462,15 @@ export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot,
     // so the refusal has to name the nested folder itself. Only the token's own
     // folder is listed — the rest of `<crowHome>/<id>` stays bindable.
     instanceSecrets.push(join(crowHome, "coinbase", "install"));
+    // pm-workspace's send ledger: the one file that decides whether the owner's digest mail
+    // goes out (bundles/pm-workspace/server/send-ledger.js). A bot that could write it could
+    // stop or reset the cap, so no write_paths entry may ever bind it. The ONE exception is the
+    // add-on wall of pm-workspace's own OWNER copy, whose plan names it as a core state folder
+    // (`ownerStatePaths`: ADDON_STATE_DIRS minus OWNER_ONLY_STATE_DIRS for a broker child);
+    // a bot plan never passes it.
+    const ledgerDir = join(crowHome, "pm-workspace-state");
+    const ownerState = new Set((Array.isArray(ownerStatePaths) ? ownerStatePaths : []).map((p) => resolve(String(p))));
+    if (!ownerState.has(resolve(ledgerDir))) instanceSecrets.push(ledgerDir);
     try { for (const e of readdirSync(crowHome)) if (/-token$/.test(e)) instanceSecrets.push(join(crowHome, e)); } catch {}
   }
   const never = [...neverBound(home), ...instanceSecrets].map((p) => (exists(p) ? (() => { try { return realpathSync(p); } catch { return p; } })() : p));

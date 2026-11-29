@@ -58,6 +58,25 @@ export function stripPeerCredentialEnv(env) {
   return env;
 }
 
+/**
+ * Env names that only the gateway's own long-lived add-on copy may carry. `CROW_ADDON_HOST` is
+ * the positive "gateway-supervised" marker (proxy.js addonStdioEnv sets it last, and only on
+ * that copy): an add-on keeps its background work and its owner-only paths behind it. A bot's
+ * copy is started from the same mcp-addons.json entry, so a stored marker must never travel
+ * with it. `PM_RUN_CRON` is pm-workspace's "run the schedulers here" switch; a bot copy that
+ * carried it ran the digest cron (pm-workspace also gates its crons on the marker).
+ */
+export const OWNER_ONLY_ADDON_ENV = Object.freeze(["CROW_ADDON_HOST", "PM_RUN_CRON"]);
+
+/** `env` without the OWNER_ONLY_ADDON_ENV names. Returns the SAME object when none is present. */
+export function withoutOwnerOnlyAddonEnv(env) {
+  if (!env || typeof env !== "object") return env;
+  if (!OWNER_ONLY_ADDON_ENV.some((k) => Object.hasOwn(env, k))) return env;
+  const out = { ...env };
+  for (const k of OWNER_ONLY_ADDON_ENV) delete out[k];
+  return out;
+}
+
 export function botEnvScrubbed(env = process.env) {
   return String((env && env.CROW_BOT_ENV_PASSTHROUGH) || "") !== "1";
 }

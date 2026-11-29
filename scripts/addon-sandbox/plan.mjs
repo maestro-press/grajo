@@ -199,6 +199,9 @@ export function buildAddonPlan(o = {}) {
       home, crowHome, crowHomeReal, dataDir: dataReal,
       appRoot: o.appRoot, nodeBin: o.nodeBin, piLabDir: null, otherHomes: o.otherHomes,
       exists, refused,
+      // The core state folders this add-on's profile carries (a first-party ADDON_STATE_DIRS entry;
+      // a broker child's profile has the owner-only ones removed): bindable here only.
+      ownerStatePaths: statePaths,
     });
     const { forbidden, add, never } = policy;
 

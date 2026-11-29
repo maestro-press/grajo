@@ -5,6 +5,21 @@
  * everywhere). Safe to re-run on every server start.
  */
 
+/** Add a column only when it is missing (SQLite has no ADD COLUMN IF NOT EXISTS). Additive only. */
+async function addColumnIfMissing(db, table, column, decl) {
+  const present = async () => (await db.execute({ sql: `PRAGMA table_info(${table})`, args: [] })).rows.some((r) => r.name === column);
+  if (await present()) return;
+  try {
+    await db.execute({ sql: `ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`, args: [] });
+  } catch (err) {
+    // Two starts at once (the gateway's panel and the server child) can both see the column
+    // missing; the second ALTER then fails. That is fine once the column is really there.
+    if (/duplicate column name/i.test(String(err?.message)) && await present()) return;
+    console.error(`[pm-workspace init] ${table}.${column}:`, err.message);
+    throw err;
+  }
+}
+
 async function initTable(db, label, sql) {
   try {
     await db.executeMultiple(sql);
@@ -74,6 +89,36 @@ export async function initPmTables(db) {
       sent_via TEXT,
       created_at TEXT DEFAULT (datetime('now'))
     );
+  `);
+
+  // The send state of today's digest, reserved BEFORE the transport is handed the message:
+  // 'sending' -> 'sent' | 'failed' (retried, bounded) | 'unknown' (the server may have it; never
+  // resent). NULL is a row from before these columns (or a copy that did not send). send_code is a
+  // fixed code from mailer.js, never a server's text. Added in place: an existing install keeps
+  // every row it has.
+  await addColumnIfMissing(db, "pm_digests", "send_status", "TEXT");
+  await addColumnIfMissing(db, "pm_digests", "send_attempts", "INTEGER NOT NULL DEFAULT 0");
+  await addColumnIfMissing(db, "pm_digests", "send_code", "TEXT");
+  await addColumnIfMissing(db, "pm_digests", "reserved_at", "TEXT");
+
+  // A bot's copy of this server never sends mail: crow_pm_digest_send there queues one of these,
+  // and the owner's copy (the gateway-supervised one) picks it up. The row carries no subject,
+  // body or address — nothing a bot writes reaches the message. requester_claimed is what the
+  // bot's env said; nothing checks it. crow.db is writable by contained bots, so this table is
+  // never trusted for a decision: the file ledger (send-ledger.js) decides every send.
+  await initTable(db, "pm_send_requests", `
+    CREATE TABLE IF NOT EXISTS pm_send_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL DEFAULT 'digest',
+      requested_at TEXT NOT NULL,
+      requester_claimed TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      result_code TEXT,
+      digest_date TEXT,
+      handled_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_pm_send_requests_status ON pm_send_requests(status, id);
   `);
 
   await initTable(db, "pm_sync_state", `

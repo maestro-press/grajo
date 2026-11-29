@@ -19,7 +19,9 @@ import { createNote, getNote, listNotes, searchNotes } from "./notes.js";
 import { ocrNote } from "./ocr.js";
 import { indexNote } from "./memory-index.js";
 import { smtpConfigured } from "./mailer.js";
-import { preview, runDigest } from "./digest/index.js";
+import { preview, runDigest, queueDigestRequest } from "./digest/index.js";
+import { withMailLock } from "./digest/send-pass.js";
+import { isOwnerMode } from "./owner-mode.js";
 import { runSync } from "./sync/monday.js";
 import { loadSyncConfig } from "./sync/mapping.js";
 import * as planner from "./planner.js";
@@ -34,6 +36,10 @@ function errorText(t) {
 }
 
 export function createPmWorkspaceServer(db, options = {}) {
+  // Which copy this is (owner-mode.js). `options.env`, `options.loadConfig` and `options.digestOpts`
+  // are test seams; production reads process.env and the real config, mailer and ledger.
+  const env = options.env || process.env;
+  const ownerMode = () => isOwnerMode(env);
   const server = new McpServer(
     { name: "crow-pm-workspace", version: "1.0.0" },
     options.instructions ? { instructions: options.instructions } : undefined
@@ -164,8 +170,15 @@ export function createPmWorkspaceServer(db, options = {}) {
       force: z.boolean().default(false).describe("Re-run even if today's digest row already exists"),
     },
     async ({ force }) => {
-      const config = loadConfig();
-      const result = await runDigest(db, config, { force });
+      // Only the gateway-supervised copy sends. Any other copy (a bot's) queues a request that
+      // the owner's copy picks up; it reserves nothing, builds nothing and opens no connection.
+      if (!ownerMode()) {
+        const result = await queueDigestRequest(db, { requester: env.CROW_ACTOR_BOT_ID || null });
+        return text(JSON.stringify(result, null, 2));
+      }
+      // A forced re-send is capped per day in the file ledger (MAX_FORCE_PER_DAY).
+      const config = (options.loadConfig || loadConfig)();
+      const result = await withMailLock(() => runDigest(db, config, { ...(options.digestOpts || {}), force }));
       return text(JSON.stringify(result, null, 2));
     }
   );

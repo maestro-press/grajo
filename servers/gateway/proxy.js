@@ -7,6 +7,7 @@
  */
 
 import { resolveAddonCommand, checkLauncherArgs } from "../shared/resolve-command.js";
+import { ensureOwnerStateDirs } from "../shared/addon-state-dirs.js";
 import { withoutCredentialKeys } from "../shared/credentials-env.js";
 import { withoutLoaderEnv } from "../shared/loader-env.js";
 import { spawn } from "node:child_process";
@@ -859,6 +860,9 @@ export async function spawnWalledAddonChild(id, config, {
 } = {}) {
   const installDir = config.cwd || join(resolveCrowHome(), "bundles", id);
   const cwd = installDir;
+  // The owner copy's owner-only state folders exist BEFORE the wall is planned (a missing one gets
+  // no bind) and before an unwalled copy starts: the add-on never creates them itself.
+  if (ownerMode) ensureOwnerStateDirs(id, resolveCrowHome());
   const notWalled = (why) => Object.assign(new Error(`addon ${id}: not walled (${why})`), { code: "ADDON_NOT_WALLED" });
   const bad = (code, msg) => Object.assign(new Error(`addon ${id}: ${msg}`), { code });
   const dirs = checkWriteDirs(writeDirs);
@@ -933,6 +937,8 @@ export async function spawnWalledAddonChild(id, config, {
         entry: config,
         command: rc.command,
         args: config.args || [],
+        // Owner-only state folders (the pm-workspace send ledger) are bound for the owner's own copy only.
+        ownerState: ownerMode === true,
         // The wall builds the child env itself: the gateway env is read only
         // through its allowlist, never spread (defence in depth over Phase 0).
         baseEnv: process.env,

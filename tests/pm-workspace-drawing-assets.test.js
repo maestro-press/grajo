@@ -167,7 +167,7 @@ test("THIRD-PARTY-NOTICES names both libraries, versions, upstreams and MIT", ()
 
 test("the manifest version was bumped so installed copies refresh", () => {
   const manifest = JSON.parse(readFileSync(join(BUNDLE_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "1.0.5", "a version bump is what makes repairInstalledBundleAssets refresh the panel");
+  assert.equal(manifest.version, "1.0.6", "a version bump is what makes repairInstalledBundleAssets refresh the panel");
   const registry = JSON.parse(readFileSync(join(REPO_ROOT, "registry", "add-ons.json"), "utf8"));
   const entry = (registry["add-ons"] || []).find((e) => e.id === "pm-workspace");
   assert.ok(entry, "the registry carries pm-workspace");

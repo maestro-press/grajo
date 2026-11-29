@@ -78,6 +78,17 @@ function parseBody(req) {
   return req.body && typeof req.body === "object" ? req.body : {};
 }
 
+// The send ledger's folder is created by the GATEWAY's helper, never by the add-on's own code
+// (servers/shared/addon-state-dirs.js); this route runs in the gateway process.
+async function ensureLedgerFolder() {
+  try {
+    const mod = await import(pathToFileURL(join(APP_ROOT, "servers", "shared", "addon-state-dirs.js")).href);
+    mod.ensureOwnerStateDirs("pm-workspace", process.env.CROW_HOME || join(homedir(), ".crow"));
+  } catch {
+    // An app root without the helper: the ledger then refuses to send (LEDGER_UNWRITABLE).
+  }
+}
+
 function escapeHtml(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;")
@@ -380,6 +391,7 @@ ${isDrawing
     try {
       const body = parseBody(req);
       const config = mods.configMod.loadConfig();
+      if (!body.preview) await ensureLedgerFolder();
       const result = body.preview
         ? await mods.digestMod.preview(db, config)
         : await mods.digestMod.runDigest(db, config, { force: Boolean(body.force) });
