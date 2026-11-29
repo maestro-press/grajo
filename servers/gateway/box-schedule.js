@@ -47,6 +47,16 @@
  * spring-forward gap occupies nothing that day. An occurrence belongs to the
  * day it starts on.
  *
+ * Calendar v2 (additive). The file stays `{version: 1, bookings}`: a v2 booking
+ * is a v1 booking plus optional fields (`box`, `boxes`, `prod_impact`,
+ * `prod_note`, `ci_pause`, `deadman`, `gates`, `attended`, `keys`, `notes`,
+ * `requested_by`) and a weekly `recur`. Readers and writers here carry every
+ * booking row through untouched, so an older build reads and rewrites the same
+ * file without losing a field. `box` names a booking's box (default `local`;
+ * the registry is `<calendar dir>/boxes.json`, see `listBoxes`); conflicts and
+ * gaps are per box. Another box's booking can never be activated here
+ * (`box_not_local`): the hold file is this host's own.
+ *
  * A pending approval older than 12 h (the private engineering notes §7.10)
  * reads as declined without writing the file, so a stale request can never be
  * approved by waiting. Done, cancelled and lapsed bookings are pruned once
@@ -76,12 +86,30 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // A daily expansion never walks more than this many local days, so a corrupt
 // `until` far in the future cannot spin.
 const MAX_SERIES_DAYS = 800;
-const BOOKING_KINDS = Object.freeze(["window", "gpu-job", "manual", "audit"]);
+const BOOKING_KINDS = Object.freeze(["window", "gpu-job", "manual", "audit", "automation"]);
 const BOOKING_MODES = Object.freeze(["exclusive", "beside"]);
 const LIVE_STATUSES = Object.freeze(["booked", "active"]);
 const ALL_STATUSES = Object.freeze(["booked", "active", "done", "cancelled", "lapsed"]);
 const DAILY_RE = /^(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})$/;
 const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const WEEKLY_RE = /^([A-Za-z]{3}(?:\s*,\s*[A-Za-z]{3})*)\s+(\d{1,2}:\d{2}\s*-\s*\d{1,2}:\d{2})$/;
+const WEEKDAYS = Object.freeze(["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
+// Date#getDay(): 0 is Sunday.
+const WEEKDAY_OF_GETDAY = Object.freeze(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]);
+
+// Calendar v2 (additive; the file stays `version: 1`, see the file header).
+const LOCAL_BOX = "local";
+const BOX_ID_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const KEY_RE = /^[A-Za-z0-9._:-]{1,80}$/;
+const PROD_IMPACTS = Object.freeze(["none", "degraded", "down"]);
+const GATE_STATES = Object.freeze(["pending", "met", "failed"]);
+const MAX_BOXES = 8;
+const MAX_GATES = 32;
+const MAX_KEYS = 64;
+// C0 and C1 control characters plus DEL.
+const CONTROL_RE = /[\u0000-\u001f\u007f-\u009f]/;
+// Free text that may span lines: tab and newline are allowed there only.
+const CONTROL_NO_NEWLINE_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/;
 
 export class CalendarCorruptError extends Error {
   constructor(message = "the box calendar file is unreadable") {
@@ -209,6 +237,53 @@ function parseDaily(spec) {
 }
 
 /**
+ * `"Mon,Wed 19:00-21:00"` as `{days, text, spec}`: `days` is a Set of
+ * Date#getDay() numbers, `text` the canonical form (Monday-first, zero-padded
+ * clock). Null when malformed or a weekday repeats.
+ */
+function parseWeekly(value) {
+  if (typeof value !== "string") return null;
+  const m = WEEKLY_RE.exec(value.trim());
+  if (!m) return null;
+  const names = m[1].split(",").map((n) => n.trim().toLowerCase());
+  const days = new Set();
+  for (const name of names) {
+    const idx = WEEKDAYS.findIndex((w) => w.toLowerCase() === name);
+    if (idx < 0) return null;
+    const getDay = (idx + 1) % 7;
+    if (days.has(getDay)) return null;
+    days.add(getDay);
+  }
+  const spec = parseDaily(m[2]);
+  if (!spec) return null;
+  const ordered = WEEKDAYS.filter((_, idx) => days.has((idx + 1) % 7));
+  const clock = `${pad2(spec.startH)}:${pad2(spec.startM)}-${pad2(spec.endH)}:${pad2(spec.endM)}`;
+  return { days, spec, text: `${ordered.join(",")} ${clock}` };
+}
+
+/**
+ * The recurrence a `recur` object names: `{spec, days}` (`days` null for a
+ * daily series), or null when it is malformed. Exactly one of daily / weekly.
+ */
+function recurSpecOf(recur) {
+  if (!recur || typeof recur !== "object") return null;
+  const hasDaily = recur.daily !== undefined && recur.daily !== null;
+  const hasWeekly = recur.weekly !== undefined && recur.weekly !== null;
+  if (hasDaily === hasWeekly) return null;
+  if (hasDaily) {
+    const spec = parseDaily(recur.daily);
+    return spec ? { spec, days: null } : null;
+  }
+  const weekly = parseWeekly(recur.weekly);
+  return weekly ? { spec: weekly.spec, days: weekly.days } : null;
+}
+
+/** True when the series runs on local date (y, m, d). */
+function runsOn(rs, y, m, d) {
+  return rs.days == null || rs.days.has(new Date(y, m, d).getDay());
+}
+
+/**
  * The epoch ms of a local wall-clock time. A wall time that does not exist
  * (the spring-forward hour) resolves to the top of the next hour instead of
  * the shifted instant the Date constructor picks.
@@ -260,9 +335,10 @@ function* localDays(fromKey, toKey) {
  */
 function expandSeries(series, fromMs = null, toMs = null) {
   if (!series || !series.recur) return [];
-  const spec = parseDaily(series.recur.daily);
+  const rs = recurSpecOf(series.recur);
   const firstMs = msOf(series.start);
-  if (!spec || firstMs == null) return [];
+  if (!rs || firstMs == null) return [];
+  const spec = rs.spec;
   const lowerMs = Math.max(firstMs, (fromMs == null ? firstMs : fromMs) - DAY_MS);
   const untilKey = typeof series.until === "string" && DATE_KEY_RE.test(series.until) ? series.until : null;
   const upperKey = untilKey || localDayKey(toMs == null ? Date.now() : toMs);
@@ -270,6 +346,7 @@ function expandSeries(series, fromMs = null, toMs = null) {
   const out = [];
   const seen = new Set();
   for (const day of localDays(localDayKey(lowerMs), upperKey)) {
+    if (!runsOn(rs, day.y, day.m, day.d)) continue;
     const bounds = occurrenceBounds(day.y, day.m, day.d, spec);
     if (toMs != null && bounds.start >= toMs) break;
     const key = localDayKey(bounds.start);
@@ -309,6 +386,206 @@ function occurrenceEntry(series, occ) {
   delete entry.occurrences;
   if (occ.activated_at) entry.activated_at = occ.activated_at;
   return entry;
+}
+
+// ---------------------------------------------------------------------------
+// The box registry and the v2 booking fields.
+
+const LOCAL_BOX_ENTRY = Object.freeze({ id: LOCAL_BOX, label: "This box", enforcement: "local" });
+const warnedRegistries = new Set();
+
+function warnRegistryOnce(file, reason) {
+  const key = `${file}\n${reason}`;
+  if (warnedRegistries.has(key)) return;
+  warnedRegistries.add(key);
+  console.warn(`[box-schedule] ignoring the box registry ${file}: ${reason}`);
+}
+
+/** `<calendar dir>/boxes.json`, beside the calendar file `path`. */
+function registryPathFor(path) {
+  return join(dirname(path || schedulePath()), "boxes.json");
+}
+
+/**
+ * The boxes this calendar books. `local` (this instance's own box) is always
+ * first; extra boxes come from `<calendar dir>/boxes.json`
+ * (`{boxes: [{id, label?, enforcement: "mirror"}]}`). A missing file is just
+ * `local`. An unreadable or invalid file is ignored as a whole, with one
+ * warning per distinct problem: the calendar keeps working with `local` only.
+ * @returns {{id: string, label: string, enforcement: string}[]}
+ */
+export function listBoxes({ path = schedulePath() } = {}) {
+  const file = registryPathFor(path);
+  let text;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") warnRegistryOnce(file, `unreadable (${err && err.code ? err.code : "error"})`);
+    return [{ ...LOCAL_BOX_ENTRY }];
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    warnRegistryOnce(file, "not valid JSON");
+    return [{ ...LOCAL_BOX_ENTRY }];
+  }
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.boxes)) {
+    warnRegistryOnce(file, "no boxes array");
+    return [{ ...LOCAL_BOX_ENTRY }];
+  }
+  const out = [{ ...LOCAL_BOX_ENTRY }];
+  const seen = new Set([LOCAL_BOX]);
+  for (const entry of raw.boxes) {
+    const id = entry && typeof entry === "object" ? entry.id : undefined;
+    if (typeof id !== "string" || !BOX_ID_RE.test(id)) {
+      warnRegistryOnce(file, "a box id is not [a-z0-9][a-z0-9-]{0,31}");
+      return [{ ...LOCAL_BOX_ENTRY }];
+    }
+    if (seen.has(id)) {
+      warnRegistryOnce(file, `box id "${id}" is repeated or reserved`);
+      return [{ ...LOCAL_BOX_ENTRY }];
+    }
+    if (entry.enforcement !== "mirror") {
+      warnRegistryOnce(file, `box "${id}" must have enforcement "mirror"`);
+      return [{ ...LOCAL_BOX_ENTRY }];
+    }
+    const label = typeof entry.label === "string" && entry.label.trim() !== "" && entry.label.length <= 80
+      && !CONTROL_RE.test(entry.label) ? entry.label.trim() : id;
+    seen.add(id);
+    out.push({ id, label, enforcement: "mirror" });
+  }
+  return out;
+}
+
+/** The boxes a stored booking occupies. A legacy row (no box) is `local`. */
+function bookingBoxes(booking) {
+  if (booking && Array.isArray(booking.boxes) && booking.boxes.length > 0) {
+    const list = booking.boxes.filter((b) => typeof b === "string" && b !== "");
+    if (list.length > 0) return list;
+  }
+  if (booking && typeof booking.box === "string" && booking.box !== "") return [booking.box];
+  return [LOCAL_BOX];
+}
+
+function sharesBox(a, b) {
+  for (const box of a) if (b.includes(box)) return true;
+  return false;
+}
+
+/** A trimmed, control-free string within `max`, or null when absent/empty. */
+function cleanText(value, max, where, { multiline = false } = {}) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw badBooking(`book: ${where} must be a string`);
+  const text = value.trim();
+  if (text === "") return null;
+  if ((multiline ? CONTROL_NO_NEWLINE_RE : CONTROL_RE).test(text)) {
+    throw badBooking(`book: ${where} contains a control character`);
+  }
+  if (text.length > max) throw badBooking(`book: ${where} is longer than ${max} characters`);
+  return text;
+}
+
+function cleanBool(value, where) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "boolean") throw badBooking(`book: ${where} must be true or false`);
+  return value;
+}
+
+/**
+ * Validate the v2 booking fields. Returns only the fields that were given
+ * (`box` is always set), already trimmed and normalised; throws `bad_booking`
+ * (or `deadman_required`) otherwise.
+ */
+function validateExtras(input, registryIds) {
+  const out = {};
+  let boxList = null;
+  if (input.boxes !== undefined && input.boxes !== null) {
+    if (!Array.isArray(input.boxes) || input.boxes.length === 0 || input.boxes.length > MAX_BOXES) {
+      throw badBooking(`book: boxes must be a list of 1 to ${MAX_BOXES} box ids`);
+    }
+    boxList = input.boxes.map((b) => (typeof b === "string" ? b.trim() : b));
+  }
+  const single = input.box === undefined || input.box === null || input.box === ""
+    ? null
+    : (typeof input.box === "string" ? input.box.trim() : input.box);
+  if (single !== null && typeof single !== "string") throw badBooking("book: box must be a box id");
+  if (boxList && single !== null && single !== boxList[0]) {
+    throw badBooking("book: box must be the first of boxes when both are given");
+  }
+  const all = boxList || [single === null ? LOCAL_BOX : single];
+  const seen = new Set();
+  for (const id of all) {
+    if (typeof id !== "string" || !BOX_ID_RE.test(id)) throw badBooking("book: a box id is not [a-z0-9][a-z0-9-]{0,31}");
+    if (!registryIds.includes(id)) throw badBooking(`book: unknown box "${id}"`);
+    if (seen.has(id)) throw badBooking(`book: box "${id}" is listed twice`);
+    seen.add(id);
+  }
+  out.box = all[0];
+  if (boxList) out.boxes = all;
+
+  if (input.prod_impact !== undefined && input.prod_impact !== null && input.prod_impact !== "") {
+    if (!PROD_IMPACTS.includes(input.prod_impact)) {
+      throw badBooking(`book: prod_impact must be one of ${PROD_IMPACTS.join(" | ")}`);
+    }
+    out.prod_impact = input.prod_impact;
+  }
+  const prodNote = cleanText(input.prod_note, 200, "prod_note");
+  if (prodNote != null) out.prod_note = prodNote;
+  const ciPause = cleanBool(input.ci_pause, "ci_pause");
+  if (ciPause != null) out.ci_pause = ciPause;
+  const attended = cleanBool(input.attended, "attended");
+  if (attended != null) out.attended = attended;
+
+  if (input.deadman !== undefined && input.deadman !== null) {
+    const d = input.deadman;
+    if (typeof d !== "object" || Array.isArray(d)) throw badBooking("book: deadman must be {unit, fires_at, restores}");
+    const unit = cleanText(d.unit, 120, "deadman.unit");
+    const restores = cleanText(d.restores, 200, "deadman.restores");
+    const firesText = cleanText(d.fires_at, 64, "deadman.fires_at");
+    const firesMs = firesText == null ? null : msOf(firesText);
+    if (unit == null || restores == null || firesMs == null) {
+      throw badBooking("book: deadman needs a unit, a fires_at time and what it restores");
+    }
+    out.deadman = { unit, fires_at: iso(firesMs), restores };
+  }
+  if ((out.prod_impact === "degraded" || out.prod_impact === "down") && !out.deadman) {
+    throw codeError(
+      "deadman_required",
+      `book: prod_impact "${out.prod_impact}" needs a deadman {unit, fires_at, restores} that restores prod`,
+    );
+  }
+
+  if (input.gates !== undefined && input.gates !== null) {
+    if (!Array.isArray(input.gates) || input.gates.length > MAX_GATES) {
+      throw badBooking(`book: gates must be a list of at most ${MAX_GATES}`);
+    }
+    out.gates = input.gates.map((g, i) => {
+      if (!g || typeof g !== "object" || Array.isArray(g)) throw badBooking(`book: gates[${i}] must be {text, state}`);
+      const text = cleanText(g.text, 200, `gates[${i}].text`);
+      if (text == null) throw badBooking(`book: gates[${i}].text is required`);
+      const state = g.state === undefined || g.state === null || g.state === "" ? "pending" : g.state;
+      if (!GATE_STATES.includes(state)) throw badBooking(`book: gates[${i}].state must be one of ${GATE_STATES.join(" | ")}`);
+      return { text, state };
+    });
+  }
+
+  if (input.keys !== undefined && input.keys !== null) {
+    if (!Array.isArray(input.keys) || input.keys.length > MAX_KEYS) {
+      throw badBooking(`book: keys must be a list of at most ${MAX_KEYS}`);
+    }
+    out.keys = input.keys.map((k, i) => {
+      const key = typeof k === "string" ? k.trim() : k;
+      if (typeof key !== "string" || !KEY_RE.test(key)) throw badBooking(`book: keys[${i}] must match ${KEY_RE}`);
+      return key;
+    });
+  }
+
+  const notes = cleanText(input.notes, 4000, "notes", { multiline: true });
+  if (notes != null) out.notes = notes;
+  const requestedBy = cleanText(input.requested_by, 80, "requested_by");
+  if (requestedBy != null) out.requested_by = requestedBy;
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -414,15 +691,19 @@ function approvalWithholdsTime(booking, now) {
 }
 
 /**
- * @param {{from?: number|string, to?: number|string, path?: string, now?: number}} [options]
+ * @param {{from?: number|string, to?: number|string, box?: string, path?: string, now?: number}} [options]
+ *   `box` keeps only the bookings that include that box (default: every box;
+ *   a legacy row without `box` is `local`).
  * @returns {Object[]} bookings overlapping [from, to), sorted by start. A
  *   daily series expands into one entry per occurrence, with
  *   `<series id>@YYYY-MM-DD` ids. A pending approval older than the 12 h TTL
  *   reads as declined by "expired".
  */
-export function listBookings({ from, to, path = schedulePath(), now = Date.now() } = {}) {
+export function listBookings({ from, to, box, path = schedulePath(), now = Date.now() } = {}) {
   const cal = readCalendar(path);
-  return collectBookings(cal, { from, to, now });
+  const rows = collectBookings(cal, { from, to, now });
+  if (box == null || box === "") return rows;
+  return rows.filter((row) => bookingBoxes(row).includes(box));
 }
 
 /** The read core. A recurring series expands into occurrences here. */
@@ -479,9 +760,10 @@ function resolveTarget(cal, id) {
  */
 function occurrenceView(series, key, now) {
   const view = bookingForRead(series, now);
-  const spec = parseDaily(series.recur && series.recur.daily);
+  const rs = recurSpecOf(series.recur);
+  const spec = rs && rs.spec;
   const day = parseDayKey(key);
-  if (!spec || !day) throw codeError("booking_not_found", `no booking ${series.id}@${key}`);
+  if (!spec || !day || !runsOn(rs, day.y, day.m, day.d)) throw codeError("booking_not_found", `no booking ${series.id}@${key}`);
   const bounds = occurrenceBounds(day.y, day.m, day.d, spec);
   const firstMs = msOf(series.start);
   if (firstMs != null && bounds.start < firstMs) {
@@ -608,7 +890,7 @@ function occupiedIntervals(cal, {
       for (const occ of expandSeries(view, expandFrom, expandTo)) {
         if (!LIVE_STATUSES.includes(occ.status)) continue;
         if (ignored && ignored.has(`${view.id}@${occ.key}`)) continue;
-        out.push({ start: occ.start, end: occ.end, conflict: occurrenceEntry(view, occ) });
+        out.push({ start: occ.start, end: occ.end, boxes: bookingBoxes(view), conflict: occurrenceEntry(view, occ) });
       }
       continue;
     }
@@ -616,7 +898,7 @@ function occupiedIntervals(cal, {
     const startMs = msOf(view.start);
     const endMs = msOf(view.end);
     if (startMs == null || endMs == null || endMs <= startMs) continue;
-    out.push({ start: startMs, end: endMs, conflict: view });
+    out.push({ start: startMs, end: endMs, boxes: bookingBoxes(view), conflict: view });
   }
   const hold = readReservation({ path: holdPath || reservationPath(), now });
   if (hold && hold.corrupt) {
@@ -631,6 +913,8 @@ function occupiedIntervals(cal, {
         out.push({
           start: startMs,
           end: endMs,
+          // The hold file is this host's own: it occupies only `local`.
+          boxes: [LOCAL_BOX],
           conflict: {
             id: hold.booking_id || null,
             owner: hold.owner,
@@ -646,8 +930,9 @@ function occupiedIntervals(cal, {
   return out;
 }
 
-function assertFree(intervals, startMs, endMs) {
+function assertFree(intervals, startMs, endMs, boxes = [LOCAL_BOX]) {
   for (const interval of intervals) {
+    if (!sharesBox(interval.boxes || [LOCAL_BOX], boxes)) continue;
     if (startMs < interval.end && interval.start < endMs) throw new BookingConflictError(interval.conflict);
   }
 }
@@ -668,23 +953,28 @@ function assertApprovalFree(cal, booking, { now = Date.now(), holdPath } = {}) {
   const intervals = occupiedIntervals(cal, {
     now, holdPath, from: fromMs - DAY_MS, to: toMs, ignoreId: booking.id,
   });
+  const boxes = bookingBoxes(booking);
   if (booking.recur) {
     for (const occ of expandSeries(bookingForRead(booking, now), fromMs, toMs)) {
       if (!LIVE_STATUSES.includes(occ.status) || occ.end <= now) continue;
-      assertFree(intervals, occ.start, occ.end);
+      assertFree(intervals, occ.start, occ.end, boxes);
     }
     return;
   }
   if (firstMs == null || lastMs == null || lastMs <= firstMs) return;
-  assertFree(intervals, firstMs, lastMs);
+  assertFree(intervals, firstMs, lastMs, boxes);
 }
 
-/** The start of the first free gap of `minutes`, within 14 days of `after`. */
-function firstGap(intervals, minutes, afterMs) {
+/**
+ * The start of the first free gap of `minutes`, within 14 days of `after`,
+ * counting only intervals that share one of `boxes`.
+ */
+function firstGap(intervals, minutes, afterMs, boxes = [LOCAL_BOX]) {
   const durationMs = Math.round(minutes * 60_000);
   const horizon = afterMs + GAP_HORIZON_MS;
   let cursor = afterMs;
   for (const interval of intervals) {
+    if (!sharesBox(interval.boxes || [LOCAL_BOX], boxes)) continue;
     if (interval.end <= cursor) continue;
     if (interval.start >= cursor + durationMs) return cursor;
     cursor = Math.max(cursor, interval.end);
@@ -694,12 +984,14 @@ function firstGap(intervals, minutes, afterMs) {
 }
 
 /**
- * @param {{minutes: number, after: number, path?: string, holdPath?: string, now?: number}} options
+ * @param {{minutes: number, after: number, box?: string, path?: string, holdPath?: string, now?: number}} options
  * @returns {number} the start (epoch ms) of the first free gap of at least
- *   `minutes` at or after `after`. Throws `{code: "no_gap"}` when the 14 day
+ *   `minutes` at or after `after`, on `box` (default `local`). Throws `{code: "no_gap"}` when the 14 day
  *   horizon holds nothing.
  */
-export function findGap({ minutes, after = Date.now(), path = schedulePath(), holdPath, now = Date.now() } = {}) {
+export function findGap({
+  minutes, after = Date.now(), box = LOCAL_BOX, path = schedulePath(), holdPath, now = Date.now(),
+} = {}) {
   const mins = positiveMinutes(minutes, "findGap");
   const afterMs = msOf(after);
   if (afterMs == null) throw badBooking("findGap: after must be a time in epoch ms");
@@ -707,7 +999,7 @@ export function findGap({ minutes, after = Date.now(), path = schedulePath(), ho
   const intervals = occupiedIntervals(cal, {
     now, holdPath, from: afterMs - DAY_MS, to: afterMs + GAP_HORIZON_MS,
   });
-  return firstGap(intervals, mins, afterMs);
+  return firstGap(intervals, mins, afterMs, [box || LOCAL_BOX]);
 }
 
 // ---------------------------------------------------------------------------
@@ -716,20 +1008,21 @@ export function findGap({ minutes, after = Date.now(), path = schedulePath(), ho
 // re-entrant, so a composed operation must call the core directly.
 
 /** The first occurrence at or after `now`, as bounds plus the local date. */
-function firstOccurrenceAtOrAfter(spec, now) {
+function firstOccurrenceAtOrAfter(rs, now) {
+  const spec = rs.spec;
   const cursor = new Date(now);
   let y = cursor.getFullYear();
   let m = cursor.getMonth();
   let d = cursor.getDate();
-  for (let i = 0; i < 4; i += 1) {
+  for (let i = 0; i < 10; i += 1) {
     const bounds = occurrenceBounds(y, m, d, spec);
-    if (bounds.start >= now) return { ...bounds, y, m, d };
+    if (runsOn(rs, y, m, d) && bounds.start >= now) return { ...bounds, y, m, d };
     const next = new Date(y, m, d + 1);
     y = next.getFullYear();
     m = next.getMonth();
     d = next.getDate();
   }
-  throw badBooking("book: could not place the first daily occurrence");
+  throw badBooking("book: could not place the first occurrence");
 }
 
 /**
@@ -745,14 +1038,15 @@ function firstOccurrenceAtOrAfter(spec, now) {
  * of the conflict check, so a composed `hold` can book the time it is about to
  * preempt without destroying anything first.
  *
- * A `daily` window creates ONE series row instead: `start` is the first
+ * A `daily` (or `weekly: "Mon,Wed 19:00-21:00"`) window creates ONE series row instead: `start` is the first
  * occurrence at or after `now`, `end` is null (open-ended) or the last
  * occurrence's end on or before `until`, and `start` / `minutes` are ignored.
  */
 export function bookLocked({
   owner, kind, mode = "exclusive", start, minutes, reason = "", allow = [],
   gtt_mb, host_ram_mb, hip_procs, evict = [], needs_approval = false,
-  daily, until, job_id, created_by, ignoreIds = [], now = Date.now(), path = schedulePath(), holdPath,
+  daily, weekly, until, job_id, created_by, ignoreIds = [], now = Date.now(), path = schedulePath(), holdPath,
+  box, boxes, prod_impact, prod_note, ci_pause, deadman, gates, attended, keys, notes, requested_by,
 } = {}) {
   const who = typeof owner === "string" ? owner.trim() : "";
   if (!who) throw badBooking("book: owner is required");
@@ -763,28 +1057,50 @@ export function bookLocked({
   if (mode === "beside" && !(optionalNumber(gtt_mb) > 0 && optionalNumber(host_ram_mb) > 0)) {
     throw besideNeedsFootprint("book");
   }
+  const extras = validateExtras({
+    box, boxes, prod_impact, prod_note, ci_pause, deadman, gates, attended, keys, notes, requested_by,
+  }, listBoxes({ path }).map((b) => b.id));
+  const bookBoxes = extras.boxes || [extras.box];
   const cal = readCalendar(path);
-  const dailySpec = daily == null || daily === "" ? null : parseDaily(daily);
-  if (daily != null && daily !== "" && !dailySpec) throw badBooking("book: daily must be \"HH:MM-HH:MM\"");
-  const mins = dailySpec ? null : positiveMinutes(minutes, "book");
+  const hasDaily = daily != null && daily !== "";
+  const hasWeekly = weekly != null && weekly !== "";
+  if (hasDaily && hasWeekly) throw badBooking("book: give daily or weekly, not both");
+  const dailySpec = hasDaily ? parseDaily(daily) : null;
+  if (hasDaily && !dailySpec) throw badBooking("book: daily must be \"HH:MM-HH:MM\"");
+  const weeklySpec = hasWeekly ? parseWeekly(weekly) : null;
+  if (hasWeekly && !weeklySpec) throw badBooking("book: weekly must be \"Mon,Wed 19:00-21:00\"");
+  // The series, if any: the recur object stored on the row.
+  const recur = dailySpec
+    ? { daily: String(daily).trim().replace(/\s+/g, "") }
+    : (weeklySpec ? { weekly: weeklySpec.text } : null);
+  const rs = recur ? recurSpecOf(recur) : null;
+  const mins = rs ? null : positiveMinutes(minutes, "book");
   const durationMs = mins == null ? null : Math.round(mins * 60_000);
 
   let startMs;
   let endMs;
   let untilKey = null;
-  if (dailySpec) {
+  if (rs) {
     if (until != null && until !== "") {
       const text = String(until);
       if (!parseDayKey(text)) throw badBooking("book: until must be a \"YYYY-MM-DD\" local date");
       untilKey = text;
     }
-    const first = firstOccurrenceAtOrAfter(dailySpec, now);
+    const first = firstOccurrenceAtOrAfter(rs, now);
     const firstKey = localDayKey(first.start);
     if (untilKey != null && untilKey < firstKey) {
       throw badBooking(`book: until ${untilKey} is before the first occurrence ${firstKey}`);
     }
-    const lastDay = untilKey != null ? parseDayKey(untilKey) : null;
-    const lastBounds = lastDay ? occurrenceBounds(lastDay.y, lastDay.m, lastDay.d, dailySpec) : null;
+    let lastDay = untilKey != null ? parseDayKey(untilKey) : null;
+    // A weekly series ends on its last running day on or before `until`.
+    for (let back = 0; lastDay && back < 7 && !runsOn(rs, lastDay.y, lastDay.m, lastDay.d); back += 1) {
+      const prev = new Date(lastDay.y, lastDay.m, lastDay.d - 1);
+      lastDay = { y: prev.getFullYear(), m: prev.getMonth(), d: prev.getDate() };
+    }
+    const lastBounds = lastDay ? occurrenceBounds(lastDay.y, lastDay.m, lastDay.d, rs.spec) : null;
+    if (lastBounds && lastBounds.end <= first.start) {
+      throw badBooking(`book: until ${untilKey} leaves no occurrence after ${localDayKey(first.start)}`);
+    }
     startMs = first.start;
     endMs = lastBounds == null ? null : lastBounds.end;
     const checkToMs = endMs == null ? now + GAP_HORIZON_MS : endMs;
@@ -792,19 +1108,19 @@ export function bookLocked({
       now, holdPath, from: startMs - DAY_MS, to: checkToMs + DAY_MS, ignoreIds,
     });
     const draft = {
-      id: "draft", start: iso(startMs), recur: { daily: String(daily).trim() }, until: untilKey, occurrences: {},
+      id: "draft", start: iso(startMs), recur, until: untilKey, occurrences: {},
     };
     for (const occ of expandSeries(draft, startMs - DAY_MS, checkToMs + DAY_MS)) {
-      assertFree(intervals, occ.start, occ.end);
+      assertFree(intervals, occ.start, occ.end, bookBoxes);
     }
   } else if (start === "now" || start === "asap") {
     const intervals = occupiedIntervals(cal, {
       now, holdPath, from: now - DAY_MS, to: now + GAP_HORIZON_MS, ignoreIds,
     });
     if (start === "now") startMs = now;
-    else startMs = firstGap(intervals, mins, now);
+    else startMs = firstGap(intervals, mins, now, bookBoxes);
     endMs = startMs + durationMs;
-    assertFree(intervals, startMs, endMs);
+    assertFree(intervals, startMs, endMs, bookBoxes);
   } else {
     startMs = msOf(start);
     if (startMs == null) throw badBooking("book: start must be epoch ms, \"now\" or \"asap\"");
@@ -812,7 +1128,7 @@ export function bookLocked({
     const intervals = occupiedIntervals(cal, {
       now, holdPath, from: startMs - DAY_MS, to: endMs + DAY_MS, ignoreIds,
     });
-    assertFree(intervals, startMs, endMs);
+    assertFree(intervals, startMs, endMs, bookBoxes);
   }
 
   const evictList = stringList(evict);
@@ -831,8 +1147,9 @@ export function bookLocked({
     created_by: created_by == null ? who : String(created_by),
     created_at: iso(now),
   };
-  if (dailySpec) {
-    booking.recur = { daily: String(daily).trim().replace(/\s+/g, "") };
+  Object.assign(booking, extras);
+  if (rs) {
+    booking.recur = recur;
     if (untilKey != null) booking.until = untilKey;
     booking.occurrences = {};
   }
@@ -947,8 +1264,10 @@ function nextLiveStartAfter(cal, view, now) {
   const from = view.start;
   if (from == null) return Infinity;
   let next = Infinity;
+  const mine = bookingBoxes(view.row);
   for (const booking of cal.bookings) {
     if (!booking || typeof booking !== "object") continue;
+    if (!sharesBox(bookingBoxes(booking), mine)) continue;
     if (approvalWithholdsTime(booking, now)) continue;
     const row = bookingForRead(booking, now);
     if (booking.recur) {
@@ -990,6 +1309,11 @@ export function activateBookingLocked(id, {
   const view = targetView(cal, id, now);
   if (view.target === "series") {
     throw codeError("booking_needs_occurrence", `booking ${id} is a daily series; name the occurrence (${id}@YYYY-MM-DD)`);
+  }
+  // The hold file is this host's own. A booking for another box must never
+  // write it; the enforcement mirror for those boxes is a later change.
+  if (bookingBoxes(view.row).some((box) => box !== LOCAL_BOX)) {
+    throw codeError("box_not_local", `booking ${id} is for a box other than this one; it cannot be activated here`);
   }
   const state = view.approval && view.approval.state;
   if (state === "pending" || state === "declined") {
