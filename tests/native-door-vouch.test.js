@@ -193,6 +193,9 @@ test("no live handle for the provider: still refused as not-vouched, nothing sen
     const r = await doorCall({ knownLocalTargetFn: e.knownLocalTargetFn, providers: { [PROVIDER]: nativeRow() } });
     assert.equal(r.status, 400);
     assert.equal(r.body.error.code, "NOT_FORWARDABLE");
+    // The wording names the real reason (the target is on this machine but not vouched), never "not on a loopback address".
+    assert.match(r.body.error.message, /is on this machine, but Crow could not confirm the program listening on that port is a model server it started or knows; start the model from Crow, or pin the endpoint, and try again\.$/);
+    assert.doesNotMatch(r.body.error.message, /not on a loopback/);
     assert.deepEqual(r.sent, []);
     assert.deepEqual(refusal(r), [`[door] own-host target 127.0.0.1:${PORT} is not a known model server (provider ${PROVIDER}, not-vouched)`]);
   }

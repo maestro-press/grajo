@@ -698,7 +698,8 @@ async function forwardDoor(req, res, target, op, deps) {
     if (!known.local) {
       const { address, port } = describeTarget(url);
       logOwnHostTargetRefusal({ address: known.address || address, port, providerId: target.providerId, reason: known.reason }, deps.logFn);
-      return res.status(400).json({ error: { code: "NOT_FORWARDABLE", message: `provider "${target.providerId}" is not on a loopback, private or tailnet address; the door never forwards to the internet` } });
+      // The target IS on this machine; what failed is the vouch (owner-approved wording, 2026-11-28).
+      return res.status(400).json({ error: { code: "NOT_FORWARDABLE", message: `provider "${target.providerId}" is on this machine, but Crow could not confirm the program listening on that port is a model server it started or knows; start the model from Crow, or pin the endpoint, and try again.` } });
     }
   }
   // WHERE THE SOCKET OPENS. An own-host target whose host is a NAME (`localhost`, a
