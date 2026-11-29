@@ -8,7 +8,7 @@
  *   box-reserve book --owner <name> [--kind k] [--mode m] [--start <ISO|now|asap>]
  *                    [--minutes N] [--allow p1,p2] [--reason <text>] [--needs-approval]
  *                    [--daily HH:MM-HH:MM [--until YYYY-MM-DD]]
- *   box-reserve calendar [--from ISO] [--to ISO] [--json|--markdown]
+ *   box-reserve calendar [--from ISO] [--to ISO] [--box <id>] [--json|--markdown]
  *   box-reserve cancel <id> --owner <name> [--force]
  *   box-reserve approve <id> · decline <id>
  *   box-reserve hold --owner <name> --reason <text> [--minutes N=480] [--allow p1,p2]
@@ -81,7 +81,7 @@ const USAGE = [
   "                   [--minutes N] [--allow p1,p2] [--gtt-mb N] [--host-ram-mb N]",
   "                   [--hip-procs N] [--reason <text>] [--needs-approval]",
   "                   [--daily HH:MM-HH:MM [--until YYYY-MM-DD]]",
-  "  box-reserve calendar [--from ISO] [--to ISO] [--json|--markdown]",
+  "  box-reserve calendar [--from ISO] [--to ISO] [--box <id>] [--json|--markdown]",
   "  box-reserve cancel <id> --owner <name> [--force]",
   "  box-reserve approve <id>",
   "  box-reserve decline <id>",
@@ -312,6 +312,7 @@ function dayStamp(ms) {
 /** "Tue 2026-11-17 19:30-20:45", or "daily 02:15-04:15" for a series row. */
 function whenCell(entry) {
   if (entry && entry.recur && typeof entry.recur.daily === "string") return `daily ${entry.recur.daily}`;
+  if (entry && entry.recur && typeof entry.recur.weekly === "string") return `weekly ${entry.recur.weekly}`;
   const startMs = Date.parse(entry && entry.start);
   if (!Number.isFinite(startMs)) return "?";
   const endMs = Date.parse(entry && entry.end);
@@ -399,7 +400,7 @@ function calendarCmd(args) {
   const now = Date.now();
   const fromMs = args.from === undefined ? now : isoArg(args.from);
   const toMs = args.to === undefined ? fromMs + 14 * DAY_MS : isoArg(args.to);
-  const list = listBookings({ from: fromMs, to: toMs, path: schedulePath(), now });
+  const list = listBookings({ from: fromMs, to: toMs, box: args.box, path: schedulePath(), now });
   if (args.json) {
     console.log(JSON.stringify(list, null, 2));
     return 0;
@@ -482,7 +483,7 @@ function holdCmd(args) {
 
   withReservationLock(() => {
     const endMs = now + holdMs;
-    const overlapping = listBookings({ from: now, to: endMs, path: calPath, now })
+    const overlapping = listBookings({ from: now, to: endMs, box: "local", path: calPath, now })
       .filter((entry) => occupiesTime(entry) && overlapsRange(entry, now, endMs));
     const blocked = overlapping.find((entry) => entry.owner !== owner && !preemptable(entry));
     if (blocked) throw new BookingConflictError(conflictOf(blocked));
