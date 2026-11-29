@@ -78,7 +78,12 @@ import { resolveProviderConfig } from "../ai/resolve-profile.js";
 import { maybeAcquireLocalProvider, warmProviderByName, getNativeHandle } from "../gpu-orchestrator.js";
 import { requesterTag } from "../requester-tag.js";
 import { ReservedError, readReservation } from "../box-reservation.js";
-import { isRelayedSocket } from "../../shared/bot-doors.js";
+import { isAddonRelayAddr, isRelayedSocket } from "../../shared/bot-doors.js";
+import {
+  ADDON_MODEL_DOOR_KINDS, ADDON_MODEL_HEADER, addonIdForModelToken, addonModelOpOf, isAddonModelGrantValue, takeAddonModelSlot,
+} from "../../shared/addon-model-door.js";
+import { addonModelOpGrant } from "../../shared/addon-walls-file.js";
+import { resolveCrowHome } from "../../shared/crow-home.js";
 import { ServingClassError } from "../models/serving-class.js";
 import { connectTimeout, isTimeoutError, LLM_CONNECT_TIMEOUT_MS } from "../../shared/http-timeout.js";
 import { isLazyLoader } from "../../shared/lazy-loader.js";
@@ -402,8 +407,39 @@ function logBearerAdmission(req, deps, socketAddr) {
  * request. */
 let doorIdentityFailureLogged = false;
 
+/**
+ * THE ADD-ON MODEL DOOR (servers/shared/addon-model-door.js), the one admit path
+ * for a walled add-on's relay mark. A caller on the mark is admitted only when
+ * ALL of these hold, judged on the RAW target (`req.originalUrl`, which Express
+ * never case-folds or trims, unlike its routing): the exact method and target
+ * of one op in ADDON_MODEL_OPS, no bearer, a model token that is a live spawn's
+ * of add-on X, and X's grant in addon-walls.json — re-read on every call, so a
+ * revoke lands on the next request — naming that op with one exact
+ * `<provider>/<model>`. Returns `{ id, op, model }` or null. Never throws.
+ */
+function addonModelAdmit(req, deps, socketAddr) {
+  try {
+    if (!isAddonRelayAddr(socketAddr)) return null;
+    const op = addonModelOpOf(req.method, req.originalUrl);
+    if (!op) return null;
+    if (req.headers.authorization !== undefined) return null;
+    const token = req.headers[ADDON_MODEL_HEADER];
+    const id = addonIdForModelToken(typeof token === "string" ? token : null);
+    if (!id) return null;
+    const model = deps.addonModelGrantFn(id, op);
+    if (!isAddonModelGrantValue(model)) return null;
+    return { id, op, model };
+  } catch {
+    return null;
+  }
+}
+
 async function doorCallerAllowed(req, deps) {
   const socketAddr = deps.remoteAddressFn(req);
+  // A walled add-on's mark is admitted ONLY through its model-op grant (above);
+  // every other request on the mark falls through to today's rule, which refuses it.
+  req.crowAddonModel = addonModelAdmit(req, deps, socketAddr);
+  if (req.crowAddonModel) return true;
   // A socket the egress relay opened (a contained bot, or a walled add-on) is
   // never the owner here. Both credentials this door's bearer check knows are
   // owner/lifecycle authority whose verifier lives in bot-writable crow.db: the
@@ -610,7 +646,7 @@ export function pinBaseValue(baseUrl) {
 }
 
 /** Forward one door request and stream the response back. */
-async function forwardDoor(req, res, target, op, deps) {
+async function forwardDoor(req, res, target, op, deps, { ownHostOnly = false } = {}) {
   // THE LOCKED-TURN PIN, first: a request that names the endpoint its turn was judged on is never
   // forwarded to a different one (the row is bot-writable, so this is the only thing that keeps the
   // floor's judgement true at dial time). Nothing is opened and nothing is acquired before this. A
@@ -672,6 +708,9 @@ async function forwardDoor(req, res, target, op, deps) {
   if (own.unresolved || (own.own && !isAllowedSelfForward(url, { relayed, self: own.self }))) {
     return res.status(403).json({ error: { code: "SELF_TARGET_REFUSED", message: `provider "${target.providerId}" points at this gateway${relayed ? "; a relayed caller may not use it as a forward" : ""}` } });
   }
+  // An add-on model-op call lands only on THIS host (and, below, only on a vouched
+  // listener): a row repointed at a tailnet peer is refused, never forwarded.
+  if (ownHostOnly && !own.own) return notForwardable(res, target.providerId);
   // Unconditional (relayed or not, and the one thing every own-host target gets):
   // a provider's api_key never travels to a forward that lands on this box. The
   // key came from the same bot-writable row, and none of the server types Crow
@@ -808,6 +847,44 @@ function sendAcquireError(res, err) {
     return res.status(409).json({ error: { code: "serving_class_refused", message: err.message, serving_class: err.servingClass } });
   }
   return res.status(502).json({ error: { code: "router_error", message: err?.message || String(err) } });
+}
+
+/** The door's not-forwardable refusal, as forwardDoor words it for an unvouched own-host target. */
+function notForwardable(res, providerId) {
+  return res.status(400).json({ error: { code: "NOT_FORWARDABLE", message: `provider "${providerId}" is not on a loopback, private or tailnet address; the door never forwards to the internet` } });
+}
+
+/**
+ * One add-on model-op call. The caller was admitted by addonModelAdmit in the
+ * /llm/v1 source gate, which read the grant ONCE for this request and took the
+ * add-on's call slot; that same grant is used here. The body `model` is
+ * overwritten with the granted `<provider>/<model>` and the door's provider, pin
+ * and hop headers are dropped, so nothing the add-on sends picks the target. A
+ * target whose door kind runs an acquire (bundle, native) is refused, so a grant
+ * never starts or evicts a model, and so is a door URL; the forward must land on
+ * this host and be vouched.
+ */
+async function handleAddonModel(req, res, op, deps, keys) {
+  if (!req.crowAddonModel || req.crowAddonModel.op !== op) {
+    return doorRefusal(req, res, { message: "door addressing is limited to loopback and the tailnet, or a bearer token" });
+  }
+  const grant = req.crowAddonModel;
+  delete req.headers[DOOR_PROVIDER_HEADER];
+  delete req.headers[LOCKED_TURN_PIN_HEADER];
+  delete req.headers[DOOR_HOP_HEADER];
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+  req.body = { ...body, model: grant.model };
+  const door = doorTargetFor(req, deps, keys);
+  if (door.kind === "error") {
+    if (door.code === PROVIDER_KEY_UNREADABLE) noteUnreadableProviderKey(door.providerId);
+    return sendDoorError(res, door);
+  }
+  if (door.kind !== "forward") {
+    return res.status(404).json({ error: { code: "MODEL_NOT_FOUND", message: `no forwardable local model "${grant.model}" for /${op}` } });
+  }
+  if (!ADDON_MODEL_DOOR_KINDS.includes(door.doorKind) || isDoorUrl(door.url)) return notForwardable(res, door.providerId);
+  try { await forwardDoor(req, res, door, op, deps, { ownHostOnly: true }); }
+  catch (err) { if (!res.headersSent) sendAcquireError(res, err); }
 }
 
 /** One door request: resolve, gate the caller, forward. */
@@ -1624,6 +1701,8 @@ export default function llmRouterRouter(opts = {}) {
     // A broken saved key on a consented cloud row rings the same bell the /llm/v1
     // door rings (design §3.2).
     onUnreadableKeyFn: noteUnreadableProviderKey,
+    // The add-on model door's grant (addon-walls.json `modelOps`), read fresh per call.
+    addonModelGrantFn: (id, op) => addonModelOpGrant(resolveCrowHome(), id, op),
     ...CLOUD_DOOR_DEFAULTS,
     ...opts,
   };
@@ -1647,7 +1726,19 @@ export default function llmRouterRouter(opts = {}) {
   // CROW_LLM_DOOR_ENFORCE=1.
   const sourceGate = async (req, res, next) => {
     try {
-      if (await doorCallerAllowed(req, deps)) return next();
+      if (await doorCallerAllowed(req, deps)) {
+        // An admitted add-on model-op call takes its add-on's slot HERE, right after
+        // the admit and before the body is parsed or any target check runs, so every
+        // call the grant admitted counts against the cap (60 a minute, 2 in flight,
+        // per add-on id across all its spawns), refused-later ones included.
+        if (req.crowAddonModel) {
+          const release = takeAddonModelSlot(req.crowAddonModel.id);
+          if (!release) return res.status(503).json({ error: "unavailable" });
+          res.once("close", release);
+          res.once("finish", release);
+        }
+        return next();
+      }
     } catch { /* fall through to the refusal */ }
     return doorRefusal(req, res, { message: "/llm is limited to loopback and the tailnet, or a bearer token" });
   };
@@ -1720,6 +1811,7 @@ export default function llmRouterRouter(opts = {}) {
   for (const op of ["completions", "embeddings", "rerank"]) {
     router.post(`/llm/v1/${op}`, (req, res) => {
       voiceKeysFor(deps).then((keys) => {
+        if (req.crowAddonModel) return handleAddonModel(req, res, op, deps, keys);
         const door = doorTargetFor(req, deps, keys);
         if (door.kind === "companion") {
           return res.status(404).json({ error: { code: "MODEL_NOT_FOUND", message: `no forwardable local model "${req.body?.model ?? ""}" for /${op}` } });

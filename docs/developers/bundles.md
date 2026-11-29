@@ -195,6 +195,8 @@ A few first-party bundles may talk to the gateway through a door (the kiosk disp
 
 **An add-on cannot name another add-on's doors.** A listed door whose name is not the bundle's own id is refused, a door listed for an id Crow ships no set for is refused, and doors are for first-party bundles only. Leave the field out unless you are shipping one of those bundles: an omitted `doors` gives a first-party bundle its own set when one exists, and nothing otherwise.
 
+**The model door (embeddings) is an owner grant, not a manifest field.** Any walled add-on, first-party or not, can be allowed to call exactly `POST /llm/v1/embeddings` on the gateway when the owner runs `node scripts/cli/addon-model-op.js grant <addon-id> embeddings <provider>/<model>` (`revoke` and `show` too). The grant lives in `<CROW_HOME>/addon-walls.json` (`modelOps`); the gateway re-reads it on every call and always uses the granted `<provider>/<model>`, whatever the request names, and only for a provider that is on this host, vouched and never started on demand. Point the add-on's embedding URL, owner-set, at `http://127.0.0.1:<gateway port>/llm` (it goes stale if the gateway port changes). A body over 10 MB is answered 413, so an add-on that sends one batch per document must keep its batches below that. Calls are capped per add-on id (60 a minute, 2 at a time), shared by every running copy of that add-on, the copies Crow runs for bots included. The add-on must have a network block of its own (the gateway port is reached through its relay, as for a door); a granted add-on without one is started with the model door closed and one log line saying so. A prepare run never gets the door.
+
 ### `files`
 
 | Field | Meaning |
