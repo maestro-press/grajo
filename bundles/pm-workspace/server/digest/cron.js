@@ -1,37 +1,33 @@
 /**
  * PM Workspace — in-process schedulers.
  *
- * Only started when PM_RUN_CRON=1 (enable it on exactly one server
- * registration per host, or two gateways sharing a DB will double-send).
+ * Only started in the OWNER copy (CROW_ADDON_HOST=gateway, owner-mode.js)
+ * AND when PM_RUN_CRON=1 (enable it on exactly one server registration per
+ * host, or two gateways sharing a DB will double-send). A bot's copy never
+ * starts them, whatever its env says: it would fall back to the default
+ * DIGEST_CRON and reserve or send a digest it cannot finish.
  *
- * A single 60s setInterval drives both jobs:
- *   - Digest: fires once the most recent $DIGEST_CRON occurrence for
- *     TODAY has passed and pm_digests has no row for today. Because the
- *     gate is "row exists", a server started after 07:00 still sends
- *     today's digest on its first tick (startup catch-up), and restarts
- *     never double-send.
+ * A single 60s setInterval drives the jobs:
+ *   - Mail (send-pass.js): once the most recent $DIGEST_CRON occurrence for
+ *     TODAY has passed, today's digest is reserved and sent (startup
+ *     catch-up included; a final 'sent'/'unknown' row is never resent), then
+ *     queued bot requests are folded into it or sent as capped extras.
  *   - Sync: fires when the most recent $SYNC_CRON occurrence is newer
  *     than the last run (in-memory, seeded from pm_sync_log on start).
  */
 
-import parser from "cron-parser";
-import { runDigest, localDate } from "./index.js";
+import { mailPass, mailLockBusy, prevOccurrence } from "./send-pass.js";
+import { isOwnerMode } from "../owner-mode.js";
 import { runSync } from "../sync/monday.js";
 import { exportApproved, reconcile, plannerConfigured } from "../planner.js";
 
 const TICK_MS = 60_000;
 
-/** Most recent occurrence of a cron expression at/before `now`, or null on a bad expression. */
-function prevOccurrence(expr, now = new Date()) {
-  try {
-    return parser.parseExpression(expr, { currentDate: now }).prev().toDate();
-  } catch (err) {
-    console.warn(`[pm-workspace cron] bad cron expression "${expr}": ${err.message}`);
+export function startCrons(db, loadConfig, { env = process.env } = {}) {
+  if (!isOwnerMode(env)) {
+    console.log("[pm-workspace] crons not started (not the gateway-supervised copy)");
     return null;
   }
-}
-
-export function startCrons(db, loadConfig) {
   const state = {
     lastSyncRun: null, // Date
     lastPlannerRun: null, // Date
@@ -55,26 +51,23 @@ export function startCrons(db, loadConfig) {
     const config = loadConfig();
     const now = new Date();
 
-    // ── Digest ──
-    if (!state.digestRunning) {
-      const prev = prevOccurrence(config.DIGEST_CRON, now);
-      if (prev && localDate(prev) === localDate(now)) {
-        state.digestRunning = true;
-        try {
-          const { rows } = await db.execute({
-            sql: "SELECT id FROM pm_digests WHERE digest_date = ?",
-            args: [localDate(now)],
-          });
-          if (rows.length === 0) {
-            console.log("[pm-workspace cron] running daily digest");
-            const result = await runDigest(db, config);
-            console.log(`[pm-workspace cron] digest: ${JSON.stringify(result)}`);
-          }
-        } catch (err) {
-          console.error(`[pm-workspace cron] digest failed: ${err.message}`);
-        } finally {
-          state.digestRunning = false;
+    // ── Digest + queued requests (one lock; fixed codes only in the log) ──
+    if (!state.digestRunning && !mailLockBusy()) {
+      state.digestRunning = true;
+      try {
+        const { daily, requests } = await mailPass(db, config);
+        if (daily && !daily.skipped) {
+          console.log(`[pm-workspace cron] digest ${daily.date}: ${daily.send_status}${daily.send_code ? ` (${daily.send_code})` : ""}`);
+        } else if (daily && daily.code && daily.code !== "DAILY_DONE" && daily.code !== "IN_FLIGHT") {
+          console.log(`[pm-workspace cron] digest skipped (${daily.code})`);
         }
+        if (requests && requests.extra) {
+          console.log(`[pm-workspace cron] requested digest: ${requests.status}${requests.code ? ` (${requests.code})` : ""}`);
+        }
+      } catch (err) {
+        console.error(`[pm-workspace cron] digest pass failed (${err?.code && /^[A-Z_]{1,40}$/.test(err.code) ? err.code : "ERROR"})`);
+      } finally {
+        state.digestRunning = false;
       }
     }
 
@@ -130,6 +123,6 @@ export function startCrons(db, loadConfig) {
     tick().catch((err) => console.error(`[pm-workspace cron] first tick error: ${err.message}`));
   }, 5_000).unref?.();
 
-  console.log("[pm-workspace] crons started (PM_RUN_CRON=1)");
+  console.log("[pm-workspace] crons started (PM_RUN_CRON=1, gateway-supervised copy)");
   return state;
 }

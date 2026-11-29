@@ -2246,7 +2246,9 @@
         "read": [],
         "write": [],
         "oauthDir": null,
-        "state": []
+        "state": [
+          "pm-workspace-state"
+        ]
       },
       "crowDb": true,
       "ownEnvFile": false,

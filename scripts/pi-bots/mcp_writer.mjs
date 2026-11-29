@@ -34,7 +34,7 @@
  * proved the crow-chat --jinja regex scar does NOT reproduce under pi).
  */
 import { resolveAddonCommand, checkLauncherArgs } from "../../servers/shared/resolve-command.js";
-import { buildBotBaseEnv } from "../../servers/shared/bot-env.js";
+import { buildBotBaseEnv, withoutOwnerOnlyAddonEnv } from "../../servers/shared/bot-env.js";
 import { withoutLoaderEnv } from "../../servers/shared/loader-env.js";
 import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, realpathSync, statSync } from "node:fs";
@@ -1342,6 +1342,10 @@ function writeBotMcpPass(def, opts, doorsOn) {
       block.env = stripped;
       built.warnings.push(WARN_STORAGE_CREDENTIALS_STRIPPED(name));
     }
+    // No bot block carries the gateway-supervised marker or pm-workspace's cron switch, from
+    // ANY source (an entry's env, a keychain value, a canonical copy): a bot's add-on copy is
+    // always in its add-on's bot mode. Silent: the names carry no secret.
+    block.env = withoutOwnerOnlyAddonEnv(block.env);
   }
   // ---- Shared Storage over the fd pipe (see the constants above) ------------
   // Only an ACTIVE block owes it: a name the build disabled (unconfigured, owner authority,
@@ -1629,7 +1633,9 @@ async function probeHttpServerTools(block, timeoutMs) {
  * Exported so a test can judge the env without spawning.
  */
 export function probeSpawnEnv(block, source = process.env) {
-  return Object.assign({}, buildBotBaseEnv(source), withoutLoaderEnv(block?.env));
+  // A raw entry may store the gateway-supervised marker or pm-workspace's cron switch; a probe
+  // child is a short-lived copy, never the gateway's own (OWNER_ONLY_ADDON_ENV).
+  return withoutOwnerOnlyAddonEnv(Object.assign({}, buildBotBaseEnv(source), withoutLoaderEnv(block?.env)));
 }
 
 /**

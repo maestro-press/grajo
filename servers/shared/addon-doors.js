@@ -53,7 +53,20 @@ export const ADDON_DOORS = deepFreeze({
 
 export const ADDON_STATE_DIRS = deepFreeze({
   browser: ["browser-sessions", "browser-downloads", "browser-exports"],
+  // pm-workspace: the owner's send ledger (bundles/pm-workspace/server/send-ledger.js) decides
+  // every digest send, so it lives where no contained bot is ever bound: under the Crow home,
+  // never under the data dir (a keep-list entry leaves <data>/pm-workspace bot-writable). Bound
+  // read-write for a walled owner copy only; a bot's copy never gets a Crow-home state folder.
+  // First-party, reviewed 2026-11-28.
+  "pm-workspace": ["pm-workspace-state"],
 });
+
+/**
+ * State folders of `ADDON_STATE_DIRS` that only the OWNER's copy may hold. A broker child (a bot's
+ * walled copy of the add-on, gateway-wall.mjs) never gets them bound: pm-workspace's send ledger
+ * decides how much mail the owner sends, so a bot's copy must not be able to rewrite it.
+ */
+export const OWNER_ONLY_STATE_DIRS = deepFreeze(["pm-workspace-state"]);
 
 export const ADDON_TOKEN_DIRS = deepFreeze({
   // An entry here is a folder under a hidden home entry (a PATH dir, a dot-config

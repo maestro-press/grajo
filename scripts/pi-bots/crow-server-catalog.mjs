@@ -40,6 +40,7 @@ import { isLegacyConfiguredAddon, addonDerivedEnv } from "../../servers/gateway/
 // Leaf module (no imports): loader/injection names a child must never inherit from the
 // addon entry — NODE_OPTIONS --require and LD_PRELOAD run code before the server does.
 import { withoutLoaderEnv } from "../../servers/shared/loader-env.js";
+import { withoutOwnerOnlyAddonEnv } from "../../servers/shared/bot-env.js";
 // Names only, never a value: this module resolves no keychain handle and unseals nothing
 // (the spawning process hydrates; see addonKeychainNeeds below). INSTANCE_ENV_KEYS comes from
 // there too: the shared module needs the same list to drop a listed instance key, and this
@@ -1176,8 +1177,11 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
       // the catalog itself and is never stripped.
       // A listed name is authoritative at spawn (its value comes from the keychain), so its
       // plain copy is removed — the value is unsealed by the spawning process, never here.
-      r.block.env = { ...withoutLoaderEnv(withoutKeychainValues(addon, r.block.env, listed)),
-        ...withoutLoaderEnv(derived), CROW_HOME: crowHome };
+      // The gateway-supervised marker (CROW_ADDON_HOST) and pm-workspace's cron switch are the
+      // gateway copy's own (OWNER_ONLY_ADDON_ENV): an entry that stores either never hands it to
+      // a bot's copy, so that copy stays in its add-on's bot mode.
+      r.block.env = withoutOwnerOnlyAddonEnv({ ...withoutLoaderEnv(withoutKeychainValues(addon, r.block.env, listed)),
+        ...withoutLoaderEnv(derived), CROW_HOME: crowHome });
       // The list itself is not part of a spawn block: no `keychainEnv` field ever reaches a
       // bot's MCP config (only the names the caller still owes travel, via needsKeys).
       delete r.block[ADDON_KEYCHAIN_FIELD];

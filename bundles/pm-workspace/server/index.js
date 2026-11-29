@@ -4,7 +4,7 @@
  * Crow PM Workspace MCP Server — bundle entry point (stdio transport).
  *
  * Initializes pm_* tables, starts the digest/sync schedulers when
- * PM_RUN_CRON=1, then connects the MCP server over stdio.
+ * PM_RUN_CRON=1 in the gateway-supervised copy only, then connects the MCP server over stdio.
  */
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -13,14 +13,16 @@ import { initPmTables } from "./init-tables.js";
 import { createDbClient } from "./db.js";
 import { loadConfig } from "./config.js";
 import { startCrons } from "./digest/cron.js";
+import { isOwnerMode } from "./owner-mode.js";
 
 const db = createDbClient();
 
 // Ensure PM tables exist (safe to re-run)
 await initPmTables(db);
 
-// Schedulers are opt-in: enable PM_RUN_CRON=1 on exactly one registration.
-if (loadConfig().PM_RUN_CRON === "1") {
+// Schedulers are opt-in: enable PM_RUN_CRON=1 on exactly one registration. They run only in
+// the gateway-supervised copy (owner mode); startCrons checks the marker itself too.
+if (isOwnerMode() && loadConfig().PM_RUN_CRON === "1") {
   startCrons(db, loadConfig);
 }
 
