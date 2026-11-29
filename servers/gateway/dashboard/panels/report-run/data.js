@@ -1,6 +1,7 @@
 /**
  * The reads behind a report run page (R2-1): the project the path names, the report inside it, one of
- * that report's runs, and the artifact version that run wrote.
+ * that report's runs, and the artifact version that run wrote. The links it lists are the allowed links
+ * the version's document carries (see `carriedLinks`), not the whole allow-list.
  *
  * WHAT THE PATH PROVES, and nothing else: the slug must be a live project of THIS instance, the report
  * must belong to that project (`reports.project_id`), and the run must belong to that report
@@ -21,8 +22,15 @@
 import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
 import { getSecretValues } from "../../../../shared/secret-values.js";
 import { redactSecrets } from "../../../../shared/redact-secrets.js";
+import { Marked } from "marked";
 
-/** How many of a run's allowed links the page lists. */
+/**
+ * The lexer the artifact renderer reads a report document with (`{gfm: true, breaks: true}`, the same
+ * options reports/email/neutralize-links.js reads with), so a shape it calls a link is a shape listed here.
+ */
+const markdownLexer = new Marked({ gfm: true, breaks: true });
+
+/** How many of the allowed links a run's document carries the page lists. */
 export const MAX_SHOWN_LINKS = 200;
 
 function text(value) {
@@ -58,7 +66,7 @@ async function projectFor(db, slug) {
 }
 
 /**
- * The http(s) URLs a version recorded, in order, de-duplicated. The column is input (a stored row may be
+ * The http(s) URLs a version recorded (its allow-list), in order, de-duplicated. The column is input (a stored row may be
  * hand-edited), so every entry is parsed again: anything that is not a string carrying an http or https
  * URL is dropped, never repaired.
  *
@@ -87,6 +95,34 @@ export function httpLinks(json) {
     if (seen.has(entry)) continue;
     seen.add(entry);
     out.push(entry);
+  }
+  return out;
+}
+
+/**
+ * The allowed links the document actually carries, in first-appearance order, de-duplicated. A link
+ * target counts (inline, reference, `<url>` autolink, bare GFM URL) only when it EXACTLY equals an entry
+ * of `allowed`; a document link that is not allowed is never listed. Display filter only.
+ *
+ * @param {string|null} markdown
+ * @param {string[]} allowed the version's recorded allow-list (already http(s)-only)
+ * @returns {string[]}
+ */
+export function carriedLinks(markdown, allowed) {
+  if (typeof markdown !== "string" || !markdown || !allowed.length) return [];
+  const allow = new Set(allowed);
+  const seen = new Set();
+  const out = [];
+  try {
+    const tokens = markdownLexer.lexer(markdown);
+    markdownLexer.walkTokens(tokens, (token) => {
+      if (token.type !== "link" || typeof token.href !== "string") return;
+      if (!allow.has(token.href) || seen.has(token.href)) return;
+      seen.add(token.href);
+      out.push(token.href);
+    });
+  } catch {
+    return [];
   }
   return out;
 }
@@ -158,7 +194,7 @@ export async function loadReportRun(db, { slug = "", reportId = "", runId = "" }
     args: [run.id, report.id],
   });
   const mapped = mappedRows[0] ?? null;
-  const all = httpLinks(mapped == null ? null : mapped.allowed_links_json);
+  const allowed = httpLinks(mapped == null ? null : mapped.allowed_links_json);
 
   let version = null;
   if (mapped != null) {
@@ -170,6 +206,8 @@ export async function loadReportRun(db, { slug = "", reportId = "", runId = "" }
       markdown: Number.isInteger(n) ? await versionMarkdown(db, artifactId, n) : null,
     };
   }
+
+  const all = carriedLinks(version == null ? null : version.markdown, allowed);
 
   return {
     project,
