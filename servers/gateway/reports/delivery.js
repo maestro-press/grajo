@@ -114,6 +114,9 @@ import {
 } from "./artifact-bridge.js";
 import { defaultLayout } from "./email/default-layout.js";
 import {
+  PRIVATE_FULL_EMAIL, PRIVATE_LIST_UNUSABLE, PRIVATE_PUBLIC_TIER, privateCodeFor, privateListFault, privateViolation, reportIsPrivate,
+} from "./private-only.js";
+import {
   EMAILS_SKIPPED_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
   runReadyNotice,
 } from "./email/copy.js";
@@ -333,6 +336,41 @@ async function ring(db, deps, notice) {
   }
 }
 
+/**
+ * The private-reports-only re-check, made at every send (a project may have become private since the
+ * report went live). Answers null for a report that is not private, `{items}` (what its mail may carry:
+ * titles and severity) for a private one whose settings are allowed, and `{refused: code}` when its
+ * mode or any recipient's tier is not allowed, which sends nothing.
+ */
+async function privateGateOf(db, d, report, recipients, items) {
+  if (!(await reportIsPrivate(db, report))) return null;
+  // Only recipients the send loop would mail (approved AND verified): an unsealed row a bot inserted
+  // cannot block a private report's sends.
+  const code = privateViolation(
+    report, recipients.filter((r) => r != null && r.state === "approved" && r.verified === true),
+  );
+  if (code) return { refused: privateCodeFor(code) };
+  return { items: Array.isArray(items) ? items : [] };
+}
+
+const PRIVATE_REFUSAL_BODY = Object.freeze({
+  [PRIVATE_LIST_UNUSABLE]: "The private-reports list is unusable, so every project is treated as private. Nothing was sent. Fix the list with the owner command, then run again.",
+  private_project_full_email: "This project allows private reports only, and this report is set to email its content. Nothing was sent. Change it to email a link.",
+  private_project_public_tier: "This project allows private reports only, and a recipient is set to open the report outside Crow. Nothing was sent. Set every recipient to open it inside Crow.",
+});
+
+/** The owner's failed-run notice for a refused private send. */
+async function ringPrivateRefusal(db, d, report, run, title, actionUrl, code) {
+  await ring(db, d, {
+    title: runFailedNotice(title),
+    body: PRIVATE_REFUSAL_BODY[code] || PRIVATE_REFUSAL_BODY[PRIVATE_FULL_EMAIL],
+    priority: "high",
+    essential: true,
+    action_url: actionUrl,
+    metadata: { reportId: text(report.id), runId: text(run == null ? "" : run.id) || null, reason: code },
+  });
+}
+
 /** This run's send rows for one recipient, oldest attempt first. */
 async function sendRowsFor(db, runId, recipientId) {
   const { rows } = await db.execute({
@@ -412,7 +450,7 @@ async function claimSendRow(db, { report, run, recipient, now }) {
  *   this module could not build or a door that threw
  */
 async function sendOne(db, deps, {
-  report, run, status, recipient, link, sendId, document, allowedLinks, override,
+  report, run, status, recipient, link, sendId, document, allowedLinks, override, privateMail = null,
 }) {
   let mail;
   try {
@@ -425,6 +463,8 @@ async function sendOne(db, deps, {
       tier: commentTierOf(report, recipient),
       allowedLinks,
       override,
+      private: privateMail != null,
+      privateItems: privateMail == null ? [] : privateMail.items,
     });
   } catch {
     return "failed";
@@ -493,8 +533,15 @@ async function runWroteVersion(db, reportId, runId) {
  */
 async function deliverToRecipient(db, d, {
   report, run, status, recipient, document, allowedLinks, override, artifactId, pinned, now, linkDays,
-  sendId = null,
+  sendId = null, privateMail: gatePrivateMail = null,
 }) {
+  // The private rule is judged again for THIS recipient, right before its mail: the project may have
+  // become private since the gate ran, and one recipient's tier is its own.
+  let privateMail = gatePrivateMail;
+  if (await reportIsPrivate(db, report)) {
+    if (privateViolation(report, [recipient])) return "private_refused";
+    if (privateMail == null) privateMail = { items: [] };
+  }
   const tier = commentTierOf(report, recipient);
   const reportId = text(report == null ? "" : report.id);
   const runId = text(run == null ? "" : run.id);
@@ -555,6 +602,7 @@ async function deliverToRecipient(db, d, {
 
   const outcome = await sendOne(db, d, {
     report, run, status, recipient, link: mailLink, sendId: rowId, document, allowedLinks, override,
+    privateMail,
   });
 
   // A mail that did not go leaves no working link: the token this row minted is revoked, and the version
@@ -652,15 +700,24 @@ export async function deliver(db, deps, payload = {}) {
     recipients = [];
   }
 
+  const privateMail = await privateGateOf(
+    db, d, report, recipients, result == null ? null : result.items,
+  );
+  if (privateMail && privateMail.refused) {
+    await ringPrivateRefusal(db, d, report, run, title, actionUrl, privateMail.refused);
+    return counts;
+  }
+
   // Skips kept apart: only a missing link is something the owner has to hear about.
   let linkSkips = 0;
+  let privateSkips = 0;
 
   for (const recipient of recipients) {
     if (recipient == null || recipient.state !== "approved" || recipient.verified !== true) continue;
 
     const outcome = await deliverToRecipient(db, d, {
       report, run, status, recipient, document, allowedLinks, override, artifactId, pinned,
-      now, linkDays,
+      now, linkDays, privateMail,
     });
     // A recipient with no absolute link owns no row: the owner hears about it in its own notice below.
     if (outcome === "nolink") {
@@ -668,11 +725,16 @@ export async function deliver(db, deps, payload = {}) {
       linkSkips += 1;
       continue;
     }
-    if (outcome === "skipped") {
+    if (outcome === "skipped" || outcome === "private_refused") {
       counts.skipped += 1;
+      if (outcome === "private_refused") privateSkips += 1;
       continue;
     }
     if (DELIVERY_OUTCOMES.includes(outcome)) counts[outcome] += 1;
+  }
+
+  if (privateSkips > 0) {
+    await ringPrivateRefusal(db, d, report, run, title, actionUrl, privateCodeFor(PRIVATE_PUBLIC_TIER));
   }
 
   if (counts.failed + counts.unknown + counts.refused > 0) {
@@ -900,6 +962,17 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     byId.set(text(recipient.id), recipient);
   }
 
+  // Items are not kept with a finished run, so a private report's late mail carries its line and link only.
+  const privateMail = await privateGateOf(db, d, report, recipients, []);
+  if (privateMail && privateMail.refused) {
+    const at = Number(d.now());
+    for (const row of await pendingSendRows(db, reportId, runId)) {
+      await settlePendingRow(db, text(row.id), "refused", "private_project", at);
+    }
+    await ringPrivateRefusal(db, d, report, run, title, actionUrl, privateMail.refused);
+    return counts;
+  }
+
   let linkSkips = 0;
   for (const row of await pendingSendRows(db, reportId, runId)) {
     const rowId = text(row.id);
@@ -923,7 +996,7 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
 
     const outcome = await deliverToRecipient(db, d, {
       report, run, status, recipient, document, allowedLinks, override: null, artifactId, pinned,
-      now, linkDays, sendId: rowId,
+      now, linkDays, sendId: rowId, privateMail,
     });
     if (outcome === "nolink") {
       // Nothing was claimed and nothing was mailed: the row settles `failed` / `no_link`, so it stops
@@ -931,6 +1004,11 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
       await settlePendingRow(db, rowId, "failed", "no_link", now);
       counts.skipped += 1;
       linkSkips += 1;
+      continue;
+    }
+    if (outcome === "private_refused") {
+      await settlePendingRow(db, rowId, "refused", "private_project", now);
+      counts.skipped += 1;
       continue;
     }
     if (outcome === "skipped") {

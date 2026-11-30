@@ -159,6 +159,29 @@ Rules for what you say:
 - If the status is `failed`, say which source failed and offer the next step (fix the settings, approve a
   host, ask the owner for a key). Do not guess at the report's content.
 
+## Private projects
+
+The owner can mark a project "private reports only" (an owner file, `reports-private-projects.json` in
+the instance's `secrets` folder, set with `scripts/cli/reports-private.mjs list|set|clear`; never a
+setting a bot can write). For a report in such a project:
+
+- It can only be delivered as `email_link` (the link goes to the owner's dashboard, tier `c`) or
+  `crow_only`. Full email (`email_full`, `both`) and the public comment and view tiers (`a`, `b`) are
+  refused with `private_project_full_email` or `private_project_public_tier`, at go-live, on a settings
+  save, when a recipient is approved, and again at every send.
+- No public `/r/<token>` link is ever made for it, and a link made before the project became private
+  stops working at once: the public page answers like a link that never existed.
+- Its email lists each item's title and severity and the dashboard link, nothing more. The detail stays on
+  the run page behind login.
+- The file records each project's id, uuid and slug, and a report is private on any match, so renaming a project or repointing a report does not free it. A project that cannot be looked up counts as private while the list is non-empty, and with a private project listed a public link also needs its report's seal to verify.
+- Removing a project from the list (or `clear`) makes its older public tokens resolve again until they expire: nothing revokes them. Revoke them first if that matters.
+- If the owner's file cannot be read safely, or an entry has no project id (re-run `set`), every project is treated as private until it is fixed.
+- A project that becomes private while a report is live keeps its live seal, but the next run's delivery
+  re-check refuses a send whose mode or tier is not allowed, sends nothing and rings the owner.
+
+If the owner asks why a report will not go live and the code is one of those two, say so plainly and
+offer `email_link` with tier `c`. Do not suggest ways around it.
+
 ## Safety rules for the bot
 
 - Never put an address, a token or a password in a recipe, a step, a `params` object, a title or a

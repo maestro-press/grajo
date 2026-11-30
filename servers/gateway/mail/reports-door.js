@@ -86,6 +86,7 @@ export const SEND_REASONS = Object.freeze([
   "claimed_elsewhere",
   "no_adapter",
   "not_pending",
+  "private_project",
   // after the claim: a failure that provably did not complete
   "auth_failed",
   "tls",
