@@ -239,7 +239,9 @@ async function ready(options = {}) {
   return { ...w, recipient, sends, ...h };
 }
 
-const body = Object.freeze({ subject: "Your weekly listings", text: "Here is your report" });
+const body = Object.freeze({
+  subject: "Your weekly listings", text: "Here is your report", fromName: "Weekly listings",
+});
 
 /* --------------------------------------------------------- the row id, never an address */
 
@@ -570,15 +572,26 @@ test("one message per recipient: the row's address, no cc, no bcc, a fresh Messa
 });
 
 test("a title carrying a header line never reaches the From header", async () => {
-  const { db, reportId, sends, deps, calls } = await ready();
-  await db.execute({
-    sql: "UPDATE reports SET title = ? WHERE id = ?",
-    args: ["Weekly\r\nBcc: someone@example.com", reportId],
-  });
-  assert.equal((await sendReportMail(db, deps, { ...body, sendId: sends })).status, "sent");
+  const { db, sends, deps, calls } = await ready();
+  const fromName = "Weekly\r\nBcc: someone@example.com" + "x".repeat(200);
+  assert.equal((await sendReportMail(db, deps, { ...body, fromName, sendId: sends })).status, "sent");
   const name = calls.messages[0].from.name;
   assert.ok(!/[\r\n]/.test(name), "no CR or LF in the display name");
   assert.ok(name.length <= 80);
+});
+
+test("the From name is the caller's run title, never the reports.title row", async () => {
+  const { db, reportId, sends, deps, calls } = await ready();
+  await db.execute({ sql: "UPDATE reports SET title = 'IT Help Desk' WHERE id = ?", args: [reportId] });
+  assert.equal((await sendReportMail(db, deps, { ...body, sendId: sends })).status, "sent");
+  assert.equal(calls.messages[0].from.name, "Weekly listings");
+});
+
+test("no fromName sends with no display name, whatever reports.title says", async () => {
+  const { db, sends, deps, calls } = await ready();
+  const { fromName: _omit, ...plain } = body;
+  assert.equal((await sendReportMail(db, deps, { ...plain, sendId: sends })).status, "sent");
+  assert.equal(calls.messages[0].from.name ?? null, null);
 });
 
 test("a long subject is bounded before it becomes a header", async () => {

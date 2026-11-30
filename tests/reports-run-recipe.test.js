@@ -304,8 +304,9 @@ async function queueRun(db, reportId, over = {}) {
 /**
  * The state keys this run wrote. The owner revision's author seal lives in the same table under the
  * reserved `revision_author:` prefix (revision-author.js), and the owner's settings save keeps the
- * report's sender seal under `sender_seal` (sender-seal.js); neither is run state, so these readers
- * answer with the run's own keys.
+ * report's sender seal under `sender_seal` (sender-seal.js), and a delivered run's mail seal lives under
+ * the reserved `mail_seal:` prefix (mail-seal.js); none of them is recipe state, so these readers answer
+ * with the run's own keys.
  */
 async function stateRows(db, reportId) {
   const { rows } = await db.execute({
@@ -313,7 +314,8 @@ async function stateRows(db, reportId) {
     args: [reportId],
   });
   return rows.map((row) => row.key)
-    .filter((key) => !key.startsWith("revision_author:") && key !== "sender_seal");
+    .filter((key) => !key.startsWith("revision_author:") && !key.startsWith("mail_seal:")
+      && key !== "sender_seal");
 }
 
 /* ---------------------------------------------------------------- the executor's ctx */

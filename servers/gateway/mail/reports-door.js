@@ -103,7 +103,9 @@ export const SEND_REASONS = Object.freeze([
 ]);
 
 /** The only keys a caller may pass. Anything else is a caller trying to name its own message. */
-const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers"]);
+// `fromName` is the run's own title (the in-memory one on a first send, the sealed one on a resend):
+// the door never reads `reports.title` for the From name, because a contained bot can rewrite that row.
+const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers", "fromName"]);
 
 /** The only headers a report mail may carry: the two a reply needs. */
 const HEADER_KEYS = new Set(["inReplyTo", "references"]);
@@ -281,11 +283,13 @@ function domainOf(address) {
 }
 
 /**
- * The From display name: the report's title, which is untrusted text. Control characters (a CR/LF in
- * a title would be a header line) go, the run is flattened, and the rest is bounded.
+ * The From display name: the run's own title as the caller hands it (`fromName`), which is untrusted
+ * text. Control characters (a CR/LF in a title would be a header line) go, the run is flattened, and the
+ * rest is bounded. Not a string, or nothing left: no display name.
  */
-function displayNameFor(report) {
-  const flat = text(report?.title).replace(CONTROL_CHARS_ALL, " ").replace(/\s+/g, " ").trim();
+function displayNameFor(name) {
+  if (typeof name !== "string") return null;
+  const flat = name.replace(CONTROL_CHARS_ALL, " ").replace(/\s+/g, " ").trim();
   if (!flat) return null;
   return flat.length > DISPLAY_NAME_MAX ? flat.slice(0, DISPLAY_NAME_MAX) : flat;
 }
@@ -307,8 +311,10 @@ function headersOf(input) {
  * @param {object} db a libsql-shaped client
  * @param {object} deps the seam: `adapterFor` (required), `approvals`, `isClaimedElsewhere`, `getRun`,
  *   `getSecrets`, `now`, `localInstanceId`
- * @param {{sendId: string, subject: string, html?: string|null, text?: string|null,
- *   headers?: {inReplyTo?: string|null, references?: string[]|null}}} input
+ * @param {{sendId: string, subject: string, html?: string|null, text?: string|null, fromName?: string|null,
+ *   headers?: {inReplyTo?: string|null, references?: string[]|null}}} input `fromName` is the run's own
+ *   title for the From display name (cleaned here: control characters out, one line, bounded); a
+ *   missing one sends with no display name. The door never reads `reports.title` for it
  * @returns {Promise<{status: string, messageId?: string|null, reason?: string}>}
  * @throws {Error} `bad_input` for an unknown key, a bad `headers` shape or a missing `sendId`
  */
@@ -427,7 +433,7 @@ export async function sendReportMail(db, deps, input) {
   let message;
   try {
     message = validateOutgoing({
-      from: { name: displayNameFor(report), address: account.address },
+      from: { name: displayNameFor(input.fromName), address: account.address },
       to: [{ address: recipient.address }],
       subject,
       text: input.text == null ? "" : input.text,

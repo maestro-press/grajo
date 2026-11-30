@@ -159,6 +159,24 @@ Rules for what you say:
 - If the status is `failed`, say which source failed and offer the next step (fix the settings, approve a
   host, ask the owner for a key). Do not guess at the report's content.
 
+## What a resend sends
+
+When the owner taps "Send to the rest" on a finished run, Crow mails that run's own content and nothing
+else. Right before a run's first delivery, Crow seals what it said (the title the run started with, its
+status and error text, and the version it wrote with its document and links) with a key only the gateway
+holds. A resend checks that seal before it builds any mail:
+
+- If the stored document, the allowed links, the run's trigger or requester, or the seal itself was
+  changed after the run, nothing is sent. Every waiting row settles `refused` / `content_unverified`, and
+  the owner gets one notice: "This run's stored copy could not be verified, so nothing was sent. Run the
+  report again to send it."
+- A run from before the seal existed is refused the same way. Running the report again is the fix.
+- Renaming a report does not change a resend: the subject is the title the run was sent under.
+- The daily caps (emails, comments per recipient, bot minutes, extra step runs) come from Crow's code. A
+  setting can lower one, never raise it.
+
+Never edit a run's stored rows to change what a resend says. It will not work, and it stops the resend.
+
 ## Private projects
 
 The owner can mark a project "private reports only" (an owner file, `reports-private-projects.json` in

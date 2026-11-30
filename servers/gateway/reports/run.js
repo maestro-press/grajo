@@ -59,6 +59,9 @@
  *   - `autoResolveRecipientThreads(db, {report})`: optional, and only ever called for a non-preview run;
  *     the default closes the reader threads the report's comment window has passed. Best effort: its
  *     outcome never changes the run's status.
+ *   - `sealRunMail(db, fields)`: signs the run's mail seal right before `deliver` (mail-seal.js), so a
+ *     later "Send to the rest" can tell the run's own content from a row a bot rewrote. Absent, the real
+ *     signer under the token-mac key.
  *   - `getSecrets()`: literal secret values to scrub. Absent, this instance's display list.
  *   - `now()`: epoch ms for every row this module writes, so a test's clock moves them.
  *
@@ -76,6 +79,7 @@ import { isStepStateWrite } from "./step-state.js";
 import { runRecipeBlocks } from "./blocks/run-recipe.js";
 import { canonicalJson } from "./recipe-hash.js";
 import { verifyLive } from "./approvals.js";
+import { sealRunMail as defaultSealRunMail } from "./mail-seal.js";
 import { gatewayRunId } from "../run-id.js";
 import { redactSecrets } from "../../shared/redact-secrets.js";
 import { getSecretValues } from "../../shared/secret-values.js";
@@ -174,6 +178,7 @@ function resolveDeps(deps) {
       (dbArg, input) => defaultAutoResolveRecipientThreads(dbArg, given, input)),
     getSecrets: fn("getSecrets", defaultGetSecrets),
     now: fn("now", Date.now),
+    sealRunMail: fn("sealRunMail", defaultSealRunMail),
   };
   // The default executor is the block registry's, handed a block seam: a custom block needs the step
   // runner and the seal seed, and a caller that injects `runBlocks` still owns the whole seam.
@@ -519,6 +524,7 @@ async function runClaimed(db, d, runId, processRunId) {
   let errorText = null;
   let blockLog = null;
   let artifactVersion = null;
+  let written = null;
   let recipeRev = run.recipeRev;
   let live = null;
   let recipe = null;
@@ -603,7 +609,7 @@ async function runClaimed(db, d, runId, processRunId) {
   // The version write: optional, injected by the caller that owns artifacts.
   if (d.writeVersion && recipe && status !== "failed") {
     try {
-      const written = await d.writeVersion(db, {
+      written = await d.writeVersion(db, {
         report,
         run: { ...run, recipeRev, status, blockLog },
         live,
@@ -613,6 +619,7 @@ async function runClaimed(db, d, runId, processRunId) {
       artifactVersion = Number.isFinite(version) ? version : null;
     } catch (err) {
       status = "failed";
+      written = null;
       errorText = redactedText(err?.message || "The report version could not be written.", secrets);
     }
   }
@@ -668,6 +675,32 @@ async function runClaimed(db, d, runId, processRunId) {
       blockLog,
       errorText,
     };
+    // THE MAIL SEAL (mail-seal.js): what a later "Send to the rest" may mail for this run, signed here,
+    // in the gateway, from this run's own in-memory values (the title the run started with, the final
+    // status and error text, the version the bridge just wrote and its markdown and links), never from a
+    // re-read. A seal that cannot be made only means a resend of this run is refused; this delivery
+    // mails the run's own result either way.
+    try {
+      await d.sealRunMail(db, {
+        reportId: run.reportId,
+        runId: run.id,
+        trigger: run.trigger,
+        requestedBy: run.requestedBy,
+        title: report.title,
+        status,
+        errorText,
+        late: run.late,
+        artifactId: artifactVersion != null ? (written?.artifactId ?? live?.artifactId ?? null) : null,
+        n: artifactVersion,
+        markdown: artifactVersion != null && typeof written?.markdown === "string" ? written.markdown : null,
+        allowedLinksJson: artifactVersion != null && typeof written?.allowedLinksJson === "string"
+          ? written.allowedLinksJson
+          : null,
+        now: clock(d),
+      });
+    } catch {
+      // The run's own delivery never depends on its seal; an unsealed run is only one a resend refuses.
+    }
     try {
       await d.deliver(db, { report, run: finished, live, status, artifactVersion, result });
     } catch (err) {

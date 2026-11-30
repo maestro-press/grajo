@@ -2,9 +2,13 @@
  * A report's daily caps, and the counters that measure them.
  *
  * Four settings bound what a report can spend in one day (spec C5): emails sent, comments per
- * recipient, bot minutes, and extra step runs. The defaults live here; an operator's override is a
- * `dashboard_settings` row under the key named in CAP_KEYS, and a value that is not a non-negative
- * number falls back to the default rather than widening a cap to Infinity or narrowing it to NaN.
+ * recipient, bot minutes, and extra step runs. The defaults live here and are also the CEILING: an
+ * operator's override is a `dashboard_settings` row under the key named in CAP_KEYS that can only LOWER
+ * its cap, because `dashboard_settings` is in crow.db and a contained bot can write it (a raised cap
+ * would let a bot's report spend more than the code allows). A value that is not a non-negative number
+ * falls back to the default rather than widening a cap to Infinity or narrowing it to NaN. Known limit:
+ * the `report_usage` counters are in crow.db too, so a bot that resets its own counter is not stopped by
+ * the cap; every email is still one approved run's sealed content, to an approved recipient.
  *
  * A "day" is the day in the report's own IANA time zone (`dayInTz`), so a morning report in one zone
  * and an evening report in another each count against their own day. An unknown zone falls back to
@@ -76,7 +80,10 @@ export async function getCaps(db) {
   const stored = new Map(rows.map((row) => [row.key, row.value]));
   const caps = {};
   for (const [name, key] of Object.entries(CAP_KEYS)) {
-    caps[name] = capValue(stored.get(key), CAP_DEFAULTS[name]);
+    // An override may only NARROW a cap: `dashboard_settings` is in crow.db, which a contained bot can
+    // write, and a cap is a limit on what that bot's report may spend. A value above the default is the
+    // default.
+    caps[name] = Math.min(capValue(stored.get(key), CAP_DEFAULTS[name]), CAP_DEFAULTS[name]);
   }
   return caps;
 }

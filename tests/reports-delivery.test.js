@@ -37,6 +37,7 @@ const {
   createReport, getReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
 const { startRun } = await import("../servers/gateway/reports/run.js");
+const { sealRunMail } = await import("../servers/gateway/reports/mail-seal.js");
 const { createSendToRest, listSends } = await import("../servers/gateway/reports/send-log.js");
 const { registerReportsHook } = await import("../servers/gateway/reports/schedule-hook.js");
 const { createAccount } = await import("../servers/gateway/mail/store/accounts.js");
@@ -252,6 +253,32 @@ async function finishRun(db, runId) {
     sql: "UPDATE report_runs SET status = 'ok', ended_at = ? WHERE id = ?",
     args: [T0, runId],
   });
+  await sealLikeTheEngine(db, runId);
+}
+
+/**
+ * The run's mail seal, signed the way the run engine signs it right before its own delivery
+ * (mail-seal.js): these tests fabricate their finished runs, so the seal a resend verifies is written
+ * here from the rows the test itself wrote (the run, the report's title, and the version it mapped).
+ */
+async function sealLikeTheEngine(db, runId) {
+  const [run] = await rowsOf(db, `SELECT report_id, "trigger", requested_by, status, error_text, late
+                                   FROM report_runs WHERE id = ?`, [runId]);
+  const [report] = await rowsOf(db, "SELECT title FROM reports WHERE id = ?", [run.report_id]);
+  const [version] = await rowsOf(db, `SELECT artifact_id, n, allowed_links_json FROM report_versions
+                                       WHERE run_id = ? AND "trigger" <> 'preview' ORDER BY n DESC LIMIT 1`, [runId]);
+  let markdown = null;
+  if (version) {
+    const [stored] = await rowsOf(db, "SELECT source_json FROM artifact_versions WHERE artifact_id = ? AND n = ?",
+      [version.artifact_id, version.n]);
+    markdown = JSON.parse(stored?.source_json || "null")?.markdown ?? null;
+  }
+  assert.equal(await sealRunMail(db, {
+    reportId: run.report_id, runId, trigger: run.trigger, requestedBy: run.requested_by,
+    title: report.title, status: run.status, errorText: run.error_text, late: run.late,
+    artifactId: version ? version.artifact_id : null, n: version ? Number(version.n) : null,
+    markdown, allowedLinksJson: version ? version.allowed_links_json : null, now: T0,
+  }), true, "the run's mail seal was written");
 }
 
 const noticeRows = (db) => rowsOf(db, "SELECT * FROM notifications WHERE source = 'reports' ORDER BY id");
@@ -1275,8 +1302,8 @@ async function publicWorld({
     args: [],
   });
   await w.db.execute({
-    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, size, content_hash, made_by)
-          VALUES ('art-1', 1, 'past', '[]', 0, 'abc', 'user')`,
+    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, size, content_hash, made_by, source_json)
+          VALUES ('art-1', 1, 'past', '[]', 0, 'abc', 'user', '{"markdown":"# Weekly listings"}')`,
     args: [],
   });
   if (version) {

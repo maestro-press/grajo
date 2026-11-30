@@ -132,8 +132,12 @@ export const RESERVED_STATE_KEYS = Object.freeze([
  * to look approved or to look owner-written, so the block write path refuses the whole prefix rather than
  * one key name. `step_state:` is a custom step's own stored state, keyed by block id (step-state.js): only
  * the run executor's own `writeStepState` may write it, so no other block or bot can forge it.
+ * `mail_seal:` is one run's mail seal (mail-seal.js), written only by the run engine right before its
+ * delivery and read by a resend.
  */
-export const RESERVED_STATE_PREFIXES = Object.freeze(["source_approval:", "revision_author:", "step_state:"]);
+export const RESERVED_STATE_PREFIXES = Object.freeze([
+  "source_approval:", "revision_author:", "step_state:", "mail_seal:",
+]);
 
 /**
  * Is this `report_state` key one the bridge owns?
@@ -624,13 +628,18 @@ export function makeWriteVersion(deps = {}) {
       }
       target = { ...report, artifact_id: liveArtifactId };
     }
-    const n = await writeRunVersion(db, deps, {
-      report: target,
-      run,
-      source: sourceFromResult(report, result),
-      allowedLinks: result == null ? [] : result.allowedLinks,
-    });
-    return { artifactVersion: n };
+    const source = sourceFromResult(report, result);
+    const allowedLinks = result == null ? [] : result.allowedLinks;
+    const n = await writeRunVersion(db, deps, { report: target, run, source, allowedLinks });
+    // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
+    // markdown and the exact `allowed_links_json` text the map row stored. The artifact id is the live
+    // set's for an approved run; a preview is never sealed, so it answers none.
+    return {
+      artifactVersion: n,
+      artifactId: live && !preview ? text(target.artifact_id).trim() : null,
+      markdown: source.markdown,
+      allowedLinksJson: JSON.stringify(normalizeAllowedLinks(allowedLinks)),
+    };
   };
 }
 
