@@ -68,6 +68,14 @@ class CheckCreateTests(unittest.TestCase):
         self.assertIn("primary calendar", error)
         self.assertNotIn("owner's own calendar", error)
 
+    def test_the_attendee_refusal_never_claims_an_event_was_added(self):
+        # The refusal returns before any insert (calendar.py), so it must say no
+        # event exists and give the one next step (refusal audit, 2026-11-30).
+        error, _ = check_create("primary", [GUEST], "none", self.ON)
+        self.assertIn("No event was created", error)
+        self.assertNotIn("is added", error)
+        self.assertIn("without attendees", error)
+
 
 if __name__ == "__main__":
     unittest.main()

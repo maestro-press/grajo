@@ -48,9 +48,9 @@ def check_create(
         )
     if attendees:
         return (
-            "attendees are disabled on this server (GWS_CALENDAR_NO_INVITES): the "
-            "event is added to the primary calendar with no guests, and Google is "
-            "never asked to email anyone",
+            "No event was created: guests are turned off on this server "
+            "(GWS_CALENDAR_NO_INVITES), so Google is never asked to email anyone. "
+            "To add it to your own primary calendar, call again without attendees",
             "none",
         )
     return None, "none"
