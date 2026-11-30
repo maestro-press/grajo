@@ -114,6 +114,7 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // §1a — settings-backed hashes (`servers/gateway/local-token.js` and friends).
   "mcp_local_token_hash",
   "mcp_board_token_hash",
+  "mcp_agent_board_token_hash",
   "mcp_phone_token_hash",
   "mcp_artifacts_token_hash",
   "mcp_models_token_hash",

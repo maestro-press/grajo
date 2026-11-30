@@ -197,6 +197,13 @@ export function botWriteContext(botId, { cardId = null, handoffId = null, thread
  * both stay unattributed, because nothing on that rail proves who they are.
  */
 export function botActorWriteContext(actor) {
+  // An agent board token's actor (a trusted AI session, never the owner): recorded as a bot-kind
+  // author whose id carries an `agent/` prefix (a separator outside the bot-id charset, so no bot id can equal it), because item_versions' author_kind is CHECKed to
+  // owner | bot | peer | system. Its label is attribution only.
+  if (actor && typeof actor === "object" && actor.kind === "agent") {
+    const label = str(actor.id);
+    return label === null ? null : botWriteContext(`agent/${label}`);
+  }
   if (!actor || typeof actor !== "object" || actor.kind !== "bot") return null;
   return botWriteContext(actor.id ?? null, { cardId: actor.jobId ?? null, threadId: actor.thread?.id ?? null });
 }

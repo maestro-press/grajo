@@ -479,6 +479,9 @@ function askedBy(actor) {
 
 /** Comparable actor key. A missing/unattributed bot is "bot:unattributed". */
 function actorKey(a) {
+  // Every agent-token caller shares ONE namespace: the label is self-chosen, so a key built from it
+  // (batches, fingerprints, the per-day push cap) could be dodged by rotating the label.
+  if (a && a.kind === "agent") return "agent:*";
   return `${a?.kind ?? "bot"}:${a?.id ?? "unattributed"}`;
 }
 

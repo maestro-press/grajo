@@ -46,6 +46,17 @@ const BOARD_HASH_KEY = "mcp_board_token_hash";
 const BOARD_CREATED_KEY = "mcp_board_token_created";
 const BOARD_PATH_RE = /^\/board\/(?:mcp|sse|messages)$/;
 
+// Agent board token: for a trusted AI session of the owner's (not a bot). Same file-backed shape as
+// the board token, but minted ONLY by the owner CLI (scripts/cli/agent-board-token.mjs), never at
+// boot, and only ever authenticates on the BOARD_PATH_RE paths. A relayed socket never gets it (the
+// middleware below), exactly like the full local token. It grants no owner verb: board-mcp.js
+// resolves it to a non-owner `agent` actor limited to the slugs in <CROW_HOME>/secrets/agent-board-projects.json.
+const AGENT_BOARD_HASH_KEY = "mcp_agent_board_token_hash";
+const AGENT_BOARD_CREATED_KEY = "mcp_agent_board_token_created";
+function agentBoardTokenPath() {
+  return settingsTokenRawFile(AGENT_BOARD_HASH_KEY, crowHome());
+}
+
 // Phone token (Phone bundle plan A): same shape as the board token, PATH-SCOPED
 // to /phone/(mcp|sse|messages). Lets bots propose calls; nothing on that
 // mount can dial (dialing requires an owner-approved single-use token).
@@ -252,6 +263,65 @@ export async function getBoardTokenMeta(db) {
   const hash = await readStoredSettingsToken(db, BOARD_HASH_KEY);
   if (!hash) return { present: false, createdAt: null };
   const createdAt = await readSetting(db, BOARD_CREATED_KEY);
+  return { present: true, createdAt: createdAt || null };
+}
+
+/** Mint (or rotate) the agent board token: the keyed verifier in a local-scope setting plus the raw
+ *  value in <crowHome>/secrets/agent-board-token mode 0600 (the secrets dir is never bound into a bot
+ *  sandbox, so a bot spawned before the mint cannot read it). Called only by the owner CLI; returns
+ *  the raw token, which the CLI never prints.
+ *
+ *  The file is created with O_EXCL | O_NOFOLLOW. An existing file is unlinked only when it is this
+ *  instance's own agent token (it verifies against the stored verifier, a rotation); anything else at
+ *  that path (a file a bot planted, junk, a link) is REFUSED with code `agent_token_file_foreign` and
+ *  nothing is written. */
+export async function generateAgentBoardToken(db) {
+  const path = agentBoardTokenPath();
+  ensureSecretsDir(dirname(path));
+  const existing = lstatOrNull(path);
+  if (existing) {
+    const read = existing.isFile() ? readHardenedTokenFile(path) : { ok: false };
+    let recognised = false;
+    if (read.ok && read.token) {
+      try { recognised = (await readStoredSettingsToken(db, AGENT_BOARD_HASH_KEY)) ? await validateAgentBoardToken(db, read.token) : false; } catch { recognised = false; }
+    }
+    if (!recognised) {
+      const err = new Error("a file already exists at the agent token path and is not this instance's agent token");
+      err.code = "agent_token_file_foreign";
+      err.path = path;
+      throw err;
+    }
+    unlinkSync(path);
+  }
+  const token = randomBytes(32).toString("hex");
+  const fd = openSync(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try { writeSync(fd, token); fchmodSync(fd, 0o600); } finally { closeSync(fd); }
+  try {
+    await writeSetting(db, AGENT_BOARD_HASH_KEY, await mintSettingsToken(db, AGENT_BOARD_HASH_KEY, token), { scope: "local" });
+    await writeSetting(db, AGENT_BOARD_CREATED_KEY, new Date().toISOString(), { scope: "local" });
+  } catch (err) {
+    try { unlinkSync(path); } catch { /* gone */ }
+    throw err;
+  }
+  return token;
+}
+
+/** Revoke: delete the verifier first (the door closes at once), then the file. */
+export async function revokeAgentBoardToken(db) {
+  await deleteLocalSetting(db, AGENT_BOARD_HASH_KEY);
+  await deleteLocalSetting(db, AGENT_BOARD_CREATED_KEY);
+  try { unlinkSync(agentBoardTokenPath()); } catch (err) { if (!err || err.code !== "ENOENT") throw err; }
+}
+
+export async function validateAgentBoardToken(db, token) {
+  return verifySettingsToken(db, AGENT_BOARD_HASH_KEY, token);
+}
+
+/** Non-sensitive status. Never returns the raw token or the hash. */
+export async function getAgentBoardTokenMeta(db) {
+  const hash = await readStoredSettingsToken(db, AGENT_BOARD_HASH_KEY);
+  if (!hash) return { present: false, createdAt: null };
+  const createdAt = await readSetting(db, AGENT_BOARD_CREATED_KEY);
   return { present: true, createdAt: createdAt || null };
 }
 
@@ -810,6 +880,12 @@ export function localTokenAuthMiddleware(db) {
         // owner 'session' actor). Same mechanism as the phone scope below.
         req.localTokenAuth = { token: "local-mcp", scope: "board" };
       }
+      // The agent board token: /board/(mcp|sse|messages) only, and NEVER on a relayed socket. Its
+      // verifier is a setting in bot-writable crow.db, so (like the full local token) it is not
+      // trusted to prove anything about a caller that came through the egress relay.
+      if (!req.localTokenAuth && !relayed && BOARD_PATH_RE.test(req.path) && await validateAgentBoardToken(db, token)) {
+        req.localTokenAuth = { token: "local-mcp", scope: "agent" };
+      }
       if (!req.localTokenAuth && PHONE_PATH_RE.test(req.path) && await validatePhoneToken(db, token)) {
         req.localTokenAuth = { token: "local-mcp", scope: "phone" };
       }
@@ -857,4 +933,5 @@ export function localTokenAuthMiddleware(db) {
 }
 
 export const LOCAL_TOKEN_KEYS = { HASH_KEY, CREATED_KEY };
+export const AGENT_BOARD_TOKEN_KEYS = { HASH_KEY: AGENT_BOARD_HASH_KEY, CREATED_KEY: AGENT_BOARD_CREATED_KEY };
 export const BOARD_TOKEN_KEYS = { HASH_KEY: BOARD_HASH_KEY, CREATED_KEY: BOARD_CREATED_KEY };
