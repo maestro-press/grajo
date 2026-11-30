@@ -178,6 +178,40 @@ export async function runBotGitOrphanSweep(dbFactory = createDbClient) {
 }
 
 /**
+ * 23b: the Perch scratch-folder sweep (servers/gateway/perch-scratch.js):
+ * remove every gateway-recorded `.pi/scratch/<sid>` folder whose session row
+ * is stopped, archived or gone. A session this process's engine holds is
+ * never touched. Opens a fresh db client and always closes it. NEVER throws.
+ *
+ * @param {object} [opts]
+ * @returns {Promise<number>} folders removed
+ */
+export async function runPerchScratchSweep({ dbFactory = createDbClient, crowHome = null, isLive = null } = {}) {
+  try {
+    const { sweepScratch } = await import("../perch-scratch.js");
+    const { resolveCrowHome: crowHomeOf } = await import("../../shared/crow-home.js");
+    let live = isLive;
+    if (!live) {
+      const { getInteractiveEngine } = await import("../perch-interactive.js");
+      live = (sid) => {
+        const eng = getInteractiveEngine({ createIfMissing: false });
+        return !!(eng && typeof eng.holdsScratch === "function" && eng.holdsScratch(sid));
+      };
+    }
+    const db = dbFactory();
+    try {
+      const r = await sweepScratch({ crowHome: crowHome || crowHomeOf(process.env), db, isLive: live });
+      return r.removed;
+    } finally {
+      try { db.close?.(); } catch {}
+    }
+  } catch (err) {
+    console.warn("[perch] scratch sweep failed:", err?.message || err);
+    return 0;
+  }
+}
+
+/**
  * One sync-conflict expiry pass (servers/sharing/sync-conflict-expiry.js):
  * resolve every conflict that auto-expires (winner kept: the winning side was
  * already applied when the row was written), then report it only when it did
@@ -1183,6 +1217,14 @@ export async function runPostListenSetup(server, app, deps) {
   {
     const BOT_GIT_SWEEP_DELAY_MS = 60 * 1000;   // 1 min
     setTimeout(() => { runBotGitOrphanSweep(createDbClient); }, BOT_GIT_SWEEP_DELAY_MS).unref();
+  }
+
+  // 23b: Perch scratch folders of ended sessions (stopped, archived, gone).
+  // Once per boot, two minutes in, unref'd; never on a --no-auth gateway (it
+  // holds no Perch sessions of its own). The sweep never throws.
+  if (!noAuth) {
+    const PERCH_SCRATCH_SWEEP_DELAY_MS = 2 * 60 * 1000;
+    setTimeout(() => { runPerchScratchSweep(); }, PERCH_SCRATCH_SWEEP_DELAY_MS).unref();
   }
 
   // Version history sweep (the version history design, Task 4): redact

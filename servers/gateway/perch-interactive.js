@@ -130,6 +130,10 @@
  * threading `outputsDir` into the child as `extraWritePaths` (Task 3) — the
  * only place the child may write files it wants the operator to see. A later
  * routes task serves both back to the drawer; `snapshot()` exposes both.
+ * 23b: a third, `<sessionDir>/.pi/scratch/<sid>` (perch-scratch.js), is the
+ * bot's own working folder: writable, named in a system-prompt section of its
+ * own, kept across hibernate, removed on stop/archive/bot delete and by the
+ * boot sweep, never shown to the operator.
  *
  * PER-BOT WORLD-BUILD MUTEX (spec §3.2/I9): `.mcp.json` content varies by
  * jobId, so two in-gateway `buildBotWorld()` calls for the SAME bot (two
@@ -154,7 +158,8 @@ import { createDbClient } from "../db.js";
 import { offerableProjectConnections } from "./services/children.js";
 import { scopeRefFor } from "../../scripts/pi-bots/actor-sig.mjs";
 import { summarizeSessionByThread, summariesEnabled } from "./perch/session-summary.js";
-import { applyBriefing, briefingEnabled, briefingPromptFile, removeBriefingPromptFile, sessionBriefing, recordBriefing, reconcileBriefing, pruneBriefing, targetRankOf, RANK_HERE } from "./perch/briefing.js";
+import { ensureScratch, removeScratchFor, scratchUsage, scratchOver, scratchPromptText, setScratchInUseProbe } from "./perch-scratch.js";
+import { appendPromptSection, applyBriefing, briefingEnabled, briefingPromptFile, removeBriefingPromptFile, sessionBriefing, recordBriefing, reconcileBriefing, pruneBriefing, targetRankOf, RANK_HERE } from "./perch/briefing.js";
 
 /** The privacy rank of the model a child will run on (unknown: the cloud). */
 async function defaultRankModel(key) {
@@ -952,6 +957,11 @@ export function createInteractiveEngine({
       // startChild; null until the first spawn/wake completes.
       outputsDir: null,
       uploadsDir: null,
+      // 23b: the bot's own scratch folder (<sessionDir>/.pi/scratch/<sid>),
+      // null until startChild made it; scratchOver is the last post-turn size
+      // check, carried into the next spawn's prompt section.
+      scratchDir: null,
+      scratchOver: false,
       // World context, refreshed on every startChild (spawn AND wake) so a
       // dispatch brief composed after a wake reflects the CURRENT world, not
       // a stale one from a prior spawn.
@@ -2890,6 +2900,14 @@ export function createInteractiveEngine({
     // child (the bot) runs, so a later symlink swap cannot move it.
     try { s.outputsDirReal = realpathSync(outputsDir); } catch { s.outputsDirReal = null; }
     s.uploadsDir = uploadsDir;
+    // 23b: the bot's own scratch folder, beside the uploads. Link-safe
+    // (perch-scratch.js); a refusal starts the child without one, logged.
+    s.scratchDir = null;
+    try {
+      s.scratchDir = ensureScratch(world.sessionDir, s.sessionId, { crowHome, botId: s.botId, log: (m) => log(m) }).path;
+    } catch (e) {
+      slog("scratch folder skipped: " + (e && typeof e.code === "string" ? e.code : "error"));
+    }
 
     let resume = (world.session && world.session.pi_session_id) || s.piSessionId || null;
     // Dead-transcript preflight (measured on R4 2026-09-13): pi reports its
@@ -2936,6 +2954,19 @@ export function createInteractiveEngine({
       } catch (e) {
         // A code only (bad_id, unsafe_directory, unsafe_destination), never content.
         slog("briefing skipped: " + (e && typeof e.code === "string" ? e.code : "error"));
+      }
+    }
+    // 23b: the scratch folder's own system-prompt section, every session,
+    // AFTER the briefing: the same gateway-owned file, rewritten fresh on
+    // every spawn and wake (appendPromptSection, applyBriefing's own
+    // mechanism, reads the current prompt: the briefing copy when there is one). The size warning rides here too, so a
+    // bot hears it at its next spawn/wake, never inside the operator's message.
+    if (s.scratchDir) {
+      try {
+        const file = briefingPromptFile(crowHome, s.botId, s.sessionId);
+        prep.piRpcOpts = appendPromptSection(prep.piRpcOpts, scratchPromptText(s.scratchDir, outputsDir, { over: s.scratchOver }), { file });
+      } catch (e) {
+        slog("scratch prompt skipped: " + (e && typeof e.code === "string" ? e.code : "error"));
       }
     }
     // Project services (plan decision 1, Task 16): only a child started for
@@ -2986,10 +3017,13 @@ export function createInteractiveEngine({
       // from it. The boundary is per SPAWN: a share granted or revoked
       // mid-session reaches pi's native file tools at the next spawn/wake,
       // while the MCP tools are rechecked per call.
+      // 23b: plus the session's scratch folder (inside the world root, which
+      // pi_contain already binds read-write).
       extraWritePaths: [
         ...((world.cwd && world.cwd !== world.sessionDir)
           ? [outputsDir, world.cwd]
           : [outputsDir]),
+        ...(s.scratchDir ? [s.scratchDir] : []),
         ...(Array.isArray(world.extraWritePaths) ? world.extraWritePaths : []),
       ],
     });
@@ -3858,6 +3892,26 @@ export function createInteractiveEngine({
     armIdle(s);
     // Live browser tile: after the reply and after s.turn is cleared (spec §7 item 2).
     await finishBrowser(s, turn, { allowShot: true });
+    // 23b: the scratch size check, after every completed turn (warning only),
+    // fire-and-forget: a slow walk never holds the turn's end.
+    checkScratch(s).catch(() => {});
+  }
+
+  /**
+   * 23b: an lstat-only bounded walk of the session's scratch folder. Over the
+   * line (or capped), the next spawn's prompt section carries the warning.
+   * Never empties anything; one log line when the state changes, never a
+   * file name. Never throws.
+   */
+  async function checkScratch(s) {
+    if (!s.scratchDir) return;
+    try {
+      const over = scratchOver(await scratchUsage(s.scratchDir));
+      if (over !== s.scratchOver) {
+        console.log("[perch] scratch " + (over ? "over 512 MB" : "back under 512 MB") + " for session " + s.sessionId);
+      }
+      s.scratchOver = over;
+    } catch { /* a size check is never worth a turn */ }
   }
 
   async function onTurnError(s, turn, err) {
@@ -4966,6 +5020,15 @@ export function createInteractiveEngine({
         try {
           const { rows } = await db.execute({ sql: "SELECT DISTINCT bot_id FROM bot_sessions WHERE gateway_thread_id=? AND kind='perch-live'", args: [id] });
           for (const r of rows) removeBriefingPromptFile(crowHome, r.bot_id, id);
+          // 23b: the scratch folder goes too, unless a child is still
+          // running in it (archive never touches a live child); stop or the
+          // boot sweep removes that one later.
+          // A session that is starting (live object, no child yet) counts as running.
+          const live = sessions.get(id);
+          if (!scratchInUse(id)) {
+            for (const r of rows) removeScratchFor(crowHome, r.bot_id, id);
+            if (live) { live.scratchDir = null; live.scratchOver = false; }
+          }
         } catch { /* best effort */ }
       }
       return { ok: true, archived: !!archived, archivedAt: stamp };
@@ -5004,6 +5067,9 @@ export function createInteractiveEngine({
     await finishBrowser(s, turn, { allowShot: true });
     summarizeLater(s, "close");                      // R1.2 PR 4, fire-and-forget
     removeBriefingPromptFile(crowHome, s.botId, s.sessionId); // R1.2 PR 4: the row keeps the block
+    removeScratchFor(crowHome, s.botId, s.sessionId);         // 23b: a stopped session's scratch goes
+    s.scratchDir = null;
+    s.scratchOver = false;
     return { ok: true };
   }
 
@@ -5369,6 +5435,18 @@ export function createInteractiveEngine({
    * sessions.get only, never resolveSession: a check must never adopt a row or wake a
    * hibernating child. The caller must name the bot (as notifyCard's I3).
    */
+  /** 23b: the boot sweep's guard: a session this engine holds that is not stopped. */
+  function holdsScratch(sessionId) {
+    const s = sessions.get(String(sessionId));
+    return !!(s && s.state !== "stopped");
+  }
+
+  /** 23b: a child is working in this session's scratch folder (awake, or starting). */
+  function scratchInUse(sessionId) {
+    const s = sessions.get(String(sessionId));
+    return !!(s && (s.pi || s.state === "awake" || s.state === "waking"));
+  }
+
   function isLiveSession(sessionId, opts) {
     const s = sessions.get(String(sessionId));
     if (!s) return false;
@@ -5456,6 +5534,8 @@ export function createInteractiveEngine({
     commands,
     rename,
     setArchived,
+    holdsScratch,
+    scratchInUse,
     answer,
     abort,
     stop,
@@ -5563,6 +5643,9 @@ let singleton = null;
 /** The summariser the process singleton's hibernate and close hooks call:
  *  exactly the exported entry point the pi-lab benchmark drives too. */
 export const SESSION_SUMMARIZER = summarizeSessionByThread;
+
+// 23b: bot delete asks the resident engine through perch-scratch.js, never by importing this module.
+setScratchInUseProbe((sid) => !!(singleton && typeof singleton.scratchInUse === "function" && singleton.scratchInUse(sid)));
 
 export function getInteractiveEngine({ createIfMissing = true } = {}) {
   if (!singleton && createIfMissing) singleton = createInteractiveEngine({ browserWatch: true, summarize: SESSION_SUMMARIZER });

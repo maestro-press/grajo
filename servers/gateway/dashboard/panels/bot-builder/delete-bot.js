@@ -28,6 +28,8 @@
  *     (via device-store helpers — devices are a JSON blob in
  *     dashboard_settings, never raw SQL)
  * The workspace directory on disk is deliberately KEPT (user data).
+ * The bot's Perch scratch folders (`.pi/scratch/<sid>`, its own working files,
+ * never the owner's) are removed.
  *
  * The bot's git key (per-bot git access, C5) is the one on-disk thing that is
  * removed: a key dir under the instance's 0700 secrets dir belongs to a bot id
@@ -250,6 +252,19 @@ export async function handleDeleteConfirm(req, res, { db, lang = "en" } = {}) {
   try {
     const { forgetApprovedBotDef } = await import("../../../../shared/bot-def-approved.js");
     forgetApprovedBotDef(botId);
+  } catch { /* best effort */ }
+
+  // 23b: the bot's Perch scratch folders (gateway-recorded, link-checked).
+  // Never fatal; the def and its session rows are gone, so the boot sweep
+  // removes anything left.
+  try {
+    // A session whose child is still running keeps its folder until it is
+    // stopped (or the next boot sweep, which finds its row gone). The engine
+    // answers through perch-scratch.js's probe: importing the engine here
+    // would install the process-wide bot-def store as a side effect.
+    const { removeScratchForBot, scratchInUseNow } = await import("../../../perch-scratch.js");
+    const { resolveCrowHome } = await import("../../../../shared/crow-home.js");
+    removeScratchForBot(resolveCrowHome(process.env), botId, { isRunning: scratchInUseNow });
   } catch { /* best effort */ }
 
   // The bot's git key (C5). The def row is gone, so no spawn can use the key

@@ -15,7 +15,7 @@ import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, lstatSync, truncateSync, symlinkSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -478,7 +478,131 @@ test("startChild passes extraWritePaths=[outputsDir] and both outputs/uploads di
   assert.equal(snap.uploadsDir, expectedUploads);
   assert.ok(existsSync(expectedOutputs), "outputsDir must exist on disk after spawn");
   assert.ok(existsSync(expectedUploads), "uploadsDir must exist on disk after spawn");
-  assert.deepEqual(state.instances[0].opts.extraWritePaths, [expectedOutputs]);
+  assert.deepEqual(state.instances[0].opts.extraWritePaths, [expectedOutputs, join(dir, "bots", "dirsbot", ".pi", "scratch", r.sessionId)]);
+});
+
+// ---------------------------------------------------------------------------
+// 5b. 23b: the session's scratch folder
+// ---------------------------------------------------------------------------
+
+const scratchOf = (botId, sid) => join(dir, "bots", botId, ".pi", "scratch", sid);
+const promptOf = (pi) => readFileSync(pi.opts.appendSystemPromptFile, "utf8");
+
+test("23b: the scratch folder is made, passed as writable, recorded, and named in its own prompt section", async () => {
+  writeFileSync(join(dir, "sys.md"), "BASE PROMPT");
+  const { engine, state } = makeEngine();
+  const r = await spawned(engine, { botId: "scratchy" });
+  const scratch = scratchOf("scratchy", r.sessionId);
+  const outputs = join(dir, "bots", "scratchy", "outputs", r.sessionId);
+  assert.ok(lstatSync(scratch).isDirectory());
+  const opts = state.instances[0].opts;
+  assert.ok(opts.extraWritePaths.includes(scratch), "the scratch folder is a write path");
+  assert.equal(opts.appendSystemPromptFile, join(CROW_HOME, "perch-briefings", "scratchy", r.sessionId + ".system-prompt.md"),
+    "the section goes to the gateway-owned copy, never the bot's tree");
+  assert.equal(promptOf(state.instances[0]),
+    "BASE PROMPT\n\nScratch folder for your own working files (the owner does not see these): " + scratch +
+    ". Put anything the owner should see in " + outputs + ".");
+  assert.ok(existsSync(join(CROW_HOME, "perch-scratch", "scratchy", r.sessionId + ".json")), "the folder is recorded");
+});
+
+test("23b: hibernate keeps the scratch folder and the wake passes it again; stop removes it", async () => {
+  writeFileSync(join(dir, "sys.md"), "BASE PROMPT");
+  const { engine, clock, state } = makeEngine();
+  const r = await spawned(engine, { botId: "keeper" });
+  const scratch = scratchOf("keeper", r.sessionId);
+  writeFileSync(join(scratch, "t.py"), "print(1)");
+  clock.advance(600_001);
+  await tick();
+  assert.equal((await engine.get(r.sessionId)).state, "hibernating");
+  assert.ok(existsSync(join(scratch, "t.py")), "hibernation keeps the bot's working files");
+  await engine.message(r.sessionId, "back");
+  await tick();
+  assert.equal(state.instances.length, 2);
+  assert.ok(state.instances[1].opts.extraWritePaths.includes(scratch));
+  assert.ok(existsSync(join(scratch, "t.py")), "the wake keeps them too");
+  await engine.stop(r.sessionId);
+  assert.ok(!existsSync(scratch), "stop removes the folder");
+  assert.ok(!existsSync(join(CROW_HOME, "perch-scratch", "keeper", r.sessionId + ".json")), "and its record");
+  assert.ok(existsSync(join(dir, "bots", "keeper", "outputs", r.sessionId)), "the operator's outputs stay");
+});
+
+test("23b: archive removes a hibernating session's scratch folder, never an awake one's", async () => {
+  const { engine, clock } = makeEngine();
+  const awake = await spawned(engine, { botId: "archer" });
+  await engine.setArchived(awake.sessionId, true);
+  assert.ok(existsSync(scratchOf("archer", awake.sessionId)), "an awake child keeps working in it");
+  const sleepy = await spawned(engine, { botId: "archer2" });
+  clock.advance(600_001);
+  await tick();
+  assert.equal((await engine.get(sleepy.sessionId)).state, "hibernating");
+  await engine.setArchived(sleepy.sessionId, true);
+  assert.ok(!existsSync(scratchOf("archer2", sleepy.sessionId)), "archiving a hibernating session removes it");
+});
+
+test("23b I4c: archive keeps the folder of a session that is starting (no child yet)", async () => {
+  const { engine, clock, state } = makeEngine();
+  const r = await spawned(engine, { botId: "starter" });
+  clock.advance(600_001);
+  await tick();
+  assert.equal((await engine.get(r.sessionId)).state, "hibernating");
+  // The wake is held inside the world build: the session is waking, with no child.
+  let release;
+  state.worldGate = new Promise((res) => { release = res; });
+  const waking = engine.message(r.sessionId, "wake up");
+  await tick();
+  assert.equal((await engine.get(r.sessionId)).state, "waking");
+  await engine.setArchived(r.sessionId, true);
+  assert.ok(existsSync(scratchOf("starter", r.sessionId)), "a starting session keeps its folder");
+  state.worldGate = null;
+  release();
+  await waking;
+  await tick();
+  assert.ok(state.instances[1].opts.extraWritePaths.includes(scratchOf("starter", r.sessionId)));
+});
+
+test("23b: a scratch folder over 512 MB puts the warning in the next spawn's prompt section, and nothing is deleted", async () => {
+  writeFileSync(join(dir, "sys.md"), "BASE PROMPT");
+  const { engine, clock, state } = makeEngine();
+  const r = await spawned(engine, { botId: "hoarder" });
+  const big = join(scratchOf("hoarder", r.sessionId), "big.bin");
+  writeFileSync(big, "");
+  truncateSync(big, 513 * 1024 * 1024); // sparse: the size, not the disk
+  assert.ok(!promptOf(state.instances[0]).includes("over 512 MB"));
+  const logs = [];
+  const orig = console.log;
+  console.log = (m) => { logs.push(String(m)); };
+  try {
+    await engine.message(r.sessionId, "make a big file");
+    state.instances[0].lastTurn().resolve({ type: "agent_end", messages: [] });
+    // The size walk is real file I/O: wait (bounded) for its line.
+    for (let i = 0; i < 200 && !logs.some((l) => l.startsWith("[perch] scratch")); i++) await new Promise((res) => setTimeout(res, 10));
+  } finally { console.log = orig; }
+  const line = logs.filter((l) => l.startsWith("[perch] scratch"));
+  assert.equal(line.length, 1, "one log line");
+  assert.ok(!line[0].includes("big.bin"), "never a file name");
+  assert.ok(!state.instances[0].turns.some((t) => /512 MB/.test(t.message)), "never inside the operator's message");
+  clock.advance(600_001);
+  await tick();
+  await engine.message(r.sessionId, "again");
+  await tick();
+  assert.ok(promptOf(state.instances[1]).endsWith("\nYour scratch folder is over 512 MB; delete what you no longer need."));
+  assert.ok(!state.instances[1].lastTurn().message.includes("512 MB"), "the operator's message carries no notice");
+  assert.ok(existsSync(big), "never auto-deleted");
+});
+
+test("23b: a symlink planted at the session's scratch folder is refused — no write path, the target untouched", async () => {
+  const { engine, state } = makeEngine();
+  // The session id is not known before spawn, so plant at .pi/scratch itself.
+  const target = mkdtempSync(join(tmpdir(), "scratch-target-"));
+  mkdirSync(join(dir, "bots", "linky", ".pi"), { recursive: true });
+  symlinkSync(target, join(dir, "bots", "linky", ".pi", "scratch"));
+  const r = await spawned(engine, { botId: "linky" });
+  const opts = state.instances[0].opts;
+  assert.ok(!opts.extraWritePaths.some((p) => p.includes("scratch")), "no scratch write path through a link");
+  assert.deepEqual(readdirSync(target), [], "nothing created through the link");
+  await engine.stop(r.sessionId);
+  assert.ok(lstatSync(join(dir, "bots", "linky", ".pi", "scratch")).isSymbolicLink(), "the link is left alone");
+  rmSync(target, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------------------

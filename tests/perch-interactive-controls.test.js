@@ -1333,8 +1333,8 @@ test("B4: spawn() without cwd keeps the default world root — no write_paths wi
   const pi = state.instances[0];
   const worldRoot = join(dir, "bots", "botty");
   assert.equal(pi.opts.cwd, worldRoot, "default cwd is the world root");
-  assert.deepEqual(pi.opts.extraWritePaths, [join(worldRoot, "outputs", r.sessionId)],
-    "a default session's write_paths is exactly [outputsDir] — byte-identical, no widening");
+  assert.deepEqual(pi.opts.extraWritePaths, [join(worldRoot, "outputs", r.sessionId), join(worldRoot, ".pi", "scratch", r.sessionId)],
+    "a default session's write_paths is exactly [outputsDir, its scratch folder] (23b) — no other widening");
   assert.equal((await engine.get(r.sessionId)).cwd, worldRoot, "snapshot reports the effective (default) cwd");
 });
 

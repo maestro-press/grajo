@@ -576,6 +576,21 @@ test("a bot with a READ share lists and reads B but cannot write or delete there
   assert.ok(audit.some((r) => r.target === "tool:crow_project_file_write"), JSON.stringify(audit));
 });
 
+test("23b: a bot's Perch scratch folder (bots/<id>/.pi/scratch) is never listed or reachable, for the owner or a sharing bot", async () => {
+  const sid = "perchlive-0a1b2c3d";
+  mkdirSync(ws(B, "bots", "scratch-bot", ".pi", "scratch", sid), { recursive: true });
+  writeFileSync(ws(B, "bots", "scratch-bot", ".pi", "scratch", sid, "helper.py"), "print('working')\n");
+  writeFileSync(ws(B, "visible.txt"), "seen\n");
+  for (const c of [await owner(), await clientFor({ kind: "bot", id: BOT_RO })]) {
+    const listed = await call(c, "crow_project_file_list", { project_id: B.id, recursive: true });
+    assert.ok(!listed.isError, text(listed));
+    assert.match(text(listed), /visible\.txt/);
+    for (const hidden of ["scratch", ".pi", "helper.py", "scratch-bot"]) assert.ok(!text(listed).includes(hidden), hidden + ": " + text(listed));
+    await refused(await call(c, "crow_project_file_list", { project_id: B.id, path: "bots/scratch-bot/.pi/scratch" }));
+    await refused(await call(c, "crow_project_file_read", { project_id: B.id, path: "bots/scratch-bot/.pi/scratch/" + sid + "/helper.py" }));
+  }
+});
+
 test("a bot with a write share and write_files writes B, audited as the bot", async () => {
   const bot = await clientFor({ kind: "bot", id: BOT_RW });
   const w = await call(bot, "crow_project_file_write", { project_id: B.id, path: "by-bot.txt", content: "bot wrote this\n" });

@@ -462,6 +462,10 @@ export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot,
     // so the refusal has to name the nested folder itself. Only the token's own
     // folder is listed — the rest of `<crowHome>/<id>` stays bindable.
     instanceSecrets.push(join(crowHome, "coinbase", "install"));
+    // Perch's gateway-owned files (23b): the scratch-folder records (which decide what the
+    // gateway removes) and each session's system-prompt copy (what the bot is told). A bot that
+    // could write either could steer a removal or its own prompt, so neither is ever bound.
+    instanceSecrets.push(join(crowHome, "perch-scratch"), join(crowHome, "perch-briefings"));
     // pm-workspace's send ledger: the one file that decides whether the owner's digest mail
     // goes out (bundles/pm-workspace/server/send-ledger.js). A bot that could write it could
     // stop or reset the cap, so no write_paths entry may ever bind it. The ONE exception is the

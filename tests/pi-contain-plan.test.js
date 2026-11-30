@@ -1800,3 +1800,49 @@ test("H1: a writable bind nested in another writable root pins the folders betwe
   for (const f of [join(W, "a"), join(W, "a", "b"), join(inner, "x")]) assert.ok(has(args, "--bind", f), f + " is a bind root");
   assert.ok(has(args, "--ro-bind", "/dev/null", join(inner, "x", ".env")));
 });
+
+// ---- 23b (Perch scratch folder): <sessionDir>/.pi/scratch/<sid> rides the session dir's own
+// read-write bind. Perch also names it in write_paths (pi-lab's write gate), which binds the
+// same path again inside the session dir (exactly as outputs/<sid> already is): no reach beyond
+// the session dir, no refusal, no dropped write.
+test("23b: a Perch scratch folder is covered by the session-dir bind, with no refusal", () => {
+  const sid = "perchlive-0a1b2c3d";
+  const under = (p, d) => p === d || p.startsWith(d + "/");
+  const binds = (args) => pairs(args).filter((x) => x[0] === "--bind").map((x) => x[1]);
+  for (const [label, sess, over] of [
+    ["project world", mk(work, "bots", "scr-bot"), {}],
+    ["own pi-bots world", mk(crowHome, "pi-bots", "scr-own"), { botStateDir: join(crowHome, "pi-bots", "scr-own") }],
+  ]) {
+    const scratch = mk(sess, ".pi", "scratch", sid);
+    const outputs = mk(sess, "outputs", sid);
+    // Without the write path, the session dir's bind already covers it.
+    const bare = buildContainPlan(base({ sessionDir: sess, cwd: sess, ...over }));
+    assert.ok(binds(bare.args).some((b) => under(scratch, b)), label + ": covered by a writable bind");
+    assert.ok(has(bare.args, "--bind", sess), label + ": the session dir is bound read-write");
+    // With it (what Perch passes), nothing is refused or dropped, and every writable bind that
+    // holds the folder was already there without it (the session dir, the data dir) or is the
+    // folder itself.
+    const plan = buildContainPlan(base({ sessionDir: sess, cwd: sess, writePaths: [outputs, scratch], ...over }));
+    assert.deepEqual(plan.refused.filter((r) => under(r.path, sess)), [], label + ": " + JSON.stringify(plan.refused));
+    assert.deepEqual(plan.droppedWrites, [], label);
+    const holding = binds(plan.args).filter((b) => under(scratch, b));
+    assert.ok(holding.includes(sess), label + ": the session dir's bind holds it");
+    assert.ok(holding.every((b) => b === scratch || binds(bare.args).includes(b)), label + ": " + JSON.stringify(holding));
+    const added = binds(plan.args).filter((b) => !binds(bare.args).includes(b));
+    assert.ok(added.every((b) => under(b, sess)), label + ": no bind outside the session dir: " + JSON.stringify(added));
+  }
+});
+
+// 23b review I1: Perch's gateway-owned record and prompt-copy dirs are never a bind source, even
+// for a Crow home that is NOT under a hidden home entry (so the hidden-entry rule cannot be what
+// refuses them).
+test("23b I1: a write_paths entry naming <crowHome>/perch-scratch or perch-briefings is refused (non-hidden home)", () => {
+  const srvHome = mk(T, "srv", "crow");
+  const recs = mk(srvHome, "perch-scratch", "bot-a");
+  const prompts = mk(srvHome, "perch-briefings", "bot-a");
+  for (const p of [join(srvHome, "perch-scratch"), recs, join(srvHome, "perch-briefings"), prompts]) {
+    const plan = buildContainPlan(base({ crowHome: srvHome, dataDir: mk(srvHome, "data"), botCacheDir: mk(srvHome, "bot-cache"), writePaths: [p], readPaths: [p] }));
+    assert.ok(!pairs(plan.args).some((x) => (x[0] === "--bind" || x[0] === "--ro-bind") && (x[1] === p || x[1].startsWith(p + "/"))), "never bound: " + p);
+    assert.ok(plan.refused.some((r) => r.path === p && /protected path/.test(r.reason)), p + ": " + JSON.stringify(plan.refused));
+  }
+});

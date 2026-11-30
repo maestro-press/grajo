@@ -387,6 +387,17 @@ export function stripBriefingSummary(text, index) {
  */
 // Ruling (I5, final review): KEEP the appended system prompt as the placement; pi-lab's benchmark relies on applyBriefing.
 export function applyBriefing(piRpcOpts, text, { file = null } = {}) {
+  return appendPromptSection(piRpcOpts, text, { file });
+}
+
+/**
+ * The mechanism under applyBriefing, for any Perch-owned system-prompt
+ * section (23b: the scratch folder's): the current prompt (prepareSpawn's,
+ * or the copy an earlier section wrote) + "\n\n" + `text`, written
+ * atomically to `file` (or the fallbacks applyBriefing documents). Same
+ * contract: no text or an unreadable source returns the opts unchanged.
+ */
+export function appendPromptSection(piRpcOpts, text, { file = null } = {}) {
   if (!piRpcOpts || typeof piRpcOpts !== "object" || typeof text !== "string" || !text.trim()) return piRpcOpts;
   const src = piRpcOpts.appendSystemPromptFile;
   let base = "";
