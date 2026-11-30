@@ -272,7 +272,7 @@ const minimalSource = (id, title) => ({
   id, title, source_type: "web_article", url: `https://example.com/${id}`, citation_apa: "C",
 });
 
-test("a cloned source without a uuid gets one; one that came with a uuid keeps it", async () => {
+test("a cloned source always gets a fresh uuid, even when the bundle carried one", async () => {
   const db = createDbClient(CORE);
   const { applyProjectCloneBundle } = createCloneBundleHelpers({ db });
 
@@ -284,13 +284,15 @@ test("a cloned source without a uuid gets one; one that came with a uuid keeps i
   assert.match(b.uuid, UUID_RE, `stored uuid is ${JSON.stringify(b.uuid)}`);
   assert.notEqual(a.uuid, b.uuid, "two clones get two uuids");
 
-  // A bundle source that carries a uuid is that row's identity: keep it byte for byte.
+  // A bundle source's uuid is the origin row's identity: the clone gets a fresh one.
   const kept = "0123456789abcdef0123456789abcdef";
   const third = await applyProjectCloneBundle(
     cloneBundle("uuid-clone-c", [{ ...minimalSource(7, "Cloned with uuid"), uuid: kept }]),
     null,
   );
-  assert.equal(clonedSourceRow(third.project_id).uuid, kept);
+  const c = clonedSourceRow(third.project_id).uuid;
+  assert.match(c, UUID_RE);
+  assert.notEqual(c, kept);
 });
 
 // ── 4. the Trash restore (servers/shared/history/api.js) ─────────────────────

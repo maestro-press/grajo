@@ -196,3 +196,59 @@ test("clone: second clone of same project gets -clone-2 slug", async () => {
   const result2 = await createProjectSpace(db, { explicitSlug: slug2, name: "Dupe Clone (clone)", ownerMember: false });
   assert.equal(result2.slug, slug2);
 });
+
+// ---- applyProjectCloneBundle itself: a clone always gets fresh row uuids ----
+
+test("clone: applying ONE bundle twice gives two full projects with fresh source and note uuids", async () => {
+  const { createCloneBundleHelpers } = await import("../servers/sharing/clone-bundle.js");
+  const { applyProjectCloneBundle } = createCloneBundleHelpers({ db });
+  const bundle = {
+    bundle_version: 1,
+    project: { name: "Twice Applied", slug: "twice-applied", description: null, type: "general", tags: null },
+    sources: [
+      { id: 1, uuid: "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1", title: "S1", source_type: "web_article", url: "https://example.com/1", citation_apa: "C" },
+      { id: 2, uuid: "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2", title: "S2", source_type: "web_article", url: "https://example.com/2", citation_apa: "C" },
+    ],
+    notes: [
+      { id: 1, uuid: "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", source_id: 1, title: "N1", content: "one" },
+      { id: 2, uuid: "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4", source_id: null, title: "N2", content: "two" },
+    ],
+    audit_log: [], backends: [], file_manifest: [],
+    origin_instance_id: "origin-instance-x",
+    snapshot_at: new Date().toISOString(),
+  };
+
+  const prev = { d: process.env.CROW_DATA_DIR, p: process.env.CROW_DB_PATH };
+  process.env.CROW_DATA_DIR = dir;
+  process.env.CROW_DB_PATH = join(dir, "crow.db");
+  let one, two;
+  try {
+    one = await applyProjectCloneBundle(bundle, null);
+    two = await applyProjectCloneBundle(bundle, null);
+  } finally {
+    for (const [k, v] of [["CROW_DATA_DIR", prev.d], ["CROW_DB_PATH", prev.p]]) {
+      if (v == null) delete process.env[k]; else process.env[k] = v;
+    }
+  }
+  assert.notEqual(one.project_id, two.project_id);
+
+  const bundleUuids = new Set([...bundle.sources, ...bundle.notes].map((r) => r.uuid));
+  const seen = new Set();
+  for (const table of ["research_sources", "research_notes"]) {
+    for (const pid of [one.project_id, two.project_id]) {
+      const rows = rawDb.prepare(`SELECT uuid, origin_instance_id FROM ${table} WHERE project_id = ?`).all(pid);
+      assert.equal(rows.length, 2, `${table} in project ${pid} carries all rows`);
+      for (const r of rows) {
+        assert.match(r.uuid, /^[0-9a-f]{32}$/);
+        assert.ok(!bundleUuids.has(r.uuid), "cloned uuid differs from the bundle's");
+        assert.ok(!seen.has(r.uuid), "cloned uuid differs from the other clone's");
+        seen.add(r.uuid);
+        assert.equal(r.origin_instance_id, "origin-instance-x", "origin_instance_id kept");
+      }
+    }
+  }
+  // note -> source remap still points inside its own clone
+  const n = rawDb.prepare("SELECT n.source_id, s.project_id sp FROM research_notes n JOIN research_sources s ON s.id = n.source_id WHERE n.project_id = ?").all(two.project_id);
+  assert.equal(n.length, 1);
+  assert.equal(n[0].sp, two.project_id);
+});
