@@ -106,6 +106,15 @@ function scriptStrings(lang, item = null) {
   };
 }
 
+/** The account the send uses (non-secret: the operator's server id and the role), or nothing. */
+function accountLine(item, lang) {
+  const a = item && item.account;
+  if (!a || !a.server) return "";
+  const role = t(a.role === "personal" ? "perch.stagedRolePersonal" : "perch.stagedRolePrimary", lang);
+  const text = t("perch.stagedAccount", lang).split("{server}").join(String(a.server)).split("{role}").join(role);
+  return `<div class="account">${escapeHtml(text)}</div>`;
+}
+
 /** The card, server-rendered from the row. Same classes and words as the Perch chat's card. */
 function renderCard(item, lang) {
   const snap = item.snapshot && typeof item.snapshot === "object" ? item.snapshot : {};
@@ -176,7 +185,8 @@ ${rows || `<div class="rcpt"><span class="label">${escapeHtml(t("perch.stagedTo"
 <div class="label">${escapeHtml(t("perch.stagedBody", lang))}</div>
 <div class="body">${escapeHtml(String(snap.body == null ? "" : snap.body))}</div>
 <div class="yes">${escapeHtml(t("perch.stagedYes", lang))}</div>
-${item.tainted ? `<div class="taint">${escapeHtml(t("perch.stagedTainted", lang))}</div>` : ""}
+${accountLine(item, lang)}
+<div class="taint">${escapeHtml(t(item.tainted || item.caution !== "bot" ? "perch.stagedTainted" : "perch.stagedCautionBot", lang))}</div>
 <div class="status" id="staged-status" role="status">${status}</div>
 ${actions}
 ${form}
@@ -246,7 +256,7 @@ function renderScript(lang, item = null) {
     busy(true);
     api('POST','/staged/'+encodeURIComponent(id)+'/edit',{
       to:splitList(val('f-to')), cc:splitList(val('f-cc')), bcc:splitList(val('f-bcc')),
-      subject:String(val('f-subject')), body:String(val('f-body'))
+      subject:String(val('f-subject')), body:String(val('f-body')), content_hash:hash
     }).then(function(r){
       var j=r&&r.j;
       if(r&&r.ok&&j&&String(j.code)==='edited'){ if(j.id){ go(j.id); return; } busy(false); say(S.changed); return; }

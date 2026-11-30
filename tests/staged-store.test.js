@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
 import { STAGED_SENDS_DDL } from "../scripts/migrations/0017-staged-sends.mjs";
 import {
-  parseAddressList, parseAddressListDetailed, canonicalSnapshot, contentHash, findPlaceholders,
+  parseAddressList, parseAddressListDetailed, canonicalSnapshot, contentHash, approvalHash, findPlaceholders,
   placeholderSource, decodeEncodedWords, stripSubjectTags,
 } from "../servers/gateway/staged/canonical.js";
 import {
@@ -213,7 +213,9 @@ test("claimSend once under two concurrent claims", async () => {
   const id = await createStaged(dbA, base());
   const row = await getStaged(dbB, id);
   assert.equal(row.state, "staged");
-  assert.equal(row.contentHash, contentHash(base().snapshot));
+  // The column holds the approval hash (snapshot + account + provider ids), not the snapshot alone.
+  assert.equal(row.contentHash, approvalHash(row));
+  assert.notEqual(row.contentHash, contentHash(base().snapshot));
   assert.deepEqual(row.credRef, { server: "google-workspace", role: "primary" });
   assert.equal(row.tainted, true);
 
@@ -409,7 +411,7 @@ test("replaceWith", async () => {
   assert.equal(next.sessionId, old.sessionId);
   assert.equal(next.cardId, old.cardId);
   assert.deepEqual(next.credRef, old.credRef);
-  assert.equal(next.contentHash, contentHash(next.snapshot));
+  assert.equal(next.contentHash, approvalHash(next));
   assert.notEqual(next.contentHash, old.contentHash);
 
   // Only the new row is open in that thread.

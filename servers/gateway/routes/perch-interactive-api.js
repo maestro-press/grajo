@@ -1302,8 +1302,12 @@ export default function perchInteractiveApiRouter(dashboardAuth, { engine = getI
   router.post(STAGED_PREFIX + "/:id/edit", async (req, res) => {
     const id = String(req.params.id);
     const body = req.body && typeof req.body === "object" ? req.body : {};
-    // Read exactly the five fields the card can edit; nothing else is forwarded.
-    const posted = { to: body.to, cc: body.cc, bcc: body.bcc, subject: body.subject, body: body.body };
+    // Read exactly the five fields the card can edit, plus the hash of the row it showed (the edit
+    // is bound to that row, like a send); nothing else is forwarded.
+    const posted = {
+      to: body.to, cc: body.cc, bcc: body.bcc, subject: body.subject, body: body.body,
+      content_hash: typeof body.content_hash === "string" ? body.content_hash : "",
+    };
     await stagedRoute(res, "edit", (db) => editStaged(db, id, posted, { gmail: stagedGmail, audit: auditLog }));
   });
 

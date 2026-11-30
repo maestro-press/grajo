@@ -4844,6 +4844,15 @@ export const translations = {
     en: "Written from outside content: read it before sending.",
     es: "Escrito a partir de contenido externo: léelo antes de enviarlo.",
   },
+  // Never hidden: a bot-written row could clear `tainted`, so an untainted card still carries this.
+  "perch.stagedCautionBot": {
+    en: "A bot wrote this draft: read it before sending.",
+    es: "Un bot escribió este borrador: léelo antes de enviarlo.",
+  },
+  // The account a send uses ({server} is the operator's own MCP server id, {role} one of the two below).
+  "perch.stagedAccount": { en: "Sends from {server} ({role} account)", es: "Se envía desde {server} (cuenta {role})" },
+  "perch.stagedRolePrimary": { en: "main", es: "principal" },
+  "perch.stagedRolePersonal": { en: "personal", es: "personal" },
   "perch.stagedSend": { en: "Send", es: "Enviar" },
   "perch.stagedSending": { en: "Sending…", es: "Enviando…" },
   "perch.stagedEdit": { en: "Edit", es: "Editar" },

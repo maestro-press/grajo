@@ -6,7 +6,12 @@
  *
  * Claiming is the whole safety story. `claimSend` is one compare-and-set on (state, content_hash):
  * of two racing claims exactly one changes a row, so a double tap on two devices still produces one
- * send, and a snapshot the operator did not see can never be claimed. A `failed` row may be claimed
+ * send. The column is NOT what binds the send to what the operator saw: crow.db is writable by a
+ * contained bot, so a bot could rewrite `snapshot` or `cred_ref` and leave `content_hash` alone.
+ * `content_hash` is written as `approvalHash` (canonical.js: the snapshot, the credential reference,
+ * the provider draft id and the provider thread id), the card hands the operator that hash COMPUTED
+ * from the row it shows, and send-service.js re-reads the row after the claim and sends only the
+ * re-read values whose computed hash is the one the operator posted. A `failed` row may be claimed
  * again (the operator's retry); a `sending` row may be settled back to `staged` when the provider
  * changed after the claim (`reconcileStale` finds the ones that got stuck); a `sent` row never leaves
  * `sent`.
@@ -18,7 +23,7 @@
  * response body or an address; the store caps its length only.
  */
 import { randomBytes } from "node:crypto";
-import { canonicalSnapshot, contentHash, parseAddressList } from "./canonical.js";
+import { approvalHash, canonicalCredRef, canonicalSnapshot, parseAddressList } from "./canonical.js";
 
 /** Every state a row may hold. The table has no CHECK: this list is the validation. */
 export const STAGED_STATES = Object.freeze(["staged", "sending", "sent", "replaced", "discarded", "failed"]);
@@ -41,7 +46,6 @@ const SETTLE_FROM = Object.freeze({
 
 const FAIL_REASON_MAX = 200;
 const LIST_DEFAULT_LIMIT = 200;
-const CRED_ROLES = Object.freeze(["primary", "personal"]);
 
 function bad(message, code) {
   return Object.assign(new Error(message), { code });
@@ -57,13 +61,12 @@ function parseJson(value, fallback = null) {
 }
 
 function credRefJson(credRef) {
-  if (credRef == null) return null;
-  const server = credRef.server == null ? "" : String(credRef.server);
-  if (!server || !CRED_ROLES.includes(credRef.role)) return null;
+  const ref = canonicalCredRef(credRef);
+  if (!ref) return null;
   // `source` (which operator file named it) is kept when it is one of the known ones; the send
   // resolves the token in that file only (cred-ref.js).
-  const source = credRef.source === "canonical" || credRef.source === "addons" ? credRef.source : null;
-  return JSON.stringify(source ? { server, role: credRef.role, source } : { server, role: credRef.role });
+  const { server, role, source } = ref;
+  return JSON.stringify(source ? { server, role, source } : { server, role });
 }
 
 function cap(value, max) {
@@ -119,6 +122,10 @@ function insertPlan(fields = {}, guardId = null) {
   const snapshot = canonicalSnapshot(fields.snapshot || {});
   const id = "ss-" + randomBytes(8).toString("hex");
   const t = Date.now();
+  const channel = fields.channel == null ? "gmail" : String(fields.channel);
+  const storedRef = credRefJson(fields.credRef);
+  const providerDraftId = requireText(fields.providerDraftId, "providerDraftId");
+  const providerThreadId = fields.providerThreadId == null ? null : String(fields.providerThreadId);
   const args = [
     id,
     fields.sessionId == null ? null : String(fields.sessionId),
@@ -126,12 +133,13 @@ function insertPlan(fields = {}, guardId = null) {
     fields.botId == null ? null : String(fields.botId),
     fields.cardId == null ? null : Number(fields.cardId),
     fields.jobId == null ? null : String(fields.jobId),
-    fields.channel == null ? "gmail" : String(fields.channel),
-    credRefJson(fields.credRef),
-    requireText(fields.providerDraftId, "providerDraftId"),
-    fields.providerThreadId == null ? null : String(fields.providerThreadId),
+    channel,
+    storedRef,
+    providerDraftId,
+    providerThreadId,
     JSON.stringify(snapshot),
-    contentHash(snapshot),
+    // The approval hash over everything the send uses, computed from the values written here.
+    approvalHash({ channel, credRef: parseJson(storedRef), providerDraftId, providerThreadId, snapshot }),
     fields.tainted ? 1 : 0,
     fields.newRecipients == null ? null : JSON.stringify(fields.newRecipients),
     fields.sourceFlags == null ? null : JSON.stringify(fields.sourceFlags),
@@ -207,9 +215,10 @@ export async function listStaged(db, { sessionId, cardId, threadId, states, limi
 }
 
 /**
- * Take the send slot: `staged`/`failed` -> `sending`, only for the snapshot whose hash the operator
- * saw. True for exactly one of any number of racing calls; false means "already sent/in flight, or
- * the stored snapshot is not this one" and the caller must not call the provider.
+ * Take the send slot: `staged`/`failed` -> `sending`, only while the row still carries the
+ * `content_hash` the caller read. True for exactly one of any number of racing calls; false means
+ * "already sent/in flight, or the row moved on" and the caller must not call the provider. A won
+ * claim is NOT a verified row: the caller re-reads it and checks `approvalHash` (send-service.js).
  */
 export async function claimSend(db, id, hash) {
   if (hash == null || String(hash) === "") return false;
@@ -327,6 +336,14 @@ export async function replaceWith(db, oldId, newFields = {}) {
   ]);
   const [inserted, replaced] = results;
   if (!inserted || inserted.rowsAffected !== 1 || !replaced || replaced.rowsAffected !== 1) {
+    // Both statements share one predicate, and db.batch is one transaction, so this is normally
+    // "neither landed". Never rely on that alone: an insert that did land without its UPDATE is
+    // taken back here, so no second, sendable `staged` row is left beside the old one.
+    if (inserted && inserted.rowsAffected === 1) {
+      try {
+        await db.execute({ sql: "DELETE FROM staged_sends WHERE id = ? AND state = 'staged'", args: [plan.id] });
+      } catch { /* the not_replaceable answer below still stands */ }
+    }
     throw bad(`staged_sends: a ${old.state} row cannot be replaced`, "not_replaceable");
   }
   return plan.id;

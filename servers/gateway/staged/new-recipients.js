@@ -2,10 +2,9 @@
  * The card's "new recipient" hint (spec §12.3 item 4): which addresses in a staged draft the
  * operator has never written to.
  *
- * Crow has no email contact store of its own — `contacts` is the Nostr/peer table (its `email`
- * column is the only address it carries) — so an address counts as KNOWN when either says so:
- *   - it is on a `contacts` row, or
- *   - Gmail's `in:sent to:<addr>` search finds a message (the draft's own account, one result).
+ * An address counts as KNOWN only when Gmail's `in:sent to:<addr>` search finds a message (the
+ * draft's own account, one result). The `contacts` table is NOT consulted: it lives in crow.db,
+ * which a contained bot can write, so a bot could otherwise add the very address it wants hidden.
  * Everything else is a new recipient.
  *
  * It is a quiet hint, never a gate. The two "no answer" cases are kept apart, because the caller
@@ -31,15 +30,19 @@ export const NEW_RECIPIENT_MAX = 20;
  */
 export async function newRecipients(db, snapshot, { gmail = null } = {}) {
   if (!gmail || typeof gmail.hasSentTo !== "function") return null;
-  const addresses = [...new Set([
+  const all = [...new Set([
     ...parseAddressList(snapshot?.to),
     ...parseAddressList(snapshot?.cc),
     ...parseAddressList(snapshot?.bcc),
-  ])].sort().slice(0, NEW_RECIPIENT_MAX);
+  ])].sort();
+  const addresses = all.slice(0, NEW_RECIPIENT_MAX);
+  // Past the cap nothing is searched, so nothing there is known: every such address is flagged
+  // new. Counting them as known would let a draft padded with known addresses that sort first hide
+  // the one recipient that matters.
+  const beyond = all.slice(NEW_RECIPIENT_MAX);
 
   const out = [];
   for (const address of addresses) {
-    if (await isKnownContact(db, address)) continue;
     let written;
     try {
       written = await gmail.hasSentTo(address);
@@ -50,22 +53,5 @@ export async function newRecipients(db, snapshot, { gmail = null } = {}) {
     }
     if (!written) out.push(address);
   }
-  return out;
-}
-
-/**
- * Is this address on a `contacts` row? The table's `email` column is added by init-db's migration
- * (older databases may not carry it yet); a missing column or a locked table means "no contact
- * store", not a known contact.
- */
-async function isKnownContact(db, address) {
-  try {
-    const { rows } = await db.execute({
-      sql: "SELECT 1 AS hit FROM contacts WHERE lower(email) = ? LIMIT 1",
-      args: [address],
-    });
-    return rows.length > 0;
-  } catch {
-    return false;
-  }
+  return [...out, ...beyond].sort();
 }

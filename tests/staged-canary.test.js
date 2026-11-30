@@ -43,7 +43,8 @@ let snapshotFromRaw;
 let realFetch;
 
 const SERVER = "staged-canary-gws";
-const CRED = { server: SERVER, role: "primary" };
+// A sendable row names the operator file its token is in (mcp-addons.json here).
+const CRED = { server: SERVER, role: "primary", source: "addons" };
 
 before(async () => {
   h = await createCanaryHarness();
@@ -127,7 +128,9 @@ test("no body or address in logs: the canary through every staged route", async 
   assert.equal(sent.status, 200, sent.text);
   assert.deepEqual(sent.json.state, "sent");
 
+  const editShown = listBefore.json.items.find((i) => i.id === edit.id);
   const edited = await h.post(`/dashboard/perch-api/staged/${edit.id}/edit`, {
+    content_hash: editShown.contentHash,
     to: [c + "@example.com"],
     cc: [],
     bcc: [],
@@ -216,7 +219,9 @@ test("no body or address in logs: a Gmail error body carrying the canary is neve
   assert.ok(!sent.text.includes(c), "the failure answer carries no text");
 
   fake.failNext = { status: 500, on: "update", body: JSON.stringify({ error: c, request: c }) };
+  const editShown = list.json.items.find((i) => i.id === forEdit.id);
   const edited = await h.post(`/dashboard/perch-api/staged/${forEdit.id}/edit`, {
+    content_hash: editShown.contentHash,
     to: [c + "@example.com"],
     cc: [],
     bcc: [],

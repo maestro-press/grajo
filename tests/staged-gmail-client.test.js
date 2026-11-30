@@ -511,7 +511,7 @@ test("404 → gone", async () => {
   const liveClient = clientAgainst(dir, live);
   const approved = await liveClient.getDraft("d1");
   live.failNext = { status: 404, body: '{"error":"draft d1 not found"}', on: "send" };
-  const lateErr = await thrown(liveClient.sendDraft("d1", { snapshot: approved.snapshot }));
+  const lateErr = await thrown(liveClient.sendDraft("d1", { snapshot: approved.snapshot, threadId: "t1" }));
   assert.equal(lateErr.code, "gone");
   assert.equal(live.calls.send, 1);
   assert.deepEqual(live.sent, []);
@@ -550,7 +550,7 @@ test("error message has no body", async () => {
   const listClient = createGmailClient({ credRef: CRED, fetchImpl: list.fetchImpl, configPaths });
   const approved = await listClient.getDraft("d1");
   list.failNext = { status: 502, body: JSON.stringify({ error: canary }) };
-  const sendErr = await thrown(listClient.sendDraft("d1", { snapshot: approved.snapshot }));
+  const sendErr = await thrown(listClient.sendDraft("d1", { snapshot: approved.snapshot, threadId: "t1" }));
   assert.ok(!String(sendErr.message).includes("CANARY"));
   assert.equal(list.errorBodyReads, 0);
 
