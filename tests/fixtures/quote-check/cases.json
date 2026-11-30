@@ -27,7 +27,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -59,7 +63,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -91,7 +99,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -123,7 +135,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -156,7 +172,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -180,7 +200,8 @@
           "page": 1,
           "line": 1,
           "best_match": "The office must post each draft rule before the council votes and keep a list",
-          "note": "Q (15 tokens) = [the, bureau, must, print, each, draft, rule, after, the, council, votes, and, keep, a, list]. Best window is length 15 at start 0 = [the, office, must, post, each, draft, rule, before, the, council, votes, and, keep, a, list]. d = 3 (office -> bureau, post -> print, before -> after). similarity = 1 - 3/max(15,15) = 12/15 = 0.8, below the 0.90 threshold. Shorter windows do worse: length 14 gives d = 4 -> 0.7333, length 13 gives d = 5 -> 0.6667, length 12 gives d = 6 -> 0.6."
+          "note": "Q (15 tokens) = [the, bureau, must, print, each, draft, rule, after, the, council, votes, and, keep, a, list]. Best window is length 15 at start 0 = [the, office, must, post, each, draft, rule, before, the, council, votes, and, keep, a, list]. d = 3 (office -> bureau, post -> print, before -> after). similarity = 1 - 3/max(15,15) = 12/15 = 0.8, below the 0.90 threshold. Shorter windows do worse: length 14 gives d = 4 -> 0.7333, length 13 gives d = 5 -> 0.6667, length 12 gives d = 6 -> 0.6.",
+          "reason": "absent"
         }
       ],
       "citations": [],
@@ -189,7 +210,11 @@
         "quotes_verified": 0,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "quotes_altered": 0
       }
     }
   },
@@ -225,7 +250,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -257,7 +286,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -289,7 +322,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -311,7 +348,11 @@
         "quotes_verified": 0,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -343,7 +384,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -375,7 +420,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -438,7 +487,11 @@
         "quotes_verified": 0,
         "citations_total": 5,
         "citations_verified": 5,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -469,7 +522,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -508,7 +565,11 @@
         "quotes_verified": 0,
         "citations_total": 2,
         "citations_verified": 2,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -539,7 +600,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -586,7 +651,11 @@
         "quotes_verified": 0,
         "citations_total": 3,
         "citations_verified": 3,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -617,7 +686,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -656,7 +729,11 @@
         "quotes_verified": 0,
         "citations_total": 2,
         "citations_verified": 2,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -695,7 +772,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -726,7 +807,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -773,7 +858,11 @@
         "quotes_verified": 0,
         "citations_total": 3,
         "citations_verified": 3,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -804,7 +893,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -843,7 +936,11 @@
         "quotes_verified": 0,
         "citations_total": 2,
         "citations_verified": 2,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -874,7 +971,11 @@
         "quotes_verified": 0,
         "citations_total": 1,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -913,7 +1014,11 @@
         "quotes_verified": 0,
         "citations_total": 2,
         "citations_verified": 2,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -945,7 +1050,11 @@
         "quotes_verified": 1,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 0
+        "not_found": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0
       }
     }
   },
@@ -968,7 +1077,8 @@
           "source_id": null,
           "page": null,
           "line": null,
-          "best_match": null
+          "best_match": null,
+          "reason": "absent"
         }
       ],
       "citations": [],
@@ -977,7 +1087,11 @@
         "quotes_verified": 0,
         "citations_total": 0,
         "citations_verified": 0,
-        "not_found": 1
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "quotes_altered": 0
       }
     }
   },
@@ -1003,7 +1117,8 @@
           "page": 1,
           "line": 1,
           "best_match": "The office must post each draft rule before the council votes and keep a list",
-          "note": "Same tokens as near-quote-093-verified: Q (15 tokens) = [the, office, must, publish, each, draft, rule, before, the, council, votes, and, keep, a, list], best window length 15 at start 0 = [the, office, must, post, each, draft, rule, before, the, council, votes, and, keep, a, list], d = 1 (publish -> post), similarity = 1 - 1/max(15,15) = 0.9333. With threshold 0.95 that score is below the bar."
+          "note": "Same tokens as near-quote-093-verified: Q (15 tokens) = [the, office, must, publish, each, draft, rule, before, the, council, votes, and, keep, a, list], best window length 15 at start 0 = [the, office, must, post, each, draft, rule, before, the, council, votes, and, keep, a, list], d = 1 (publish -> post), similarity = 1 - 1/max(15,15) = 0.9333. With threshold 0.95 that score is below the bar.",
+          "reason": "absent"
         }
       ],
       "citations": [],
@@ -1012,7 +1127,687 @@
         "quotes_verified": 0,
         "citations_total": 0,
         "citations_verified": 0,
+        "not_found": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-layout-interleaved-column",
+    "note": "two-column PDF text: another column's words sit inside the sentence; every quote word is there, in order",
+    "answer": "The handbook says \"The district shall mail the written notice to the parent within five school days of the decision to deny enrollment.\"",
+    "sources": [
+      {
+        "id": "h",
+        "text": "The district shall mail the written notice Article 4 Fees and Charges to the parent within five school days of 7 Waivers the decision to deny enrollment.\nThe liaison keeps a copy.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The district shall mail the written notice to the parent within five school days of the decision to deny enrollment.",
+          "status": "not_found",
+          "score": 0.6087,
+          "source_id": "h",
+          "page": 1,
+          "line": 1,
+          "best_match": "the written notice Article 4 Fees and Charges to the parent within five school days of 7 Waivers the decision to deny enrollment",
+          "reason": "layout",
+          "reason_source_id": "h",
+          "gaps": [
+            "Article 4 Fees and Charges",
+            "7 Waivers"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 1,
+        "quotes_absent": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-layout-silent-omission-shows-the-gap",
+    "note": "a quote that silently drops words also reads as layout; the gap text is what a reader checks, and layout never counts as verified",
+    "answer": "It says \"the district shall mail the written notice to the parent within five school days\".",
+    "sources": [
+      {
+        "id": "a",
+        "text": "The district shall mail the written notice to the parent within five working or school days.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "the district shall mail the written notice to the parent within five school days",
+          "status": "not_found",
+          "score": 0.875,
+          "source_id": "a",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice to the parent within five working or school days",
+          "reason": "layout",
+          "reason_source_id": "a",
+          "gaps": [
+            "working or"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 1,
+        "quotes_absent": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-layout-gap-too-long-is-absent",
+    "note": "more than 40 source tokens between two runs: not a layout match",
+    "answer": "It says \"the district shall mail the written notice to the parent within five school days\".",
+    "sources": [
+      {
+        "id": "a",
+        "text": "The district shall mail the written notice filler0 filler1 filler2 filler3 filler4 filler5 filler6 filler7 filler8 filler9 filler10 filler11 filler12 filler13 filler14 filler15 filler16 filler17 filler18 filler19 filler20 filler21 filler22 filler23 filler24 filler25 filler26 filler27 filler28 filler29 filler30 filler31 filler32 filler33 filler34 filler35 filler36 filler37 filler38 filler39 filler40 to the parent within five school days.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "the district shall mail the written notice to the parent within five school days",
+          "status": "not_found",
+          "score": 0.5,
+          "source_id": "a",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice filler0 filler1 filler2 filler3 filler4",
+          "reason": "absent"
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-layout-too-many-runs-is-absent",
+    "note": "six runs: over the limit of five",
+    "answer": "It says \"alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo\".",
+    "sources": [
+      {
+        "id": "a",
+        "text": "alpha bravo charlie x1 delta echo foxtrot x2 golf hotel india x3 juliet kilo lima x4 mike november oscar x5 papa quebec romeo\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo",
+          "status": "not_found",
+          "score": 0.6667,
+          "source_id": "a",
+          "page": 1,
+          "line": 1,
+          "best_match": "alpha bravo charlie x1 delta echo foxtrot x2 golf hotel india x3 juliet kilo lima x4 mike november oscar x5 papa",
+          "reason": "absent"
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-elided-pieces-found-in-order",
+    "note": "an ellipsis joins two pieces; each piece exists, in order",
+    "answer": "Section 12 reads: \"The district shall mail the written notice … within five school days.\"",
+    "sources": [
+      {
+        "id": "act",
+        "text": "Section 12. Notice. The district shall mail the written notice to the parent within five school days.\nA copy goes to the liaison.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The district shall mail the written notice … within five school days.",
+          "status": "not_found",
+          "score": 0.6923,
+          "source_id": "act",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice to the parent within five school",
+          "reason": "elided",
+          "reason_source_id": "act",
+          "gaps": []
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 1,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-elided-three-dots-and-layout-inside-a-piece",
+    "note": "three dots count as an ellipsis; layout text inside a piece is reported in gaps",
+    "answer": "It says \"The district shall mail the written notice to the parent ... the decision to deny enrollment\".",
+    "sources": [
+      {
+        "id": "h",
+        "text": "The district shall mail the written notice Article 4 Fees and Charges to the parent within five school days of 7 Waivers the decision to deny enrollment.\nThe liaison keeps a copy.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The district shall mail the written notice to the parent ... the decision to deny enrollment",
+          "status": "not_found",
+          "score": 0.5333,
+          "source_id": "h",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice Article 4 Fees and Charges to",
+          "reason": "elided",
+          "reason_source_id": "h",
+          "gaps": [
+            "Article 4 Fees and Charges"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 1,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-elided-missing-piece-is-absent",
+    "note": "one piece is not in the source: the quote is absent and the missing piece is named",
+    "answer": "It says \"The district shall mail the written notice … within ten calendar days of the request.\"",
+    "sources": [
+      {
+        "id": "act",
+        "text": "Section 12. Notice. The district shall mail the written notice to the parent within five school days.\nA copy goes to the liaison.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The district shall mail the written notice … within ten calendar days of the request.",
+          "status": "not_found",
+          "score": 0.5,
+          "source_id": "act",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice to the parent within five",
+          "reason": "absent",
+          "missing": [
+            "within ten calendar days of the request"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-elided-pieces-out-of-order-is-absent",
+    "note": "pieces must appear in the source in the order the quote gives them",
+    "answer": "It says \"within five school days … The district shall mail the written notice\".",
+    "sources": [
+      {
+        "id": "act",
+        "text": "Section 12. Notice. The district shall mail the written notice to the parent within five school days.\nA copy goes to the liaison.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "within five school days … The district shall mail the written notice",
+          "status": "not_found",
+          "score": 0.6364,
+          "source_id": "act",
+          "page": 1,
+          "line": 1,
+          "best_match": "Section 12. Notice. The district shall mail the written notice",
+          "reason": "absent",
+          "missing": [
+            "the district shall mail the written notice"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v13-absent-reworded",
+    "note": "a reworded rule inside quote marks",
+    "answer": "It says \"the district must send the parent a written notice no later than one week after the decision\".",
+    "sources": [
+      {
+        "id": "act",
+        "text": "Section 12. Notice. The district shall mail the written notice to the parent within five school days.\nA copy goes to the liaison.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "the district must send the parent a written notice no later than one week after the decision",
+          "status": "not_found",
+          "score": 0.2941,
+          "source_id": "act",
+          "page": 1,
+          "line": 1,
+          "best_match": "The district shall mail the written notice to the parent within five school days",
+          "reason": "absent"
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1,
+        "quotes_altered": 0
+      }
+    }
+  },
+  {
+    "name": "v14-altered-dropped-not-in-a-fuzzy-match",
+    "note": "one dropped word in a 15-word quote scores 0.93, over the threshold; dropping not reverses the rule",
+    "answer": "It says \"The committee will review the travel budget on Monday morning before the board meets\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The committee will not review the travel budget on Monday morning before the board meets.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The committee will review the travel budget on Monday morning before the board meets",
+          "status": "not_found",
+          "score": 0.9333,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The committee will not review the travel budget on Monday morning before the board meets",
+          "words_left_out": [
+            "not"
+          ],
+          "words_added": [],
+          "reason": "altered",
+          "reason_source_id": "r",
+          "negations": [
+            "not"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
         "not_found": 1
+      }
+    }
+  },
+  {
+    "name": "v14-altered-added-never",
+    "note": "an added negation fails the quote too",
+    "answer": "It says \"The committee will never review the travel budget on Monday morning before the board meets\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The committee will review the travel budget on Monday morning before the board meets.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The committee will never review the travel budget on Monday morning before the board meets",
+          "status": "not_found",
+          "score": 0.9333,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The committee will review the travel budget on Monday morning before the board meets",
+          "words_left_out": [],
+          "words_added": [
+            "never"
+          ],
+          "reason": "altered",
+          "reason_source_id": "r",
+          "negations": [
+            "never"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1
+      }
+    }
+  },
+  {
+    "name": "v14-altered-contraction",
+    "note": "can't tokenises as can t: a lone t after a word ending in n is a negation",
+    "answer": "It says \"The committee can review the travel budget on Monday morning before the board meets\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The committee can't review the travel budget on Monday morning before the board meets.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The committee can review the travel budget on Monday morning before the board meets",
+          "status": "not_found",
+          "score": 0.9333,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The committee can't review the travel budget on Monday morning before the board meets",
+          "words_left_out": [
+            "t"
+          ],
+          "words_added": [],
+          "reason": "altered",
+          "reason_source_id": "r",
+          "negations": [
+            "t"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1
+      }
+    }
+  },
+  {
+    "name": "v14-altered-spanish-sin",
+    "note": "sin for con is one substitution in 14 tokens (score 0.93): v1.2 read it as verified",
+    "answer": "Dice \"el distrito inscribe al estudiante sin los documentos de residencia en la misma semana\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "El distrito inscribe al estudiante con los documentos de residencia en la misma semana.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "el distrito inscribe al estudiante sin los documentos de residencia en la misma semana",
+          "status": "not_found",
+          "score": 0.9286,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "El distrito inscribe al estudiante con los documentos de residencia en la misma semana",
+          "words_left_out": [
+            "con"
+          ],
+          "words_added": [
+            "sin"
+          ],
+          "reason": "altered",
+          "reason_source_id": "r",
+          "negations": [
+            "sin"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1
+      }
+    }
+  },
+  {
+    "name": "v14-altered-layout-gap-holds-not",
+    "note": "a short quote: the dropped not shows up as a layout gap, and a negation in a gap is altered",
+    "answer": "It says \"The committee will review the budget\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The committee will not review the budget.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The committee will review the budget",
+          "status": "not_found",
+          "score": 0.8571,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The committee will not review the budget",
+          "reason": "altered",
+          "reason_source_id": "r",
+          "gaps": [
+            "not"
+          ],
+          "negations": [
+            "not"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 0,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 1,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 1
+      }
+    }
+  },
+  {
+    "name": "v14-fuzzy-verified-names-the-changed-words",
+    "note": "a fuzzy match with no negation stays verified and lists the words that differ",
+    "answer": "It says \"The committee will review the travel budget on Monday morning before the full board meets\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The committee will review the travel budget on Monday morning before the board meets.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The committee will review the travel budget on Monday morning before the full board meets",
+          "status": "verified",
+          "score": 0.9333,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The committee will review the travel budget on Monday morning before the board meets",
+          "words_left_out": [],
+          "words_added": [
+            "full"
+          ]
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 0
+      }
+    }
+  },
+  {
+    "name": "v14-knot-is-not-a-negation",
+    "note": "negation words are matched as whole tokens",
+    "answer": "It says \"The sailor tied the rope with a knot before the storm arrived at the harbor\".",
+    "sources": [
+      {
+        "id": "r",
+        "text": "The sailor tied the rope with a strong knot before the storm arrived at the harbor.\n"
+      }
+    ],
+    "opts": {},
+    "expect": {
+      "quotes": [
+        {
+          "text": "The sailor tied the rope with a knot before the storm arrived at the harbor",
+          "status": "verified",
+          "score": 0.9375,
+          "source_id": "r",
+          "page": 1,
+          "line": 1,
+          "best_match": "The sailor tied the rope with a strong knot before the storm arrived at the harbor",
+          "words_left_out": [
+            "strong"
+          ],
+          "words_added": []
+        }
+      ],
+      "citations": [],
+      "summary": {
+        "quotes_total": 1,
+        "quotes_verified": 1,
+        "quotes_elided": 0,
+        "quotes_layout": 0,
+        "quotes_absent": 0,
+        "quotes_altered": 0,
+        "citations_total": 0,
+        "citations_verified": 0,
+        "not_found": 0
       }
     }
   }
