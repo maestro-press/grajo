@@ -228,18 +228,32 @@ test("placeholders disable Send", async () => {
   assert.ok(findByClass(hub.els["perch-transcript"], "staged-edit"));
 });
 
-test("tainted banner only when tainted", async () => {
+test("the outside-content banner on a tainted row, the bot caution on every other one", async () => {
+  // `tainted` is bot-writable, so its absence may only soften the caution, never remove it.
   const { hub } = await mount({
     items: [
-      item({ id: "ss-bbbbbbbbbbbbbbbb", snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "S1", body: "B1" }, tainted: false }),
-      item({ id: "ss-cccccccccccccccc", snapshot: { to: ["bob@example.com"], cc: [], bcc: [], subject: "S2", body: "B2" }, tainted: true }),
+      item({ id: "ss-bbbbbbbbbbbbbbbb", snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "S1", body: "B1" }, tainted: false, caution: "bot" }),
+      item({ id: "ss-cccccccccccccccc", snapshot: { to: ["bob@example.com"], cc: [], bcc: [], subject: "S2", body: "B2" }, tainted: true, caution: "outside" }),
+      item({ id: "ss-dddddddddddddddd", snapshot: { to: ["cam@example.com"], cc: [], bcc: [], subject: "S3", body: "B3" }, tainted: false }),
     ],
   });
   const banners = all(hub, "staged-taint");
-  assert.equal(banners.length, 1, "exactly the tainted row carries the banner");
-  assert.equal(banners[0].textContent, "Written from outside content: read it before sending.");
-  const taintedCard = banners[0].parentNode;
-  assert.ok(deepText(taintedCard).includes("S2"), "it is on the tainted draft's card");
+  assert.equal(banners.length, 3, "every card carries a caution");
+  const outside = banners.filter((b) => b.textContent === "Written from outside content: read it before sending.");
+  assert.equal(outside.length, 2, "the tainted row, and a row whose caution is missing (fail closed)");
+  assert.ok(outside.some((b) => deepText(b.parentNode).includes("S2")));
+  const bot = banners.filter((b) => b.textContent === "A bot wrote this draft: read it before sending.");
+  assert.equal(bot.length, 1);
+  assert.ok(deepText(bot[0].parentNode).includes("S1"));
+});
+
+test("the card names the account the send uses", async () => {
+  const { hub } = await mount({
+    items: [item({ id: "ss-eeeeeeeeeeeeeeee", account: { server: "google-workspace", role: "personal" } })],
+  });
+  const lines = all(hub, "staged-account");
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].textContent, "Sends from google-workspace (personal account)");
 });
 
 test("open in gmail when cred_ref null", async () => {
@@ -360,7 +374,8 @@ test("standalone page", async () => {
     threadId: null,
     botId: "channel-bot",
     channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" },
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" },
+    providerThreadId: "thread-page",
     providerDraftId: "draft-page-1",
     snapshot: {
       to: ["alex@example.com"], cc: [], bcc: ["cara@example.com"],
@@ -379,6 +394,9 @@ test("standalone page", async () => {
   }
   assert.ok(!page.text.includes("credRef"), "no credential reference on the page");
   assert.match(page.text, /data-act="send"/);
+  // The account the send uses, and a caution that is never absent.
+  assert.ok(page.text.includes("Sends from google-workspace (main account)"), "the page names the account");
+  assert.match(page.text, /<div class="taint">/);
 
   // The page's own read: the same row shape the chat's list returns.
   const one = await request("GET", "/dashboard/perch-api/staged/" + id);
@@ -399,7 +417,7 @@ test("standalone page", async () => {
 test("a non-owner sees no draft", async () => {
   const id = await store.createStaged(db, {
     sessionId: null, botId: "channel-bot", channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" }, providerDraftId: "draft-page-2",
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" }, providerThreadId: "thread-page", providerDraftId: "draft-page-2",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Secret project", body: "Nobody else reads this" },
   });
   ownerAllowed = false;
@@ -429,7 +447,7 @@ test("needs you lists card-tied drafts", async () => {
 
   await store.createStaged(db, {
     sessionId: null, cardId, botId: "channel-bot", channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" }, providerDraftId: "draft-needs-you",
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" }, providerThreadId: "thread-page", providerDraftId: "draft-needs-you",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Invoice", body: "Attached" },
   });
   const after = await needsYouCounts(db, projectIds, { cacheMs: 0 });
@@ -446,7 +464,7 @@ test("needs you lists card-tied drafts", async () => {
   assert.equal((await needsYouCounts(db, projectIds, { cacheMs: 0 })).get(project), 0, "sent is not waiting");
   await store.createStaged(db, {
     sessionId: null, cardId: null, botId: "channel-bot", channel: "gmail",
-    credRef: null, providerDraftId: "draft-no-card",
+    credRef: null, providerThreadId: "thread-page", providerDraftId: "draft-no-card",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "No card", body: "x" },
   });
   assert.equal((await needsYouCounts(db, projectIds, { cacheMs: 0 })).get(project), 0, "an unfiled draft lists nowhere");
@@ -485,8 +503,10 @@ test("inline edit saves arrays and re-renders, Ask for a change fills the compos
   assert.equal(posts.length, 1);
   assert.match(posts[0].path, /\/staged\/ss-aaaaaaaaaaaaaaaa\/edit$/);
   // Comma-split into arrays, each element trimmed: the route takes single clean addresses.
+  // The hash of the row the card showed rides along: an edit is bound to that row, like a send.
   assert.deepEqual(posts[0].body, {
     to: ["alex@example.com", "bob@example.com"], cc: [], bcc: [], subject: "New subject", body: "Hello there",
+    content_hash: "a".repeat(64),
   });
 
   // The card re-renders from the NEW row the server returned.
@@ -534,6 +554,7 @@ test("en and es", async () => {
   // The standalone page speaks the dashboard's language too.
   const id = await store.createStaged(db, {
     sessionId: null, botId: "channel-bot", channel: "gmail", credRef: null,
+    providerThreadId: "thread-page",
     providerDraftId: "draft-es", snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Hola", body: "Cuerpo" },
   });
   await db.execute({ sql: "INSERT OR REPLACE INTO dashboard_settings (key, value) VALUES ('language', 'es')" });
@@ -552,8 +573,8 @@ test("en and es", async () => {
 /** A row for `cardId`, in the shape the recorder writes. */
 const stagedRow = (cardId, over = {}) => store.createStaged(db, {
   sessionId: null, cardId, botId: "draft-bot", channel: "gmail",
-  credRef: { server: "google-workspace", role: "primary" },
-  providerDraftId: "draft-" + Math.random().toString(36).slice(2, 10),
+  credRef: { server: "google-workspace", role: "primary", source: "canonical" },
+  providerThreadId: "thread-page", providerDraftId: "draft-" + Math.random().toString(36).slice(2, 10),
   snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Hello", body: "Body text" },
   newRecipients: [],
   ...over,
@@ -766,7 +787,8 @@ function runPage(html, { reply = () => ({ status: 200, json: { ok: true } }) } =
 test("the page's discard takes Send and Edit away instead of lighting them back up", async () => {
   const id = await store.createStaged(db, {
     sessionId: null, botId: "channel-bot", channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" },
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" },
+    providerThreadId: "thread-page",
     providerDraftId: "draft-page-discard",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Bye", body: "Body" },
   });
@@ -787,7 +809,8 @@ test("the page's discard takes Send and Edit away instead of lighting them back 
 test("the page's changed-with-no-new-row clears Sending and puts the buttons back", async () => {
   const id = await store.createStaged(db, {
     sessionId: null, botId: "channel-bot", channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" },
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" },
+    providerThreadId: "thread-page",
     providerDraftId: "draft-page-changed",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Moved", body: "Body" },
   });
@@ -806,7 +829,8 @@ test("the page's changed-with-no-new-row clears Sending and puts the buttons bac
 test("the page's placeholders message names the brackets", async () => {
   const id = await store.createStaged(db, {
     sessionId: null, botId: "channel-bot", channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" },
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" },
+    providerThreadId: "thread-page",
     providerDraftId: "draft-page-placeholders",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Hi [Client Name]", body: "Due [Date]" },
   });

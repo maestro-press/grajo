@@ -418,6 +418,72 @@ export function contentHash(snapshot) {
 }
 
 /**
+ * Is `snapshot` ALREADY in canonical form, exactly as the store writes it? Every address field an
+ * array of single clean lower-cased addresses, sorted and unique; subject and body strings equal to
+ * their canonical text. The store only ever writes this form, so anything else was written by
+ * someone else (crow.db is bot-writable) and is refused, never "repaired": a string field, a
+ * display name (`"alice@x" <evil@y>`) or a two-address entry is exactly how a recipient the card
+ * does not show could ride along.
+ */
+export function isCanonicalSnapshot(snapshot) {
+  if (snapshot == null || typeof snapshot !== "object" || Array.isArray(snapshot)) return false;
+  if (typeof snapshot.subject !== "string" || typeof snapshot.body !== "string") return false;
+  const c = canonicalSnapshot(snapshot);
+  for (const key of ["to", "cc", "bcc"]) {
+    const list = snapshot[key];
+    if (!Array.isArray(list)) return false;
+    const single = parseSingleAddressList(list);
+    if (!single || single.length !== list.length || single.some((a, i) => a !== list[i])) return false;
+    if (JSON.stringify(c[key]) !== JSON.stringify(list)) return false;
+  }
+  return c.subject === snapshot.subject && c.body === snapshot.body;
+}
+
+/** The credential roles and token-file sources a staged row may name (cred-ref.js resolves these). */
+const CRED_ROLES = Object.freeze(["primary", "personal"]);
+const CRED_SOURCE_NAMES = Object.freeze(["canonical", "addons"]);
+
+/**
+ * The one form of a row's credential reference: `{ server, role, source }` (`source` null when the
+ * row names none), or null when it names no usable account. These three keys are ALL that
+ * cred-ref.js reads, so anything else a writer puts in `cred_ref` is dropped here, and the send
+ * resolves its account from THIS object only — what is hashed is what is used.
+ */
+export function canonicalCredRef(credRef) {
+  if (credRef == null || typeof credRef !== "object" || Array.isArray(credRef)) return null;
+  const server = typeof credRef.server === "string" ? credRef.server : "";
+  if (!server || !CRED_ROLES.includes(credRef.role)) return null;
+  const source = CRED_SOURCE_NAMES.includes(credRef.source) ? credRef.source : null;
+  return { server, role: credRef.role, source };
+}
+
+/** The approval hash's own domain: a new shape is a new version, never a reinterpretation. */
+export const APPROVAL_HASH_VERSION = "crow-staged-approval-v1";
+
+/**
+ * The hash the operator taps (spec §12.3, hardened): SHA-256 over the canonical JSON of EVERYTHING
+ * the send uses — the channel, the credential reference (which account sends), the provider draft
+ * id, the provider thread id and the canonical snapshot. Computed here and nowhere else: the store
+ * writes it as `content_hash` on a new row, the card hands the operator the value computed from the
+ * row it SHOWS (never the column, which a bot that can write crow.db controls), and the send
+ * re-reads the row after its claim and sends only when this hash of the re-read row equals the one
+ * the operator posted. `contentHash` stays what it was — the snapshot alone — because it is the
+ * comparison with the text Gmail holds.
+ */
+export function approvalHash({ channel, credRef, providerDraftId, providerThreadId, snapshot } = {}) {
+  const s = canonicalSnapshot(snapshot || {});
+  const stable = JSON.stringify({
+    v: APPROVAL_HASH_VERSION,
+    channel: String(channel ?? "gmail"),
+    credRef: canonicalCredRef(credRef),
+    providerDraftId: providerDraftId == null ? null : String(providerDraftId),
+    providerThreadId: providerThreadId == null ? null : String(providerThreadId),
+    snapshot: { to: s.to, cc: s.cc, bcc: s.bcc, subject: s.subject, body: s.body },
+  });
+  return createHash("sha256").update(stable).digest("hex");
+}
+
+/**
  * The unfilled `[brackets]` in the subject and the body, first-seen order, each once. Links, subject
  * tags and the Re:/Fwd: prefixes around them are not placeholders (see the header).
  */

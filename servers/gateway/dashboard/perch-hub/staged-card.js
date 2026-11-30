@@ -14,9 +14,10 @@ import { tJs } from "../shared/i18n.js";
  *  - The card is built from the fetched row ONLY (GET /interactive/:sid/staged), never from a
  *    frame payload: every address, the subject and the body reach the page through textContent on
  *    a createElement node, so a body that looks like markup is text.
- *  - Send posts `content_hash`, the hash of the snapshot the operator is looking at. The server
- *    claims the row, re-reads the provider and refuses if Gmail's draft differs, so nothing this
- *    client can do sends a draft the operator did not see.
+ *  - Send posts `content_hash`, the approval hash the server computed from the row this card shows
+ *    (snapshot, account, provider draft and thread ids). The server claims the row, re-reads it and
+ *    refuses unless it still hashes to that value, then re-reads the provider and refuses if Gmail's
+ *    draft differs, so nothing this client can do sends a draft the operator did not see.
  *  - A row with no credential (`sendable:false`) shows no Send and no Edit: Crow cannot name the
  *    account, so the operator sends from Gmail. The provider draft id must match a fixed pattern
  *    BEFORE a link is built; a row whose id does not is shown with a line, never a link.
@@ -39,6 +40,10 @@ export function perchStagedCardJs(lang = "en") {
   var STAGED_L_BODY='${tJs("perch.stagedBody", lang)}';
   var STAGED_YES='${tJs("perch.stagedYes", lang)}';
   var STAGED_TAINTED='${tJs("perch.stagedTainted", lang)}';
+  var STAGED_CAUTION_BOT='${tJs("perch.stagedCautionBot", lang)}';
+  var STAGED_ACCOUNT='${tJs("perch.stagedAccount", lang)}';
+  var STAGED_ROLE_PRIMARY='${tJs("perch.stagedRolePrimary", lang)}';
+  var STAGED_ROLE_PERSONAL='${tJs("perch.stagedRolePersonal", lang)}';
   var STAGED_SEND='${tJs("perch.stagedSend", lang)}';
   var STAGED_SENDING='${tJs("perch.stagedSending", lang)}';
   var STAGED_EDIT='${tJs("perch.stagedEdit", lang)}';
@@ -189,7 +194,13 @@ export function perchStagedCardJs(lang = "en") {
     card.appendChild(line('staged-label',STAGED_L_BODY));
     card.appendChild(line('staged-body',body));
     card.appendChild(line('staged-yes',STAGED_YES));
-    if(item.tainted) card.appendChild(line('staged-taint',STAGED_TAINTED));
+    /* The account the send uses (part of the approved hash), then a caution that is never absent:
+       the outside-content line when the row is marked, the bot line otherwise. */
+    if(item.account&&item.account.server){
+      card.appendChild(line('staged-account',stagedFill(STAGED_ACCOUNT,{server:String(item.account.server),
+        role:item.account.role==='personal'?STAGED_ROLE_PERSONAL:STAGED_ROLE_PRIMARY})));
+    }
+    card.appendChild(line('staged-taint',(item.tainted||item.caution!=='bot')?STAGED_TAINTED:STAGED_CAUTION_BOT));
 
     var status=line('staged-status','');
     status.setAttribute('role','status');
@@ -320,7 +331,8 @@ export function perchStagedCardJs(lang = "en") {
       stagedBusy(row,true);
       host.api('POST','/staged/'+encodeURIComponent(String(item.id))+'/edit',{
         to:stagedSplit(to.value), cc:stagedSplit(cc.value), bcc:stagedSplit(bcc.value),
-        subject:String(subject.value==null?'':subject.value), body:String(body.value==null?'':body.value)
+        subject:String(subject.value==null?'':subject.value), body:String(body.value==null?'':body.value),
+        content_hash:String(item.contentHash||'')
       }).then(function(r){
         var j=r&&r.j;
         if(r&&r.ok&&j&&String(j.code)==='edited'){
@@ -372,7 +384,8 @@ export function perchStagedCardJs(lang = "en") {
   function stagedKey(item){
     var id=String(item.id);
     return [String(item.state||''),String(item.contentHash||''),String(item.providerDraftId||''),
-      item.sendable?'1':'0',item.tainted?'1':'0',(item.placeholders||[]).join(','),
+      item.sendable?'1':'0',item.tainted?'1':'0',String(item.caution||''),
+      item.account?String(item.account.server)+'/'+String(item.account.role):'',(item.placeholders||[]).join(','),
       (item.newRecipients||[]).join(','),String(item.failReason||''),stagedNotes[id]||''].join('|');
   }
   function stagedTombstone(id){

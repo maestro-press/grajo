@@ -32,6 +32,7 @@ const IDENTICAL_OK = new Set([
   "widgets.needsMe.no", // "No" is the same word in Spanish
   "widgets.today.nowLine", // English until the Spanish pass (P22)
   "perch.stagedCc", // "Cc" is the same label in Spanish mail clients
+  "perch.stagedRolePersonal", // "personal" is the same word in Spanish ("cuenta personal")
   "services.field.HA_TOKEN", // "Token" is the same word in Spanish
   "services.field.GITHUB_PERSONAL_ACCESS_TOKEN", // "Token" is the same word in Spanish
   "services.field.TRELLO_TOKEN", // "Token" is the same word in Spanish

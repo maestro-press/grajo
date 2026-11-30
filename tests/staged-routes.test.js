@@ -218,7 +218,9 @@ async function seedRow(over = {}) {
     threadId: SESSION,
     botId: "writer",
     channel: "gmail",
-    credRef: { server: "google-workspace", role: "primary" },
+    // A sendable row names the operator file its token is in (`source`): a reference without one
+    // is never sent (the two-file fallback is not trusted for a send).
+    credRef: { server: "google-workspace", role: "primary", source: "canonical" },
     providerDraftId: "d1",
     providerThreadId: "t1",
     snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Hello", body: "Hello there" },
@@ -232,6 +234,14 @@ async function seedRow(over = {}) {
 const draftFor = (over = {}) => ({ raw: makeDraftRaw(over), threadId: "t1" });
 
 const rowById = (items, id) => items.find((i) => i.id === id);
+
+/** An edit as the card posts it: the five fields plus the hash of the row it shows (an edit is
+ *  bound to that row, like a send). A body that names its own `content_hash` keeps it. */
+async function editWith(id, body, opts) {
+  const row = await store.getStaged(db, id);
+  const shown = row ? (await import("../servers/gateway/staged/canonical.js")).approvalHash(row) : "";
+  return post(editPath(id), { content_hash: shown, ...body }, opts);
+}
 
 /* ------------------------------------------------------------------ tests */
 
@@ -339,7 +349,7 @@ test("placeholders refused server-side", async () => {
 test("edit updates provider and replaces", async () => {
   const { id, row } = await seedRow();
 
-  const r = await post(editPath(id), {
+  const r = await editWith(id, {
     to: ["alex@example.com", " bob@example.com "],
     cc: [],
     bcc: [],
@@ -407,7 +417,7 @@ test("notes ride next message", async () => {
   const c = await seedRow({ providerDraftId: "d3", snapshot: { to: ["alex@example.com"], cc: [], bcc: [], subject: "Third", body: "Third body" } });
 
   assert.equal((await post(sendPath(a.id), { content_hash: a.row.contentHash })).status, 200);
-  assert.equal((await post(editPath(b.id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "Second", body: "Second body, edited" })).status, 200);
+  assert.equal((await editWith(b.id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "Second", body: "Second body, edited" })).status, 200);
   assert.equal((await post(discardPath(c.id), {})).status, 200);
 
   const first = await post(messagePath(), { message: "hello" });
@@ -443,25 +453,27 @@ test("new recipients cached", async () => {
 
   const r = await get(listPath());
   assert.equal(r.status, 200, r.text);
-  assert.deepEqual(rowById(r.json.items, id).newRecipients, ["stranger@example.com"]);
+  // A `contacts` row does NOT vouch for an address: that table is in bot-writable crow.db. Only
+  // Gmail's own sent mail does.
+  assert.deepEqual(rowById(r.json.items, id).newRecipients, ["known@example.com", "stranger@example.com"]);
 
-  // Cached on the row (the hint is one Gmail query per address, once).
+  // Cached in the gateway, never on the bot-writable row (the hint is one Gmail query per address, once).
   const stored = await store.getStaged(db, id);
-  assert.deepEqual(stored.newRecipients, ["stranger@example.com"]);
+  assert.equal(stored.newRecipients, null, "nothing is written to the row's column");
 
-  // A contact is never asked about; a past correspondent is asked once. The address is QUOTED in
-  // the query, so nothing in it can be read as Gmail search syntax.
+  // Every address is asked once. The address is QUOTED in the query, so nothing in it can be read
+  // as Gmail search syntax.
   const asked = [...fake.sentQueries].sort();
-  assert.deepEqual(asked, ['in:sent to:"stranger@example.com"', 'in:sent to:"written@example.com"']);
+  assert.deepEqual(asked, ['in:sent to:"known@example.com"', 'in:sent to:"stranger@example.com"', 'in:sent to:"written@example.com"']);
   const before = fake.calls.sentTo;
   await get(listPath());
   assert.equal(fake.calls.sentTo, before, "the second read uses the cache");
 });
 
 test("five lists of one row make one search per address, at most", async () => {
-  // A REAL "none": both addresses are past correspondents. The empty answer is cached as "[]", so
-  // the card's read never becomes a Gmail query again — it used to be thrown away and re-asked,
-  // once per address per read.
+  // A REAL "none": both addresses are past correspondents. The empty answer is cached (in the
+  // gateway), so the card's read never becomes a Gmail query again — it used to be thrown away and
+  // re-asked, once per address per read.
   fake = createFakeGmail({ drafts: { d1: draftFor({ to: "written@example.com, also@example.com" }) } });
   fake.sentTo.add("written@example.com");
   fake.sentTo.add("also@example.com");
@@ -475,7 +487,7 @@ test("five lists of one row make one search per address, at most", async () => {
     assert.deepEqual(rowById(r.json.items, id).newRecipients, [], `read ${i + 1}: a real "none" is shown`);
   }
   assert.equal(fake.calls.sentTo, 2, "one search per address, ever");
-  assert.deepEqual((await store.getStaged(db, id)).newRecipients, [], "the empty answer is cached on the row");
+  assert.equal((await store.getStaged(db, id)).newRecipients, null, "the bot-writable column is never the cache");
 });
 
 test("owner only", async () => {
@@ -491,7 +503,7 @@ test("owner only", async () => {
     const answers = [
       await get(listPath(), opts),
       await post(sendPath(id), { content_hash: row.contentHash }, opts),
-      await post(editPath(id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "S", body: "B" }, opts),
+      await editWith(id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "S", body: "B" }, opts),
       await post(discardPath(id), {}, opts),
     ];
     for (const r of answers) {
@@ -531,7 +543,7 @@ test("a row with no credential is never sent or edited", async () => {
   assert.equal(send.status, 409);
   assert.deepEqual(send.json, { error: "open_in_gmail" });
 
-  const edit = await post(editPath(id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "S", body: "B" });
+  const edit = await editWith(id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "S", body: "B" });
   assert.equal(edit.status, 409);
   assert.deepEqual(edit.json, { error: "open_in_gmail" });
 
@@ -568,7 +580,7 @@ test("a stuck sending row is settled on list", async () => {
 test("edit refuses a bad address and changes nothing", async () => {
   const { id, row } = await seedRow();
   for (const to of [["Bob"], ["a@example.com b@example.com"], [], "alex@example.com", ["Alex <alex@example.com>"]]) {
-    const r = await post(editPath(id), { to, cc: [], bcc: [], subject: "New", body: "New body" });
+    const r = await editWith(id, { to, cc: [], bcc: [], subject: "New", body: "New body" });
     assert.equal(r.status, 400, `to=${JSON.stringify(to)}: ${r.text}`);
     assert.deepEqual(r.json, { error: "bad_address" });
   }
@@ -578,7 +590,7 @@ test("edit refuses a bad address and changes nothing", async () => {
   assert.equal(after.contentHash, row.contentHash);
   assert.deepEqual(after.snapshot, row.snapshot);
   // And the row is still editable afterwards: nothing was half-written.
-  const ok = await post(editPath(id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "New", body: "New body" });
+  const ok = await editWith(id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "New", body: "New body" });
   assert.equal(ok.status, 200, ok.text);
 });
 
@@ -615,7 +627,7 @@ test("a failed edit during a send does not reopen it", async () => {
   };
 
   // The edit takes its claim first, then waits at the provider with the row still `staged`.
-  const edit = post(editPath(id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "Edited", body: "Edited body" });
+  const edit = editWith(id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "Edited", body: "Edited body" });
   await editReached;
 
   // The operator taps Send: the claim wins and the send is away at the provider, row `sending`.
@@ -753,7 +765,7 @@ test("edit refuses group syntax, header injection and control characters", async
     { bcc: ["alex@example.com\u0000"] },
   ];
   for (const over of cases) {
-    const r = await post(editPath(id), { ...base, ...over });
+    const r = await editWith(id, { ...base, ...over });
     assert.equal(r.status, 400, `${JSON.stringify(over)}: ${r.text}`);
     assert.deepEqual(r.json, { error: "bad_address" });
   }
@@ -764,7 +776,7 @@ test("edit refuses group syntax, header injection and control characters", async
   assert.deepEqual(after.snapshot, row.snapshot);
 
   // A lone address passes (and is lower-cased, trimmed); that is exactly what the card posts.
-  const ok = await post(editPath(id), { ...base, to: [" Alex@Example.COM "] });
+  const ok = await editWith(id, { ...base, to: [" Alex@Example.COM "] });
   assert.equal(ok.status, 200, ok.text);
   assert.equal(fake.updates.length, 1);
   assert.deepEqual((await store.getStaged(db, ok.json.id)).snapshot.to, ["alex@example.com"]);
@@ -851,7 +863,7 @@ test("an unfaithful draft is never stripped by an edit", async () => {
   fake = createFakeGmail({ drafts: { d1: { raw, threadId: "t1" } } });
   const { id, row } = await seedRow();
 
-  const r = await post(editPath(id), { to: ["alex@example.com"], cc: [], bcc: [], subject: "New", body: "New body" });
+  const r = await editWith(id, { to: ["alex@example.com"], cc: [], bcc: [], subject: "New", body: "New body" });
   assert.equal(r.status, 409, r.text);
   assert.deepEqual(r.json, { error: "open_in_gmail" });
   assert.equal(fake.updates.length, 0, "Gmail was never written");

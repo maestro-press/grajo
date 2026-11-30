@@ -45,6 +45,7 @@ const MESSAGES = Object.freeze({
   auth: "Gmail did not accept the credential",
   rate: "Gmail is rate limiting requests",
   unfaithful: "This draft can only be sent from Gmail",
+  thread: "This draft is in another Gmail conversation",
   other: "Gmail request failed",
 });
 
@@ -457,9 +458,15 @@ export function createGmailClient({ credRef, fetchImpl, configPaths, baseUrl = G
       // The snapshot is what goes out either way, but a draft that has become unrepresentable since
       // the card was shown is the operator's to send from Gmail, not ours.
       if (!faithful(current.raw).ok) throw new GmailError("unfaithful");
+      // The thread the card was approved for, or nothing: a draft that moved to another
+      // conversation is never sent into it, and a caller that names no thread never adopts the
+      // draft's own.
+      if (threadId == null || current.threadId == null || String(current.threadId) !== String(threadId)) {
+        throw new GmailError("thread");
+      }
       const { headers } = parseMime(current.raw);
       const raw = buildRaw(approved, headers);
-      const data = await transport.send(String(id), toBase64Url(raw), threadId ?? current.threadId);
+      const data = await transport.send(String(id), toBase64Url(raw), String(threadId));
       return { messageId: data.id ?? null, threadId: data.threadId ?? null };
     },
   };
