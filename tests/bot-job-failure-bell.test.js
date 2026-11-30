@@ -110,11 +110,28 @@ test("(e) a throwing notifier leaves the outcome unchanged and does not throw", 
 
 test("(f) tickJobs (what the supervised runner calls) reaches the same bell", async () => {
   const { bells, notifyFailure } = rig();
-  runner.enqueueJob({ bot_id: "bell-f", goal: "g", source: "schedule" });
+  const jobId = runner.enqueueJob({ bot_id: "bell-f", goal: "g", source: "schedule" });
   const r = await runner.tickJobs({ bridge: failingBridge, notifyFailure, now: () => T0 });
-  if (r.skipped) return; // reserved-slot gate busy on this box; the source assertion below still holds
+  if (r.skipped) {
+    // The reserved-slot gate counts the HOST's live pi (real bots, other sessions), so on a busy
+    // box the tick runs nothing. Drop the job it left queued: runOnce claims the OLDEST queued
+    // job, so a leftover here made every later runOne in this file claim bell-f's job (#85).
+    const { default: Database } = await import("better-sqlite3");
+    const c = new Database(process.env.CROW_DB_PATH);
+    c.prepare("DELETE FROM bot_jobs WHERE job_id=? AND status='queued'").run(jobId);
+    c.close();
+    return;
+  }
   assert.equal(r.status, "failed");
   assert.equal(bells.length, 1);
+});
+
+test("(f-busy) a busy-box skip in (f) leaves no queued job behind for later tests (#85)", async () => {
+  const { default: Database } = await import("better-sqlite3");
+  const c = new Database(process.env.CROW_DB_PATH);
+  const n = c.prepare("SELECT COUNT(*) AS n FROM bot_jobs WHERE bot_id='bell-f' AND status='queued'").get().n;
+  c.close();
+  assert.equal(n, 0);
 });
 
 test("(f2) gateway_runner drives jobs through job_runner's tickJobs", () => {
