@@ -77,7 +77,7 @@ export async function sendDigest(email, articles, options = {}) {
     throw new Error("SMTP not configured. Set CROW_SMTP_HOST, CROW_SMTP_USER, CROW_SMTP_PASS in .env");
   }
 
-  const transport = await createTransport();
+  const transport = options.transport || await createTransport();
   const html = renderDigestHtml(articles, options.customInstructions);
   const from = process.env.CROW_SMTP_FROM || process.env.CROW_SMTP_USER || "crow@localhost";
 
@@ -90,19 +90,33 @@ export async function sendDigest(email, articles, options = {}) {
 }
 
 /**
- * Check digest preferences and send if schedule is due.
- * @param {object} db - Database client
+ * The digest's one recipient: the owner's address from the environment (the media bundle's
+ * .env). crow.db is writable by bots, so an address stored there is never used: a row could
+ * otherwise point the owner's digest at anyone (security S18). null when unset or not an address.
  */
-export async function checkAndSendDigests(db) {
-  if (!(await isNodemailerAvailable())) return;
-  if (!process.env.CROW_SMTP_HOST) return;
+export function digestRecipient() {
+  const to = String(process.env.CROW_MEDIA_DIGEST_TO || "").trim();
+  return /^[^\s@,;<>]+@[^\s@,;<>]+$/.test(to) ? to : null;
+}
 
+/**
+ * Check the digest preference and send if its schedule is due.
+ * @param {object} db - Database client
+ * @param {object} [options] - { transport, now } (test seams; production builds the transport from env and reads the clock)
+ */
+export async function checkAndSendDigests(db, options = {}) {
+  if (!options.transport && !(await isNodemailerAvailable())) return;
+  if (!process.env.CROW_SMTP_HOST) return;
+  const recipient = digestRecipient();
+  if (!recipient) return;
+
+  // One preference row decides the schedule (the first by id), so extra rows cannot multiply the send.
   const { rows: prefs } = await db.execute(
-    "SELECT * FROM media_digest_preferences WHERE enabled = 1 AND email IS NOT NULL"
+    "SELECT * FROM media_digest_preferences WHERE enabled = 1 ORDER BY id LIMIT 1"
   );
 
   for (const pref of prefs) {
-    if (!isDue(pref.schedule, pref.last_sent)) continue;
+    if (!isDue(pref.schedule, pref.last_sent, options.now)) continue;
 
     try {
       // Get top unread articles
@@ -120,8 +134,9 @@ export async function checkAndSendDigests(db) {
 
       if (articles.length === 0) continue;
 
-      await sendDigest(pref.email, articles, {
+      await sendDigest(recipient, articles, {
         customInstructions: pref.custom_instructions,
+        transport: options.transport,
       });
 
       await db.execute({
@@ -129,7 +144,7 @@ export async function checkAndSendDigests(db) {
         args: [pref.id],
       });
     } catch (err) {
-      console.error(`[digest] Failed to send to ${pref.email}:`, err.message);
+      console.error("[digest] Failed to send the digest:", err.message);
     }
   }
 }
@@ -137,8 +152,8 @@ export async function checkAndSendDigests(db) {
 /**
  * Check if a digest is due based on schedule and last_sent.
  */
-function isDue(schedule, lastSent) {
-  const now = new Date();
+function isDue(schedule, lastSent, at) {
+  const now = at instanceof Date ? at : new Date();
   const hour = now.getHours();
 
   if (lastSent) {
