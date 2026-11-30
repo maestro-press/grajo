@@ -135,8 +135,9 @@ import { mountPeerPublicApi } from "./boot/peer-public-api.js";
 import { mountLateRoutes } from "./boot/late-mounts.js";
 import { runPostListenSetup } from "./boot/post-listen.js";
 import { runStorageServiceGuard } from "./boot/storage-service-guard.js";
-import { frameAncestorsFor, createPeerFrameHosts } from "./frame-ancestors.js";
-import { getTrustedInstances } from "./dashboard/panels/nest/data-queries.js";
+import { frameAncestorsFor, createPeerFrameHosts, configuredFrameOrigins, pinnedPeerOrigins } from "./frame-ancestors.js";
+import { TRUSTED_PEER_SQL } from "../shared/peer-trust.js";
+import { loadPeerCreds } from "../shared/peer-credentials.js";
 
 const PORT = gatewayListenPort();
 const BIND = gatewayListenHost();
@@ -790,13 +791,27 @@ async function resolveCspStorageOrigin() {
   return _cspStorageOrigin;
 }
 
-// Trusted peers' hostnames for frame-ancestors (a dashboard page may embed a
-// peer gateways' pages). Refreshed in the background, never awaited.
+// Paired peers' PINNED gateway origins for frame-ancestors, read straight from
+// the peer-credentials store (never crow_instances: a bot can write that table).
+// The one remaining use: a paired peer's gateway framing this one's pages. (The
+// AI Companion federation windows that #464 added this for are retired.)
+// Refreshed in the background, never awaited. loadPeerCreds() may reconcile a
+// legacy store file itself (once, only while the old file exists); it is called
+// once per refresh, not per peer.
 let _frameDb = null;
 const peerFrameHosts = createPeerFrameHosts(async () => {
-  _frameDb ||= createDbClient();
-  return (await getTrustedInstances(_frameDb)).map((i) => i.hostname);
+  // One query per refresh: which store entries are still trusted (not paused/untrusted).
+  // A db error yields no peers (fails closed).
+  try {
+    _frameDb ||= createDbClient();
+    const { rows } = await _frameDb.execute(`SELECT id FROM crow_instances WHERE ${TRUSTED_PEER_SQL}`);
+    return pinnedPeerOrigins(loadPeerCreds, new Set(rows.map((r) => r.id)));
+  } catch { return []; }
 });
+const _frameConfigured = configuredFrameOrigins(process.env);
+for (const bad of _frameConfigured.rejected) {
+  console.warn(`[frame-ancestors] ignoring CROW_FRAME_ANCESTORS_EXTRA entry ${JSON.stringify(bad)}: it must be an exact https origin (https://host[:port]), no wildcard or path`);
+}
 
 // Security headers
 app.use(async (req, res, next) => {
@@ -834,7 +849,7 @@ app.use(async (req, res, next) => {
     "media-src 'self' https: blob:",
     "connect-src 'self'",
     "frame-src 'self' https:",
-    frameAncestorsFor(req.headers.host, peerFrameHosts.get()),
+    frameAncestorsFor([..._frameConfigured.origins, ...peerFrameHosts.get()]),
   ].join("; "));
   if (req.secure || req.headers["x-forwarded-proto"] === "https") {
     res.setHeader("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
