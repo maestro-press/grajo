@@ -232,7 +232,51 @@ function formFeed(text, rng) {
   return splice(text, m.index, m.index, "\f");
 }
 
+// v1.3: an ellipsis in place of words inside a quote (the elided path)
+function ellipsisInsideQuote(text, rng) {
+  const spans = [...text.matchAll(QUOTED)];
+  if (!spans.length) return replaceWord(text, rng);
+  const span = pick(rng, spans);
+  const inner = span[0].slice(1, -1);
+  const found = words(inner);
+  if (found.length < 3) return text;
+  const from = 1 + Math.floor(rng() * (found.length - 2));
+  const to = Math.min(found.length - 2, from + Math.floor(rng() * 3));
+  const mark = rng() < 0.5 ? " \u2026 " : " ... ";
+  const cut = splice(inner, found[from].index, found[to].index + found[to][0].length, mark);
+  return splice(text, span.index + 1, span.index + span[0].length - 1, cut);
+}
+
+// v1.3: a run of foreign words spliced between two words (the layout path)
+function spliceForeignRun(text, rng) {
+  const found = words(text);
+  if (!found.length) return text;
+  const m = pick(rng, found);
+  const count = 1 + Math.floor(rng() * 8);
+  const run = Array.from({ length: count }, () => `zq${Math.floor(rng() * 1000)}`).join(" ");
+  return splice(text, m.index + m[0].length, m.index + m[0].length, ` ${run}`);
+}
+
+// v1.4: add or drop a negation word (the altered path)
+function negationFlip(text, rng) {
+  const nots = [...text.matchAll(/\b(?:not|never|no|without|unless)\s/gu)];
+  if (nots.length && rng() < 0.5) {
+    const m = pick(rng, nots);
+    return splice(text, m.index, m.index + m[0].length, "");
+  }
+  const found = words(text);
+  if (!found.length) return text;
+  const m = pick(rng, found);
+  const word = pick(rng, ["not", "never", "without", "unless", "no", "n't"]);
+  return word === "n't"
+    ? splice(text, m.index + m[0].length, m.index + m[0].length, "n't")
+    : splice(text, m.index + m[0].length, m.index + m[0].length, ` ${word}`);
+}
+
 const TEXT_MUTATIONS = [
+  negationFlip,
+  ellipsisInsideQuote,
+  spliceForeignRun,
   dropWord,
   swapAdjacent,
   replaceWord,
@@ -277,6 +321,9 @@ function perturb(rng, cases) {
 
 const mismatches = [];
 let total = 0;
+// v1.3: how often each not_found reason came up, so a run shows the new paths were exercised
+const reasons = { elided: 0, layout: 0, absent: 0, altered: 0 };
+const tally = (result) => { for (const q of result.quotes) if (q.reason) reasons[q.reason] += 1; };
 
 const tmp = mkdtempSync(join(tmpdir(), "quote-check-parity-"));
 try {
@@ -291,6 +338,7 @@ try {
       continue;
     }
     const js = check(c.answer, c.sources, c.opts);
+    tally(js);
     if (JSON.stringify(py) !== JSON.stringify(js)) mismatches.push(`corpus ${c.name}: ${firstDiff(py, js)}`);
   }
 } finally {
@@ -356,6 +404,7 @@ for (let i = 0; i < 200; i++) {
     continue;
   }
   const js = check(answer, sources, opts);
+  tally(js);
   if (JSON.stringify(py) !== JSON.stringify(js)) mismatches.push(`perturb #${i} (${name}): ${firstDiff(py, js)}`);
 }
 
@@ -366,4 +415,5 @@ child.unref();
 
 for (const message of mismatches) console.log(`mismatch ${message}`);
 console.log(`parity: ${total - mismatches.length}/${total} identical`);
+console.log(`not_found reasons seen: elided ${reasons.elided}, layout ${reasons.layout}, absent ${reasons.absent}, altered ${reasons.altered}`);
 process.exitCode = mismatches.length ? 1 : 0;

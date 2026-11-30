@@ -9,6 +9,17 @@
 // check(answer, sources, opts) is the public surface; normalise and tokenise are
 // exported for callers that need the same text handling.
 //
+// Spec v1.3: every not_found quote carries `reason`: "elided" (pieces joined by an
+// ellipsis, each in one source in order), "layout" (every quoted word in one source
+// in order, other text between, as when a PDF column or footnote sits inside a
+// sentence; `gaps` holds that text), or "absent". status never changes, so
+// quotes_verified keeps its meaning; the summary adds quotes_elided/_layout/_absent.
+//
+// Spec v1.4: a fuzzy match lists words_left_out and words_added. A negation among them
+// (not, never, without, unless, sin, nunca, ... and n't) makes the quote not_found with
+// reason "altered" and `negations`, even over the threshold; so does a negation in a
+// layout gap. quotes_altered counts them.
+//
 // Known, accepted divergences from the Python twin:
 //
 // - NFKC, \p{L}, \p{Nd} and toLowerCase() follow the Node ICU Unicode version,
@@ -34,6 +45,18 @@ export const LIMITS = [
 
 const DEFAULT_THRESHOLD = 0.90;
 const DEFAULT_MIN_QUOTE_WORDS = 6;
+
+// v1.3: why a not_found quote was not found
+const LAYOUT_MIN_RUN = 3; // a run of the quote found contiguously in the source, in tokens
+const LAYOUT_MAX_GAP = 40; // source tokens allowed between two runs
+const LAYOUT_MAX_RUNS = 5;
+const ELLIPSIS = "..."; // NFKC turns the ellipsis character into three dots
+
+// v1.4: a quote that drops or adds one of these words has changed what the source says
+const NEGATIONS = new Set(
+  ("not no nor never neither none nothing nobody nowhere cannot without except unless " +
+    "nunca sin excepto salvo ni tampoco ninguno ninguna ningún nadie nada").split(" "),
+);
 
 const PATTERNS_FILE = fileURLToPath(new URL("./quote-check-patterns.json", import.meta.url));
 
@@ -475,7 +498,7 @@ function matchInSource(qnorm, qtokens, src) {
     const found = src.norm.indexOf(qnorm);
     if (found >= 0) {
       const [page, line, bestMatch] = describe(src, found, found + qnorm.length);
-      return { score: 1.0, page, line, best_match: bestMatch };
+      return { score: 1.0, page, line, best_match: bestMatch, window: null };
     }
   }
 
@@ -582,7 +605,7 @@ function matchInSource(qnorm, qtokens, src) {
   const first = src.spans[best[1]][0];
   const stop = src.spans[best[1] + best[2] - 1][1];
   const [page, line, bestMatch] = describe(src, first, stop);
-  return { score: best[0], page, line, best_match: bestMatch };
+  return { score: best[0], page, line, best_match: bestMatch, window: src.words.slice(best[1], best[1] + best[2]) };
 }
 
 function matchQuote(qnorm, qtokens, sources) {
@@ -595,9 +618,165 @@ function matchQuote(qnorm, qtokens, sources) {
     }
   }
   if (best === null) {
-    return { score: 0.0, source_id: null, page: null, line: null, best_match: null };
+    return { score: 0.0, source_id: null, page: null, line: null, best_match: null, window: null };
   }
   return best;
+}
+
+// ------------------------------------------------------------- why not found (v1.3)
+
+// How many tokens of qtokens[i..] match words[pos..] one for one.
+function runLength(qtokens, i, words, pos) {
+  let k = 0;
+  while (i + k < qtokens.length && pos + k < words.length && qtokens[i + k] === words[pos + k]) k += 1;
+  return k;
+}
+
+// Cover qtokens with in-order runs starting exactly at source token `first`:
+// { runs: [[start, length]], gaps: [[start, length]] }, or null.
+function coverFrom(qtokens, src, first) {
+  const n = qtokens.length;
+  const words = src.words;
+  let k = runLength(qtokens, 0, words, first);
+  if (k < Math.min(LAYOUT_MIN_RUN, n)) return null;
+  const runs = [[first, k]];
+  const gaps = [];
+  let i = k;
+  let end = first + k;
+  while (i < n) {
+    if (runs.length === LAYOUT_MAX_RUNS) return null;
+    let best = null;
+    for (const q of src.positions.get(qtokens[i]) || []) {
+      if (q <= end) continue;
+      if (q > end + LAYOUT_MAX_GAP) break;
+      k = runLength(qtokens, i, words, q);
+      if (best === null || k > best[1]) best = [q, k];
+    }
+    if (best === null || best[1] < Math.min(LAYOUT_MIN_RUN, n - i)) return null;
+    gaps.push([end, best[0] - end]);
+    runs.push(best);
+    i += best[1];
+    end = best[0] + best[1];
+  }
+  return { runs, gaps };
+}
+
+function gapTexts(src, gaps) {
+  return gaps.map(([start, length]) => {
+    const first = src.spans[start][0];
+    const stop = src.spans[start + length - 1][1];
+    return describe(src, first, stop)[2];
+  });
+}
+
+// Every quote token found in order in one source, with other text in between (PDF layout).
+function layoutMatch(qtokens, sources) {
+  if (qtokens.length === 0) return null;
+  let best = null;
+  for (const src of sources) {
+    for (const first of src.positions.get(qtokens[0]) || []) {
+      const cover = coverFrom(qtokens, src, first);
+      if (cover === null || cover.runs.length < 2) continue;
+      const runs = cover.runs.length;
+      const skipped = cover.gaps.reduce((sum, [, length]) => sum + length, 0);
+      if (best === null || runs < best.runs || (runs === best.runs && skipped < best.skipped)) {
+        best = { runs, skipped, src, gaps: cover.gaps };
+      }
+    }
+  }
+  if (best === null) return null;
+  return { source_id: best.src.id, gaps: gapTexts(best.src, best.gaps) };
+}
+
+// A quote with an ellipsis: every piece found, in order, in one source.
+function elidedMatch(qnorm, sources) {
+  const pieces = qnorm.split(ELLIPSIS).map((piece) => tokenise(piece)).filter((piece) => piece.length > 0);
+  if (pieces.length === 0) return null;
+  let missingBest = pieces;
+  for (const src of sources) {
+    let startMin = 0;
+    const gaps = [];
+    const missing = [];
+    for (const piece of pieces) {
+      let placed = null;
+      for (const first of src.positions.get(piece[0]) || []) {
+        if (first < startMin) continue;
+        const cover = coverFrom(piece, src, first);
+        if (cover !== null) { placed = cover; break; }
+      }
+      if (placed === null) { missing.push(piece); continue; }
+      gaps.push(...placed.gaps);
+      const last = placed.runs[placed.runs.length - 1];
+      startMin = last[0] + last[1];
+    }
+    if (missing.length === 0) return { source_id: src.id, gaps: gapTexts(src, gaps), missing: [] };
+    if (missing.length < missingBest.length) missingBest = missing;
+  }
+  return { source_id: null, gaps: [], missing: missingBest.map((piece) => piece.join(" ")) };
+}
+
+// Token diff between a quote and its matched window: [wordsLeftOut, wordsAdded].
+// Longest common subsequence, walked back from the end; on a tie the quote's token is taken first.
+// Each entry is [token, previous token in its own sequence or null].
+function wordChanges(qtokens, window) {
+  const n = qtokens.length;
+  const m = window.length;
+  const dp = Array.from({ length: n + 1 }, () => new Array(m + 1).fill(0));
+  for (let i = 1; i <= n; i += 1) {
+    for (let j = 1; j <= m; j += 1) {
+      if (qtokens[i - 1] === window[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1;
+      else dp[i][j] = dp[i - 1][j] >= dp[i][j - 1] ? dp[i - 1][j] : dp[i][j - 1];
+    }
+  }
+  const leftOut = [];
+  const added = [];
+  let i = n;
+  let j = m;
+  while (i > 0 || j > 0) {
+    if (i > 0 && j > 0 && qtokens[i - 1] === window[j - 1]) {
+      i -= 1;
+      j -= 1;
+    } else if (i > 0 && (j === 0 || dp[i - 1][j] >= dp[i][j - 1])) {
+      added.push([qtokens[i - 1], i > 1 ? qtokens[i - 2] : null]);
+      i -= 1;
+    } else {
+      leftOut.push([window[j - 1], j > 1 ? window[j - 2] : null]);
+      j -= 1;
+    }
+  }
+  leftOut.reverse();
+  added.reverse();
+  return [leftOut, added];
+}
+
+// "don't", "isn't", "can't" tokenise as "don" "t": a lone "t" after a word ending in n is a negation
+function isNegation(token, previous) {
+  return NEGATIONS.has(token) || (token === "t" && previous !== null && previous.endsWith("n"));
+}
+
+function gapNegations(gapTokens) {
+  return gapTokens.filter((token, i) => isNegation(token, i ? gapTokens[i - 1] : null));
+}
+
+// v1.3: "elided", "layout" or "absent", with the evidence for it.
+function reasonFor(qnorm, qtokens, sources) {
+  if (qnorm.includes(ELLIPSIS)) {
+    const found = elidedMatch(qnorm, sources);
+    if (found !== null && found.missing.length === 0) {
+      return { reason: "elided", reason_source_id: found.source_id, gaps: found.gaps };
+    }
+    return { reason: "absent", missing: found ? found.missing : [] };
+  }
+  const found = layoutMatch(qtokens, sources);
+  if (found !== null) {
+    const flipped = [];
+    for (const gap of found.gaps) flipped.push(...gapNegations(tokenise(normalise(gap)[0])));
+    if (flipped.length) {
+      return { reason: "altered", reason_source_id: found.source_id, gaps: found.gaps, negations: flipped };
+    }
+    return { reason: "layout", reason_source_id: found.source_id, gaps: found.gaps };
+  }
+  return { reason: "absent" };
 }
 
 // ---------------------------------------------------------------- quote pulling
@@ -850,7 +1029,7 @@ export function check(answer, sources, opts) {
     if (seenQuotes.has(cand.norm)) continue;
     seenQuotes.add(cand.norm);
     const found = matchQuote(cand.norm, cand.tokens, srcs);
-    quotes.push({
+    const item = {
       text: cand.text,
       status: found.score >= threshold ? "verified" : "not_found",
       score: round4(found.score),
@@ -858,7 +1037,26 @@ export function check(answer, sources, opts) {
       page: found.page,
       line: found.line,
       best_match: found.best_match,
-    });
+    };
+    if (item.status === "not_found") {
+      Object.assign(item, reasonFor(cand.norm, cand.tokens, srcs));
+    } else if (found.window !== null) {
+      // v1.4: a fuzzy match (score < 1.0) names the words that differ; a negation among them fails it
+      const [leftOut, added] = wordChanges(cand.tokens, found.window);
+      item.words_left_out = leftOut.map(([token]) => token);
+      item.words_added = added.map(([token]) => token);
+      const flipped = [
+        ...leftOut.filter(([t, prev]) => isNegation(t, prev)).map(([t]) => t),
+        ...added.filter(([t, prev]) => isNegation(t, prev)).map(([t]) => t),
+      ];
+      if (flipped.length) {
+        item.status = "not_found";
+        item.reason = "altered";
+        item.reason_source_id = found.source_id;
+        item.negations = flipped;
+      }
+    }
+    quotes.push(item);
   }
 
   const citations = [];
@@ -882,6 +1080,10 @@ export function check(answer, sources, opts) {
   const summary = {
     quotes_total: quotes.length,
     quotes_verified: quotes.filter((item) => item.status === "verified").length,
+    quotes_elided: quotes.filter((item) => item.reason === "elided").length,
+    quotes_layout: quotes.filter((item) => item.reason === "layout").length,
+    quotes_absent: quotes.filter((item) => item.reason === "absent").length,
+    quotes_altered: quotes.filter((item) => item.reason === "altered").length,
     citations_total: citations.length,
     citations_verified: citations.filter((item) => item.status === "verified").length,
     not_found: both.filter((item) => item.status === "not_found").length,
