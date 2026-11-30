@@ -221,10 +221,11 @@ export function createCloneBundleHelpers(ctx) {
           // Never verified here: a peer's verification is a claim about its copy, not ours.
           0, s.verification_notes ?? null,
           s.tags ?? null, s.relevance_score ?? 5,
-          // A uuid that came WITH the bundle is that row's identity: keep it exactly. Only a
-          // bundle source with none (an older peer, a row written before inserts set it) gets a
-          // fresh one, so the clone is never uuid-less until the next init-db run.
-          typeof s.uuid === "string" && s.uuid ? s.uuid : newRowUuid(), bundle.origin_instance_id ?? null,
+          // A cloned row ALWAYS gets a fresh uuid (the same rule the cloned project row follows):
+          // the bundle's uuid is the ORIGIN row's identity, and uuid is UNIQUE, so keeping it
+          // makes a second apply of one bundle, or a clone back onto its own origin, fail.
+          // origin_instance_id (below) stays as the link back to where the row came from.
+          newRowUuid(), bundle.origin_instance_id ?? null,
         ],
       });
       if (s.id != null) sourceIdMap.set(s.id, Number(r.lastInsertRowid));
@@ -249,7 +250,8 @@ export function createCloneBundleHelpers(ctx) {
           n.title ?? null, n.content ?? "",
           n.note_type ?? "note",
           n.tags ?? null,
-          n.uuid ?? null, bundle.origin_instance_id ?? null,
+          // Fresh uuid, same rule as sources (research_notes.uuid is UNIQUE too).
+          newRowUuid(), bundle.origin_instance_id ?? null,
         ],
       });
     }
