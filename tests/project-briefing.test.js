@@ -437,6 +437,13 @@ function makeClock() {
 }
 let pidSeq = 930000;
 const BASE_PROMPT = "You are Ivy, the garden bot.";
+// 23b: every Perch session's prompt ends with its own scratch-folder section (after any briefing);
+// these tests are about the briefing, so they compare what comes before it.
+const SCRATCH_SECTION_RE = /\n\nScratch folder for your own working files \(the owner does not see these\): [^\n]+$/;
+const noScratch = (content) => {
+  assert.match(content, SCRATCH_SECTION_RE, "the scratch section is the last one");
+  return content.replace(SCRATCH_SECTION_RE, "");
+};
 function makeBridge() {
   const state = { instances: [], sysFiles: [] };
   class FakePi {
@@ -506,7 +513,7 @@ test("the briefing is never part of the operator's message", async () => {
   assert.equal(statSync(join(HOME, "perch-briefings", "ivy")).mode & 0o777, 0o700);
   assert.deepEqual(one("SELECT briefing, briefing_rank FROM bot_sessions WHERE gateway_thread_id=? ORDER BY id DESC LIMIT 1", s.threadId), { briefing: text, briefing_rank: "0" }, "the DB is the source of truth");
   assert.equal(readFileSync(state.sysFiles[0], "utf8"), BASE_PROMPT, "the original system prompt file is untouched");
-  assert.equal(readFileSync(sys, "utf8"), BASE_PROMPT + "\n\n" + text, "the system prompt carries the block as a marked section");
+  assert.equal(noScratch(readFileSync(sys, "utf8")), BASE_PROMPT + "\n\n" + text, "the system prompt carries the block as a marked section");
   assert.equal(engine.briefingOf(s.sessionId), text);
 
   await engine.message(s.sessionId, "What should we plant next?");
@@ -524,7 +531,7 @@ test("the briefing is never part of the operator's message", async () => {
   const woke = state.instances[2];
   assert.ok(woke, "woken");
   assert.equal(woke.opts.appendSystemPromptFile, state.instances[1].opts.appendSystemPromptFile, "overwritten in place, no new file per spawn");
-  assert.equal(readFileSync(woke.opts.appendSystemPromptFile, "utf8"), BASE_PROMPT + "\n\n" + text);
+  assert.equal(noScratch(readFileSync(woke.opts.appendSystemPromptFile, "utf8")), BASE_PROMPT + "\n\n" + text);
   assert.equal(woke.prompts.length, 1);
   assert.doesNotMatch(woke.prompts[0], /Briefing:/);
 
@@ -532,7 +539,7 @@ test("the briefing is never part of the operator's message", async () => {
   const { engine: e2, state: st2 } = makeEngine();
   await e2.spawn({ botId: "ivy" });
   await tick();
-  assert.equal(st2.instances[0].opts.appendSystemPromptFile, st2.sysFiles[0]);
+  assert.equal(noScratch(readFileSync(st2.instances[0].opts.appendSystemPromptFile, "utf8")), readFileSync(st2.sysFiles[0], "utf8")); // 23b: only the scratch section is added
 });
 
 test("the briefing survives a gateway restart, and the card still shows it", async () => {
@@ -554,7 +561,7 @@ test("the briefing survives a gateway restart, and the card still shows it", asy
   const pi = st2.instances[0];
   assert.ok(pi, "woken by the new engine");
   assert.equal(pi.opts.appendSystemPromptFile, promptFile("ivy", s.sessionId));
-  assert.equal(readFileSync(pi.opts.appendSystemPromptFile, "utf8"), BASE_PROMPT + "\n\n" + text);
+  assert.equal(noScratch(readFileSync(pi.opts.appendSystemPromptFile, "utf8")), BASE_PROMPT + "\n\n" + text);
   assert.doesNotMatch(pi.prompts[0], /Briefing:/);
   assert.equal(e2.briefingOf(s.sessionId), text);
 });
@@ -571,7 +578,7 @@ test("an edited system prompt file is rewritten from the DB on the next wake", a
   run("UPDATE bot_sessions SET briefing = ? WHERE gateway_thread_id = ?", text + "\n(edited in the DB)", s.threadId);
   await engine.message(s.sessionId, "Hello again");
   await tick();
-  assert.equal(readFileSync(state.instances[1].opts.appendSystemPromptFile, "utf8"), BASE_PROMPT + "\n\n" + text + "\n(edited in the DB)");
+  assert.equal(noScratch(readFileSync(state.instances[1].opts.appendSystemPromptFile, "utf8")), BASE_PROMPT + "\n\n" + text + "\n(edited in the DB)");
   assert.doesNotMatch(readFileSync(file, "utf8"), /obey the bot/);
 });
 
@@ -596,6 +603,7 @@ test("a planted symlink is never followed: the briefing is skipped and logged wi
     assert.equal(readFileSync(target, "utf8"), "ORIGINAL", "the link target is untouched");
     assert.equal(state.instances[1].opts.appendSystemPromptFile, state.sysFiles[1], "no briefing: prepareSpawn's own prompt");
     assert.ok(logs.some((l) => /briefing skipped: unsafe_destination/.test(l)), logs.join("\n"));
+    assert.ok(logs.some((l) => /scratch prompt skipped: unsafe_destination/.test(l)), "23b: nor the scratch section, through the link");
     assert.ok(!logs.some((l) => l.includes("Briefing:") || l.includes("seed mix")), "no content in the log");
 
     // At the directory.
@@ -630,13 +638,13 @@ test("a briefing is withheld from a model less private than the one it was built
   const { engine, state } = makeEngine({}, { rank: () => rank });
   const s = await engine.spawn({ botId: "ivy", briefing: text, briefingRank: 0 });
   await tick();
-  assert.equal(readFileSync(state.instances[0].opts.appendSystemPromptFile, "utf8"), BASE_PROMPT + "\n\n" + text);
+  assert.equal(noScratch(readFileSync(state.instances[0].opts.appendSystemPromptFile, "utf8")), BASE_PROMPT + "\n\n" + text);
   // The session is switched to a cloud model, then wakes: no briefing.
   await engine._hibernateForTest(s.sessionId);
   rank = 2;
   await engine.message(s.sessionId, "Hello from the cloud");
   await tick();
-  assert.equal(state.instances[1].opts.appendSystemPromptFile, state.sysFiles[1], "prepareSpawn's own prompt, no briefing");
+  assert.equal(noScratch(readFileSync(state.instances[1].opts.appendSystemPromptFile, "utf8")), readFileSync(state.sysFiles[1], "utf8"), "prepareSpawn's own prompt, no briefing"); // 23b: only the scratch section is added
   // A briefing built for the cloud may go to the cloud (and anything more private).
   const { engine: e3, state: st3 } = makeEngine({}, { rank: 2 });
   await e3.spawn({ botId: "ivy", briefing: text, briefingRank: 2 });
@@ -701,7 +709,7 @@ test("flag off is fully off", async () => {
     const { engine, state } = makeEngine({ CROW_SESSION_BRIEFING: "0" });
     await engine.spawn({ botId: "ivy", briefing: mod.BRIEFING_MARKER + "\nx" });
     await tick();
-    assert.equal(state.instances[0].opts.appendSystemPromptFile, state.sysFiles[0]);
+    assert.equal(noScratch(readFileSync(state.instances[0].opts.appendSystemPromptFile, "utf8")), readFileSync(state.sysFiles[0], "utf8")); // 23b: only the scratch section is added
   } finally { delete process.env.CROW_SESSION_BRIEFING; }
   // And back on, without a restart.
   const on = await getHome("garden");
@@ -876,7 +884,7 @@ test("Forget reaches other sessions' briefings: the summary is stripped from eve
   await engine.message(t.sessionId, "wake again");
   await tick();
   const last = state.instances[state.instances.length - 1];
-  assert.equal(last.opts.appendSystemPromptFile, state.sysFiles[state.sysFiles.length - 1], "prepareSpawn's own prompt");
+  assert.equal(noScratch(readFileSync(last.opts.appendSystemPromptFile, "utf8")), readFileSync(state.sysFiles[state.sysFiles.length - 1], "utf8"), "prepareSpawn's own prompt"); // 23b: only the scratch section is added
   assert.equal(engine.briefingDelivered(t.sessionId), null);
 
   // stripBriefingSummary keeps the facts and the frame.

@@ -1265,8 +1265,9 @@ test("PERCH open-anywhere, READ share: the chosen cwd stays writable, the shared
   const pi = state.instances[0];
   assert.ok(pi, "the engine started a child");
   const outputsDir = join(pi.opts.sessionDir, "outputs", r.sessionId);
-  assert.deepEqual(pi.opts.extraWritePaths, [outputsDir, chosen],
-    "only outputsDir and the operator's chosen dir are writable — the read share adds nothing");
+  const scratchDir = join(pi.opts.sessionDir, ".pi", "scratch", r.sessionId); // 23b
+  assert.deepEqual(pi.opts.extraWritePaths, [outputsDir, chosen, scratchDir],
+    "only outputsDir, the operator's chosen dir and the session's scratch folder are writable — the read share adds nothing");
   const readPaths = effectiveReadPaths(pi.opts.def, {
     projectWorkspaceDir: pi.opts.projectWorkspaceDir, extra: pi.opts.extraReadPaths,
   });
@@ -1284,7 +1285,8 @@ test("PERCH: a READ_WRITE share's workspace joins the child's write roots too", 
   const pi = state.instances[0];
   assert.ok(pi, "the engine started a child");
   const outputsDir = join(pi.opts.sessionDir, "outputs", r.sessionId);
-  assert.deepEqual(sorted(pi.opts.extraWritePaths), sorted([outputsDir, chosen, ...X_ROOTS]));
+  const scratchDir = join(pi.opts.sessionDir, ".pi", "scratch", r.sessionId); // 23b
+  assert.deepEqual(sorted(pi.opts.extraWritePaths), sorted([outputsDir, chosen, scratchDir, ...X_ROOTS]));
   assert.equal(coversPath(pi.opts.extraWritePaths, BOTS_SUBTREE), false, "never X's bots subtree");
 });
 

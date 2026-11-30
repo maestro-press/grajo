@@ -517,3 +517,33 @@ test("every PR2 key ships en+es with es differing from en", () => {
     assert.notEqual(e.en, e.es, `${k} es must differ from en`);
   }
 });
+
+// ---- 23b: Perch scratch folders on delete ----
+
+test("23b: delete_confirm removes the bot's Perch scratch folders, and keeps a running session's for its stop", async () => {
+  // The engine answers through perch-scratch.js's probe; this test never imports the engine
+  // (that import installs the process-wide bot-def store, which changes every later def read).
+  const { ensureScratch, setScratchInUseProbe } = await import("../servers/gateway/perch-scratch.js");
+  const { mkdirSync } = await import("node:fs");
+  const home = process.env.CROW_HOME;
+  const world = join(dir, "projects-ws", "bots", "scratch-doomed");
+  mkdirSync(world, { recursive: true });
+  const IDLE = "perchlive-0000aaaa", RUNNING = "perchlive-0000bbbb";
+  await seedBot("scratch-doomed");
+  for (const sid of [IDLE, RUNNING]) ensureScratch(world, sid, { crowHome: home, botId: "scratch-doomed" });
+  writeFileSync(join(world, ".pi", "scratch", RUNNING, "job.py"), "x");
+  setScratchInUseProbe((sid) => sid === RUNNING);
+  try {
+    const res = mkRes();
+    await handleDeleteConfirm({ body: { action: "delete_confirm", bot_id: "scratch-doomed" } }, res, { db });
+    assert.match(res.redirected, /deleted=scratch-doomed/);
+  } finally { setScratchInUseProbe(null); }
+  assert.ok(!existsSync(join(world, ".pi", "scratch", IDLE)), "an idle session's folder goes with the bot");
+  assert.ok(existsSync(join(world, ".pi", "scratch", RUNNING, "job.py")), "a running child's folder is not pulled from under it");
+  assert.ok(existsSync(join(home, "perch-scratch", "scratch-doomed", RUNNING + ".json")), "its record stays for the stop or the boot sweep");
+  // With no engine in the process, every recorded folder goes.
+  const res2 = mkRes();
+  await seedBot("scratch-doomed");
+  await handleDeleteConfirm({ body: { action: "delete_confirm", bot_id: "scratch-doomed" } }, res2, { db });
+  assert.ok(!existsSync(join(world, ".pi", "scratch", RUNNING)));
+});
