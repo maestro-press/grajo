@@ -163,6 +163,26 @@ function overrideBody(override, allowedLinks) {
   return body.html || body.text ? body : null;
 }
 
+/** The severities a private mail's badge may name; anything else is left off. */
+const PRIVATE_SEVERITIES = Object.freeze(["critical", "high", "medium", "low", "info"]);
+/** The most items one private mail lists, and the longest title it shows. */
+export const PRIVATE_MAIL_MAX_ITEMS = 50;
+export const PRIVATE_TITLE_MAX = 120;
+
+/** Title and severity of each item, nothing else (never detail, links or actions). */
+function privateRows(items) {
+  const rows = [];
+  for (const item of Array.isArray(items) ? items : []) {
+    if (item == null || typeof item !== "object") continue;
+    const title = bound(oneLine(typeof item.title === "string" ? item.title : ""), PRIVATE_TITLE_MAX).trim();
+    if (!title) continue;
+    const sev = typeof item.severity === "string" ? item.severity.trim().toLowerCase() : "";
+    rows.push({ title, severity: PRIVATE_SEVERITIES.includes(sev) ? sev : "" });
+    if (rows.length >= PRIVATE_MAIL_MAX_ITEMS) break;
+  }
+  return rows;
+}
+
 /** The one comment line this recipient's tier earns, or "". */
 function commentLine(tier) {
   if (tier === "a") return COMMENT_THERE_LINE;
@@ -206,7 +226,10 @@ function footerText(link, tier) {
  */
 export function defaultLayout(input) {
   const given = input != null && typeof input === "object" ? input : {};
-  const { report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [], override = null } = given;
+  const {
+    report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [],
+    override = null, private: privateOnly = false, privateItems = [],
+  } = given;
   const status = run != null && typeof run.status === "string" ? run.status : "";
   const url = typeof link === "string" ? link.trim() : "";
   // A failed run's body is the honest line and nothing else, so it is also the one mail that can be built
@@ -217,7 +240,9 @@ export function defaultLayout(input) {
   }
   const subject = subjectOf(report);
   const markdown = markdownOf(document);
-  const withDocument = deliveryMode === "email_full" || deliveryMode === "both";
+  // A private-reports-only project's mail never carries the document or a custom body, whatever mode the
+  // row says: the honest line plus each item's title and severity, and the link (detail stays behind login).
+  const withDocument = !privateOnly && (deliveryMode === "email_full" || deliveryMode === "both");
   // A failed run's body is the honest line and nothing else: a half report is worse than no report, and
   // a custom template must not replace the sentence that says the run did not finish.
   const failed = status === "failed";
@@ -238,6 +263,17 @@ export function defaultLayout(input) {
     // email_link, a run with no document, or a failed or empty run: the honest line and nothing else.
     const line = honestLine(status, run);
     body = sanitizeOutgoing({ html: `<p>${escapeHtml(line)}</p>`, text: line }, allowedLinks);
+    if (privateOnly && status !== "failed" && status !== "empty") {
+      const rows = privateRows(privateItems);
+      if (rows.length) {
+        const list = sanitizeOutgoing({
+          html: `<ul>${rows.map((r) => `<li>${r.severity ? `<strong>[${escapeHtml(r.severity)}]</strong> ` : ""}${escapeHtml(r.title)}</li>`).join("")}</ul>`,
+          text: rows.map((r) => `- ${r.severity ? `[${r.severity}] ` : ""}${r.title}`).join("\n"),
+        }, []);
+        // The text half is judged on its final text against NO allowed links, as the html half was.
+        body = { html: `${body.html}\n${list.html}`, text: `${body.text}\n\n${neutralizeTextRuns(list.text, [])}` };
+      }
+    }
   }
 
   let bodyHtml = body.html;

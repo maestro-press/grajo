@@ -116,6 +116,7 @@ import { isLocallyOrchestratable } from "../../shared/locality.js";
 import { isLazyLoader } from "../../shared/lazy-loader.js";
 import { isDoorUrl } from "../models/door-resolve.js";
 import { readVerifiedBotDef } from "../../shared/bot-def-store.js";
+import { privateCodeFor, privateViolation, reportIsPrivate } from "./private-only.js";
 
 /* ------------------------------------------------------------------------ the words */
 
@@ -182,6 +183,30 @@ function fail(code, detail) {
 }
 
 /* --------------------------------------------------------------------------- helpers */
+
+/**
+ * A private-reports-only project (servers/shared/reports-private-scope.js) accepts only `email_link` or
+ * `crow_only` and tier `c` everywhere. Throws `private_project_full_email` / `private_project_public_tier`.
+ *
+ * @param {object} db
+ * @param {object} d resolved deps
+ * @param {object} report the report row as it will stand
+ * @param {object[]|null} [recipients] the recipients to judge, or null to read the report's own
+ */
+async function requirePrivateAllowed(db, d, report, recipients = null) {
+  if (!(await reportIsPrivate(db, report))) return;
+  let list = recipients;
+  if (list == null) {
+    try {
+      list = await listRecipients(db, report.id, d);
+    } catch {
+      list = [];
+    }
+  }
+  const code = privateViolation(report, list.filter((r) => r != null && (r.state === "approved" || r.state === "proposed")));
+  if (code) throw fail(privateCodeFor(code));
+}
+
 
 function text(value) {
   if (value == null) return "";
@@ -856,6 +881,7 @@ export async function isLive(db, deps, report) {
 async function restampLive(db, deps, report, rev, verified) {
   const d = resolveDeps(deps);
   if (verified == null || typeof verified !== "object") throw fail("go_live_needed");
+  await requirePrivateAllowed(db, d, report);
   const revision = await getRevision(db, report.id, rev);
   if (!revision) throw fail("bad_recipe", "revision");
   const hashes = recomputedHashes(revision, d.registry);
@@ -944,6 +970,8 @@ export async function approveGoLive(db, deps, { reportId, previewRunId, actor } 
   requireOwner(actor);
   const d = resolveDeps(deps);
   const report = await requireReport(db, reportId);
+  // A private-reports-only project: no full email, no public tier, before any other go-live check.
+  await requirePrivateAllowed(db, d, report);
 
   if (typeof previewRunId !== "string" || !previewRunId) throw fail("preview_missing");
   const run = await d.getRun(db, previewRunId);
@@ -1440,6 +1468,8 @@ export async function updateSettings(db, deps, { reportId, settings, actor } = {
     }
   }
 
+  await requirePrivateAllowed(db, d, { ...report, ...patch });
+
   const liveSetChanged = LIVE_SETTING_KEYS.some((key) => {
     if (!Object.hasOwn(patch, key)) return false;
     if (key === "ai_commentary") return flagNumber(patch[key]) !== flagNumber(report[key]);
@@ -1765,7 +1795,8 @@ export async function approveRecipient(db, deps, { recipientId, actor } = {}) {
   const id = recipientIdOf(recipientId);
   const row = await getRecipientRow(db, id);
   if (!row) throw fail("not_found", "recipient");
-  await requireReport(db, row.report_id);
+  const ownReport = await requireReport(db, row.report_id);
+  await requirePrivateAllowed(db, d, ownReport, [{ ...row, state: "proposed" }]);
   if (row.state === "approved" && (await verifyRecipient(db, d, row))) return mapRecipient(row);
 
   const seed = await seedOf(d);

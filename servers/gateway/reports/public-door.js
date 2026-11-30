@@ -63,6 +63,7 @@ import {
   commentErrorLine, commentOpenFor, postRecipientComment, visibleThreadsFor,
 } from "./recipient-comments.js";
 import { formNonceFor, verifyFormNonce } from "./seal.js";
+import { reportIsPrivate } from "./private-only.js";
 
 /**
  * The socket unit a later PR's systemd unit must use, and the name this process picks its inherited fd
@@ -266,9 +267,12 @@ async function renderPage(db, given, {
  * @returns {Promise<{status: number, html: string, form?: boolean}>}
  */
 async function viewReply(db, given, { token, lang }) {
-  const resolved = await resolveLinkToken(db, linksDepsOf(given), token);
+  const resolved = await (typeof given.resolveLinkToken === "function" ? given.resolveLinkToken : resolveLinkToken)(db, linksDepsOf(given), token);
   if (resolved.status === "expired") return notice(410, "expired", lang);
   if (resolved.status !== "ok") return notice(404, "unknown", lang);
+  // Private-reports-only: answers exactly like a missing token (resolveLinkToken already refuses it; this
+  // is the door's own check, so the door holds even if a caller's resolver does not).
+  if (await reportIsPrivate(db, resolved.report)) return notice(404, "unknown", lang);
   const page = await renderPage(db, given, { resolved, token, lang });
   if (page == null) return notice(503, "unavailable", lang);
   return { status: 200, html: page.html, form: page.form };
@@ -293,9 +297,10 @@ async function commentReply(db, given, {
   token, formNonce, body, lang,
 } = {}) {
   const table = copyFor(lang);
-  const resolved = await resolveLinkToken(db, linksDepsOf(given), token);
+  const resolved = await (typeof given.resolveLinkToken === "function" ? given.resolveLinkToken : resolveLinkToken)(db, linksDepsOf(given), token);
   if (resolved.status === "expired") return notice(410, "expired", lang);
   if (resolved.status !== "ok") return notice(404, "unknown", lang);
+  if (await reportIsPrivate(db, resolved.report)) return notice(404, "unknown", lang);
 
   const refused = async (code, line) => {
     const page = await renderPage(db, given, {

@@ -96,6 +96,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { resolveDashboardBase } from "../dashboard-link-base.js";
 import { findLinkRowByToken, mintReportLinkHash } from "./link-token.js";
+import { privateListInUse, reportIsPrivate } from "./private-only.js";
 
 /** The link kinds a recipient may get. */
 export const LINK_KINDS = Object.freeze(["dashboard", "public-view", "public-comment"]);
@@ -398,6 +399,8 @@ export async function mintLinkToken(db, deps, {
   const runId = text(run == null ? "" : run.id);
   const send = text(sendId);
   if (!reportId || !recipientId || !runId || !send) return null;
+  // A private-reports-only project never gets a public link, whatever a stale row or tier asks for.
+  if (await reportIsPrivate(db, report)) return null;
 
   const version = await runVersionOf(db, reportId, runId);
   if (!version) return null;
@@ -661,6 +664,9 @@ export async function resolveLinkToken(db, deps, rawToken) {
     return unknown;
   }
   if (!report) return unknown;
+  // 8b. A project that is private-reports-only opens no public link, even one minted before it became
+  // private: the same answer as a missing token.
+  if (await reportIsPrivate(db, report)) return unknown;
 
   // 9. The report's standing NOW. Only a live report whose seal still verifies keeps a link fully open; a
   // paused one (or a row whose status word still says live over a seal that no longer verifies, which is
@@ -672,10 +678,16 @@ export async function resolveLinkToken(db, deps, rawToken) {
     const { REPORT_LIVE, REPORT_PAUSED, sealVerifies } = await loadApprovals();
     const status = text(report.status);
     if (status === REPORT_PAUSED) {
+      // A paused report keeps its seal unless its settings changed; with a private project listed it must
+      // still verify, so a repointed project_id cannot reopen a link (see below).
+      if (privateListInUse() && !(await sealVerifies(db, d.approvals, report))) return unknown;
       paused = true;
     } else if (status !== REPORT_LIVE) {
       return unknown;
     } else if (!(await sealVerifies(db, d.approvals, report))) {
+      // With any private project listed, a seal that does not verify is no page at all: `projectId` is
+      // inside the seal, so a report repointed at another project (to escape the private rule) lands here.
+      if (privateListInUse()) return unknown;
       // A live word nobody sealed is not an approval: the same answer a paused report gets, so a reader
       // keeps the report and the owner's next pause (or go-live) is what changes it.
       paused = true;
@@ -773,6 +785,7 @@ export async function publicOriginOf(db) {
 export async function publicLinkFor(db, {
   report = null, recipient = null, run = null, sendId = null, deps = null,
 } = {}) {
+  if (await reportIsPrivate(db, report)) return null;
   const origin = await publicOriginOf(db);
   if (!origin) return null;
   const scope = commentTierOf(report, recipient) === COMMENT_TIER ? "comment" : "view";
