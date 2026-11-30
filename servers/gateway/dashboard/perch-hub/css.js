@@ -657,7 +657,7 @@ min-height:44px;padding:6px 4px;font-size:11px;border-color:transparent;backgrou
    three are plain scrollers — a long directory path or file list must never
    push the tab bar off screen. */
 #perch-tab-chat{order:1;flex:1;min-height:0;display:flex;flex-direction:column}
-#perch-tab-session,#perch-tab-files,#perch-tab-activity{order:1;flex:1;min-height:0;overflow-y:auto}
+#perch-tab-session,#perch-tab-files,#perch-tab-board{order:1;flex:1;min-height:0;overflow-y:auto}
 /* [hidden] must outrank the display rules above — id + type + attribute is
    (1,1,1) against their (1,0,0), so the client's pure-hidden-toggle works
    without an !important anywhere. */
@@ -723,6 +723,29 @@ font-family:"JetBrains Mono",ui-monospace,monospace;font-size:12.5px;line-height
 /* Activity tab: monospace log lines, dimmest text on the page — this is the
    rail you READ AFTER the conversation, never instead of it. */
 #perch-activity-list{display:grid;gap:6px;padding:12px 0;align-content:start}
+/* #36: the Board panel. Lanes stack at every width (the tab is a column, or the sheet). */
+#perch-board{display:grid;gap:14px;padding:12px 8px 12px 0;align-content:start}
+.bp-msg{margin:8px 0 0;color:var(--crow-error,#b42318);font-size:.9rem}
+.bp-add{display:flex;gap:8px}
+.bp-add input{flex:1;min-width:0;min-height:44px;padding:6px 10px;border:1px solid var(--crow-border);border-radius:8px;background:var(--crow-bg-elevated);color:var(--crow-text-primary);font:inherit}
+.bp-add-btn,.bp-start,.bp-archive,.bp-turn-on{min-height:44px;min-width:44px;padding:6px 12px;border:1px solid var(--crow-border);border-radius:8px;background:var(--crow-bg-elevated);color:var(--crow-text-primary);font:inherit;cursor:pointer}
+.bp-lane{display:grid;gap:8px}
+.bp-lane-h{display:flex;justify-content:space-between;margin:0;font-size:.85rem;font-weight:600;color:var(--crow-text-secondary)}
+.bp-card{display:grid;gap:6px;padding:10px 12px;border:1px solid var(--crow-border);border-radius:10px;background:var(--crow-bg-elevated)}
+.bp-card.bp-this{border-width:2px;border-color:var(--crow-accent)}
+.bp-card-link{display:flex;gap:8px;align-items:center;min-height:44px;color:inherit;text-decoration:none}
+.bp-ref{flex:none;white-space:nowrap;color:var(--crow-text-secondary);font-variant-numeric:tabular-nums}
+.bp-title{font-weight:600;overflow-wrap:anywhere}
+.bp-this-tag{font-size:.8rem;font-weight:600;color:var(--crow-accent)}
+.bp-acts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.bp-move{width:auto;max-width:100%;flex:0 1 auto;min-height:44px;padding:4px 8px;border:1px solid var(--crow-border);border-radius:8px;background:var(--crow-bg-elevated);color:var(--crow-text-primary);font:inherit}
+.bp-details,.bp-more{font-size:.9rem;min-height:44px;display:inline-flex;align-items:center}
+.bp-off,.bp-empty{margin:0;color:var(--crow-text-secondary)}
+.bp-activity{margin-top:8px;border-top:1px solid var(--crow-border);padding-top:8px}
+.bp-activity>summary{list-style:none;gap:6px;cursor:pointer;font-size:.85rem;font-weight:600;color:var(--crow-text-secondary);min-height:44px;display:flex;align-items:center}
+.bp-activity>summary::-webkit-details-marker{display:none}
+.bp-activity>summary::before{content:"▸"}
+.bp-activity[open]>summary::before{content:"▾"}
 #perch-hub-root .activity-row{color:var(--dim);font-size:12.5px;word-break:break-word;
 font-family:"JetBrains Mono",ui-monospace,monospace}
 /* --- Wave 2: Session-tab facts + plan progress -------------------------- */

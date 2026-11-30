@@ -238,7 +238,9 @@ test("async continuations are guarded — a fast back button must not cross sess
   // 55-57 with the report card (report-card.js): THREE guards, none of which may draw into the next
   // chat — the card's own read (rcardLoad), the id-list continuation (loadReports), and the 8 s
   // id-list poll tick (rcardListArm), which re-checks the open chat before it refetches.
-  assert.equal(guards, 57, "expected exactly 57 identity guards, found " + guards);
+  // 58 with the Board panel (board-panel.js, #36): loadBoardPanel's continuation, which also
+  // drops an answer for a bot that is no longer this chat's.
+  assert.equal(guards, 58, "expected exactly 58 identity guards, found " + guards);
 });
 
 test("the emitted script never assigns to an innerHTML-class sink", async () => {
@@ -677,8 +679,8 @@ async function mountHub({ fetchImpl, confirmImpl, promptImpl, initialHash = "", 
     "perch-launch-more", "perch-launch-more-model",
     // Phase D: the four tab panels + their buttons, the Activity rail, the
     // Session tab's cwd readout and its change trigger, the Files pane.
-    "perch-tab-chat", "perch-tab-session", "perch-tab-files", "perch-tab-activity",
-    "perch-tab-btn-chat", "perch-tab-btn-session", "perch-tab-btn-files", "perch-tab-btn-activity",
+    "perch-tab-chat", "perch-tab-session", "perch-tab-files", "perch-tab-board",
+    "perch-tab-btn-chat", "perch-tab-btn-session", "perch-tab-btn-files", "perch-tab-btn-board",
     "perch-activity-list", "perch-session-cwd", "perch-change-cwd", "perch-working",
     "perch-files-list", "perch-files-refresh", "perch-attn",
     // Wave 2/3: the facts card, plan bar + card, and the slash menu.
@@ -3473,7 +3475,7 @@ test("D2: tab switching is pure visibility — the SSE lifecycle is untouched", 
   assert.equal(hub.els["perch-tab-chat"].hidden, true);
   assert.equal(hub.els["perch-tab-btn-session"].getAttribute("aria-selected"), "true");
   assert.equal(hub.els["perch-tab-btn-chat"].getAttribute("aria-selected"), "false");
-  hub.els["perch-tab-btn-activity"].onclick();
+  hub.els["perch-tab-btn-board"].onclick();
   hub.els["perch-tab-btn-chat"].onclick();
   await new Promise((r) => setTimeout(r, 0));
   // Review S6: the stream belongs to the SESSION, not the tab. Same instance,
@@ -3481,7 +3483,7 @@ test("D2: tab switching is pure visibility — the SSE lifecycle is untouched", 
   assert.equal(es.closed, false, "no tab tap may close the stream");
   assert.equal(FakeEventSource.instances.length, 1, "and none may open another");
   assert.equal(hub.els["perch-tab-chat"].hidden, false);
-  assert.equal(hub.els["perch-tab-activity"].hidden, true);
+  assert.equal(hub.els["perch-tab-board"].hidden, true);
 });
 
 test("D2: a session switch resets the tab to chat and clears the previous Activity", async () => {
@@ -3501,7 +3503,7 @@ test("D2: a session switch resets the tab to chat and clears the previous Activi
   });
   hub.location.hash = "perchlive-aaaaaaaa";
   await new Promise((r) => setTimeout(r, 0));
-  hub.els["perch-tab-btn-activity"].onclick();
+  hub.els["perch-tab-btn-board"].onclick();
   FakeEventSource.instances[0]._serverFrame("log", { text: "session A chatter" });
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(hub.els["perch-activity-list"].children.length > 0);
@@ -3509,7 +3511,7 @@ test("D2: a session switch resets the tab to chat and clears the previous Activi
   hub.location.hash = "perchlive-bbbbbbbb";
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(hub.els["perch-tab-chat"].hidden, false, "a session opens on the conversation");
-  assert.equal(hub.els["perch-tab-activity"].hidden, true);
+  assert.equal(hub.els["perch-tab-board"].hidden, true);
   assert.equal(hub.els["perch-activity-list"].children.length, 0,
     "session A's log must not sit under session B's tabs");
 });

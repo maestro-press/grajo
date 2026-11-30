@@ -11,6 +11,7 @@ import { perchMsgDraftCardJs } from "./msg-draft-card.js";
 import { perchReportCardJs } from "./report-card.js";
 import { perchMailScheduleSheetJs } from "../panels/mail/schedule-sheet.js";
 import { perchCardChipJs } from "./card-chip.js";
+import { perchBoardPanelJs } from "./board-panel.js";
 import { perchBriefingJs } from "./briefing-card.js";
 import { sessionCardsJs } from "../shared/session-cards.js";
 import { perchDictationJs } from "./dictation.js";
@@ -207,9 +208,21 @@ export function perchHubJs(lang = "en") {
     var list=el('perch-activity-list'); if(!list) return;
     var stamp='';
     try{ stamp=new Date().toLocaleTimeString()+'  '; }catch(e){}
-    list.appendChild(line('activity-row',stamp+text));
+    var row=list.appendChild(line('activity-row',stamp+text));
     list.scrollTop=list.scrollHeight;
+    /* #36: the lines sit below the Board's cards. While their section is open, the newest line
+       is kept on screen; a closed section is left alone (the operator is reading the board). */
+    var sec=el('perch-board-activity');
+    if(sec&&sec.open&&row&&typeof row.scrollIntoView==='function') row.scrollIntoView({block:'nearest'});
   }
+  /* Opening the Activity section shows its newest line. */
+  (function(){
+    var sec=el('perch-board-activity'); if(!sec||typeof sec.addEventListener!=='function') return;
+    sec.addEventListener('toggle',function(){
+      var list=el('perch-activity-list'), last=list&&list.lastChild;
+      if(sec.open&&last&&typeof last.scrollIntoView==='function') last.scrollIntoView({block:'nearest'});
+    });
+  })();
   /* THE ONLY innerHTML assignment in this file, and the only one there may be.
 
      \`html\` is produced on the SERVER by servers/blog/renderer.js — marked
@@ -358,10 +371,11 @@ export function perchHubJs(lang = "en") {
      code-shaped error is printed, never free text (an errno message carries
      a host path). A logged-out load follows the login redirect and arrives
      as a 200 that is not JSON, which "HTTP 200" alone would not explain. */
+  var ACT_TOOL='${tJs("perch.activityTool", lang)}';
   function histFailLine(r,attempt){
     var st=r&&r.status, j=r&&r.j;
     var code=(j&&typeof j.error==='string'&&/^[a-z0-9_]{1,40}$/.test(j.error))?j.error:'';
-    return 'history: '+(st?'HTTP '+st:'network')+(code?' '+code:'')+((r&&r.ok&&!j)?' (not JSON)':'')+
+    return '${tJs("perch.activityHistory", lang)}: '+(st?'HTTP '+st:'network')+(code?' '+code:'')+((r&&r.ok&&!j)?' (not JSON)':'')+
       ((!attempt&&historyRetryable(st))?' (retrying)':'');
   }
 
@@ -1668,6 +1682,7 @@ export function perchHubJs(lang = "en") {
     syncListPolling();
     clearEl(el('perch-transcript')); clearEl(el('perch-ask'));
     clearEl(el('perch-activity-list'));   /* the previous session's log is not this one's */
+    resetBoardPanel();                    /* #36: nor is the last bot's board */
     toolChips={}; resetToolGroups();                         /* Wave 3: the chip index dies with the transcript */
     fileSeen={};                          /* PR-E: same seam for the card dedupe */
     resetPhoneCards();
@@ -1884,12 +1899,12 @@ export function perchHubJs(lang = "en") {
          toolResult chip), and flushHistBuf drops the frame then. The rail
          line is not part of history, so it is not buffered. */
       if(!histSettled){
-        if(d.phase==='start') appendActivity('[tool: '+(d.name||'?')+']');
+        if(d.phase==='start') appendActivity('['+ACT_TOOL+': '+(d.name||'?')+']');
         histBuf.push({ toolFrame:true, d:d });
         return;
       }
       if(d.phase==='start'){
-        appendActivity('[tool: '+(d.name||'?')+']');
+        appendActivity('['+ACT_TOOL+': '+(d.name||'?')+']');
         appendToolChip(d);            /* Wave 3: the chat gets the live chip */
       } else if(d.phase==='end'){
         finishToolChip(d);
@@ -2575,6 +2590,7 @@ export function perchHubJs(lang = "en") {
     loadArtifactCards(current.sid);   /* spec v1.6: this chat's artifact cards, same discipline */
     loadCardOffers(current.sid);   /* P5: pending offers and the card-made notes */
     loadCardChip(current.sid);     /* P5: the card this chat is linked to */
+    boardPanelChanged();           /* #36: the Board tab, when it is open, shows this bot's board */
     loadBriefing(current.sid);     /* R1.2 PR 4: the Briefing card on top, the summary in the Session tab */
     loadSecret(current.sid);       /* credential card: an open password card comes back on reload */
     loadStaged(current.sid);       /* spec 12: this chat's open Gmail drafts, as the card reads them */
@@ -3648,7 +3664,7 @@ export function perchHubJs(lang = "en") {
      NOT in the hash: the hash is the session router (#<sid> deep links);
      '#<sid>:<tab>' would fight every parseHash guard in this file for a
      convenience nobody deep-links to. */
-  var TAB_NAMES=['chat','session','files','activity'];
+  var TAB_NAMES=['chat','session','files','board'];
   var tab='chat';
   /* R1.2 PR 2, new mode only: no tab bar. Session, Files and Activity live
      in the #perch-session-sheet dialog, opened from the bot's name, and the
@@ -3676,6 +3692,7 @@ export function perchHubJs(lang = "en") {
     /* Files fetches on ACTIVATION, never on session open (D3) — the chat
        fast path stays one less round trip. */
     if(name==='files'){ loadCwd(cwdPath); loadFiles(); }
+    boardPanelShown(name==='board');   /* #36: the Board loads when its tab opens, never before */
     bfResize();                   /* the floating browser preview's default spot follows the bottom bars */
   }
   TAB_NAMES.forEach(function(nm){
@@ -4501,6 +4518,7 @@ ${perchReportCardJs(lang)}
     reload:function(){ if(current.sid) loadStaged(current.sid); }
   };
 ${perchCardChipJs(lang)}
+${perchBoardPanelJs(lang)}
 ${perchBriefingJs(lang)}
 ${sessionCardsJs(lang)}
 

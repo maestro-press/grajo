@@ -1364,7 +1364,7 @@ for (const [w, h] of [[412, 730], [1280, 900]]) {
         function rect(id){ var r=document.getElementById(id).getBoundingClientRect();
           return {top:Math.round(r.top),bottom:Math.round(r.bottom),h:Math.round(r.height)}; }
         var out={tabs:{}};
-        var names=['chat','session','files','activity'];
+        var names=['chat','session','files','board'];
         for(var i=0;i<names.length;i++){
           var n=names[i];
           document.getElementById('perch-tab-btn-'+n).click();
@@ -1652,7 +1652,7 @@ async function renderPerch(lang, opts) {
 /** From the tab bar through the end of the Activity section. */
 function classicTabsSlice(html) {
   const a = html.indexOf('<nav id="perch-tabs"');
-  const end = html.indexOf("</section>", html.indexOf('id="perch-tab-activity"')) + "</section>".length;
+  const end = html.indexOf("</section>", html.indexOf('id="perch-tab-board"')) + "</section>".length;
   assert.ok(a > 0 && end > a, "the classic tab bar and sections are present");
   return html.slice(a, end);
 }
@@ -1673,10 +1673,12 @@ test("classic render is unchanged", async () => {
   // Re-pinned for the credential card: the Chat section gained the empty #perch-secret pane
   // (both modes share it: a password card must show in classic Perch too) and the empty
   // #perch-secret-warn pane above the composer (the paste warning, spec 10.3).
+  // Re-pinned for #36: the fourth tab is Board (was Activity); its section holds the board panel
+  // and the activity lines in a collapsed Activity section. The head is unchanged.
   const PINS = {
-    en: { tabs: "fd8d14ac30dbbba49c787cffd3c78916f25a19bc503b54e8dcbed66170a52203",
+    en: { tabs: "7ed91b62318d8585cd955fd28d08a4697faacb991670ee6f1f9270a9c2cc9d95",
       head: "048286e387d9721effbaa09b37155f48a4df2b60c5b157ef27b745061ff43096" },
-    es: { tabs: "0b0498d0e23fd0eac1c81f274e5ffc10f00d0b988c49fb69044307ce8ce2bfdb",
+    es: { tabs: "7e550a8d5ad514b8c53aa3242cdcbd7c34dac766a598c10bc6b22bdfbb721f23",
       head: "f2a1635b13058fef450e71b7a0cf277d0ab112469bc1717a5cd586a6f7f014b6" },
   };
   const actual = {};
@@ -1701,7 +1703,7 @@ test("new mode: no tab bar, sections inside the sheet with the same ids", async 
   assert.match(html, /id="perch-sheet-title"[^>]*>Session details</, "the dialog's label exists");
   const start = html.indexOf(dlg), stop = html.indexOf("</dialog>", start);
   const inside = html.slice(start, stop);
-  for (const name of ["session", "files", "activity"]) {
+  for (const name of ["session", "files", "board"]) {
     const id = `perch-tab-${name}`;
     assert.ok(inside.includes(`id="${id}"`), `${id} sits inside the sheet`);
     assert.equal(openTag(html, id), openTag(classic, id), `${id}: same tag, id and role`);
@@ -1735,13 +1737,13 @@ test("new mode: the ident is a button controlling the sheet", async () => {
   assert.match(await renderPerch("es", NEW), /<span class="vh" id="perch-ident-desc">Detalles de la sesión<\/span>/);
 });
 
-test("the sheet has session/files/activity tabs and a close button", async () => {
+test("the sheet has session/files/board tabs and a close button", async () => {
   const html = await renderPerch("en", NEW);
   const start = html.indexOf('<dialog id="perch-session-sheet"'), inside = html.slice(start, html.indexOf("</dialog>", start));
   const strip = inside.slice(inside.indexOf('id="perch-sheet-tabs"'), inside.indexOf('<section'));
   assert.match(openTag(html, "perch-sheet-tabs"), /role="tablist"/);
   const tabs = [...strip.matchAll(/<button[^>]*data-tab="([a-z]+)"[^>]*>/g)];
-  assert.deepEqual(tabs.map((m) => m[1]), ["session", "files", "activity"]);
+  assert.deepEqual(tabs.map((m) => m[1]), ["session", "files", "board"]);
   for (const [tag, name] of tabs) {
     assert.match(tag, /type="button"/);
     assert.match(tag, /role="tab"/);
@@ -1750,7 +1752,7 @@ test("the sheet has session/files/activity tabs and a close button", async () =>
     assert.match(tag, new RegExp(`aria-controls="perch-tab-${name}"`));
   }
   const label = (n) => strip.slice(strip.indexOf(`data-tab="${n}"`)).match(/<span>([^<]+)<\/span>/)[1];
-  assert.deepEqual(["session", "files", "activity"].map(label), ["Session", "Files", "Activity"]);
+  assert.deepEqual(["session", "files", "board"].map(label), ["Session", "Files", "Board"]);
   const close = openTag(html, "perch-sheet-close");
   assert.ok(close && close.startsWith("<button ") && inside.includes(close), "a close button in the sheet");
   assert.match(close, /type="button"/);
@@ -1765,7 +1767,7 @@ test("en and es strings", async () => {
   assert.match(es, /id="perch-sheet-title"[^>]*>Detalles de la sesión</);
   const strip = es.slice(es.indexOf('id="perch-sheet-tabs"'), es.indexOf("<section", es.indexOf('id="perch-sheet-tabs"')));
   assert.match(strip, /aria-label="Vistas de la sesión"/);
-  assert.deepEqual([...strip.matchAll(/<span>([^<]+)<\/span>/g)].map((m) => m[1]), ["Sesión", "Archivos", "Actividad"]);
+  assert.deepEqual([...strip.matchAll(/<span>([^<]+)<\/span>/g)].map((m) => m[1]), ["Sesión", "Archivos", "Tablero"]);
   assert.match(openTag(es, "perch-sheet-close"), /aria-label="Cerrar"/);
 });
 

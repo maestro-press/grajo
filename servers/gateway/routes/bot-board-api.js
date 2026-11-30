@@ -98,7 +98,7 @@ import {
 // THE shared dual-rail lock predicate (job rail + session rail). The SSR board
 // render and the no-JS move handler import the same module — see board-lock.js
 // for why a local copy is not allowed to exist here.
-import { lockState, sessionRowFor, SESSION_LOCK_STATUSES } from "./board-lock.js";
+import { lockState, lockMapFor, sessionRowFor, SESSION_LOCK_STATUSES } from "./board-lock.js";
 import { getInteractiveEngine } from "../perch-interactive.js";
 // THE single bot_jobs DDL (shared with init-db, job_runner and tool-executor).
 import { BOT_JOBS_DDL, missingBotJobsColumns } from "../../../scripts/pi-bots/bot-jobs-schema.mjs";
@@ -111,6 +111,13 @@ import { parseCookies } from "../dashboard/auth.js";
 import { SUPPORTED_LANGS } from "../dashboard/shared/i18n.js";
 import { documentsForCard } from "../make/card-docs.js";
 import { defStatusLabel } from "../dashboard/panels/bot-board/data-queries.js";
+import { parseBotDef } from "../dashboard/panels/bot-board/data-queries.js";
+import { laneRows, defsFor, cardsByIds, LANE_RENDER_CAP } from "../dashboard/panels/board.js";
+import { LANES, groupByLane, cardVersion } from "../dashboard/panels/board/lanes.js";
+import { boardState } from "../dashboard/shared/bot-display.js";
+import { perchAttached } from "../shared/perch-attached.js";
+import { stagedCardIds } from "../staged/card-index.js";
+import { drawerHrefs } from "../board/card-link.js";
 
 // Slice C: operator-approved promotion target (the PRIMARY skills dir both the
 // pi bridge and the glasses voice path search via skill_resolver).
@@ -118,6 +125,8 @@ const CROW_USER_SKILLS = join(resolveCrowHome(), "skills");
 
 const HOME = process.env.HOME || homedir();
 const TASKS_DB = tasksDbPath();
+/** Done cards the Perch Board panel lists (#36); the full count still rides along. */
+const BOT_CARDS_DONE_CAP = 5;
 const PROJECT_STATUSES = new Set(["active", "paused", "completed", "archived"]);
 const STALE_SECONDS = 1800; // 30 min — force-unlock staleness threshold (D5)
 const BULK_CAP = 200;
@@ -308,6 +317,81 @@ export default function botBoardApiRouter(dashboardAuth) {
   router.use("/dashboard/bot-board-api", csrfMiddleware);
 
   const P = "/dashboard/bot-board-api";
+
+  // ---- GET one bot's cards by lane (#36: the Perch chat's Board panel) ----
+  // The owner's own local password session only (isLocalPasswordSessionOn): a
+  // plain or SSO session, a signed peer, a request from this machine and a
+  // caller with no session are refused before anything is read. Lanes are the
+  // Board's (laneOf over the same rows, locks and open drafts); Done keeps the
+  // BOT_CARDS_DONE_CAP most recently finished, and `counts` keeps every lane's
+  // full number. Each card carries `version` and its newest result so the
+  // panel's lane moves (shell-api /cards/:id/lane) can send what they saw.
+  router.get(P + "/bot/:id/cards", async (req, res) => {
+    let cdb, tdb;
+    try {
+      cdb = createDbClient();
+      if (!(await isLocalPasswordSessionOn(cdb, req))) return jsonError(res, 403, "not_owner");
+      const botId = String(req.params.id);
+      if (isVoiceBotId(botId)) return jsonError(res, 404, "bot not found");
+      const row = (await cdb.execute({
+        sql: "SELECT bot_id, display_name, definition, enabled, project_id FROM pi_bot_defs WHERE bot_id=? AND enabled=1",
+        args: [botId],
+      })).rows[0];
+      if (!row) return jsonError(res, 404, "bot not found");
+      const bot = parseBotDef(row);
+      const st = boardState({ definition: bot.definition, project_id: bot.projectId });
+      const head = {
+        bot: { id: bot.botId, name: String(bot.displayName), perch: perchAttached(bot.definition) },
+        project_id: bot.projectId == null ? null : Number(bot.projectId),
+      };
+      if (st.state !== "on") {
+        // A custom tracker is not a card board, and one with no slug is fixed in Bot Builder.
+        return res.json({ ...head, board: "off", reason: st.reason, turn_on: st.state === "off" && st.reason !== "no_slug", counts: null, lanes: null });
+      }
+      const empty = Object.fromEntries(LANES.map((l) => [l, []]));
+      if (!existsSync(TASKS_DB)) {
+        return res.json({ ...head, board: "on", turn_on: false, counts: Object.fromEntries(LANES.map((l) => [l, 0])), lanes: empty });
+      }
+      tdb = createDbClient(TASKS_DB);
+      const rows = await laneRows(tdb, { projectId: Number(bot.projectId) });
+      const lockMap = await lockMapFor(cdb, rows.map((r) => r.id));
+      const staged = await stagedCardIds(cdb, { tasksDbPath: TASKS_DB });
+      const grouped = groupByLane(rows, await defsFor(tdb, rows), lockMap, staged);
+      const full = await cardsByIds(tdb, LANES.flatMap((l) => grouped[l].map((r) => r.id)));
+      const lanes = {};
+      for (const l of LANES) {
+        let cards = grouped[l].map((r) => full.get(r.id)).filter(Boolean);
+        if (l === "done") {
+          cards.sort((a, b) => String(b.completed_at || "").localeCompare(String(a.completed_at || "")) || b.id - a.id);
+          cards = cards.slice(0, BOT_CARDS_DONE_CAP);
+        } else {
+          cards = cards.slice(0, LANE_RENDER_CAP);
+        }
+        lanes[l] = cards;
+      }
+      const hrefs = await drawerHrefs(cdb, LANES.flatMap((l) => lanes[l]));
+      const shape = (c, lane) => ({
+        id: c.id, title: String(c.title ?? ""), status: String(c.status ?? ""), lane,
+        priority: c.priority == null ? null : Number(c.priority),
+        latest_result_id: c.latest_result_id == null ? null : Number(c.latest_result_id),
+        latest_result_outcome: c.latest_result_outcome ?? null,
+        latest_result_status: c.latest_result_status ?? null,
+        version: cardVersion(c),
+        href: hrefs.get(c.id) ?? null,
+      });
+      return res.json({
+        ...head, board: "on", turn_on: false,
+        counts: Object.fromEntries(LANES.map((l) => [l, grouped[l].length])),
+        lanes: Object.fromEntries(LANES.map((l) => [l, lanes[l].map((c) => shape(c, l))])),
+      });
+    } catch (err) {
+      console.warn("[bot-board-api] bot cards:", err && err.message);
+      return jsonError(res, 500, "could not load the board");
+    } finally {
+      if (tdb) { try { tdb.close(); } catch { /* closed */ } }
+      if (cdb) { try { cdb.close(); } catch { /* closed */ } }
+    }
+  });
 
   // ---- GET card (drawer hydration: card fields + project list + lock) ----
   router.get(P + "/card/:id", async (req, res) => {

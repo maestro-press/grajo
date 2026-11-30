@@ -24,6 +24,19 @@ const SHOTS = process.env.PERCH_SHEET_SHOTS || "";
 let CDP = "(no headless Chrome)", BIND_HOST = "127.0.0.1", HOST = "127.0.0.1";
 let chrome = null, available = false, server = null, port = 0;
 
+const boardCard = (id, title, lane, o = {}) => ({ id, title, status: "pending", lane, priority: 3, latest_result_id: null,
+  latest_result_outcome: null, latest_result_status: null, version: "0123456789abcdef", href: `/dashboard/bot-board?bot=scout#open=${id}`, ...o });
+const BOARD = {
+  bot: { id: "scout", name: "Scout", perch: true }, project_id: 1, board: "on", turn_on: false,
+  counts: { needs_you: 1, working: 1, up_next: 2, done: 7 },
+  lanes: {
+    needs_you: [boardCard(12, "Review the draft letter to families", "needs_you", { latest_result_id: 3, latest_result_status: "recorded", latest_result_outcome: "success" })],
+    working: [boardCard(14, "Summarize this week's notes", "working")],
+    up_next: [boardCard(15, "Check the calendar for conflicts", "up_next"), boardCard(16, "A much longer card title that has to wrap onto a second line on a phone", "up_next")],
+    done: [boardCard(9, "Sort the inbox", "done")],
+  },
+};
+
 /** Open /events responses, so a test can push frames: a stub turn. */
 const streams = new Set();
 function emit(type, data) {
@@ -86,6 +99,8 @@ before(async () => {
   server = http.createServer(async (req, res) => {
     if (req.url.startsWith("/dashboard/perch-api/")) return serveApi(req, res);
     if (req.url.startsWith("/api/")) return send(res, 200, { items: [] });
+    // #36: the Board tab's one read, scripted (the route's own tests are bot-board-api-bot-cards).
+    if (req.url.startsWith("/dashboard/bot-board-api/bot/")) return send(res, 200, BOARD);
     if (req.url.startsWith("/vendor/turbo")) {
       res.writeHead(200, { "content-type": "application/javascript" });
       return res.end(turbo);
@@ -191,7 +206,7 @@ const SHEET = `(function(){
     .map(function(b){ return b.getAttribute('data-tab'); });
   return JSON.stringify({
     open: !!d.open, modal: d.matches(':modal'),
-    session: shown('perch-tab-session'), files: shown('perch-tab-files'), activity: shown('perch-tab-activity'),
+    session: shown('perch-tab-session'), files: shown('perch-tab-files'), activity: shown('perch-tab-board'),
     chatHidden: document.getElementById('perch-tab-chat').hidden, chat: shown('perch-tab-chat'),
     selected: sel, active: document.activeElement&&document.activeElement.id,
     tabsBar: !!document.getElementById('perch-tabs'),
@@ -231,9 +246,11 @@ test("sheet opens from the bot name, switches tabs, closes on Escape and returns
     assert.deepEqual(files.selected, ["files"]);
     assert.equal(files.chatHidden, false);
 
-    await s.click("perch-tab-btn-activity");
-    await s.waitFor("!document.getElementById('perch-tab-activity').hidden", "Activity");
-    assert.deepEqual((await s.json(SHEET)).selected, ["activity"]);
+    await s.click("perch-tab-btn-board");
+    await s.waitFor("!document.getElementById('perch-tab-board').hidden", "Board");
+    assert.deepEqual((await s.json(SHEET)).selected, ["board"]);
+    await s.waitFor("document.querySelectorAll('#perch-board .bp-card').length===5", "the board's cards");
+    await s.shot("1280-sheet-board");
 
     await s.key("Escape");
     await s.waitFor(CLOSED, "Escape to close the sheet");
@@ -245,7 +262,7 @@ test("sheet opens from the bot name, switches tabs, closes on Escape and returns
     await s.click("perch-ident-btn");
     await s.waitFor(OPEN, "the sheet to reopen");
     const again = await s.json(SHEET);
-    assert.deepEqual(again.selected, ["activity"], "reopens on its last-used tab");
+    assert.deepEqual(again.selected, ["board"], "reopens on its last-used tab");
     assert.equal(again.activity, true);
     await s.click("perch-sheet-close");
     await s.waitFor(CLOSED, "the close button to close it");
@@ -277,7 +294,7 @@ for (const [w, h] of [[1280, 900], [390, 844]]) {
     if (!available) return t.skip("no headless Chrome");
     const s = await tab(w, h);
     try {
-      const STRIP = `(function(){ return JSON.stringify(['session','files','activity'].map(function(n){
+      const STRIP = `(function(){ return JSON.stringify(['session','files','board'].map(function(n){
         var b=document.getElementById('perch-tab-btn-'+n).getBoundingClientRect();
         return [Math.round(b.left),Math.round(b.top),Math.round(b.width),Math.round(b.height)]; })); })()`;
       await s.click("perch-ident-btn");
@@ -287,8 +304,8 @@ for (const [w, h] of [[1280, 900], [390, 844]]) {
       const filesBeforeData = await s.json(STRIP);
       await s.waitFor("document.querySelectorAll('#perch-cwd-list .cwd-row').length===2", "the Files rows");
       const filesAfterData = await s.json(STRIP);
-      await s.click("perch-tab-btn-activity");
-      await s.waitFor("!document.getElementById('perch-tab-activity').hidden", "Activity");
+      await s.click("perch-tab-btn-board");
+      await s.waitFor("!document.getElementById('perch-tab-board').hidden", "Activity");
       const onActivity = await s.json(STRIP);
       assert.deepEqual(filesBeforeData, onSession, "switching to Files moved the tab strip");
       assert.deepEqual(filesAfterData, onSession, "the Files response moved the tab strip");
@@ -309,8 +326,8 @@ test("a reopen before the close event lands keeps focus in the sheet and its tab
   try {
     await s.click("perch-ident-btn");
     await s.waitFor(OPEN, "the sheet");
-    await s.click("perch-tab-btn-activity");
-    await s.waitFor("!document.getElementById('perch-tab-activity').hidden", "Activity");
+    await s.click("perch-tab-btn-board");
+    await s.waitFor("!document.getElementById('perch-tab-board').hidden", "Activity");
     const opened = await s.json(`(function(){
       var d=document.getElementById('perch-session-sheet'), seen=[];
       d.addEventListener('close',function(){ seen.push('close event, open='+d.open); },{once:true});
@@ -321,15 +338,15 @@ test("a reopen before the close event lands keeps focus in the sheet and its tab
       return JSON.stringify({open:d.open,active:document.activeElement&&document.activeElement.id});
     })()`);
     assert.equal(opened.open, true, "the reopen opened the sheet");
-    assert.equal(opened.active, "perch-tab-btn-activity", "the reopen focused its tab");
+    assert.equal(opened.active, "perch-tab-btn-board", "the reopen focused its tab");
     await s.waitFor("window.__closeOrder.length===2", "the late close event");
     assert.deepEqual(JSON.parse(await s.evalIn("JSON.stringify(window.__closeOrder)")), ["reopen", "close event, open=true"],
       "the close event really landed after the reopen");
     await s.evalIn("new Promise(function(r){ setTimeout(r,50); })");
     const after = await s.json(SHEET);
     assert.equal(after.open, true, "still open");
-    assert.equal(after.active, "perch-tab-btn-activity", "focus stays on the reopened sheet's tab");
-    assert.deepEqual(after.selected, ["activity"], "the reopened sheet keeps its tab");
+    assert.equal(after.active, "perch-tab-btn-board", "focus stays on the reopened sheet's tab");
+    assert.deepEqual(after.selected, ["board"], "the reopened sheet keeps its tab");
     // A real close afterwards still hands focus back to the bot name.
     await s.key("Escape");
     await s.waitFor(CLOSED, "Escape to close it");
@@ -346,14 +363,16 @@ test("sheet shows live activity and returns focus", async (t) => {
     assert.ok(streams.size > 0, "the page subscribed to the session's events");
     await s.click("perch-ident-btn");
     await s.waitFor(OPEN, "the sheet");
-    await s.click("perch-tab-btn-activity");
-    await s.waitFor("!document.getElementById('perch-tab-activity').hidden", "Activity");
+    await s.click("perch-tab-btn-board");
+    await s.waitFor("!document.getElementById('perch-tab-board').hidden", "Activity");
 
     // A stub turn: the tool start and a log line land while the sheet is open.
     emit("state", { state: "working", turnInFlight: true });
     emit("tool", { phase: "start", name: "read_file", id: "t1" });
     emit("log", { text: "reading notes.md" });
     await s.waitFor("document.querySelectorAll('#perch-activity-list .activity-row').length>=2", "live activity rows");
+    // #36: the lines sit in the Board tab's collapsed Activity section; open it to see them.
+    await s.evalIn("document.getElementById('perch-board-activity').open=true");
     const live = await s.json(SHEET);
     assert.equal(live.open, true, "the frames did not close the sheet");
     assert.ok(live.activityRows.some((r) => r.includes("[tool: read_file]")), JSON.stringify(live.activityRows));
@@ -399,7 +418,7 @@ test("390 px: no horizontal scroll, every sheet control ≥44 px", async (t) => 
         narrowBoxes:Array.prototype.map.call(d.querySelectorAll('.narrow-tool input[type="checkbox"]'),function(c){ return Math.round(c.getBoundingClientRect().height); }),
         planMode:Math.round(document.getElementById('perch-plan-mode').getBoundingClientRect().height)});
     })()`;
-    for (const name of ["session", "files", "activity"]) {
+    for (const name of ["session", "files", "board"]) {
       await s.click("perch-tab-btn-" + name);
       await s.waitFor(`!document.getElementById('perch-tab-${name}').hidden`, name);
       // The narrowing pane, expanded: its rows are measured too.
@@ -409,6 +428,11 @@ test("390 px: no horizontal scroll, every sheet control ≥44 px", async (t) => 
       }
       // Files loads on activation: measure once its crumbs have landed.
       if (name === "files") await s.waitFor("document.querySelectorAll('#perch-cwd-crumbs button').length>=2", "the cwd crumbs");
+      // The Board loads on activation: measure its cards and controls, with Activity open too.
+      if (name === "board") {
+        await s.waitFor("document.querySelectorAll('#perch-board .bp-card').length===5", "the board's cards");
+        await s.evalIn("document.getElementById('perch-board-activity').open=true");
+      }
       const m = await s.json(MEASURE);
       await s.shot("390-sheet-" + name);
       assert.deepEqual(m.small, [], `${name}: every sheet control is at least 44x44`);
