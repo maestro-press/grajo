@@ -85,8 +85,12 @@
  * "SEND TO THE REST" ROWS ARE SENT BY `deliverPending`, NOT BY `deliver`: the owner's tap on a finished
  * report's send log writes `pending` rows for the recipients that run did not mail (`send-log.js`), and
  * `deliverPending(db, deps, {reportId, runId})` is the one function that sends exactly those rows. It
- * reads the run, the report and the version the run wrote (its stored document, its allowed links) and
- * makes NO row of its own; a recipient this run already `sent`, is `sending` or left `unknown` has its
+ * reads the run and the report, then VERIFIES THE RUN'S MAIL SEAL (`mail-seal.js`) before it builds
+ * anything: the title, status, error text and late flag come from the sealed record, and the document
+ * and allowed links from the sealed version only once their digests match, because every one of those
+ * columns is in crow.db and a contained bot can write it. A run whose copy does not verify, or that ran
+ * before the seal existed, mails nothing: its `pending` rows settle `refused` / `content_unverified` and
+ * the owner gets one fixed notice telling them to run the report again. It makes NO row of its own; a recipient this run already `sent`, is `sending` or left `unknown` has its
  * `pending` row settled `refused` / `not_pending` instead. A row it cannot send at all settles too (see
  * `settlePendingRow`), so no row is left `pending` for ever by a tap. It writes no run-level notice,
  * because the run was announced when it happened, and it still writes the counts notice when a row did
@@ -117,7 +121,7 @@ import {
   PRIVATE_FULL_EMAIL, PRIVATE_LIST_UNUSABLE, PRIVATE_PUBLIC_TIER, privateCodeFor, privateListFault, privateViolation, reportIsPrivate,
 } from "./private-only.js";
 import {
-  EMAILS_SKIPPED_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
+  EMAILS_SKIPPED_BODY, RESEND_UNVERIFIED_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
   runReadyNotice,
 } from "./email/copy.js";
 import {
@@ -125,6 +129,7 @@ import {
 } from "./links.js";
 import { SENDABLE_RUN_STATUSES } from "./send-log.js";
 import { getRun } from "./run.js";
+import { MAIL_SEAL_REFUSED, verifyRunMail } from "./mail-seal.js";
 import { getReport } from "./store.js";
 import { countsText } from "./send-sweep.js";
 
@@ -476,7 +481,12 @@ async function sendOne(db, deps, {
       getSecrets: deps.getSecrets,
       now: deps.now,
       localInstanceId: deps.localInstanceId,
-    }, { sendId, subject: mail.subject, html: mail.html, text: mail.text });
+    }, {
+      sendId, subject: mail.subject, html: mail.html, text: mail.text,
+      // The From name is the run's own title (the caller's report object: the in-memory one on a first
+      // send, the sealed one on a resend), never a door-side re-read of `reports.title`.
+      fromName: report == null || report.title == null ? null : text(report.title),
+    });
     const outcome = text(answer == null ? "" : answer.status);
     return DELIVERY_OUTCOMES.includes(outcome) ? outcome : "failed";
   } catch {
@@ -770,59 +780,6 @@ export async function deliver(db, deps, payload = {}) {
 }
 
 /**
- * The version one run wrote, as a delivery may replay it: the `report_versions` row's artifact id, its
- * version number and its recorded links, plus the document that version stored.
- *
- * A read that fails answers empty values rather than throwing: the artifacts bundle owns those two
- * tables, and a box with no bundle at all still has to be able to send the rows the owner wrote.
- *
- * @returns {Promise<{artifactId: string|null, pinned: number|null, allowedLinks: string[],
- *   document: {markdown: string}|null}>}
- */
-async function runVersionOf(db, reportId, runId) {
-  const empty = { artifactId: null, pinned: null, allowedLinks: [], document: null };
-  let mapped = null;
-  try {
-    const { rows } = await db.execute({
-      sql: `SELECT artifact_id, n, allowed_links_json FROM report_versions
-             WHERE run_id = ? AND report_id = ? AND "trigger" <> 'preview'
-             ORDER BY n DESC LIMIT 1`,
-      args: [runId, reportId],
-    });
-    mapped = rows[0] ?? null;
-  } catch {
-    return empty;
-  }
-  if (!mapped) return empty;
-  const artifactId = text(mapped.artifact_id) || null;
-  const asked = Number(mapped.n);
-  const pinned = Number.isInteger(asked) && asked > 0 ? asked : null;
-  let allowedLinks = [];
-  try {
-    const parsed = JSON.parse(text(mapped.allowed_links_json) || "[]");
-    if (Array.isArray(parsed)) allowedLinks = parsed.filter((url) => typeof url === "string");
-  } catch {
-    allowedLinks = [];
-  }
-  let document = null;
-  if (artifactId != null && pinned != null) {
-    try {
-      const { rows } = await db.execute({
-        sql: "SELECT source_json FROM artifact_versions WHERE artifact_id = ? AND n = ?",
-        args: [artifactId, pinned],
-      });
-      const source = rows[0] == null ? null : JSON.parse(text(rows[0].source_json) || "null");
-      if (source != null && typeof source === "object" && typeof source.markdown === "string") {
-        document = { markdown: source.markdown };
-      }
-    } catch {
-      document = null;
-    }
-  }
-  return { artifactId, pinned, allowedLinks, document };
-}
-
-/**
  * Does this run already hold a `sent`, `sending` or `unknown` row for this recipient? One of those is the
  * answer "never again", whatever else the log carries beside it.
  */
@@ -941,10 +898,8 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     return counts;
   }
 
-  const status = text(run.status);
-  const title = noticeTitleOf(report);
   const actionUrl = await reportPagePath(db, report);
-  const { artifactId, pinned, allowedLinks, document } = await runVersionOf(db, reportId, runId);
+  const title = noticeTitleOf(report);
   const now = Number(d.now());
   const linkDays = await linkDaysOf(db);
 
@@ -973,6 +928,39 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     return counts;
   }
 
+  // THE MAIL SEAL (mail-seal.js), verified before anything is built: the document, the links, the title
+  // and the run's status, error text and late flag all come from the run's own sealed record (or from
+  // the version it names, once its digests match), never from a row a bot could have rewritten since.
+  // A run whose copy does not verify, or that has no seal (it ran before the seal existed), sends
+  // nothing: every `pending` row settles `refused` / `content_unverified` and the owner hears it once.
+  const sealed = await verifyRunMail(db, { reportId, runId, run });
+  if (!sealed.ok || !SENDABLE_RUN_STATUSES.includes(sealed.status)) {
+    const at = Number(d.now());
+    let settled = 0;
+    for (const row of await pendingSendRows(db, reportId, runId)) {
+      await settlePendingRow(db, text(row.id), "refused", MAIL_SEAL_REFUSED, at);
+      settled += 1;
+    }
+    counts.refused += settled;
+    if (settled > 0) {
+      await ring(db, d, {
+        title: emailsNotSentNotice(title),
+        body: RESEND_UNVERIFIED_BODY,
+        priority: "high",
+        essential: true,
+        action_url: actionUrl,
+        metadata: { reportId: text(report.id), runId, reason: MAIL_SEAL_REFUSED },
+      });
+    }
+    return counts;
+  }
+  // The title the run's recipients already saw, even when the owner renamed the report since.
+  const mailReport = { ...report, title: sealed.title };
+  const mailRun = { ...run, status: sealed.status, errorText: sealed.errorText, late: sealed.late };
+  const status = sealed.status;
+  const mailTitle = noticeTitleOf(mailReport);
+  const { artifactId, pinned, allowedLinks, document } = sealed;
+
   let linkSkips = 0;
   for (const row of await pendingSendRows(db, reportId, runId)) {
     const rowId = text(row.id);
@@ -995,8 +983,8 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     }
 
     const outcome = await deliverToRecipient(db, d, {
-      report, run, status, recipient, document, allowedLinks, override: null, artifactId, pinned,
-      now, linkDays, sendId: rowId, privateMail,
+      report: mailReport, run: mailRun, status, recipient, document, allowedLinks, override: null,
+      artifactId, pinned, now, linkDays, sendId: rowId, privateMail,
     });
     if (outcome === "nolink") {
       // Nothing was claimed and nothing was mailed: the row settles `failed` / `no_link`, so it stops
@@ -1020,7 +1008,7 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
 
   if (counts.failed + counts.unknown + counts.refused > 0) {
     await ring(db, d, {
-      title: emailsNotSentNotice(title),
+      title: emailsNotSentNotice(mailTitle),
       body: countsText({
         sent: counts.sent,
         unknown: counts.unknown,
@@ -1038,7 +1026,7 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
   // is the one thing that says so, and it is counted as a skip rather than as a failed send.
   if (linkSkips > 0) {
     await ring(db, d, {
-      title: emailsSkippedNotice(title),
+      title: emailsSkippedNotice(mailTitle),
       body: EMAILS_SKIPPED_BODY,
       priority: "high",
       essential: true,

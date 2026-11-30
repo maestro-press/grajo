@@ -29,11 +29,12 @@ const {
 const { approveGoLive, approveRecipient, pauseReport, proposeRecipient, updateSettings } =
   await import("../servers/gateway/reports/approvals.js");
 const { NOT_LIVE_TEXT, RESTARTED_TEXT, startRun } = await import("../servers/gateway/reports/run.js");
+const { sealRunMail } = await import("../servers/gateway/reports/mail-seal.js");
 const {
   createReport, getReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
-const { makeDeliverPending } = await import("../servers/gateway/reports/delivery.js");
-const { emailsSkippedNotice } = await import("../servers/gateway/reports/email/copy.js");
+const { makeDeliver, makeDeliverPending } = await import("../servers/gateway/reports/delivery.js");
+const { RESEND_UNVERIFIED_BODY, emailsSkippedNotice } = await import("../servers/gateway/reports/email/copy.js");
 const { gatewayRunId } = await import("../servers/gateway/run-id.js");
 const { LEASE_KEY } = await import("../servers/gateway/reports/lease.js");
 const {
@@ -1140,6 +1141,15 @@ async function pendingSendRow(db, {
  */
 async function finishedRun(db, report, id, { status = "ok" } = {}) {
   await insertRun(db, report, { id, status, gateway: gatewayRunId(), endedAt: NOW });
+  // The run's mail seal, as the run engine signs it right before its own delivery (mail-seal.js): a
+  // resend verifies it before it mails anything. These runs wrote no version.
+  const [run] = await rows(db, `SELECT "trigger", requested_by, status, error_text, late
+                                 FROM report_runs WHERE id = ?`, [id]);
+  const [stored] = await rows(db, "SELECT title FROM reports WHERE id = ?", [report.id]);
+  assert.equal(await sealRunMail(db, {
+    reportId: report.id, runId: id, trigger: run.trigger, requestedBy: run.requested_by,
+    title: stored.title, status: run.status, errorText: run.error_text, late: run.late, now: NOW,
+  }), true, "the run's mail seal was written");
 }
 
 /** A recipient of the report that is approved now, with a seal that verifies. */
@@ -1946,4 +1956,101 @@ test("the hook and its boot helper are wired the way post-listen wires them", ()
 
 test("the pre-PR-5 delivery seam records nothing and sends nothing", async () => {
   assert.deepEqual(await deliverNotWired(), { delivered: false });
+});
+
+/* ------------------------------------------------- the mail seal's upgrade path (pre-seal history) */
+
+test("upgrade: a new scheduled run is sealed and mailed by deliver; a pre-upgrade pending row gets the fixed notice", async () => {
+  const db = await freshDb();
+  // A due window, so this tick starts a NEW scheduled run under the new engine.
+  const report = await liveReport(db, { nextRun: "2026-10-26T07:00:00.000Z" });
+  await db.execute({
+    sql: "INSERT INTO project_spaces (id, slug, name) VALUES (?, ?, ?)",
+    args: [PROJECT, "weekly-listings", "Weekly listings"],
+  });
+  const alex = await approvedRecipient(db, report, { address: "alex@example.com" });
+  const sam = await approvedRecipient(db, report, { address: "sam@example.com" });
+
+  // Pre-upgrade history: two finished scheduled runs the old engine left with NO mail seal. The older
+  // one went to alex (`sent`); the newer one's "Send to the rest" row for sam was still `pending` when
+  // the new code booted.
+  await insertRun(db, report, { id: "rrn-00000000000000a1", status: "ok", gateway: gatewayRunId(), endedAt: NOW - 86_400_000 });
+  await pendingSendRow(db, {
+    id: "rsd-00000000000000a1", reportId: report.id, runId: "rrn-00000000000000a1",
+    recipientId: alex.id, createdAt: NOW - 86_400_000, status: "sent",
+  });
+  await insertRun(db, report, { id: "rrn-00000000000000a2", status: "ok", gateway: gatewayRunId(), endedAt: NOW - 3_600_000 });
+  await pendingSendRow(db, {
+    id: "rsd-00000000000000a2", reportId: report.id, runId: "rrn-00000000000000a2",
+    recipientId: sam.id, createdAt: NOW - 600_000,
+  });
+
+  const mails = [];
+  const told = [];
+  const seam = {
+    approvals: approvalsDeps(report),
+    sendMail: async (_db, _deps, input) => {
+      mails.push(input);
+      await db.execute({
+        sql: "UPDATE report_sends SET status = 'sent', updated_at = ? WHERE id = ? AND status = 'pending'",
+        args: [clock, input.sendId],
+      });
+      return { status: "sent" };
+    },
+    notify: async (_db, note) => { told.push(note); },
+    holdVersion: async () => ({}),
+    getSecrets: () => [],
+    now: () => clock,
+    baseUrl: "https://crow.example.ts.net",
+  };
+  const pendingCalls = [];
+  const realPending = makeDeliverPending(seam);
+  const hook = registerReportsHook(db, hookDeps(report, {
+    // A scheduled run's mail is the run engine's `deliver` (run.js step 7), wired exactly as boot wires it.
+    deliver: makeDeliver(seam),
+    deliverPending: async (pdb, input) => { pendingCalls.push(input); return realPending(pdb, input); },
+  }));
+
+  await hook.tick(db);
+  clock += 60_000;
+  await hook.tick(db);
+
+  const fresh = (await rows(db,
+    `SELECT * FROM report_runs WHERE report_id = ? AND id NOT IN ('rrn-00000000000000a1', 'rrn-00000000000000a2')`,
+    [report.id]));
+  assert.equal(fresh.length, 1, "the tick started exactly one new scheduled run");
+  const [run] = fresh;
+  assert.equal(run.trigger, "schedule");
+  assert.equal(run.status, "ok");
+
+  const [seal] = await rows(db, "SELECT value_json FROM report_state WHERE report_id = ? AND key = ?",
+    [report.id, `mail_seal:${run.id}`]);
+  assert.ok(seal, "the new engine sealed the new run");
+  assert.match(JSON.parse(seal.value_json).mac, /^h1\./, "a keyed MAC, not a plain digest");
+
+  // Its FIRST delivery is `deliver`, and it mails every approved recipient.
+  const newRows = await rows(db, "SELECT * FROM report_sends WHERE run_id = ? ORDER BY recipient_id", [run.id]);
+  assert.deepEqual(newRows.map((row) => row.recipient_id).sort(), [alex.id, sam.id].sort(),
+    "one row per approved recipient");
+  for (const row of newRows) {
+    assert.equal(row.status, "sent", `${row.recipient_id} was mailed`);
+    assert.notEqual(row.reason, "content_unverified", "a scheduled run never meets the resend refusal");
+  }
+  const newSendIds = new Set(newRows.map((row) => row.id));
+  assert.equal(mails.filter((mail) => newSendIds.has(mail.sendId)).length, 2, "both mails were the new run's");
+  assert.equal(pendingCalls.some((call) => call.runId === run.id), false,
+    "the new run's mail never went through deliverPending");
+  assert.equal(told.some((note) => note.metadata?.runId === run.id && note.metadata?.reason === "content_unverified"),
+    false, "and no seal refusal was rung for it");
+
+  // The pre-upgrade pending row: refused with the fixed reason, never mailed, and the owner is told once.
+  const old = await oneSend(db, "rsd-00000000000000a2");
+  assert.equal(old.status, "refused");
+  assert.equal(old.reason, "content_unverified");
+  assert.equal(mails.some((mail) => mail.sendId === "rsd-00000000000000a2"), false, "the unsealed run mailed nothing");
+  const refusalNotes = told.filter((note) => note.body === RESEND_UNVERIFIED_BODY);
+  assert.equal(refusalNotes.length, 1, "exactly one fixed notice, not silence and not one per tick");
+  assert.equal(refusalNotes[0].essential, true);
+  assert.equal(refusalNotes[0].metadata.runId, "rrn-00000000000000a2");
+  assert.equal((await oneSend(db, "rsd-00000000000000a1")).status, "sent", "history that went is left as it was");
 });

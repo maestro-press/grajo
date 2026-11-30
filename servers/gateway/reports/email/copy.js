@@ -83,6 +83,14 @@ export function emailsSkippedNotice(title) {
 export const EMAILS_SKIPPED_BODY =
   "A recipient has no way to open the report. Check the gateway address setting.";
 
+/**
+ * The body of the notice a "Send to the rest" rings when the run's stored copy no longer matches the
+ * mail seal the run wrote (mail-seal.js), or the run has no seal at all (it ran before the seal
+ * existed). Fixed words: nothing from the stored rows is quoted, because those rows are what failed.
+ */
+export const RESEND_UNVERIFIED_BODY =
+  "This run's stored copy could not be verified, so nothing was sent. Run the report again to send it.";
+
 /* ------------------------------------------------------------------ the run view */
 
 /**
