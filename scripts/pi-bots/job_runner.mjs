@@ -401,7 +401,7 @@ export async function runJob(job, { log = () => {}, bridge: injectedBridge = nul
     const sysFile = join(sessionDir, "job-sys.md");
     writeFileSync(sysFile, def.system_prompt || "You are a Crow bot.", { mode: 0o600 });
     // Crow defaults, as on a channel turn (bot-world.mjs prepareSpawn).
-    appendFileSync(sysFile, "\n\n" + crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, "board") }));
+    appendFileSync(sysFile, "\n\n" + crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, "board"), browserOn: botGrantsServer(def, "browser") }));
     const { sections } = resolveSkills(def.skills || [], { crowHome });
     for (const s of sections) appendFileSync(sysFile, "\n\n" + s.text);
 

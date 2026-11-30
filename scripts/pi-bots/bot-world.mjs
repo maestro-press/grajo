@@ -1241,7 +1241,7 @@ export async function prepareSpawn(world, { escalate = false, log = () => {}, pr
   // habits when this turn has the board, and honesty about actions. Not for
   // the voice bot, whose prompt is shaped for speech.
   if (!isVoiceBotDef(def)) {
-    appendFileSync(sysFile, "\n\n" + crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, "board") }));
+    appendFileSync(sysFile, "\n\n" + crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, "board"), browserOn: botGrantsServer(def, "browser") }));
   }
 
   // Append the content of each configured skill file to the system prompt.

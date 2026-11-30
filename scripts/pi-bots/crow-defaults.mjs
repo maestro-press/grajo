@@ -47,10 +47,11 @@ export function readWritingRules(dbPath = botsDbPath()) {
 }
 
 /**
- * The block's text. `boardOn`: the turn has the board tools.
- * @param {{writingRules?: string, boardOn?: boolean}} opts
+ * The block's text. `boardOn`: the turn has the board tools. `browserOn`: the turn has the
+ * Crow browser tools (item 23: a bot ran curl against JavaScript-built sites for minutes).
+ * @param {{writingRules?: string, boardOn?: boolean, browserOn?: boolean}} opts
  */
-export function crowDefaultsBlock({ writingRules = "", boardOn = false } = {}) {
+export function crowDefaultsBlock({ writingRules = "", boardOn = false, browserOn = false } = {}) {
   const lines = ["# Crow defaults (always apply)"];
   if (writingRules) {
     lines.push(
@@ -67,6 +68,14 @@ export function crowDefaultsBlock({ writingRules = "", boardOn = false } = {}) {
       "Board habits:",
       "- When work leaves follow-ups, decisions or things waiting on someone, offer to put them on this project's board as cards (board_create_item). Track tasks as board cards, not memory notes or project notes.",
       "- Keep cards current as work moves (board_move_item, board_update_item).",
+    );
+  }
+  if (browserOn) {
+    lines.push(
+      "",
+      "Web pages:",
+      "- Many sites build their pages with JavaScript (cinema listings, ticket and event sites, most shops). curl, wget or a plain page fetch only sees an empty shell there. For those, use the Crow browser tools (crow_browser_*), and reach for them early, not after several failed fetches.",
+      "- If a site shows a bot check, a sign-in or nothing useful after one browser try, say so and move on instead of retrying.",
     );
   }
   lines.push(

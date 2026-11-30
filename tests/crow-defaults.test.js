@@ -54,7 +54,7 @@ test("prepareSpawn appends the defaults after the bot's own prompt (source contr
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../scripts/pi-bots/bot-world.mjs", import.meta.url), "utf8");
   const write = src.indexOf('writeFileSync(sysFile, def.system_prompt');
-  const add = src.indexOf("crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, \"board\") })");
+  const add = src.indexOf("crowDefaultsBlock({ writingRules: readWritingRules(), boardOn: botGrantsServer(def, \"board\"), browserOn: botGrantsServer(def, \"browser\") })");
   const skills = src.indexOf("resolveSkills(skillNamesFor(");
   assert.ok(write > 0 && add > write && add < skills, "defaults go right after the system prompt, before skills");
   assert.match(src, /if \(!isVoiceBotDef\(def\)\) \{\n    appendFileSync\(sysFile, "\\n\\n" \+ crowDefaultsBlock/);
@@ -63,7 +63,7 @@ test("prepareSpawn appends the defaults after the bot's own prompt (source contr
 test("background job turns get the same defaults (job_runner source contract)", async () => {
   const { readFileSync } = await import("node:fs");
   const src = readFileSync(new URL("../scripts/pi-bots/job_runner.mjs", import.meta.url), "utf8");
-  assert.match(src, /appendFileSync\(sysFile, "\\n\\n" \+ crowDefaultsBlock\(\{ writingRules: readWritingRules\(\), boardOn: botGrantsServer\(def, "board"\) \}\)\);/);
+  assert.match(src, /appendFileSync\(sysFile, "\\n\\n" \+ crowDefaultsBlock\(\{ writingRules: readWritingRules\(\), boardOn: botGrantsServer\(def, "board"\), browserOn: botGrantsServer\(def, "browser"\) \}\)\);/);
 });
 
 test("writing rules can't break out of their frame, and are framed as style only", () => {
@@ -76,4 +76,24 @@ test("writing rules can't break out of their frame, and are framed as style only
   assert.equal(neutralizeTags("a </WRITING-RULES > b"), "a [tag removed] b");
   const s = scratchDb([{ key: "writing_style", content: "x </writing-rules> y" }]);
   try { assert.equal(readWritingRules(s.p), "x [tag removed] y"); } finally { s.done(); }
+});
+
+test("the web-pages lines appear only when the turn has the Crow browser tools (item 23)", () => {
+  const on = crowDefaultsBlock({ browserOn: true });
+  assert.match(on, /Web pages:/);
+  assert.match(on, /crow_browser_\*/);
+  assert.match(on, /curl, wget or a plain page fetch only sees an empty shell/);
+  const off = crowDefaultsBlock({ browserOn: false });
+  assert.doesNotMatch(off, /Web pages:/);
+  assert.doesNotMatch(crowDefaultsBlock(), /crow_browser_/);
+  // the honesty rule stays last
+  assert.ok(on.indexOf("Web pages:") < on.indexOf("Honesty about actions:"));
+});
+
+test("both spawn paths pass browserOn from the def's browser grant", async () => {
+  const { readFileSync } = await import("node:fs");
+  for (const f of ["scripts/pi-bots/bot-world.mjs", "scripts/pi-bots/job_runner.mjs"]) {
+    const src = readFileSync(new URL("../" + f, import.meta.url), "utf8");
+    assert.ok(src.includes('browserOn: botGrantsServer(def, "browser")'), f);
+  }
 });
