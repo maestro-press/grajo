@@ -330,3 +330,33 @@ jobs:
       - run: pip install uv
       - run: uv run --frozen --extra dev pytest -q
         working-directory: bundles/coinbase/engine
+
+  # Each Node add-on that has its own tests and lockfile runs them here with its
+  # own locked dependencies (the root suite above only runs tests/*.test.js, so
+  # until 2026-11-29 these suites never gated a merge). The list must equal every
+  # bundle with a package-lock.json and a test/ or tests/ folder of *.test.js
+  # files, except one listed as pending in tests/bundle-tests-workflow.test.js
+  # (with its reason); that test fails when they drift apart.
+  # A NEW context ("bundle-tests (<id>)"): not required by branch protection
+  # until it is added there.
+  bundle-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        bundle: [pm-workspace, reader]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Root deps (bundles also resolve shared packages from the repo root)
+        run: npm ci --no-audit --no-fund
+      - name: Bundle deps (its own lockfile)
+        run: npm ci --prefix bundles/${{ matrix.bundle }} --no-audit --no-fund
+      - name: Bundle tests
+        working-directory: bundles/${{ matrix.bundle }}
+        run: |
+          dir=tests; [ -d tests ] || dir=test
+          node --test "$dir"/*.test.js
