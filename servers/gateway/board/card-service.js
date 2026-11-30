@@ -61,7 +61,9 @@ function stampTerminal(sets, args, detail, cur, wasTerminal, nowTerminal) {
 
 /** INSERT one board_mutations row. `detail` is stored as detail_json. */
 export function recordMutation(tdb, { itemId, verb, actor, detail }) {
-  const a = actor || {};
+  // board_mutations.actor_kind is CHECKed to human/session/bot: an agent board token's actor is
+  // recorded as a bot-kind actor whose id carries an `agent/` prefix (a separator outside the bot-id charset, so no bot id can equal it) (never as the owner session).
+  const a = actor && actor.kind === "agent" ? { kind: "bot", id: `agent/${actor.id}`, jobId: null } : (actor || {});
   const write = tdb.execute({
     sql: "INSERT INTO board_mutations (item_id, verb, actor_kind, actor_id, job_id, detail_json) VALUES (?,?,?,?,?,?)",
     args: [itemId, verb, a.kind || "human", a.id ?? null, a.jobId ?? null, JSON.stringify(detail || {})],

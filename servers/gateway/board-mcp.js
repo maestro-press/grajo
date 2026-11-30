@@ -74,6 +74,8 @@ import { getCurrentPlan, listPlans, savePlan, approvePlan } from "./board/plan-s
 import { reportResult, decideResult, listResults } from "./board/result-service.js";
 import { askDecision, notifyBatch } from "./board/decision-service.js";
 import { assertAssignableBot } from "./board/bot-lookup.js";
+import { resolveCrowHome } from "../shared/crow-home.js";
+import { readAgentBoardProjects, warnAgentBoardScope } from "../shared/agent-board-scope.js";
 import { offerCard } from "./board/offer-service.js";
 import { withWriteContext, botActorWriteContext } from "../shared/history/write-context.js";
 
@@ -112,7 +114,14 @@ function registerTool(server, name, description, schema, fn, resolveActor) {
       const run = () => fn(args, extra);
       let ctx = null;
       if (typeof resolveActor === "function") {
-        try { ctx = botActorWriteContext(resolveActor(extra)); } catch { ctx = null; }
+        let who = null;
+        try { who = resolveActor(extra); } catch { who = null; }
+        // The agent board token reaches only the named verbs; every other tool is refused here,
+        // before its handler (and so before any argument is looked at).
+        if (who && who.kind === "agent" && !AGENT_TOOLS.has(name)) {
+          throw fail(`${name} is not available to an agent token; the operator decides this`, "agent_refused", 403);
+        }
+        try { ctx = botActorWriteContext(who); } catch { ctx = null; }
       }
       return ok(await (ctx ? withWriteContext(ctx, run) : run()));
     } catch (e) {
@@ -131,6 +140,78 @@ function headerValue(headers, key) {
 
 const UNATTRIBUTED_BOT = Object.freeze({ kind: "bot", id: null, jobId: null });
 
+// ---- the agent board token (trusted AI sessions) ----
+
+/** The verbs an agent token may call. Everything else on this mount is refused for it. Briefings are
+ *  instance-wide (not project-scoped), so they stay out. */
+export const AGENT_TOOLS = Object.freeze(new Set([
+  "board_list_boards", "board_list_items", "board_get_item", "board_create_item", "board_update_item",
+  "board_move_item", "board_archive_item", "board_unarchive_item", "board_ask_decision",
+  "board_notify_decisions", "board_get_plan",
+]));
+
+const AGENT_LABEL_RE = /^[A-Za-z0-9._-]{1,40}$/;
+
+/** The attribution label from X-Crow-Agent: trimmed, at most 40 of [A-Za-z0-9._-], else "agent". */
+export function agentLabel(raw) {
+  const v = raw == null ? "" : String(raw).trim();
+  return AGENT_LABEL_RE.test(v) ? v : "agent";
+}
+
+/** Project ids an agent actor may touch: the entries `{id, uuid, slug}` in
+ *  `<CROW_HOME>/secrets/agent-board-projects.json` (owner file, outside crow.db; missing or refused
+ *  means none), each accepted only if that project is still active AND its current slug and uuid match
+ *  what the owner recorded. crow.db is bot-writable, so a slug is never trusted to name a project: on
+ *  ANY mismatch (a rename, a freed slug reused, an archived or deleted project) the WHOLE scope is
+ *  refused, with one warning per process. Read on every call, so a change takes effect at once. */
+export async function agentProjectIds(cdb, actor) {
+  if (!actor || actor.kind !== "agent") return null;
+  const entries = readAgentBoardProjects(resolveCrowHome());
+  if (!entries.length) return [];
+  try {
+    const rows = (await cdb.execute({
+      sql: `SELECT id, uuid, slug FROM project_spaces WHERE ${activeProjectWhere()} AND id IN (${entries.map(() => "?").join(",")})`,
+      args: entries.map((e) => e.id),
+    })).rows || [];
+    const byId = new Map(rows.map((r) => [Number(r.id), r]));
+    for (const e of entries) {
+      const r = byId.get(e.id);
+      if (!r || String(r.slug) !== e.slug || (r.uuid == null ? null : String(r.uuid)) !== e.uuid) {
+        warnAgentBoardScope("a listed project no longer matches (renamed, replaced or not active)");
+        return [];
+      }
+    }
+    return entries.map((e) => e.id);
+  } catch { return []; }
+}
+
+/** 404 unless an agent may read card `id` (a tracker item, a card outside scope, a card with no
+ *  project, and a missing id all answer the same). Non-agent actors pass. */
+export async function assertAgentMayReadCard(tdb, cdb, actor, id) {
+  if (!actor || actor.kind !== "agent") return;
+  const row = Number.isInteger(id)
+    ? (await tdb.execute({ sql: "SELECT project_id, board_id FROM tasks_items WHERE id=?", args: [id] })).rows[0]
+    : null;
+  const ids = await agentProjectIds(cdb, actor);
+  if (!row || row.board_id != null || row.project_id == null || !ids.includes(Number(row.project_id))) {
+    throw fail(`not found: ${id}`, "not_found", 404);
+  }
+}
+
+/** The project an agent creates a card in: required, and in scope. */
+async function agentCreateProject(cdb, actor, requested) {
+  if (!actor || actor.kind !== "agent") return requested;
+  const ids = await agentProjectIds(cdb, actor);
+  if (requested != null && ids.includes(Number(requested))) return Number(requested);
+  throw fail("an agent can only add cards to a project the operator listed for it", "forbidden_project", 403);
+}
+
+/** Owner-only fields (a card's autonomy) are refused to bots AND agents. */
+function assertNotBotOrAgent(actor, what) {
+  assertNotBot(actor, what);
+  if (actor && actor.kind === "agent") throw fail(`only the operator can ${what}; an agent can't`, "operator_only", 403);
+}
+
 /** @param verifyActor ({botId, jobId, sig}) => boolean — the gateway injects
  *  actor-sig.mjs's verifyBoardActorSig. Absent → fail closed (unattributed).
  *  @param verifyThread ({botId, threadId, gatewayType, sig}) => boolean — the
@@ -141,6 +222,12 @@ export function resolveActor(extra, verifyActor, verifyThread) {
   const tokenAuthed = auth?.clientId === "local-mcp";
   if (tokenAuthed) {
     const headers = extra?.requestInfo?.headers || {};
+    // The agent board token: a trusted AI session, never a bot and never the owner. Decided from the
+    // token's own scope BEFORE any actor header is read, so a bot (or session) header presented with
+    // it is ignored. The X-Crow-Agent label is attribution only and grants nothing.
+    if (auth?.extra?.tokenScope === "agent") {
+      return { kind: "agent", id: agentLabel(headerValue(headers, "x-crow-agent")), jobId: null };
+    }
     const kind = headerValue(headers, "x-crow-actor-kind");
     if (kind === "bot") {
       const id = headerValue(headers, "x-crow-actor-id");
@@ -334,7 +421,7 @@ async function dispatchUnarchive(tdb, id, actor) {
 
 // ---- reads / listings ----
 
-async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject } = {}) {
+async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject, onlyProjects } = {}) {
   const archivedClause = includeArchived ? "" : " AND archived_at IS NULL";
   const boards = [];
   let projects = [];
@@ -347,6 +434,7 @@ async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject } = {}) {
   for (const p of projects) {
     // A bot sees only its own project's board (another project's name and counts are not its).
     if (onlyProject !== undefined && Number(p.id) !== onlyProject) continue;
+    if (onlyProjects && !onlyProjects.includes(Number(p.id))) continue;
     const def = await resolveBoardDef(tdb, { projectId: p.id });
     const counts = (await tdb.execute({
       sql: `SELECT status, COUNT(*) AS n FROM tasks_items WHERE board_id IS NULL AND project_id=?${archivedClause} GROUP BY status`,
@@ -359,6 +447,7 @@ async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject } = {}) {
       counts: Object.fromEntries(counts.map((r) => [r.status, Number(r.n)])),
     });
   }
+  if (onlyProjects) return boards; // an agent token sees project cards only, never a tracker board
   const slugDefs = (await tdb.execute({
     sql: "SELECT id, slug, display_name, status_values, terminal_values FROM board_defs WHERE slug IS NOT NULL ORDER BY slug",
     args: [],
@@ -377,10 +466,18 @@ async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject } = {}) {
   return boards;
 }
 
-async function listItemsImpl(tdb, f, actor = null, botProject = null) {
+async function listItemsImpl(tdb, f, actor = null, botProject = null, agentProjects = null) {
   const clauses = [];
   const args = [];
   let boardId = null;
+  if (agentProjects) {
+    // An agent lists project cards in its scope only: no tracker boards, and a project outside the
+    // scope lists nothing. Filtered in SQL so a limit or filter never applies to a wider set first.
+    if (f.slug || f.board_id != null) return { count: 0, items: [] };
+    if (f.project_id != null && !agentProjects.includes(Number(f.project_id))) return { count: 0, items: [] };
+    if (!agentProjects.length) return { count: 0, items: [] };
+    clauses.push(`project_id IN (${agentProjects.map(() => "?").join(",")})`); args.push(...agentProjects);
+  }
   if (f.slug) {
     const row = (await tdb.execute({ sql: "SELECT id FROM board_defs WHERE slug=?", args: [f.slug] })).rows[0];
     if (!row) throw fail(`tracker not found: ${f.slug}`, "not_found", 404);
@@ -479,7 +576,8 @@ export function createBoardMcpServer(options = {}) {
     async ({ include_archived }, extra) => {
       const actor = resolveActor(extra);
       const onlyProject = actor.kind === "bot" && !isVoiceBotId(actor.id) ? ((await botProjectOf(cdb, actor.id)) ?? -1) : undefined;
-      return { boards: await listBoardsImpl(tdb, cdb, !!include_archived, { onlyProject }) };
+      const onlyProjects = (await agentProjectIds(cdb, actor)) || undefined;
+      return { boards: await listBoardsImpl(tdb, cdb, !!include_archived, { onlyProject, onlyProjects }) };
     });
 
   tool(server, "board_list_items",
@@ -497,14 +595,16 @@ export function createBoardMcpServer(options = {}) {
     async (args, extra) => {
       const actor = resolveActor(extra);
       const botProject = actor.kind === "bot" ? await botProjectOf(cdb, actor.id) : null;
-      return listItemsImpl(tdb, args || {}, actor, botProject);
+      return listItemsImpl(tdb, args || {}, actor, botProject, await agentProjectIds(cdb, actor));
     });
 
   tool(server, "board_get_item",
     "Get one card or tracker item by id, including its current plan head, latest results (with plan version + superseded flag), and the last 10 mutations.",
     { id: z.number().int() },
     async ({ id }, extra) => {
-      await assertBotMayReadCard(tdb, cdb, resolveActor(extra), id);
+      const actor = resolveActor(extra);
+      await assertBotMayReadCard(tdb, cdb, actor, id);
+      await assertAgentMayReadCard(tdb, cdb, actor, id);
       return getItemFullImpl(tdb, id);
     });
 
@@ -532,6 +632,11 @@ export function createBoardMcpServer(options = {}) {
     async (fields, extra) => {
       const actor = resolveActor(extra);
       const isTracker = fields.board_id != null || !!fields.slug;
+      if (actor.kind === "agent") {
+        if (isTracker) throw fail("an agent can work on project cards only, not tracker items", "forbidden_project", 403);
+        // Handing work (and its text) to a bot is the operator's call, as for a bot.
+        if (fields.assigned_bot != null && fields.assigned_bot !== "") throw fail("only the operator can assign a card to a bot; an agent can't", "operator_only", 403);
+      }
       if (fields.assigned_bot != null && fields.assigned_bot !== "") {
         if (isTracker) throw fail("assigned_bot applies to cards only, not tracker items", "bad_field", 400);
         // A bot assigns a new card to itself only: handing work (and its text) to another bot
@@ -548,13 +653,18 @@ export function createBoardMcpServer(options = {}) {
         }
         return createItem(tdb, boardId, fields, actor);
       }
-      if (fields.autonomy != null) assertNotBot(actor, "set a card's autonomy");
+      if (fields.autonomy != null) assertNotBotOrAgent(actor, "set a card's autonomy");
       assertBotCardWriteChannel(actor);
-      if (fields.parent_id != null) await assertBotMayParentUnder(tdb, cdb, actor, Number(fields.parent_id));
+      if (actor.kind === "agent") {
+        // A subtask inherits its parent's project, so the parent must be in scope; otherwise the
+        // named project must be.
+        if (fields.parent_id != null) await assertAgentMayReadCard(tdb, cdb, actor, Number(fields.parent_id));
+        else fields = { ...fields, project_id: await agentCreateProject(cdb, actor, fields.project_id) };
+      } else if (fields.parent_id != null) await assertBotMayParentUnder(tdb, cdb, actor, Number(fields.parent_id));
       else fields = { ...fields, project_id: await botCreateProject(cdb, actor, fields.project_id) };
-      // A bot's card never falls back to "the instance's only project": a bot
+      // A bot's (or agent's) card never falls back to "the instance's only project": a bot
       // with no linked project creates an unassigned card.
-      return createCard(tdb, fields, actor, { soleProjectFallback: !actor || actor.kind !== "bot" });
+      return createCard(tdb, fields, actor, { soleProjectFallback: !actor || (actor.kind !== "bot" && actor.kind !== "agent") });
     });
 
   tool(server, "board_update_item",
@@ -579,28 +689,37 @@ export function createBoardMcpServer(options = {}) {
     async ({ id, ...fields }, extra) => {
       const actor = resolveActor(extra);
       await assertBotMayWriteCard(tdb, cdb, actor, id);
+      await assertAgentMayReadCard(tdb, cdb, actor, id);
+      // Title, description, action_needed and tags (the report-pickup tag decides whether the text is
+      // quoted as untrusted) feed the dispatch brief of the bot a card is assigned
+      // to, so an agent may not change them there (moving or archiving such a card is fine).
+      if (actor.kind === "agent" && (fields.title !== undefined || fields.description !== undefined || fields.action_needed !== undefined || fields.tags !== undefined)) {
+        const row = (await tdb.execute({ sql: "SELECT assigned_bot FROM tasks_items WHERE id=?", args: [id] })).rows[0];
+        if (row && row.assigned_bot) throw fail("an agent can't change the text of a card assigned to a bot", "agent_refused", 403);
+      }
       // A bot can't raise its own card to auto (that would let it close its
       // own work unapproved), and re-parenting re-inherits the new parent's
       // project, so the new parent must be writable too.
-      if (fields.autonomy != null) assertNotBot(actor, "change a card's autonomy");
+      if (fields.autonomy != null) assertNotBotOrAgent(actor, "change a card's autonomy");
       if (fields.parent_id != null) await assertBotMayParentUnder(tdb, cdb, actor, Number(fields.parent_id));
+      if (fields.parent_id != null) await assertAgentMayReadCard(tdb, cdb, actor, Number(fields.parent_id));
       return dispatchUpdate(tdb, id, fields, actor);
     });
 
   tool(server, "board_move_item",
     "Move a card or tracker item to a new status (def-validated; stamps completed_at on terminal transitions).",
     { id: z.number().int(), status: z.string() },
-    async ({ id, status }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); return dispatchMove(tdb, cdb, id, status, actor); });
+    async ({ id, status }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); await assertAgentMayReadCard(tdb, cdb, actor, id); return dispatchMove(tdb, cdb, id, status, actor); });
 
   tool(server, "board_archive_item",
     "Archive a card or tracker item (present-but-hidden; refuses a locked card).",
     { id: z.number().int() },
-    async ({ id }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); return dispatchArchive(tdb, cdb, id, actor); });
+    async ({ id }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); await assertAgentMayReadCard(tdb, cdb, actor, id); return dispatchArchive(tdb, cdb, id, actor); });
 
   tool(server, "board_unarchive_item",
     "Unarchive a previously archived card or tracker item.",
     { id: z.number().int() },
-    async ({ id }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); return dispatchUnarchive(tdb, id, actor); });
+    async ({ id }, extra) => { const actor = resolveActor(extra); await assertBotMayWriteCard(tdb, cdb, actor, id); await assertAgentMayReadCard(tdb, cdb, actor, id); return dispatchUnarchive(tdb, id, actor); });
 
   // Track 1 review fix wave (Finding 2): plans are a CARD concept (D-T1.4) —
   // plan-service itself trusts item_id blindly (no existence/kind check), so
@@ -616,7 +735,9 @@ export function createBoardMcpServer(options = {}) {
     async ({ item_id }, extra) => {
       // A card the bot may not read is answered as a missing one, before any
       // plan row is looked at.
-      await assertBotMayReadCard(tdb, cdb, resolveActor(extra), item_id);
+      const actor = resolveActor(extra);
+      await assertBotMayReadCard(tdb, cdb, actor, item_id);
+      await assertAgentMayReadCard(tdb, cdb, actor, item_id);
       if (!(await getCard(tdb, item_id))) throw fail(`not found: ${item_id}`, "not_found", 404);
       return { current: await getCurrentPlan(tdb, item_id), versions: await listPlans(tdb, item_id) };
     });
@@ -708,7 +829,15 @@ export function createBoardMcpServer(options = {}) {
       // put its question in a chat it is not in.
       const actor = resolveActor(extra);
       const source = actor.thread && actor.thread.gateway === "perch" ? { thread_id: actor.thread.id } : undefined;
-      const projectId = await botCreateProject(cdb, actor, project_id);
+      if (actor.kind === "agent") {
+        // The follow-up card an option creates may name a bot; handing work to a bot is the operator's call.
+        for (const o of decision?.options || []) {
+          if (o && o.then && o.then.create_card && o.then.create_card.assign_bot) {
+            throw fail("only the operator can assign a card to a bot; an agent can't", "operator_only", 403);
+          }
+        }
+      }
+      const projectId = actor.kind === "agent" ? await agentCreateProject(cdb, actor, project_id) : await botCreateProject(cdb, actor, project_id);
       return askDecision(tdb, cdb, { projectId, title, tags, decision, source }, actor);
     });
 

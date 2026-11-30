@@ -52,6 +52,7 @@ import { getOrCreateLocalInstanceId } from "./instance-registry.js";
 export const SETTINGS_TOKEN_FAMILIES = Object.freeze([
   "mcp_local_token_hash",
   "mcp_board_token_hash",
+  "mcp_agent_board_token_hash",
   "mcp_phone_token_hash",
   "mcp_artifacts_token_hash",
   "mcp_models_token_hash",
@@ -79,6 +80,7 @@ export const SETTINGS_TOKEN_FAMILIES = Object.freeze([
  */
 export const RAW_TOKEN_FILES = Object.freeze({
   mcp_board_token_hash: "board-token",
+  mcp_agent_board_token_hash: join("secrets", "agent-board-token"),
   mcp_phone_token_hash: "phone-token",
   mcp_artifacts_token_hash: "artifacts-token",
   mcp_models_token_hash: "models-token",
