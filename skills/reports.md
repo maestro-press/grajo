@@ -77,7 +77,7 @@ names below and nothing else.
 
 | Block | Kind | Settings | Use |
 |---|---|---|---|
-| `http_json` | source | `url`, `method: "GET"`, `itemsPath`, `credential: {host}`, `userAgent` | One JSON document from an approved site, at most 5000 items. `itemsPath` is a dotted path to the array (`data.items`); empty means the document is the array. |
+| `http_json` | source | `url`, `method: "GET"`, `itemsPath` or `columns: {path, keys?}`, `credential: {host}`, `userAgent` | One JSON document from an approved site, at most 5000 items. `itemsPath` is a dotted path to the array (`data.items`); empty means the document is the array. `columns` (instead of `itemsPath`) reads JSON whose fields are parallel arrays (SEC `filings.recent`): row i is the i-th element of each array at `path` (every array member, or just the named `keys`; at most 64 columns either way, else `columns_too_many`); the block refuses with `columns_not_found` (no object or no arrays at `path`), `columns_key_missing` (a named key absent or not an array), `columns_ragged` (arrays of different lengths) or `columns_unsafe_key` (`__proto__`, `constructor` or `prototype` among the inferred columns). |
 | `rss` | source | `url` | One RSS 2.0 or Atom feed from an approved site, at most 500 items. |
 | `mail_alerts` | source | `accountId`, `label` or `folder`, `sinceDays` | Messages from one folder of the report's own mail account, newest first, at most 100. Exactly one of `label` and `folder`; `sinceDays` is 1 to 60. An account with no read path answers its own sentence. |
 | `workspace_file` | source | `path` | A CSV or JSON file inside the project workspace. The path is relative, with no `..` and no leading `/`. At most 5 MB and 5000 items. |

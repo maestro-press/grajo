@@ -927,6 +927,8 @@ test("sourcesHash ignores filter, sort and present changes and moves on any sour
     ["url query", { url: "https://api.example.com/items?page=2" }],
     ["url host", { url: "https://listing.example.com/items?page=1" }],
     ["itemsPath", { url: FEED_URL, itemsPath: "data.items" }],
+    ["columns", { url: FEED_URL, columns: { path: "filings.recent" } }],
+    ["columns keys", { url: FEED_URL, columns: { path: "filings.recent", keys: ["form"] } }],
   ]) {
     const edit = await save([
       { ...FEED_BLOCK, settings },
