@@ -60,6 +60,7 @@ import {
   pauseReport, proposeRecipient, refuseRecipient, resumeReport, revokeRecipient, updateSettings,
 } from "../reports/approvals.js";
 import { buildApprovalsDeps } from "../reports/approvals-deps.js";
+import { validateRecipe } from "../reports/blocks/index.js";
 import { buildReportCardView, computeReportChanges } from "../reports/card-view.js";
 import { deleteReport } from "../reports/delete.js";
 import { revokeLinkTokens } from "../reports/links.js";
@@ -183,6 +184,26 @@ const STATUS_BY_CODE = Object.freeze({
   report_busy: 409,
   keychain_disconnect_failed: 409,
 });
+
+/** The most problems one refused save lists. */
+const RECIPE_PROBLEMS_MAX = 20;
+
+/**
+ * The validator's problem paths for a recipe the save refused, each a short token with no recipe value in
+ * it. A refusal the validator does not name (too many blocks) falls back to the error's own detail token.
+ */
+function recipeProblems(recipe, err) {
+  let found = [];
+  try {
+    found = validateRecipe(recipe);
+  } catch {
+    found = [];
+  }
+  if (!found.length && err && typeof err.detail === "string") found = [err.detail];
+  return found
+    .filter((token) => typeof token === "string" && token.length <= 80)
+    .slice(0, RECIPE_PROBLEMS_MAX);
+}
 
 function messageFor(code) {
   return FIXED_TEXT[code] || FIXED_TEXT.internal;
@@ -459,11 +480,21 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
     if (typeof body !== "object" || Array.isArray(body) || body.recipe == null) {
       return sendError(res, 400, "bad_input");
     }
-    const saved = await ownerSaveRecipe(db, approvalsDeps, {
-      reportId: id,
-      recipe: body.recipe,
-      actor: { kind: "owner" },
-    });
+    let saved;
+    try {
+      saved = await ownerSaveRecipe(db, approvalsDeps, {
+        reportId: id,
+        recipe: body.recipe,
+        actor: { kind: "owner" },
+      });
+    } catch (err) {
+      if (!err || err.code !== "bad_recipe") throw err;
+      // The refused recipe's problems, as the validator's own paths ("blocks[2].type_unknown"): field
+      // names and block positions, never a value from the recipe. The Reports page words them.
+      logCode("PUT /:id/recipe", err);
+      const errors = recipeProblems(body.recipe, err);
+      return res.status(400).json({ error: "bad_recipe", message: messageFor("bad_recipe"), errors });
+    }
     res.json(saved);
   }));
 

@@ -597,11 +597,23 @@ test("go-live needs expectedSenderAccountId", async () => {
 test("a bad recipe is a 400 from the save", async () => {
   const world = await setup();
   const report = await prepareReport(world.db);
-  for (const recipe of [{ blocks: "nope" }, { blocks: [{ nope: true }] }, "a string"]) {
+  const expected = [
+    [{ blocks: "nope" }, ["blocks"]],
+    [{ blocks: [{ nope: true }] }, ["blocks[0].type", "blocks[0].id", "blocks[0].settings"]],
+    ["a string", ["recipe"]],
+  ];
+  for (const [recipe, errors] of expected) {
     const r = await put(`${reportPath(report.id)}/recipe`, { recipe });
     assert.equal(r.status, 400, `${JSON.stringify(recipe)}: ${r.status} ${r.text}`);
-    assert.deepEqual(r.json, { error: "bad_recipe", message: "That report recipe is not valid." });
+    // The sentence is fixed; the problem paths ride beside it so the Reports page can word each one.
+    assert.deepEqual(r.json, { error: "bad_recipe", message: "That report recipe is not valid.", errors });
   }
+  const twice = await put(`${reportPath(report.id)}/recipe`, {
+    recipe: { blocks: [{ id: "a", type: "nope", settings: {} }, { id: "a", type: "filter", settings: {} }] },
+  });
+  assert.equal(twice.status, 400);
+  assert.ok(twice.json.errors.includes("blocks[0].type_unknown"), twice.text);
+  assert.ok(twice.json.errors.includes("blocks[1].id_duplicate"), twice.text);
   const missingBody = await put(`${reportPath(report.id)}/recipe`, {});
   assert.equal(missingBody.status, 400);
   assert.equal(missingBody.json.error, "bad_input");

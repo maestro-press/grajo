@@ -112,6 +112,12 @@ export function projectReportsCss() {
   body.shell .rp-status { margin: 0; font-size: 0.85rem; color: var(--crow-text-secondary); }
   body.shell .rp-status--error { color: var(--crow-error); }
   body.shell .rp-status:empty { display: none; }
+  body.shell .rp-new > summary { list-style: none; cursor: pointer; width: fit-content; }
+  body.shell .rp-new > summary::-webkit-details-marker { display: none; }
+  body.shell .rp-form.rp-new-form { margin-top: 10px; flex-direction: column; align-items: stretch; }
+  body.shell .rp-textarea { min-height: 10rem; resize: vertical; font-family: monospace; }
+  body.shell .rp-errors { margin: 0; padding-left: 1.2rem; color: var(--crow-error); font-size: 0.85rem; }
+  body.shell .rp-errors:empty { display: none; }
   /* The page draws its own header (the project, the title, the status): the layout's title stays for
      screen readers only (visually hidden, never display:none). */
   body.shell:has([data-rp]) .content-header h2 {
