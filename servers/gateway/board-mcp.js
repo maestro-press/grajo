@@ -28,7 +28,11 @@
  * same req.auth via local-token.js's localOperatorAuth()) MAY override to a
  * 'bot' actor via X-Crow-Actor-Kind: bot + X-Crow-Actor-Id + X-Crow-Job-Id.
  * Any non-token caller (OAuth, peer-instance) always gets 'session' — headers
- * are never honored off the token rail.
+ * are never honored off the token rail. A 'session' actor also carries the
+ * credential that authenticated it (`clientId`, and `tokenScope` for a
+ * path-scoped token), because card-service.js's create rows record that caller:
+ * 'session' alone cannot tell the operator's full local token from a peer's or
+ * an OAuth client's request, and board_dispatch_card must (cardCreatorVerdict).
  *
  * S5 (2026-10-02): the bot's id and job id are honoured ONLY with a valid
  * X-Crow-Actor-Sig (scripts/pi-bots/actor-sig.mjs signBoardActor, keyed by
@@ -44,6 +48,19 @@
  *    unattributed: that token is only ever handed to bots, so stripping the
  *    headers must not turn a bot into the owner 'session';
  *  - the operator's full local token with no actor headers → 'session'.
+ *
+ * board_dispatch_card (queue item 22): the owner's ONLY here-verb is the full
+ * local token, never the board token (it is minted into every bot's .mcp.json),
+ * never a peer or OAuth client, never a bot actor — see
+ * assertOwnerDispatchCaller. The card must also have been CREATED BY THE OWNER
+ * (cardCreatorVerdict reads the card's first board_mutations `create` row; no
+ * row = unknown creator = refused, and a `session` row counts only when it
+ * records the operator's own token as its caller). The dispatch itself is
+ * give-service's giveCard, the same function POST
+ * /dashboard/perch-api/cards/:id/give runs, so the two paths can never gate
+ * differently. The turn the dispatch STARTS is never the owner's (principal
+ * "other"): a bearer token is not a dashboard session, so the bot works the card
+ * as it would for a non-owner request.
  *
  * Error idiom: every service throws `Object.assign(new Error(msg), {code,
  * http})` (card-service.js's `fail()`). `tool()` below catches that and
@@ -77,6 +94,9 @@ import { assertAssignableBot } from "./board/bot-lookup.js";
 import { resolveCrowHome } from "../shared/crow-home.js";
 import { readAgentBoardProjects, warnAgentBoardScope } from "../shared/agent-board-scope.js";
 import { offerCard } from "./board/offer-service.js";
+// Queue item 22: board_dispatch_card is the board MCP's thin front for the
+// dashboard's "Give to…" core — never a second copy of it.
+import { loadDispatchableCard, giveCard } from "./board/give-service.js";
 import { withWriteContext, botActorWriteContext } from "../shared/history/write-context.js";
 
 const TASKS_DB = tasksDbPath();
@@ -220,6 +240,12 @@ function assertNotBotOrAgent(actor, what) {
 export function resolveActor(extra, verifyActor, verifyThread) {
   const auth = extra?.authInfo;
   const tokenAuthed = auth?.clientId === "local-mcp";
+  // What authenticated a non-bot caller: the client id ("local-mcp" for either
+  // static token, "instance:<id>" for a paired peer, the OAuth client's own id)
+  // and, for a path-scoped static token, its scope. card-service.js writes these
+  // into a card's create row, so "who made this card" survives the round trip.
+  const clientId = typeof auth?.clientId === "string" && auth.clientId.trim() !== "" ? auth.clientId.trim() : null;
+  const tokenScope = auth?.extra?.tokenScope == null ? null : String(auth.extra.tokenScope);
   if (tokenAuthed) {
     const headers = extra?.requestInfo?.headers || {};
     // The agent board token: a trusted AI session, never a bot and never the owner. Decided from the
@@ -251,7 +277,7 @@ export function resolveActor(extra, verifyActor, verifyThread) {
     }
     if (auth?.extra?.tokenScope === "board") return { ...UNATTRIBUTED_BOT };
   }
-  return { kind: "session", id: null, jobId: null };
+  return { kind: "session", id: null, jobId: null, clientId, tokenScope };
 }
 // Module-level alias: createBoardMcpServer shadows the name with a closure
 // that binds its injected verifier.
@@ -419,6 +445,132 @@ async function dispatchUnarchive(tdb, id, actor) {
   throw fail(`not found: ${id}`, "not_found", 404);
 }
 
+// ---- board_dispatch_card (queue item 22) ----
+
+/** The interactive engine, asynchronously and lazily. give-service's dispatch
+ *  core calls this only once its own checks pass (engine ready, the bot has a
+ *  Perch channel), so a refused dispatch never mints the process singleton —
+ *  same accessor and same reason as the voice hand-off's own defaultEngine. */
+async function defaultEngine() {
+  const { getInteractiveEngine } = await import("../perch-interactive.js");
+  return getInteractiveEngine();
+}
+
+/**
+ * Who may dispatch a card through MCP: the OWNER only, and on this mount there
+ * is exactly one credential that is the owner's alone — the operator's full
+ * local token. localTokenAuthMiddleware synthesizes `clientId: 'local-mcp'`
+ * for it, and marks every PATH-SCOPED token with `auth.extra.tokenScope`.
+ *
+ * Refused, each with its own reason:
+ *  - the BOARD token (tokenScope 'board'): it is minted into every bot's
+ *    .mcp.json, so it is not the operator's own; a bot holding it must not be
+ *    able to dispatch work to itself or to another bot;
+ *  - a paired peer (`clientId: 'instance:<id>'`) or an OAuth client: signed in,
+ *    but not the local owner — a peer may not make this box start a bot;
+ *  - any OTHER scoped token (a phone/artifacts/secrets one could never
+ *    authenticate on this mount, but the rule is the rule: only the full
+ *    token is the operator's);
+ *  - any caller whose resolved actor is a BOT — a signed bot actor, or bot
+ *    headers resolveActor already downgraded to an unattributed bot (fail
+ *    closed: an unsigned claim proves nothing).
+ * A caller that fails any of these gets 403 owner_only and NOTHING is written.
+ */
+export function assertOwnerDispatchCaller(extra, actor) {
+  const auth = extra?.authInfo;
+  const scope = auth?.extra?.tokenScope;
+  if (scope === "board") {
+    throw fail("the board token cannot dispatch cards: it is shared with every bot — use the operator's own token", "owner_only", 403);
+  }
+  if (!auth || auth.clientId !== "local-mcp" || scope != null) {
+    throw fail("only the operator can dispatch a card to a bot", "owner_only", 403);
+  }
+  if (actor?.kind !== "session") {
+    throw fail("a bot cannot dispatch a card through this tool; ask the operator", "owner_only", 403);
+  }
+}
+
+/**
+ * Who created this card? A card has no created_by column — the board's
+ * provenance table is its only creator record, so the creator is the FIRST
+ * `create` row in board_mutations (card-service.js's recordMutation writes
+ * exactly one, from the actor that called createCard/createItem). Four
+ * verdicts, because "not the owner" and "nobody can tell" deserve different
+ * answers:
+ *
+ *  - "owner" — actor_kind 'human': the owner acting through the dashboard (its
+ *    create route, Give, Artifacts' "Create a board card", Crow's voice). A
+ *    DECISION FOLLOW-UP card, a card made by ACCEPTING a bot's offer, and a
+ *    VOICE hand-off card are all the owner's too: give-service's
+ *    createTaskForBot writes each of them as DASHBOARD_ACTOR, and every one of
+ *    them needed an owner action (an answer, a tap on Accept, a spoken yes) to
+ *    exist at all.
+ *    …or actor_kind 'session' with NO actor id AND the caller record
+ *    card-service.js now attaches to a create row ({caller: {client_id,
+ *    token_scope}}): exactly `local-mcp` with no scope — the operator's full
+ *    local token, the only credential on the board mount that is the owner's.
+ *    A peer (client_id `instance:<id>`), an OAuth client (its own client id) and
+ *    the bots' shared board token (local-mcp WITH scope "board") are refused,
+ *    which is the point: "session" alone used to mean "the owner" only because
+ *    no other caller could be told apart.
+ *  - "not_owner" — a bot made it (signed or unattributed), or the row records
+ *    another caller, or an id-carrying session row (an expiry sweep, a peer's
+ *    History restore) that is not the owner. Refused.
+ *  - "legacy" — a `session`/NULL create row with NO caller record: written
+ *    before Crow recorded who made cards (or by a History restore, which
+ *    deliberately writes no caller). It is ambiguous, and the rule is
+ *    "owner-created only", so it FAILS CLOSED and the caller is pointed at the
+ *    dashboard instead.
+ *  - "unrecorded" — NO create row at all: a legacy card from before
+ *    board_mutations existed, a card instance-sync applied from a paired peer, a
+ *    Monday-sync item, anything inserted straight into the store. Refused.
+ *
+ * Fails closed on an unreadable store ("unrecorded"). Note Artifacts' own
+ * needs_link gate (board/artifact-card.js cardMadeByOwner) is deliberately
+ * STRICTER — 'human' only — because it is about a bot's card-bound write, not
+ * dispatch.
+ *
+ * @returns {Promise<"owner"|"not_owner"|"legacy"|"unrecorded">}
+ */
+export async function cardCreatorVerdict(tdb, cardId) {
+  if (!Number.isInteger(cardId)) return "unrecorded";
+  try {
+    const r = (await tdb.execute({
+      sql: "SELECT actor_kind, actor_id, detail_json FROM board_mutations WHERE item_id=? AND verb='create' ORDER BY id LIMIT 1",
+      args: [cardId],
+    })).rows[0];
+    if (!r) return "unrecorded";
+    if (r.actor_kind === "human") return "owner";
+    if (r.actor_kind !== "session" || r.actor_id != null) return "not_owner";
+    const caller = callerOfMutation(r.detail_json);
+    if (caller === null) return "legacy";
+    return caller.clientId === "local-mcp" && caller.tokenScope === null ? "owner" : "not_owner";
+  } catch {
+    return "unrecorded";
+  }
+}
+
+/** The `caller` card-service.js writes into a create row's detail, or null when
+ *  the row carries none (every writer before this, and every non-token one now).
+ *  Anything malformed is null: an unreadable provenance record proves nothing. */
+function callerOfMutation(detailJson) {
+  try {
+    const d = JSON.parse(detailJson == null || detailJson === "" ? "{}" : String(detailJson));
+    const c = d && typeof d === "object" && d.caller && typeof d.caller === "object" ? d.caller : null;
+    if (!c) return null;
+    const clientId = typeof c.client_id === "string" && c.client_id.trim() !== "" ? c.client_id.trim() : null;
+    if (clientId === null) return null;
+    return { clientId, tokenScope: c.token_scope == null ? null : String(c.token_scope) };
+  } catch {
+    return null;
+  }
+}
+
+/** The boolean form of cardCreatorVerdict: did the owner create this card? */
+export async function cardCreatedByOperator(tdb, cardId) {
+  return (await cardCreatorVerdict(tdb, cardId)) === "owner";
+}
+
 // ---- reads / listings ----
 
 async function listBoardsImpl(tdb, cdb, includeArchived, { onlyProject, onlyProjects } = {}) {
@@ -556,6 +708,10 @@ async function briefingSnapshotImpl(tdb) {
 export function createBoardMcpServer(options = {}) {
   const tdb = options.tdb || createDbClient(TASKS_DB);
   const cdb = options.cdb || createDbClient();
+  // Queue item 22: board_dispatch_card's engine getter. The gateway injects
+  // nothing (the default lazily resolves the process singleton, only once a
+  // dispatch can actually run); a test injects a fake so no pi child spawns.
+  const getEngine = typeof options.getEngine === "function" ? options.getEngine : defaultEngine;
   // S5: every handler resolves its actor through the injected verifier.
   const verifyActor = options.verifyActor;
   const verifyThread = options.verifyThread;
@@ -927,6 +1083,59 @@ export function createBoardMcpServer(options = {}) {
       }
       const p = (await cdb.execute({ sql: "SELECT name FROM project_spaces WHERE id=?", args: [r.projectId] })).rows[0];
       return { offered: true, offer_id: r.offerId, project: { id: r.projectId, name: p ? String(p.name) : null }, duplicate: r.duplicate };
+    });
+
+  // Queue item 22 (operator decision 2026-11-18): the owner may DISPATCH a card
+  // to a bot from MCP — put it on the bot's board and start the bot on it. The
+  // give itself is give-service's giveCard, the SAME function the dashboard's
+  // POST /cards/:id/give runs (start:true), so the two cannot gate differently;
+  // no new grant or permission type is introduced: the right to dispatch is the
+  // owner's own token plus having created the card.
+  tool(server, "board_dispatch_card",
+    "Dispatch a card to a bot: put it on the bot's board and start the bot on it right away. Only for a card YOU created — a card made by a bot, by a paired peer or an OAuth client, or a synced item (no creator record) is refused, as is an archived, locked or finished card; so is a card from before Crow recorded who made cards (give that one from the dashboard instead). Only the operator's own token may call this: never a bot, never the shared board token, never a peer, never another mount's scoped token. The started turn is NOT the owner's: the bot works the card as it would for a non-owner request, so it cannot act with owner-only rights in that turn. The bot must exist, be enabled and have a board (400 bot_unavailable, 409 no_board). The card keeps its gated autonomy, so the bot's result still waits for your approval. Giving a card already assigned to that same bot is harmless (nothing is written twice); a card something is already working is 409 locked. An answer of started:false with a code means the card was given but the bot could not be started (engine_required, perch_not_attached, interactive_capacity, ...) — the card stays on its board.",
+    {
+      card_id: z.number().int().describe("The id of a card you created (not a tracker item)"),
+      bot_id: z.string().min(1).max(100).describe("The bot to put the card on and start"),
+      note: z.string().optional().describe("Optional first-turn text for the bot (the card's brief is already carried)"),
+    },
+    async ({ card_id, bot_id, note }, extra) => {
+      assertOwnerDispatchCaller(extra, resolveActor(extra));
+      // Card eligibility first, so a missing/archived card answers 404/409 rather
+      // than a policy refusal. giveCard re-reads the same row (one indexed read)
+      // and owns every check after this one.
+      await loadDispatchableCard(tdb, card_id);
+      const creator = await cardCreatorVerdict(tdb, card_id);
+      // Fail closed on an ambiguous row: a create row written before the caller
+      // was recorded proves nothing, so dispatch is refused and the owner is sent
+      // to the dashboard (where their own session IS the proof).
+      if (creator === "legacy") {
+        throw fail("this card was created before Crow recorded who made cards, so there is no proof you created it — give it from the dashboard instead", "not_owner_card", 403);
+      }
+      if (creator !== "owner") {
+        throw fail("only cards you created can be dispatched from MCP", "not_owner_card", 403);
+      }
+      let engP = null;
+      const getEng = () => (engP ??= getEngine());
+      const out = await giveCard({ db: cdb, tdb }, {
+        botId: bot_id,
+        cardId: card_id,
+        start: true,
+        // Same turn-message cap the dashboard's give routes apply (a turn prompt
+        // does not get the 1mb body limit).
+        note: note == null ? "" : String(note).slice(0, 32_000),
+        // NOT the owner's turn. A bearer token proves which CREDENTIAL called, not
+        // that a person is at the keyboard: the dashboard hands "owner" only to a
+        // local PASSWORD session (isLocalPasswordSessionOn), and gives every other
+        // caller — a self-origin request, an SSO session, a peer — "other". A
+        // token on this host must not yield a STRONGER turn principal than that,
+        // so the bot works the card as it would for a non-owner request and cannot
+        // act with owner-only rights in that turn (no project service blocks, no
+        // owner-only controls).
+        principal: "other",
+        source: "board-mcp",
+        getEng,
+      });
+      return { ...out, bot_id: String(bot_id) };
     });
 
   return server;

@@ -139,6 +139,8 @@ A bot that needs you to choose between a few options can ask with a **decision c
 
 **Creating a card for a bot.** `board_create_item` accepts `assigned_bot` for cards (not tracker items). The bot must exist, be enabled and not be the voice bot, or the call is refused. The new card is **gated** by default, so it waits for your plan approval.
 
+**Dispatching a card to a bot from MCP.** `board_dispatch_card` takes a card you created, puts it on a bot's board and starts the bot on it: what **Give to…** with **Start now** does in the dashboard. Only a card you created can be dispatched. A card a bot made, one that arrived from a paired peer or a sync, or any card with no creator recorded is refused (`not_owner_card`), and so are archived, locked (something is already working it) and finished cards. Only the operator's own local token may call it, never a bot's board token and never a peer, and no new permission type is involved. The bot must exist, be enabled and have a board. The card keeps its **gated** autonomy, so the bot's result still waits for your approval. If the bot cannot be started (no Perch channel, engine not ready, at capacity), the card is still given and the answer says `started: false` with a `code`.
+
 ## Permissions and safety
 
 Every agent carries a permission policy that governs what it may do without asking:

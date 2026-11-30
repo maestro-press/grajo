@@ -1494,7 +1494,14 @@ function sourceFetchStatusOnRestore(columns, values) {
   return typeof url === "string" && url.trim() !== "" ? null : "not_applicable";
 }
 
-/** The board_mutations row for a card brought back from nothing (verb `create`). */
+/** The board_mutations row for a card brought back from nothing (verb `create`).
+ *
+ * It records NO caller (`detail_json` carries `restored_from_version`, never the
+ * `{caller: …}` tag card-service.js writes on a live create), so a restored card
+ * is not "made by" whoever ran the restore: the board's dispatch rule
+ * (board-mcp.js's cardCreatorVerdict) reads a create row with no caller as an
+ * ambiguous legacy row and refuses to dispatch it. Undoing a mistake is not the
+ * same act as making the card, and a system restore in particular is nobody's. */
 function recordCardReinsert(run, { itemId, ctx, versionId, values, columns }) {
   const boardItemId = Number(itemId);
   if (!Number.isInteger(boardItemId)) return false;

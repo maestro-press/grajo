@@ -60,11 +60,9 @@ import { cwdList, cwdRead } from "../perch-files.js";
 import { tasksDbPath } from "../../../scripts/pi-bots/instance-paths.mjs";
 import { updateCard, getCard } from "../board/card-service.js";
 import {
-  loadDispatchableCard, parseDef, dispatchCard, assertBotUnblocked, startAfterGive, giveAudit, createTaskForBot,
+  loadDispatchableCard, parseDef, dispatchCard, assertBotUnblocked, startAfterGive, giveCard, createTaskForBot,
   DASHBOARD_ACTOR,
 } from "../board/give-service.js";
-import { lockState } from "./board-lock.js";
-import { resolveBoardDef, isTerminal } from "./board-defs.js";
 import { ensureItem, assertLiveProject, threadCard } from "../../shared/shell-items.js";
 import { acceptResult, decideResult } from "../board/result-service.js";
 import { openDecisionsForThread } from "../board/decision-service.js";
@@ -347,7 +345,10 @@ function mapEngineError(res, err) {
   // Checked FIRST — an err with an explicit `.http` is authoritative over
   // whatever ERROR_MAP might otherwise guess from `.code` alone.
   if (err && Number.isInteger(err.http)) {
-    return jsonError(res, err.http, String(err.code || err.message || err));
+    // `rail` rides along for the give core's locked refusal (which rail holds
+    // the card: "session" or "job") — the same reason `detail` does below.
+    const extra = err.rail != null ? { rail: String(err.rail) } : undefined;
+    return jsonError(res, err.http, String(err.code || err.message || err), extra);
   }
   // Object.hasOwn (fix-round F2): a bare `ERROR_MAP[err.code]` is a
   // prototype-chain lookup on an object literal — an err.code of
@@ -409,33 +410,9 @@ function normalizeMessageImages(raw) {
  * started thread id for the voice hand-off, which the HTTP contract never carried. */
 function giveResponse({ threadId, ...out }) { return out; }
 
-/** Giving a parent carries its subtree: card-service keeps a child in its
- * parent's project (createCard/updateCard re-inherit it), so a parent moved
- * alone would leave its children on no board anyone renders. Every live
- * (non-archived) descendant moves to `projectId`, one updateCard (one
- * board_mutations row) each — card-service has no transaction primitive, and
- * each write is independently valid. Archived descendants (and anything
- * under them) stay put. Returns how many moved. */
-async function moveDescendants(tdb, parentId, projectId) {
-  const seen = new Set([parentId]);
-  let frontier = [parentId], n = 0;
-  while (frontier.length) {
-    const { rows } = await tdb.execute({
-      sql: `SELECT id FROM tasks_items WHERE parent_id IN (${frontier.map(() => "?").join(",")}) AND board_id IS NULL AND archived_at IS NULL`,
-      args: frontier,
-    });
-    frontier = [];
-    for (const r of rows) {
-      const id = Number(r.id);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      await updateCard(tdb, id, { project_id: projectId }, DASHBOARD_ACTOR);
-      frontier.push(id);
-      n++;
-    }
-  }
-  return n;
-}
+/** Giving a parent carries its subtree — moveDescendants now lives in
+ * board/give-service.js beside the give core (one copy for the route and the
+ * board MCP's board_dispatch_card). */
 
 // Test-only barrier (the _setWorkspaceServeBarrierForTest idiom): an async function the offer
 // accept awaits right after its claim and before its lease check, so a test can hold an accept
@@ -1010,18 +987,19 @@ export default function perchInteractiveApiRouter(dashboardAuth, { engine = getI
 
   // ---- POST /cards/:id/give — put a card on a bot's board ("Give to…") ----
   // Queue item 20, PR 2. Body {bot_id, start?, note?}. CSRF-railed (this
-  // router mounts after csrfMiddleware), session-gated, never public. Steps:
-  // the card is a live card (404/400/409 archived), top level (400
-  // bad_request for a subtask: it lives in its parent's project), not locked
-  // by a session or job (409 locked), the bot can take it (loadGiveTarget:
-  // 400 bot_unavailable / 409 no_board), not finished (409 finished:
-  // terminal on the target or current board); then ONE updateCard write
-  // (project_id + assigned_bot, one board_mutations row, autonomy untouched
-  // so it stays gated), the card's live subtree moved with it
-  // (moveDescendants), and one card_given audit row (with a children count
-  // when any moved); then, only on start:true, the dispatch core — whose
-  // engine getter is resolved only once a start can actually run. Single-operator dashboard: no project_members check, the
-  // session-authenticated operator owns the box (same as every route here).
+  // router mounts after csrfMiddleware), session-gated, never public. Every
+  // check and every write below is give-service's giveCard, which the board
+  // MCP's board_dispatch_card (queue item 22) runs too — one give, two
+  // callers: the card is a live card (404/400/409 archived), top level (400
+  // bad_request for a subtask), not locked by a session or job (409 locked +
+  // rail), the bot can take it (400 bot_unavailable / 409 no_board), not
+  // finished (409 finished); then ONE updateCard write (project_id +
+  // assigned_bot, one board_mutations row, autonomy untouched so it stays
+  // gated), the card's live subtree moved with it, and one card_given audit
+  // row; then, only on start:true, the dispatch core — whose engine getter is
+  // resolved only once a start can actually run. Single-operator dashboard: no
+  // project_members check, the session-authenticated operator owns the box
+  // (same as every route here).
   router.post(P + "/cards/:id/give", async (req, res) => {
     const cardId = /^\d+$/.test(String(req.params.id)) ? Number(req.params.id) : null;
     const body = req.body && typeof req.body === "object" ? req.body : {};
@@ -1033,23 +1011,10 @@ export default function perchInteractiveApiRouter(dashboardAuth, { engine = getI
     const ctx = { db, tdb: null };
     try {
       ctx.tdb = createDbClient(TASKS_DB);
-      const cur = await loadDispatchableCard(ctx.tdb, cardId);
-      // A subtask lives in its parent's project — give the parent instead.
-      if (cur.parent_id != null) return jsonError(res, 400, "bad_request");
-      const lock = await lockState(db, cardId);
-      if (lock.locked) return jsonError(res, 409, "locked", { rail: lock.rail });
-      const row = await loadGiveTarget(db, botId);
-      const projectId = Number(row.project_id);
-      // A finished card is not a task to give: terminal per the TARGET
-      // board's definition or the card's CURRENT one (each the builtin
-      // default when the board has none — an unassigned card's case).
-      const finished = isTerminal(await resolveBoardDef(ctx.tdb, { projectId }), cur.status)
-        || isTerminal(await resolveBoardDef(ctx.tdb, { projectId: cur.project_id }), cur.status);
-      if (finished) return jsonError(res, 409, "finished");
-      await updateCard(ctx.tdb, cardId, { project_id: projectId, assigned_bot: botId }, DASHBOARD_ACTOR);
-      const children = await moveDescendants(ctx.tdb, cardId, projectId);
-      await giveAudit(db, row, cardId, { start: body.start === true, ...(children ? { children } : {}) });
-      res.json(giveResponse(await startAfterGive(ctx, { row, getEng: resolveEngine, botId, cardId, start: body.start, note, principal: await turnPrincipal(db, req) })));
+      const out = await giveCard(ctx, {
+        botId, cardId, start: body.start, note, getEng: resolveEngine, principal: await turnPrincipal(db, req),
+      });
+      res.json(giveResponse(out));
     } catch (err) {
       mapEngineError(res, err);
     } finally {

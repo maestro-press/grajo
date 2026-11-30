@@ -16,6 +16,11 @@ import { appendAudit } from "../../shared/project-acl.js";
 import { ensureItem } from "../../shared/shell-items.js";
 import { loadGiveTarget } from "./offer-service.js";
 import { assertAssignableBot } from "./bot-lookup.js";
+// The Give core's own checks (giveCard): the dual-rail lock predicate and the
+// board def a card's status is read against — the same two modules the card
+// service itself uses, so a give cannot gate differently from a move.
+import { lockState } from "../routes/board-lock.js";
+import { resolveBoardDef, isTerminal } from "../routes/board-defs.js";
 
 /** The instance-global tasks store, resolved once at module load (same idiom
  * as bot-board-api.js's own TASKS_DB constant). */
@@ -138,9 +143,11 @@ export async function dispatchCard(ctx, { row, getEng, botId, cardId, note, skip
 /**
  * Who started the turn a dispatch starts (project services, plan decision 1
  * and rev 4 H3): REQUIRED, no default. "owner" only from the owner's own
- * dashboard (Give, dispatch); every voice hand-off passes "other" until
- * roadmap PR 10. Anything else is a programming error and throws before any
- * check or spawn, so a new caller cannot forget to say.
+ * dashboard session (Give, dispatch); every voice hand-off, and the board MCP's
+ * board_dispatch_card, passes "other" — a bearer token is not a password
+ * session, so it must never yield a stronger turn principal than the dashboard
+ * gives a non-owner caller. Anything else is a programming error and throws
+ * before any check or spawn, so a new caller cannot forget to say.
  */
 function requirePrincipal(principal) {
   if (principal !== "owner" && principal !== "other") {
@@ -162,6 +169,94 @@ export async function startAfterGive(ctx, { row, getEng, botId, cardId, start, n
   } catch (err) {
     return { ...out, code: String((err && err.code) || "start_failed") };
   }
+}
+
+/** Giving a parent carries its subtree: card-service keeps a child in its
+ * parent's project (createCard/updateCard re-inherit it), so a parent moved
+ * alone would leave its children on no board anyone renders. Every live
+ * (non-archived) descendant moves to `projectId`, one updateCard (one
+ * board_mutations row) each — card-service has no transaction primitive, and
+ * each write is independently valid. Archived descendants (and anything
+ * under them) stay put. Returns how many moved.
+ *
+ * Moved here from routes/perch-interactive-api.js together with giveCard: the
+ * give route and the board MCP's board_dispatch_card move a subtree the same
+ * way, so there is one copy of this walk. */
+export async function moveDescendants(tdb, parentId, projectId) {
+  const seen = new Set([parentId]);
+  let frontier = [parentId], n = 0;
+  while (frontier.length) {
+    const { rows } = await tdb.execute({
+      sql: `SELECT id FROM tasks_items WHERE parent_id IN (${frontier.map(() => "?").join(",")}) AND board_id IS NULL AND archived_at IS NULL`,
+      args: frontier,
+    });
+    frontier = [];
+    for (const r of rows) {
+      const id = Number(r.id);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      await updateCard(tdb, id, { project_id: projectId }, DASHBOARD_ACTOR);
+      frontier.push(id);
+      n++;
+    }
+  }
+  return n;
+}
+
+/**
+ * The Give core — "put THIS card on THAT bot's board, and (when asked) start
+ * the bot on it". POST /dashboard/perch-api/cards/:id/give and the board MCP's
+ * board_dispatch_card (queue item 22) both run THIS, so the dashboard route and
+ * the MCP verb can never gate differently. The body was the route's handler,
+ * moved here unchanged: what the route used to answer with directly is now
+ * THROWN in the {code, http, rail?} shape mapEngineError() already maps
+ * (`.http` first, `rail` alongside it), so one catch block serves both callers.
+ *
+ * Order (each refusal writes nothing):
+ *  - the card is a live card — 404 not_found, 400 bad_request for a tracker
+ *    item, 409 archived (loadDispatchableCard);
+ *  - top level — 400 bad_request for a subtask (it lives in its parent's
+ *    project, and its parent carries the move);
+ *  - not held by a live session or job — 409 locked + `rail` (the board lock);
+ *  - the bot can take it — 400 bot_unavailable / 409 no_board
+ *    (loadGiveTarget: exists, enabled, not the voice bot, a real board);
+ *  - not finished — 409 finished, terminal per the TARGET board's definition
+ *    or the card's CURRENT one (each the builtin default when the board has
+ *    none — an unassigned card's case).
+ *
+ * Then the give itself: ONE updateCard (project_id + assigned_bot, one
+ * board_mutations row, autonomy untouched so a card stays `gated`), the live
+ * subtree moved with it (moveDescendants), and one card_given audit row (with
+ * a children count when any moved; `source` tags it when the caller is not the
+ * dashboard route). A card already assigned to this bot is a no-op write
+ * (updateCard reports changed:false, so no second provenance row) — the audit
+ * row and the start still happen; a card something is already working (a live
+ * session or an unfinished job) is `locked` above, before anything is written.
+ *
+ * `ctx.db` is the crow.db client (lock + bot gate + audit); `ctx.tdb` is the
+ * caller's tasks client and is never closed here. `getEng` is the dispatch
+ * core's lazy engine getter, called only once a start can actually run.
+ */
+export async function giveCard(ctx, { botId, cardId, start = false, note, principal, source = null, getEng }) {
+  requirePrincipal(principal);
+  const cur = await loadDispatchableCard(ctx.tdb, cardId);
+  // A subtask lives in its parent's project — give the parent instead.
+  if (cur.parent_id != null) throw routeFail("a subtask lives in its parent's project — give the parent instead", "bad_request", 400);
+  const lock = await lockState(ctx.db, cardId);
+  if (lock.locked) throw Object.assign(routeFail("card is locked", "locked", 409), { rail: lock.rail });
+  const row = await loadGiveTarget(ctx.db, botId);
+  const projectId = Number(row.project_id);
+  const finished = isTerminal(await resolveBoardDef(ctx.tdb, { projectId }), cur.status)
+    || isTerminal(await resolveBoardDef(ctx.tdb, { projectId: cur.project_id }), cur.status);
+  if (finished) throw routeFail("card is finished", "finished", 409);
+  await updateCard(ctx.tdb, cardId, { project_id: projectId, assigned_bot: botId }, DASHBOARD_ACTOR);
+  const children = await moveDescendants(ctx.tdb, cardId, projectId);
+  await giveAudit(ctx.db, row, cardId, {
+    start: start === true,
+    ...(source ? { source: String(source) } : {}),
+    ...(children ? { children } : {}),
+  });
+  return startAfterGive(ctx, { row, getEng, botId, cardId, start: start === true, note, principal });
 }
 
 export function giveAudit(db, row, cardId, extra) {
