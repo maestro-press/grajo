@@ -1,0 +1,57 @@
+name: Python add-ons
+
+# The Python add-ons' own test suites (backlog #83). These are NOT part of the
+# Tests workflow on purpose: Tests is the CI floor and has no path filters, so
+# its required contexts (suite / static-checks / audit) always exist. These
+# jobs are path-filtered instead, so a change that touches neither add-on does
+# not spend a runner slot on them, and they are not branch-protection
+# contexts. coinbase/engine and phone/runner keep their own jobs in test.yml.
+#
+# Each job runs the add-on's locked dependencies (`uv run --frozen`) plus a
+# pinned pytest. Neither pyproject declares a dev extra, so pytest is added
+# with `--with` at an exact version rather than resolved freshly on each run.
+
+on:
+  pull_request:
+    paths:
+      - 'bundles/google-workspace/**'
+      - 'bundles/rookery/**'
+      - '.github/workflows/python-bundles.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'bundles/google-workspace/**'
+      - 'bundles/rookery/**'
+      - '.github/workflows/python-bundles.yml'
+
+concurrency:
+  group: python-bundles-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  google-workspace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install uv
+      - run: uv run --frozen --with pytest==9.2.0 pytest -q
+        working-directory: bundles/google-workspace
+
+  rookery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install uv
+      - run: uv run --frozen --with pytest==9.2.0 pytest -q
+        working-directory: bundles/rookery
