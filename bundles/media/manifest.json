@@ -1,7 +1,7 @@
 {
   "id": "media",
   "name": "Media Hub",
-  "version": "1.2.11",
+  "version": "1.2.12",
   "description": "News aggregation, RSS feeds, YouTube channels, podcasts, a daily spoken briefing read by the local voice, playlists, smart folders, email digests",
   "type": "mcp-server",
   "author": "Crow",
@@ -55,6 +55,7 @@
     { "name": "CROW_MEDIA_AUDIO_MAX_MB", "description": "Article audio cache size limit (MB)", "default": "500" },
     { "name": "CROW_MEDIA_TTS_DAILY_LIMIT", "description": "Daily limit on newly made article audio", "default": "50" },
     { "name": "CROW_SMTP_HOST", "description": "SMTP host for digest emails", "required": false },
+    { "name": "CROW_MEDIA_DIGEST_TO", "description": "The one address the email digest goes to (the digest never reads a recipient from the database)", "required": false },
     { "name": "CROW_SMTP_PORT", "description": "SMTP port", "default": "587", "required": false },
     { "name": "CROW_SMTP_USER", "description": "SMTP username", "required": false },
     { "name": "CROW_SMTP_PASS", "description": "SMTP password", "required": false, "secret": true },

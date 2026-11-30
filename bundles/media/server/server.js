@@ -12,6 +12,7 @@ import { z } from "zod";
 import { createDbClient, sanitizeFtsQuery, escapeLikePattern } from "./db.js";
 import { generateToken, validateToken, shouldSkipGates } from "./confirm.js";
 import { fetchAndParseFeed, buildGoogleNewsUrl, postProcessGoogleNewsItems } from "./feed-fetcher.js";
+import { digestRecipient } from "./digest.js";
 import { readFileSync } from "node:fs";
 
 /** The bundle's version, from its manifest (the installed copy's, when installed). */
@@ -1037,25 +1038,30 @@ export function createMediaServer(dbPath, options = {}) {
     "Configure email digest delivery settings.",
     {
       schedule: z.enum(["daily_morning", "daily_evening", "weekly"]).optional().describe("Delivery schedule"),
-      email: z.string().max(500).optional().describe("Recipient email address"),
+      email: z.string().max(500).optional().describe("Not settable here: the recipient is the owner's CROW_MEDIA_DIGEST_TO in the media .env. Passing it is refused."),
       custom_instructions: z.string().max(2000).optional().describe("Custom instructions for digest content"),
       enabled: z.boolean().optional().describe("Enable/disable digest delivery"),
     },
     async ({ schedule, email, custom_instructions, enabled }) => {
+      if (email !== undefined) {
+        return {
+          content: [{ type: "text", text: "The digest recipient is not set here. The owner sets CROW_MEDIA_DIGEST_TO in the media bundle's .env; nothing was changed." }],
+          isError: true,
+        };
+      }
       // Get or create preferences row
       let { rows } = await db.execute("SELECT * FROM media_digest_preferences LIMIT 1");
 
       if (rows.length === 0) {
         await db.execute({
-          sql: "INSERT INTO media_digest_preferences (schedule, email, custom_instructions, enabled) VALUES (?, ?, ?, ?)",
-          args: [schedule || "daily_morning", email || null, custom_instructions || null, enabled ? 1 : 0],
+          sql: "INSERT INTO media_digest_preferences (schedule, custom_instructions, enabled) VALUES (?, ?, ?)",
+          args: [schedule || "daily_morning", custom_instructions || null, enabled ? 1 : 0],
         });
         rows = (await db.execute("SELECT * FROM media_digest_preferences LIMIT 1")).rows;
       } else {
         const updates = [];
         const args = [];
         if (schedule !== undefined) { updates.push("schedule = ?"); args.push(schedule); }
-        if (email !== undefined) { updates.push("email = ?"); args.push(email); }
         if (custom_instructions !== undefined) { updates.push("custom_instructions = ?"); args.push(custom_instructions); }
         if (enabled !== undefined) { updates.push("enabled = ?"); args.push(enabled ? 1 : 0); }
         if (updates.length > 0) {
@@ -1069,7 +1075,7 @@ export function createMediaServer(dbPath, options = {}) {
       return {
         content: [{
           type: "text",
-          text: `Digest settings:\n  Schedule: ${pref.schedule}\n  Email: ${pref.email || "(not set)"}\n  Enabled: ${pref.enabled ? "yes" : "no"}\n  Custom instructions: ${pref.custom_instructions || "(none)"}\n  Last sent: ${pref.last_sent || "never"}\n\nRequires SMTP configured in .env (CROW_SMTP_HOST, etc.) and nodemailer installed.`,
+          text: `Digest settings:\n  Schedule: ${pref.schedule}\n  Recipient: ${digestRecipient() || "(not set: the owner sets CROW_MEDIA_DIGEST_TO in the media .env)"}\n  Enabled: ${pref.enabled ? "yes" : "no"}\n  Custom instructions: ${pref.custom_instructions || "(none)"}\n  Last sent: ${pref.last_sent || "never"}\n\nRequires SMTP configured in .env (CROW_SMTP_HOST, etc.) and nodemailer installed.`,
         }],
       };
     }

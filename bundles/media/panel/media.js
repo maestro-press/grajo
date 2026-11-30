@@ -473,20 +473,20 @@ export default {
       }
 
       if (action === "save_digest_settings") {
-        const email = (req.body.digest_email || "").trim();
+        // The recipient is not a setting here: it is CROW_MEDIA_DIGEST_TO in the media .env (S18).
         const schedule = req.body.digest_schedule || "daily_morning";
         const enabled = req.body.digest_enabled === "1" ? 1 : 0;
 
-        const { rows } = await db.execute("SELECT id FROM media_digest_preferences LIMIT 1");
+        const { rows } = await db.execute("SELECT id FROM media_digest_preferences ORDER BY id LIMIT 1");
         if (rows.length > 0) {
           await db.execute({
-            sql: "UPDATE media_digest_preferences SET email = ?, schedule = ?, enabled = ? WHERE id = ?",
-            args: [email || null, schedule, enabled, rows[0].id],
+            sql: "UPDATE media_digest_preferences SET schedule = ?, enabled = ? WHERE id = ?",
+            args: [schedule, enabled, rows[0].id],
           });
         } else {
           await db.execute({
-            sql: "INSERT INTO media_digest_preferences (email, schedule, enabled) VALUES (?, ?, ?)",
-            args: [email || null, schedule, enabled],
+            sql: "INSERT INTO media_digest_preferences (schedule, enabled) VALUES (?, ?)",
+            args: [schedule, enabled],
           });
         }
         return res.redirectAfterPost("/dashboard/media?tab=folders");
@@ -1153,9 +1153,8 @@ export default {
         <form method="POST" style="display:flex;gap:0.5rem;align-items:end;flex-wrap:wrap">
           <input type="hidden" name="action" value="save_digest_settings">
           <div style="flex:1;min-width:150px">
-            <label style="display:block;font-size:0.75rem;color:var(--crow-text-muted);margin-bottom:4px">Email</label>
-            <input type="email" name="digest_email" value="${escapeHtml(digest.email || "")}" placeholder="your@email.com"
-                   style="width:100%;padding:0.45rem;background:var(--crow-bg-deep);border:1px solid var(--crow-border);border-radius:4px;color:var(--crow-text);font-size:0.8rem;box-sizing:border-box">
+            <span style="display:block;font-size:0.75rem;color:var(--crow-text-muted);margin-bottom:4px">Sent to</span>
+            <span style="font-size:0.8rem;color:var(--crow-text)">the address in CROW_MEDIA_DIGEST_TO</span>
           </div>
           <select name="digest_schedule" style="padding:0.45rem;background:var(--crow-bg-deep);border:1px solid var(--crow-border);border-radius:4px;color:var(--crow-text);font-size:0.8rem">
             <option value="daily_morning" ${digest.schedule === "daily_morning" ? "selected" : ""}>Daily (morning)</option>
@@ -1167,7 +1166,7 @@ export default {
           </label>
           <button type="submit" class="btn btn-primary">Save</button>
         </form>
-        <p style="font-size:0.75rem;color:var(--crow-text-muted);margin:0.5rem 0 0">Requires SMTP configuration and nodemailer. See .env.example.</p>
+        <p style="font-size:0.75rem;color:var(--crow-text-muted);margin:0.5rem 0 0">Set the address as CROW_MEDIA_DIGEST_TO in the media add-on's .env. Requires SMTP configuration and nodemailer. See .env.example.</p>
       </div>`;
 
       tabContent = createForm + listHtml + digestForm;

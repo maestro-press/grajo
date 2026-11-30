@@ -4430,7 +4430,7 @@
     {
       "id": "media",
       "name": "Media Hub",
-      "version": "1.2.11",
+      "version": "1.2.12",
       "description": "News aggregation, RSS feeds, YouTube channels, podcasts, a daily spoken briefing read by the local voice, playlists, smart folders, email digests",
       "type": "mcp-server",
       "author": "Crow",
@@ -4641,6 +4641,11 @@
         {
           "name": "CROW_SMTP_HOST",
           "description": "SMTP host for digest emails",
+          "required": false
+        },
+        {
+          "name": "CROW_MEDIA_DIGEST_TO",
+          "description": "The one address the email digest goes to (the digest never reads a recipient from the database)",
           "required": false
         },
         {
