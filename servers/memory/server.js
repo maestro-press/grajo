@@ -958,7 +958,7 @@ export function createMemoryServer(dbPath, options = {}) {
   // the bot-shell path today.
   const WRITING_STYLE_KEY = "writing_style";
   const WRITING_STYLE_REFUSAL = "The writing rules can only be changed by the operator, from the dashboard (Skills, Writing rules).";
-  const writingStyleRefusal = () => ({ content: [{ type: "text", text: WRITING_STYLE_REFUSAL }] });
+  const writingStyleRefusal = () => ({ content: [{ type: "text", text: WRITING_STYLE_REFUSAL }], isError: true });
 
   // A paired instance is refused explicitly: resolveCallActor maps it to unknown
   // (never widened to the owner), so the resolved actor alone cannot tell a peer
@@ -1138,7 +1138,7 @@ export function createMemoryServer(dbPath, options = {}) {
 
       // Protected sections can have scoped overrides but not new global entries
       if (PROTECTED_SECTIONS.includes(section_key) && !device_id && scopedProjectId == null) {
-        return { content: [{ type: "text", text: `Cannot create section with protected key "${section_key}". Use crow_update_context_section to modify it.` }] };
+        return { content: [{ type: "text", text: `Cannot create section with protected key "${section_key}". Use crow_update_context_section to modify it.` }], isError: true };
       }
 
       try {
@@ -1633,7 +1633,7 @@ export function createMemoryServer(dbPath, options = {}) {
       });
 
       if (!result) {
-        return { content: [{ type: "text", text: `Notification type "${type}" is disabled in user preferences.` }] };
+        return { content: [{ type: "text", text: `Notification type "${type}" is disabled in user preferences. The owner can turn it on with crow_notification_settings (action set, types_enabled).` }], isError: true };
       }
 
       return { content: [{ type: "text", text: `Notification created (id: ${result.id}, type: ${type}, priority: ${priority})` }] };
