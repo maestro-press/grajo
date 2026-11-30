@@ -759,7 +759,9 @@ export async function runSync(db, config) {
           continue;
         }
         const items = await pullBoardItems(token, board.board_id, board.group_ids);
-        if (board.target.kind === "tracker") {
+        // the path is chosen by mode, never by target: a mirror board can only reach the pull-only code
+        if (board.mode === "mirror") {
+          if (board.target.kind !== "tracker") throw new Error("mirror mode needs a tracker target; board not synced");
           if (!tdb) tdb = createTasksDbClient(config);
           if (!tdb) throw new Error("tasks.db not found (tracker target needs the tasks bundle)");
           await syncMirrorBoard(db, tdb, board, items, totals);

@@ -75,6 +75,10 @@ export function validateSyncConfig(parsed) {
     if (b.mode === "twoway" && t?.kind !== "kanban") {
       errors.push(`${at}: twoway mode requires a kanban target (trackers are mirror-only)`);
     }
+    if (b.mode === "mirror" && t?.kind !== "tracker") {
+      // mirror is pull-only; a kanban target would run the two-way path and write to Monday
+      errors.push(`${at}: mirror mode requires a tracker target (a kanban target would push to Monday)`);
+    }
 
     if (b.column_map !== undefined) {
       if (!b.column_map || typeof b.column_map !== "object" || Array.isArray(b.column_map)) {
