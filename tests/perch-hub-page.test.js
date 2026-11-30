@@ -356,7 +356,7 @@ test("the chat column is a tablist of four labelled tabs over four panels", asyn
   const { perchHubContent } = await import("../servers/gateway/dashboard/perch-hub/html.js");
   const html = perchHubContent("en");
   assert.ok(/id="perch-tabs"[^>]*role="tablist"/.test(html));
-  for (const name of ["chat", "session", "files", "activity"]) {
+  for (const name of ["chat", "session", "files", "board"]) {
     // Attribute order inside the tag is the markup's business, not the
     // test's — match the tag, then assert each attribute on it.
     const tag = (html.match(new RegExp(`<button[^>]*id="perch-tab-btn-${name}"[^>]*>`)) || [null])[0];
@@ -374,7 +374,7 @@ test("the chat column is a tablist of four labelled tabs over four panels", asyn
   // flips aria-selected from there.
   const chatTag = html.match(/<button[^>]*id="perch-tab-btn-chat"[^>]*>/)[0];
   assert.ok(chatTag.includes('aria-selected="true"'));
-  for (const name of ["session", "files", "activity"]) {
+  for (const name of ["session", "files", "board"]) {
     const tag = html.match(new RegExp(`<button[^>]*id="perch-tab-btn-${name}"[^>]*>`))[0];
     assert.ok(tag.includes('aria-selected="false"'));
     const sec = html.match(new RegExp(`<section[^>]*id="perch-tab-${name}"[^>]*>`))[0];

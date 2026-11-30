@@ -15,7 +15,7 @@ const TAB_ICONS = {
   chat: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-8 8H4l2-3a8 8 0 1 1 15-5z"/></svg>`,
   session: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 9h20"/><circle cx="8" cy="9" r="2.4" fill="currentColor" stroke="none"/><path d="M4 20h16M8 11v4m0 0h8m-8 0-3 5m11-9v4m0 0 3 5"/></svg>`,
   files: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M13 2v7h7"/></svg>`,
-  activity: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 8L9 4l-3 8H2"/></svg>`,
+  board: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="10" rx="1.5"/><rect x="17" y="4" width="4" height="13" rx="1.5"/></svg>`,
 };
 
 /** Close glyph for the session sheet (the shell sheets' X). */
@@ -80,7 +80,7 @@ function pillRow(lang) {
 }
 
 /** New mode: the opening half of the session sheet, which wraps the Session,
- *  Files and Activity sections (their ids, roles and contents unchanged).
+ *  Files and Board sections (their ids, roles and contents unchanged).
  *  The strip's buttons reuse the tab-button ids so each section's
  *  aria-labelledby still resolves and switchTab() flips aria-selected on
  *  them exactly as it does in classic. */
@@ -94,7 +94,7 @@ function sheetOpen(lang) {
     <div id="perch-sheet-tabs" role="tablist" aria-label="${escapeHtml(t("perch.tabsLabel", lang))}">
       ${tab("session", "perch.tabSession", "true")}
       ${tab("files", "perch.tabFiles", "false")}
-      ${tab("activity", "perch.tabActivity", "false")}
+      ${tab("board", "perch.tabBoard", "false")}
     </div>`;
 }
 function sheetClose() {
@@ -293,7 +293,7 @@ ${listHead('<h2 class="ph-h">' + escapeHtml(t("perch.sessionsHeading", lang)) + 
       <button type="button" role="tab" id="perch-tab-btn-chat" data-tab="chat" aria-controls="perch-tab-chat" aria-selected="true">${TAB_ICONS.chat}${escapeHtml(t("perch.tabChat", lang))}</button>
       <button type="button" role="tab" id="perch-tab-btn-session" data-tab="session" aria-controls="perch-tab-session" aria-selected="false">${TAB_ICONS.session}${escapeHtml(t("perch.tabSession", lang))}</button>
       <button type="button" role="tab" id="perch-tab-btn-files" data-tab="files" aria-controls="perch-tab-files" aria-selected="false">${TAB_ICONS.files}${escapeHtml(t("perch.tabFiles", lang))}</button>
-      <button type="button" role="tab" id="perch-tab-btn-activity" data-tab="activity" aria-controls="perch-tab-activity" aria-selected="false">${TAB_ICONS.activity}${escapeHtml(t("perch.tabActivity", lang))}</button>
+      <button type="button" role="tab" id="perch-tab-btn-board" data-tab="board" aria-controls="perch-tab-board" aria-selected="false">${TAB_ICONS.board}${escapeHtml(t("perch.tabBoard", lang))}</button>
     </nav>`}
     <!-- Chat tab: transcript + ask cards + composer, exactly the old column —
          the section wrapper inherits the flex chain (#perch-tab-chat is
@@ -474,10 +474,15 @@ ${sheet ? pillRow(lang) : `      <textarea id="perch-input" placeholder="${escap
       <pre id="perch-fv-body" class="fv-body"></pre>
     </div>
     </section>
-    <!-- Activity tab: log/tool/plan/error FRAMES land here (D2), so the chat
-         transcript stays a conversation. -->
-    <section id="perch-tab-activity" role="tabpanel" aria-labelledby="perch-tab-btn-activity" hidden>
+    <!-- Board tab (#36, was Activity): the chat's bot's board (board-panel.js), then the
+         activity lines in a collapsed section. log/tool/plan/error FRAMES still land in
+         #perch-activity-list (D2), so the chat transcript stays a conversation. -->
+    <section id="perch-tab-board" role="tabpanel" aria-labelledby="perch-tab-btn-board" hidden>
+    <p id="perch-board-msg" class="bp-msg" role="status" hidden></p>
+    <div id="perch-board"></div>
+    <details id="perch-board-activity" class="bp-activity"><summary>${escapeHtml(t("perch.boardActivity", lang))}</summary>
     <div id="perch-activity-list"></div>
+    </details>
     </section>${sheet ? sheetClose() : ""}
   </div>
 </div>

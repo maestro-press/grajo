@@ -133,7 +133,7 @@ export function perchCardChipJs(lang = "en") {
       var gen=ccGen;
       ccApi('POST','/offers/'+encodeURIComponent(String(o.id))+'/decide',{accept:accept}).then(function(r){
         if(!live()||current.sid!==sid||gen!==ccGen) return;
-        if(r.ok||r.status===409){ loadCardOffers(sid); if(r.ok&&accept) loadCardChip(sid); return; }
+        if(r.ok||r.status===409){ loadCardOffers(sid); if(r.ok&&accept){ loadCardChip(sid); if(typeof boardPanelChanged==='function') boardPanelChanged(); } return; }
         make.disabled=false; no.disabled=false; msg.textContent=CC_FAILED;
       });
     }
@@ -188,6 +188,7 @@ export function perchCardChipJs(lang = "en") {
   /* The chip: one per chat, the card this chat is linked to. The lane is the server's. */
   function drawCardChip(c){
     var tr=el('perch-transcript'); if(!tr) return;
+    if(typeof bpSetThisCard==='function') bpSetThisCard(c&&Number.isInteger(c.id)?c.id:null);   /* #36: the Board panel marks this chat's card */
     if(!c||!Number.isInteger(c.id)){ ccDrop(ccChip); ccChip=null; setHeadCard(null); return; }
     var lane=CC_LANES[c.lane]||'';
     var wrap=document.createElement('div'); wrap.className='perch-cardchip';
@@ -428,7 +429,7 @@ export function perchCardChipJs(lang = "en") {
   /* A turn ended: the bot may have offered (or the card moved lanes). */
   function cardTurnState(st){
     var prev=ccPrevState; ccPrevState=String(st||'');
-    if(prev==='working'&&ccPrevState!=='working'&&current.sid){ loadCardOffers(current.sid); loadCardChip(current.sid); }
+    if(prev==='working'&&ccPrevState!=='working'&&current.sid){ loadCardOffers(current.sid); loadCardChip(current.sid); if(typeof boardPanelChanged==='function') boardPanelChanged(); }
   }
 `;
 }
