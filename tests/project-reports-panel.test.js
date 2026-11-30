@@ -1688,3 +1688,167 @@ test("a live report with a schedule row and no next run says what its list row s
   assert.match(line, /<p class="rp-meta">No schedule yet\.<\/p>/, "the schedule section says the same thing");
   assert.ok(!line.includes("Paused"), "never the word a report that runs nothing carries");
 });
+/* ------------------------------------------- creating a report and adding a recipient */
+
+test("the owner's list carries the New report form; a reader's list has none of it", async () => {
+  const owner = panelOf((await get(listPath())).body);
+  assert.match(owner, /data-rp-new\b/, "the form is there for the owner");
+  assert.match(owner, /New report/);
+  assert.match(owner, new RegExp(`data-rp-project-id="${GARDEN}"`));
+  assert.match(owner, /data-rp-list-href="\/dashboard\/project\/garden\/reports"/);
+  assert.match(owner, /<textarea[^>]*data-rp-new-recipe/);
+  const guest = (await get(listPath(), { session: GUEST })).body;
+  assert.ok(!guest.includes("data-rp-new"), "no form for a reader");
+  assert.ok(!guest.includes("New report"), "no button for a reader");
+  assert.ok(!guest.includes("<textarea"), "no recipe box for a reader");
+});
+
+test("the owner's report page carries the Add recipient form with the three tiers; a reader's has none", async () => {
+  const owner = panelOf((await get(pagePath(LISTINGS))).body);
+  const form = owner.slice(owner.indexOf("data-rp-add-recipient"));
+  assert.match(owner, /data-rp-add-recipient/);
+  assert.match(form, /type="email"[^>]*data-rp-address|data-rp-address[^>]*type="email"/);
+  assert.match(form, /data-rp-display-name/);
+  for (const tier of ["a", "b", "c"]) assert.match(form, new RegExp(`<option value="${tier}">`));
+  assert.match(form, /<option value="">The report&#39;s default<\/option>|<option value="">The report's default<\/option>/);
+  assert.match(form, /Add recipient/);
+  const guest = (await get(pagePath(LISTINGS), { session: GUEST })).body;
+  assert.ok(!guest.includes("data-rp-add-recipient"), "no form for a reader");
+  assert.ok(!guest.includes("Add recipient"));
+});
+
+test("the forms' strings are in English and Spanish, and Spanish renders", async () => {
+  const keys = Object.keys(translations).filter((k) => /^projectReports\.(new|recipeError)\./.test(k)
+    || /^projectReports\.recipients\.(add|address|name|tier|addressMissing)$/.test(k));
+  assert.ok(keys.length >= 20);
+  for (const k of keys) {
+    assert.ok(translations[k].en && translations[k].es, `${k} has both languages`);
+    assert.notEqual(translations[k].es, translations[k].en, `${k} is translated`);
+  }
+  const html = projectReportsListHtml(listView(), "es");
+  assert.match(html, /Nuevo informe/);
+  assert.match(html, /Crear informe/);
+});
+
+function newForm(s, name, recipeText) {
+  s.document.querySelector("[data-rp-new-name]").value = name;
+  s.document.querySelector("[data-rp-new-recipe]").value = recipeText;
+  return s.document.querySelector("form[data-rp-new]");
+}
+
+test("create happy path: makes the draft, saves the recipe, then opens the report", async () => {
+  const view = listView();
+  const s = boot({
+    html: projectReportsListHtml(view, "en") + CLIENT_DATA_SCRIPT(view, "en"),
+    fetchImpl: (url) => (url.endsWith("/recipe")
+      ? { status: 200, body: { rev: 1 } }
+      : { status: 201, body: { report: { id: DRAFT } } }),
+  });
+  const recipe = { blocks: [{ id: "b1", type: "filter", settings: {} }] };
+  s.submit(newForm(s, "  Security daily  ", JSON.stringify(recipe)));
+  await s.settle();
+  assert.equal(s.calls.length, 2);
+  assert.equal(s.calls[0].method, "POST");
+  assert.equal(s.calls[0].url, "/dashboard/api/reports");
+  assert.deepEqual(JSON.parse(s.calls[0].body), { projectId: GARDEN, title: "Security daily" });
+  assert.equal(s.calls[1].method, "PUT");
+  assert.equal(s.calls[1].url, `/dashboard/api/reports/${DRAFT}/recipe`);
+  assert.deepEqual(JSON.parse(s.calls[1].body), { recipe });
+  for (const c of s.calls) assert.equal(c.headers["X-Crow-Csrf"], "csrf-abc");
+  assert.equal(s.window.location.href, `/dashboard/project/garden/reports/${DRAFT}`);
+});
+
+test("create with a refused recipe lists each problem in plain words and a retry makes no second report", async () => {
+  const view = listView();
+  let putAnswer = {
+    status: 400,
+    body: {
+      error: "bad_recipe", message: "That report recipe is not valid.",
+      errors: ["blocks[0].type_unknown", "blocks[1].id_duplicate", "blocks[2].url", "blocks[3].modelRole", "blocks"],
+    },
+  };
+  const s = boot({
+    html: projectReportsListHtml(view, "en") + CLIENT_DATA_SCRIPT(view, "en"),
+    fetchImpl: (url) => (url.endsWith("/recipe") ? putAnswer : { status: 201, body: { report: { id: DRAFT } } }),
+  });
+  const form = newForm(s, "Security daily", '{"blocks": []}');
+  s.submit(form);
+  await s.settle();
+  const items = [...s.document.querySelectorAll("[data-rp-new-errors] li")].map((li) => li.textContent);
+  assert.deepEqual(items, [
+    "Block 1: Crow does not know that type.",
+    "Block 2: its id is used twice.",
+    "Block 3: the setting url is not valid.",
+    "Block 4: it uses a different model role than the other model blocks.",
+    "The recipe must be an object with a list called blocks.",
+  ]);
+  const line = s.document.querySelector("[data-rp-new-status]");
+  assert.match(line.textContent, /The recipe has problems:/);
+  assert.match(line.textContent, /empty draft/);
+  assert.equal(s.window.location.href.includes(DRAFT), false, "stays on the form");
+  assert.equal(form.getAttribute("data-rp-draft"), DRAFT);
+  // Retry: the draft is reused, only the recipe is saved again.
+  putAnswer = { status: 200, body: { rev: 1 } };
+  s.submit(form);
+  await s.settle();
+  assert.equal(s.calls.filter((c) => c.method === "POST").length, 1, "one create in all");
+  assert.equal(s.calls.filter((c) => c.method === "PUT").length, 2);
+  assert.equal(s.window.location.href, `/dashboard/project/garden/reports/${DRAFT}`);
+});
+
+test("create checks the name, the recipe and the JSON before it sends anything", async () => {
+  const view = listView();
+  const s = boot({ html: projectReportsListHtml(view, "en") + CLIENT_DATA_SCRIPT(view, "en") });
+  const line = () => s.document.querySelector("[data-rp-new-status]").textContent;
+  s.submit(newForm(s, "", "{}"));
+  assert.equal(line(), "Give the report a name.");
+  s.submit(newForm(s, "x", ""));
+  assert.equal(line(), "Paste a recipe.");
+  s.submit(newForm(s, "x", "{nope"));
+  assert.equal(line(), "That is not valid JSON.");
+  await s.settle();
+  assert.equal(s.calls.length, 0);
+});
+
+function recipientForm(s, { address, name = "", tier = "" }) {
+  s.document.querySelector("[data-rp-address]").value = address;
+  s.document.querySelector("[data-rp-display-name]").value = name;
+  for (const option of s.document.querySelectorAll("[data-rp-tier] option")) {
+    if (option.getAttribute("value") === tier) option.setAttribute("selected", "");
+    else option.removeAttribute("selected");
+  }
+  return s.document.querySelector("form[data-rp-add-recipient]");
+}
+
+test("add recipient posts the person and re-renders the page", async () => {
+  const view = reportView();
+  const s = boot({
+    html: projectReportPageHtml(view, "en") + CLIENT_DATA_SCRIPT(view, "en"),
+    fetchImpl: () => ({ status: 201, body: { recipient: { state: "approved" } } }),
+  });
+  s.submit(recipientForm(s, { address: " person@example.com ", name: "Pat", tier: "b" }));
+  await s.settle();
+  assert.equal(s.calls.length, 1);
+  assert.equal(s.calls[0].method, "POST");
+  assert.equal(s.calls[0].url, `/dashboard/api/reports/${LISTINGS}/recipients`);
+  assert.equal(s.calls[0].headers["X-Crow-Csrf"], "csrf-abc");
+  assert.deepEqual(JSON.parse(s.calls[0].body), { address: "person@example.com", displayName: "Pat", commentTier: "b" });
+  assert.equal(s.reloads(), 1, "the page re-renders with the person and their state");
+});
+
+test("add recipient with only an address sends no empty fields, and a refusal shows the API sentence", async () => {
+  const view = reportView();
+  const sentence = "A recipient has no way to open the report yet. Remove them, or let them open it only inside Crow.";
+  const s = boot({
+    html: projectReportPageHtml(view, "en") + CLIENT_DATA_SCRIPT(view, "en"),
+    fetchImpl: () => ({ status: 409, body: { error: "link_unavailable", message: sentence } }),
+  });
+  s.submit(recipientForm(s, { address: "person@example.com" }));
+  await s.settle();
+  assert.deepEqual(JSON.parse(s.calls[0].body), { address: "person@example.com" });
+  assert.equal(s.document.querySelector("[data-rp-add-status]").textContent, sentence);
+  assert.equal(s.reloads(), 0, "a refusal changes nothing");
+  s.submit(recipientForm(s, { address: "" }));
+  assert.equal(s.document.querySelector("[data-rp-add-status]").textContent, "Enter an email address.");
+  assert.equal(s.calls.length, 1, "nothing sent without an address");
+});

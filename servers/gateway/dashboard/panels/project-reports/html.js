@@ -161,6 +161,24 @@ function reportRow(report, project, owner, lang) {
     </li>`;
 }
 
+
+/** The "New report" form (owner only): a name and a pasted recipe. The client wires it; the owner API
+ *  makes every decision. Closed until the owner opens it. */
+function newReportForm(project, lang) {
+  return `<details class="rp-new" data-rp-new-box>
+      <summary class="rp-btn">${escapeHtml(t("projectReports.new.button", lang))}</summary>
+      <form class="rp-form rp-new-form" method="post" data-rp-new>
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.new.name", lang))}</span>
+          <input class="rp-input" type="text" data-rp-new-name maxlength="200" autocomplete="off" required></label>
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.new.recipe", lang))}</span>
+          <textarea class="rp-input rp-textarea" data-rp-new-recipe rows="10" spellcheck="false" autocomplete="off" required></textarea></label>
+        <ul class="rp-errors" data-rp-new-errors></ul>
+        <p class="rp-status" role="status" aria-live="polite" data-rp-new-status></p>
+        <button type="submit" class="rp-btn">${escapeHtml(t("projectReports.new.create", lang))}</button>
+      </form>
+    </details>`;
+}
+
 /**
  * The list page's body.
  *
@@ -173,9 +191,11 @@ export function projectReportsListHtml(view, lang = "en") {
   const list = rows
     ? `<ul class="rp-list">${rows}</ul>`
     : `<p class="rp-empty">${escapeHtml(t("projectReports.empty", lang))}</p>`;
-  return `<div class="rp" data-rp data-rp-project-slug="${escapeHtml(project.slug)}">
+  const projectId = owner && Number.isSafeInteger(Number(project.id)) ? ` data-rp-project-id="${escapeHtml(String(project.id))}" data-rp-list-href="${escapeHtml(listHref(project))}"` : "";
+  return `<div class="rp" data-rp data-rp-project-slug="${escapeHtml(project.slug)}"${projectId}>
     <p class="rp-back"><a class="rp-project" href="${escapeHtml(projectHref(project))}">${escapeHtml(fill(t("projectReports.back", lang), { project: project.name }))}</a></p>
     <p class="rp-title" aria-hidden="true">${escapeHtml(t("projectReports.pageTitle", lang))}</p>
+    ${owner ? newReportForm(project, lang) : ""}
     ${list}
     ${owner ? '<p class="rp-status" role="status" aria-live="polite" data-rp-status></p>' : ""}
   </div>`;
@@ -424,10 +444,25 @@ function recipientsSection(report, owner, lang) {
     ? `<p class="rp-meta">${escapeHtml(t("projectReports.recipients.pending", lang))}</p>`
     : "";
   const body = rows ? `<ul class="rp-list rp-recipients">${rows}</ul>` : `<p class="rp-meta">${escapeHtml(t("projectReports.recipients.empty", lang))}</p>`;
+  const tierOptions = [["", t("projectReports.tier.default", lang)]]
+    .concat(TIER_ORDER.map((tier) => [tier, t(`projectReports.tier.${tier}`, lang)]))
+    .map(([value, label]) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`)
+    .join("");
+  const addForm = `<form class="rp-form rp-add-recipient" method="post" data-rp-add-recipient data-rp-report="${escapeHtml(report.id)}">
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.recipients.address", lang))}</span>
+          <input class="rp-input" type="email" data-rp-address maxlength="320" autocomplete="off" spellcheck="false" required></label>
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.recipients.name", lang))}</span>
+          <input class="rp-input" type="text" data-rp-display-name maxlength="200" autocomplete="off"></label>
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.recipients.tier", lang))}</span>
+          <select class="rp-input" data-rp-tier>${tierOptions}</select></label>
+        <button type="submit" class="rp-btn">${escapeHtml(t("projectReports.recipients.add", lang))}</button>
+      </form>
+      <p class="rp-status" role="status" aria-live="polite" data-rp-add-status></p>`;
   return `<section class="rp-section" id="recipients">
       <h3 class="rp-label">${escapeHtml(t("projectReports.section.recipients", lang))}</h3>
       ${pending}
       ${body}
+      ${addForm}
     </section>`;
 }
 
