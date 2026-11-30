@@ -82,37 +82,8 @@ export async function createProjectSpace(db, opts = {}) {
 
   if (explicitSlug) {
     // --- Explicit slug mode ---
-    // Caller owns slug derivation; we own workspace_dir / storage_prefix.
-    // A folder already on disk at that path (a deleted project's workspace whose move failed) is
-    // never adopted: the new project gets a fresh <slug>-2, -3, ... folder instead.
-    let workspaceDir = workspacePathFor(dataDir, explicitSlug);
-    for (let n = 2; pathExists(workspaceDir); n++) workspaceDir = workspacePathFor(dataDir, `${explicitSlug}-${n}`);
-    const storagePrefix = storagePrefixFor(explicitSlug);
-
-    const stmts = [
-      {
-        sql: `INSERT INTO project_spaces
-                (slug, name, description, type, status, tags,
-                 workspace_dir, storage_prefix, origin_instance_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          explicitSlug,
-          name.trim(),
-          description,
-          type,
-          status,
-          tags,
-          workspaceDir,
-          storagePrefix,
-          originInstanceId,
-        ],
-      },
-      // (B3b 2026-06-12: the rp sqlite_sequence collision guard that lived here
-      // was removed with the research_projects table itself — there is no second
-      // id allocator left to collide with.)
-    ];
-
-    const [insResult] = await db.batch(stmts);
+    const plan = planExplicitProjectSpace(opts);
+    const [insResult] = await db.batch([plan.insert]);
     const id = Number(insResult.lastInsertRowid);
 
     if (ownerMember) {
@@ -124,11 +95,8 @@ export async function createProjectSpace(db, opts = {}) {
       });
     }
 
-    const workspaceCreated = await ensureWorkspace(workspaceDir, dataDir, type);
-    pinWorkspace(id, workspaceDir, dataDir, type);
-    await ensureHistory(db, { id, workspace_dir: workspaceDir, type }, dataDir);
-
-    return { id, slug: explicitSlug, workspaceDir, storagePrefix, workspaceCreated };
+    const workspaceCreated = await finishProjectSpaceWorkspace(db, { id, ...plan });
+    return { id, slug: explicitSlug, workspaceDir: plan.workspaceDir, storagePrefix: plan.storagePrefix, workspaceCreated };
   }
 
   // --- Default slug mode ---
@@ -177,6 +145,63 @@ export async function createProjectSpace(db, opts = {}) {
   await ensureHistory(db, { id, workspace_dir: workspaceDir, type }, dataDir);
 
   return { id, slug, workspaceDir, storagePrefix, workspaceCreated };
+}
+
+/**
+ * The pure (no DB write) half of an explicit-slug creation: resolves the data dir, picks the
+ * workspace folder and builds the project_spaces INSERT. Synchronous, so a caller already inside a
+ * synchronous transaction (db.runTransaction, e.g. a peer clone) can run `insert` itself with the
+ * transaction's `run`, and call finishProjectSpaceWorkspace AFTER the commit.
+ *
+ * A folder already on disk at the slug's path (a deleted project's workspace whose move failed) is
+ * never adopted: the new project gets a fresh <slug>-2, -3, ... folder instead.
+ *
+ * @param {object} opts  the createProjectSpace options (explicitSlug required)
+ * @returns {{ insert: {sql: string, args: any[]}, workspaceDir: string, storagePrefix: string,
+ *            dataDir: string, type: string }}
+ */
+export function planExplicitProjectSpace(opts = {}) {
+  const {
+    name,
+    description = null,
+    type = "general",
+    status = "active",
+    tags = null,
+    originInstanceId = null,
+    explicitSlug,
+  } = opts;
+  if (!name || typeof name !== "string" || !name.trim()) {
+    throw new Error("createProjectSpace: name is required");
+  }
+  const dataDir = process.env.CROW_DB_PATH
+    ? resolve(process.env.CROW_DB_PATH, "..")
+    : resolveDataDir();
+  let workspaceDir = workspacePathFor(dataDir, explicitSlug);
+  for (let n = 2; pathExists(workspaceDir); n++) workspaceDir = workspacePathFor(dataDir, `${explicitSlug}-${n}`);
+  const storagePrefix = storagePrefixFor(explicitSlug);
+  return {
+    insert: {
+      sql: `INSERT INTO project_spaces
+              (slug, name, description, type, status, tags,
+               workspace_dir, storage_prefix, origin_instance_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [explicitSlug, name.trim(), description, type, status, tags, workspaceDir, storagePrefix, originInstanceId],
+    },
+    workspaceDir, storagePrefix, dataDir, type,
+  };
+}
+
+/**
+ * The on-disk half of a creation, run once the row exists (and, for a transactional caller, is
+ * COMMITTED): the workspace folder, the workspace pin and the file history. Best effort: none of
+ * the three can fail the creation (each logs one line and carries on).
+ * @returns {Promise<boolean>} true only when this call created the workspace folder
+ */
+export async function finishProjectSpaceWorkspace(db, { id, workspaceDir, dataDir, type }) {
+  const workspaceCreated = await ensureWorkspace(workspaceDir, dataDir, type);
+  pinWorkspace(id, workspaceDir, dataDir, type);
+  await ensureHistory(db, { id, workspace_dir: workspaceDir, type }, dataDir);
+  return workspaceCreated;
 }
 
 /**

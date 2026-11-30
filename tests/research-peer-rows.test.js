@@ -103,6 +103,10 @@ function wrapDb(bsDb) {
     return { rows: [], columns: [], rowsAffected: info.changes, lastInsertRowid: info.lastInsertRowid };
   }
   return {
+    // Mirrors the real client's runTransaction (servers/db.js): `work` is synchronous.
+    async runTransaction(work) {
+      return bsDb.transaction(() => work((st) => executeOne(st.sql, st.args))).immediate();
+    },
     async execute(arg) {
       if (typeof arg === "string") return executeOne(arg, []);
       return executeOne(arg.sql, arg.args);

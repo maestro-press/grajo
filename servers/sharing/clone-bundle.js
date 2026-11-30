@@ -12,10 +12,9 @@
 import { getOrCreateLocalInstanceId } from "../gateway/instance-registry.js";
 import {
   AclError,
-  appendAudit,
 } from "../shared/project-acl.js";
 import { slugify, workspacePathFor, storagePrefixFor } from "../shared/slugify.js";
-import { createProjectSpace } from "../shared/project-spaces.js";
+import { planExplicitProjectSpace, finishProjectSpaceWorkspace } from "../shared/project-spaces.js";
 import { mkdirSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 import { resolveDataDir } from "../db.js";
@@ -105,7 +104,6 @@ export function createCloneBundleHelpers(ctx) {
     }
     const orig = bundle.project;
 
-    // Compute next -clone-N slug suffix.
     // SECURITY: never trust the peer's slug verbatim — it flows into a
     // filesystem path (workspacePathFor) and a storage key (storagePrefixFor),
     // so a hostile bundle with slug "../../etc/x" could escape the data dir.
@@ -115,60 +113,8 @@ export function createCloneBundleHelpers(ctx) {
     if (!/^[a-z0-9][a-z0-9-]*$/.test(baseSlug) || baseSlug.length > 60) {
       throw new Error("invalid project slug derived from clone bundle");
     }
-    let suffix = 1;
-    let candidate = `${baseSlug}-clone-${suffix}`;
-    while (true) {
-      const hit = (await db.execute({
-        sql: "SELECT 1 FROM project_spaces WHERE slug = ?",
-        args: [candidate],
-      })).rows[0];
-      if (!hit) break;
-      suffix += 1;
-      candidate = `${baseSlug}-clone-${suffix}`;
-    }
-    const newSlug = candidate;
 
-    // Compute workspace dir + storage prefix for the new clone
-    const dataDir = process.env.CROW_DB_PATH
-      ? resolvePath(process.env.CROW_DB_PATH, "..")
-      : resolveDataDir();
-    const workspaceDir = workspacePathFor(dataDir, newSlug);
-    const storagePref = storagePrefixFor(newSlug);
-    // Defense in depth: the derived slug is already sanitized, but confirm the
-    // resolved workspace path stays inside dataDir before creating it.
-    const resolvedRoot = resolvePath(dataDir);
-    const inRoot = (p) => { const r = resolvePath(p); return r === resolvedRoot || r.startsWith(resolvedRoot + "/"); };
-    if (!inRoot(workspaceDir)) {
-      throw new Error("clone workspace path escaped data dir");
-    }
-
-    // Insert the new project_spaces row via the shared helper (explicitSlug
-    // mode: we own the -clone-N slug + path-containment assertion above;
-    // the helper computes workspace_dir/storage_prefix from the slug, and
-    // picks a fresh folder when <slug>/workspace is already on disk, e.g. a
-    // deleted project's leftover, so the folder is created only AFTER it).
-    // ownerMember:false — clone path supplies its own richer member row below
-    // (role='owner', mode='clone', granted_by_contact_id=originContactId).
-    const { id: newProjectId, workspaceDir: madeWs } = await createProjectSpace(db, {
-      explicitSlug: newSlug,
-      name: `${orig.name} (clone)`,
-      description: orig.description ?? null,
-      type: orig.type ?? "general",
-      tags: orig.tags ?? null,
-      originInstanceId: bundle.origin_instance_id ?? null,
-      ownerMember: false,
-    });
-    if (!inRoot(madeWs)) throw new Error("clone workspace path escaped data dir");
-    try { mkdirSync(resolvePath(madeWs), { recursive: true }); } catch {}
-
-    // Owner row for the local user on this clone (richer than the helper default:
-    // mode='clone' records provenance; granted_by_contact_id links to sender).
-    await db.execute({
-      sql: `INSERT INTO project_members (project_id, contact_id, role, mode, granted_by_contact_id)
-            VALUES (?, NULL, 'owner', 'clone', ?)`,
-      args: [newProjectId, originContactId ?? null],
-    });
-
+    // ---- PREPARE (async, no transaction): everything the inserts need ----
     // FTS text caps: peer-supplied full_text/abstract/content_summary are
     // FTS5-indexed via triggers (init-db.js:456-478). Cap them here so a
     // hostile/buggy peer cannot insert multi-MB rows straight into FTS5.
@@ -186,11 +132,8 @@ export function createCloneBundleHelpers(ctx) {
       return val.slice(0, max) + TRUNC_MARKER(val.length);
     }
 
-    // Source id remap so notes that reference a source still point at the
-    // right (newly inserted) row.
-    const sourceIdMap = new Map();
     let truncatedSourceFieldCount = 0;
-    for (const s of bundle.sources || []) {
+    const sourceRows = (bundle.sources || []).map((s) => {
       const rawFullText = s.full_text ?? null;
       const rawAbstract = s.abstract ?? null;
       const rawContentSummary = s.content_summary ?? null;
@@ -203,15 +146,9 @@ export function createCloneBundleHelpers(ctx) {
       if (cappedAbstract !== rawAbstract) truncatedSourceFieldCount++;
       if (cappedContentSummary !== rawContentSummary) truncatedSourceFieldCount++;
 
-      const r = await db.execute({
-        sql: `INSERT INTO research_sources
-                (project_id, title, source_type, url, authors, publication_date, publisher,
-                 doi, isbn, abstract, content_summary, full_text, citation_apa,
-                 retrieval_date, retrieval_method, verified, verification_notes,
-                 tags, relevance_score, uuid, origin_instance_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      return {
+        bundleId: s.id,
         args: [
-          newProjectId,
           s.title ?? "(untitled)",
           s.source_type ?? "other",
           s.url ?? null, s.authors ?? null, s.publication_date ?? null, s.publisher ?? null,
@@ -227,64 +164,137 @@ export function createCloneBundleHelpers(ctx) {
           // origin_instance_id (below) stays as the link back to where the row came from.
           newRowUuid(), bundle.origin_instance_id ?? null,
         ],
-      });
-      if (s.id != null) sourceIdMap.set(s.id, Number(r.lastInsertRowid));
+      };
+    });
+    const noteRows = (bundle.notes || []).map((n) => ({
+      bundleSourceId: n.source_id,
+      args: [
+        n.title ?? null, n.content ?? "",
+        n.note_type ?? "note",
+        n.tags ?? null,
+        // Fresh uuid, same rule as sources (research_notes.uuid is UNIQUE too).
+        newRowUuid(), bundle.origin_instance_id ?? null,
+      ],
+    }));
+    const auditRows = (bundle.audit_log || []).map((a) => [
+      a.actor_type ?? "system",
+      a.actor_id ?? null,
+      a.action ?? "(unknown)",
+      a.target ?? null,
+      a.payload ?? null,
+      a.created_at ?? new Date().toISOString(),
+    ]);
+    // The local share.received entry marks the boundary after the origin's timeline.
+    const receivedPayload = JSON.stringify({
+      bundle_version: bundle.bundle_version,
+      snapshot_at: bundle.snapshot_at,
+      origin_instance_id: bundle.origin_instance_id ?? null,
+      backends_in_manifest: (bundle.backends || []).length,
+      files_in_manifest: (bundle.file_manifest || []).length,
+    });
+
+    // Workspace root for the path-containment check below.
+    const dataDir = process.env.CROW_DB_PATH
+      ? resolvePath(process.env.CROW_DB_PATH, "..")
+      : resolveDataDir();
+    const resolvedRoot = resolvePath(dataDir);
+    const inRoot = (p) => { const r = resolvePath(p); return r === resolvedRoot || r.startsWith(resolvedRoot + "/"); };
+
+    // ---- WRITE: ONE synchronous transaction on the normal connection ----
+    // db.runTransaction (servers/db.js) runs `work` inside better-sqlite3's immediate
+    // transaction with NO await, so nothing else in this process can interleave and nothing
+    // is held across a real await. Any throw rolls everything back (project row, owner,
+    // sources, notes, audit). The slug uniqueness check is inside it, so two concurrent applies
+    // can never pick the same -clone-N.
+    if (typeof db.runTransaction !== "function") {
+      throw new Error("applyProjectCloneBundle needs a db with runTransaction");
     }
+    const written = await db.runTransaction((run) => {
+      let suffix = 1;
+      let newSlug = `${baseSlug}-clone-${suffix}`;
+      while (run({ sql: "SELECT 1 FROM project_spaces WHERE slug = ?", args: [newSlug] }).rows[0]) {
+        suffix += 1;
+        newSlug = `${baseSlug}-clone-${suffix}`;
+      }
+      // explicitSlug mode: we own the -clone-N slug + the containment assertion; the helper
+      // derives workspace_dir/storage_prefix from the slug (a fresh folder when <slug>/workspace
+      // is already on disk). The folder itself is made AFTER the commit.
+      const plan = planExplicitProjectSpace({
+        explicitSlug: newSlug,
+        name: `${orig.name} (clone)`,
+        description: orig.description ?? null,
+        type: orig.type ?? "general",
+        tags: orig.tags ?? null,
+        originInstanceId: bundle.origin_instance_id ?? null,
+      });
+      // Defense in depth: the derived slug is already sanitized, but confirm the
+      // resolved workspace path stays inside dataDir.
+      if (!inRoot(plan.workspaceDir)) throw new Error("clone workspace path escaped data dir");
+      const newProjectId = Number(run(plan.insert).lastInsertRowid);
+
+      // Owner row for the local user on this clone (mode='clone' records provenance;
+      // granted_by_contact_id links to the sender).
+      run({
+        sql: `INSERT INTO project_members (project_id, contact_id, role, mode, granted_by_contact_id)
+              VALUES (?, NULL, 'owner', 'clone', ?)`,
+        args: [newProjectId, originContactId ?? null],
+      });
+
+      // Source id remap so notes that reference a source still point at the right
+      // (newly inserted) row.
+      const sourceIdMap = new Map();
+      for (const sr of sourceRows) {
+        const r = run({
+          sql: `INSERT INTO research_sources
+                  (project_id, title, source_type, url, authors, publication_date, publisher,
+                   doi, isbn, abstract, content_summary, full_text, citation_apa,
+                   retrieval_date, retrieval_method, verified, verification_notes,
+                   tags, relevance_score, uuid, origin_instance_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [newProjectId, ...sr.args],
+        });
+        if (sr.bundleId != null) sourceIdMap.set(sr.bundleId, Number(r.lastInsertRowid));
+      }
+      for (const nr of noteRows) {
+        const remappedSourceId = (nr.bundleSourceId != null && sourceIdMap.has(nr.bundleSourceId))
+          ? sourceIdMap.get(nr.bundleSourceId)
+          : null;
+        run({
+          sql: `INSERT INTO research_notes
+                  (project_id, source_id, title, content, note_type, tags, uuid, origin_instance_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          args: [newProjectId, remappedSourceId, ...nr.args],
+        });
+      }
+      for (const a of auditRows) {
+        run({
+          sql: `INSERT INTO project_audit_log (project_id, actor_type, actor_id, action, target, payload, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          args: [newProjectId, ...a],
+        });
+      }
+      run({
+        sql: `INSERT INTO project_audit_log (project_id, actor_type, actor_id, action, target, payload)
+              VALUES (?, 'system', NULL, 'share.received', ?, ?)`,
+        args: [newProjectId, originContactId ? `contact:${originContactId}` : null, receivedPayload],
+      });
+      return { newProjectId, newSlug, plan };
+    });
+    const { newProjectId, newSlug, plan } = written;
+
+    // ---- AFTER COMMIT: disk effects, all best effort (they never fail the apply) ----
+    // The workspace folder, its pin and the file history, exactly as createProjectSpace does
+    // them. A failure logs one line and the project rows stay: the write path makes the folder
+    // on demand, so each of these is recoverable.
+    await finishProjectSpaceWorkspace(db, { id: newProjectId, ...plan });
+    try { mkdirSync(resolvePath(plan.workspaceDir), { recursive: true }); } catch {}
+
     if (truncatedSourceFieldCount > 0) {
       console.warn(
         `[clone-bundle] applyProjectCloneBundle: ${truncatedSourceFieldCount} source field(s) truncated ` +
         `(full_text>${FULLTEXT_MAX} or abstract/content_summary>${SUMMARY_MAX} chars)`
       );
     }
-
-    for (const n of bundle.notes || []) {
-      const remappedSourceId = (n.source_id != null && sourceIdMap.has(n.source_id))
-        ? sourceIdMap.get(n.source_id)
-        : null;
-      await db.execute({
-        sql: `INSERT INTO research_notes
-                (project_id, source_id, title, content, note_type, tags, uuid, origin_instance_id)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          newProjectId, remappedSourceId,
-          n.title ?? null, n.content ?? "",
-          n.note_type ?? "note",
-          n.tags ?? null,
-          // Fresh uuid, same rule as sources (research_notes.uuid is UNIQUE too).
-          newRowUuid(), bundle.origin_instance_id ?? null,
-        ],
-      });
-    }
-
-    // Audit log entries from the origin's timeline, then append the local
-    // share.received entry to mark the boundary.
-    for (const a of bundle.audit_log || []) {
-      await db.execute({
-        sql: `INSERT INTO project_audit_log (project_id, actor_type, actor_id, action, target, payload, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        args: [
-          newProjectId,
-          a.actor_type ?? "system",
-          a.actor_id ?? null,
-          a.action ?? "(unknown)",
-          a.target ?? null,
-          a.payload ?? null,
-          a.created_at ?? new Date().toISOString(),
-        ],
-      });
-    }
-    await appendAudit(db, {
-      project_id: newProjectId, actor_type: "system",
-      action: "share.received",
-      target: originContactId ? `contact:${originContactId}` : null,
-      payload: {
-        bundle_version: bundle.bundle_version,
-        snapshot_at: bundle.snapshot_at,
-        origin_instance_id: bundle.origin_instance_id ?? null,
-        backends_in_manifest: (bundle.backends || []).length,
-        files_in_manifest: (bundle.file_manifest || []).length,
-      },
-    });
 
     return {
       project_id: newProjectId,
