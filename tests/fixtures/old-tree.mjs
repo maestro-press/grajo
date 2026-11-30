@@ -8,7 +8,11 @@
  * returns { dir, importModule(rel), cleanup() }. It never skips: a missing
  * object is fetched (`git fetch --depth=1 origin <sha>`), and any failure
  * throws. Memoised per sha within a process. Callers MUST call cleanup() in
- * after(); it removes the worktree and the scratch dir.
+ * after(); it removes the worktree and the scratch dir. As a backstop, a
+ * process 'exit' handler (and SIGINT/SIGTERM handlers that re-raise the
+ * signal) synchronously cleans every tree still held, so a file that forgets
+ * after(), throws, or is killed does not leave a ~700 MB worktree on disk and
+ * registered in `git worktree list`.
  */
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, symlinkSync, realpathSync, existsSync, readFileSync } from "node:fs";
@@ -20,6 +24,26 @@ const REPO = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
 const git = (args, opts = {}) => execFileSync("git", args, { cwd: REPO, stdio: "pipe", encoding: "utf8", ...opts });
 
 const memo = new Map();
+const cleanups = new Set();
+let hooked = false;
+
+function cleanAll() {
+  for (const c of [...cleanups]) { try { c(); } catch {} }
+}
+
+function hookProcess() {
+  if (hooked) return;
+  hooked = true;
+  process.on("exit", cleanAll);
+  for (const sig of ["SIGINT", "SIGTERM"]) {
+    const h = () => {
+      cleanAll();
+      process.removeListener(sig, h);
+      process.kill(process.pid, sig);
+    };
+    process.once(sig, h);
+  }
+}
 
 function hasObject(sha) {
   try { git(["cat-file", "-e", `${sha}^{commit}`]); return true; } catch { return false; }
@@ -32,14 +56,17 @@ async function build(sha) {
   const dir = join(scratch, "tree");
   git(["worktree", "add", "--detach", dir, sha], { timeout: 120_000 });
   let removed = false;
+  hookProcess();
   const cleanup = () => {
     if (removed) return;
     removed = true;
+    cleanups.delete(cleanup);
     memo.delete(sha);
     try { git(["worktree", "remove", "--force", dir]); } catch {}
     rmSync(scratch, { recursive: true, force: true });
     try { git(["worktree", "prune"]); } catch {}
   };
+  cleanups.add(cleanup);
   try {
     let lockSame = false;
     try { git(["diff", "--quiet", sha, "HEAD", "--", "package-lock.json"]); lockSame = true; } catch {}

@@ -28,7 +28,7 @@ import { join, dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir, homedir } from "node:os";
 import { realish, within, realUserCrowDir } from "./lib/protected-paths.mjs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const TESTS_DIR = join(ROOT, "tests");
@@ -83,8 +83,18 @@ if (explicitFiles.length > 0) {
 }
 
 // --- scratch env, one per invocation (baseline semantics) ------------------
-const scratch = mkdtempSync(join(tmpdir(), "crow-test-"));
+// The run's temp root holds the scratch dir; both are deleted by cleanup().
+const runTmp = mkdtempSync(join(tmpdir(), "crow-run-"));
+const scratch = mkdtempSync(join(runTmp, "crow-test-"));
 const env = { ...process.env };
+// One per-run temp root, the PARENT of the scratch dir: every os.tmpdir()-based
+// dir a test makes (and never removes) lands under it, and cleanup() deletes
+// it. Tests rely on both directions: the suite's scratch paths (CROW_HOME,
+// CROW_INSTANCES_JSON_PATH, …) sit under tmpdir(), and tmpdir() itself is NOT
+// inside CROW_HOME. Short on purpose: unix socket paths are limited to 108 bytes.
+env.TMPDIR = runTmp;
+env.TMP = runTmp;
+env.TEMP = runTmp;
 
 // --- real instance paths: protect them, never inherit them -----------------
 // 2026-10-17: a run in a real checkout loaded that checkout's .env
@@ -225,7 +235,10 @@ const nodeArgs = ["--test", ...passthrough, ...files];
 const child = spawn(process.execPath, nodeArgs, { stdio: "inherit", env, cwd: ROOT });
 
 const cleanup = () => {
-  try { rmSync(scratch, { recursive: true, force: true }); } catch {}
+  try { rmSync(runTmp, { recursive: true, force: true }); } catch {}
+  // Git worktrees made under scratch (tests/fixtures/old-tree.mjs) vanish with
+  // it; drop their registrations from the main checkout.
+  try { spawnSync("git", ["worktree", "prune"], { cwd: ROOT, stdio: "ignore", timeout: 30_000 }); } catch {}
 };
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => {
