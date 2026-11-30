@@ -401,6 +401,9 @@ export const translations = {
   "notif.reminderDoneToast": { en: "Done.", es: "Hecho." },
   "notif.reminderStoppedToast": { en: "Stopped. Turn it back on in Schedule.", es: "Detenido. Puedes reactivarlo en Agenda." },
   "notif.reminderStopRefused": { en: "This reminder has changed. Open Schedule to stop it.", es: "Este recordatorio ha cambiado. Abre Agenda para detenerlo." },
+  // #72 a: the bell row written when a reminder is paused from an ntfy notification button. Approved
+  // copy (the private engineering notes, item 6); `{text}` is the reminder's text (rendered as text).
+  "notif.reminderPausedFromButton": { en: "Reminder paused from a notification button: {text}", es: "Recordatorio pausado desde un botón de notificación: {text}" },
   // N1c-10: the one-time "keep a copy of your identity off this machine"
   // notification (servers/gateway/boot/identity-backup-nudge.js). The en text
   // is the operator's ruling, verbatim.

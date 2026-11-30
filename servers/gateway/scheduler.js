@@ -17,7 +17,8 @@
  * the run record. A crash in between can drop one delivery or one notice but never double it.
  */
 
-import { createNotification, cleanupNotifications } from "../shared/notifications.js";
+import { createNotification, deliverNotification, cleanupNotifications } from "../shared/notifications.js";
+import { buildReminderActions } from "./reminder-action-tokens.js";
 import { getSchedulerHook, runSchedulerHooks } from "./scheduler-hooks.js";
 import { ONCE, scheduleKind, reminderText, settleDue, graceMs, cronNext, zoneFor, missedRunInsert, ALIVE_SLACK_MS, BOTCRON_PREFIX, REPORT_TASK_GLOB } from "../shared/schedule-core.js";
 import { instanceZone, instanceLang, ownerZone, hasRunsTable, hasTzColumn } from "../shared/schedule-store.js";
@@ -97,8 +98,12 @@ async function rowZone(row, zone) {
   return scheduleKind(row.task) === "briefing" ? ownerZone(db, row.task, zone) : zoneFor(row.tz, zone);
 }
 
-/** Notification + reminder hooks. → null, or the error message when the notification failed. */
-async function deliverReminder(db, schedule, { late = false, lang = "en" } = {}) {
+/**
+ * Notification + reminder hooks. → null, or the error message when the notification failed.
+ * `nextRun` is the schedule's NEW next firing (the settle pass's, or a run-now row's own): an ntfy
+ * button token expires at min(now + 6 h, nextRun) (#72 a).
+ */
+async function deliverReminder(db, schedule, { late = false, lang = "en", nextRun = null } = {}) {
   const text = reminderText(schedule.task) || STR[lang].fallback;
   // Every fired reminder links to ITSELF (the Schedule panel opens `?id=crow:<id>`), so a tap on the
   // bell row, the web push or the ntfy message is one tap from Pause. Linked by SCHEDULE, not by run:
@@ -106,9 +111,13 @@ async function deliverReminder(db, schedule, { late = false, lang = "en" } = {})
   // A satellite with NTFY_CLICK_BASE_URL set publishes for the HOME instance, where this schedule id
   // does not exist: there the ntfy message keeps no click target (the bell and web push still link
   // here). ntfy_url: null IS "no click target"; leaving it out would fall back to action_url.
+  //
+  // The row is written first with no fan-out (`deliver: false`), so the ntfy Done / Stop buttons'
+  // token can name the row's id; then the same payload is delivered with those buttons as data. No
+  // row (the reminder type is switched off) mints nothing and sends nothing, as before.
   let error = null;
   try {
-    await createNotification(db, {
+    const created = await createNotification(db, {
       title: late ? text + STR[lang].late : text,
       type: "reminder",
       source: "scheduler",
@@ -116,7 +125,17 @@ async function deliverReminder(db, schedule, { late = false, lang = "en" } = {})
       schedule_id: schedule.id,
       action_url: `${SCHEDULE_PAGE}?id=crow:${schedule.id}`,
       ...(hasNtfyClickOverride() ? { ntfy_url: null } : {}),
+      deliver: false,
     });
+    if (created) {
+      let ntfy_actions = null;
+      try {
+        ntfy_actions = await buildReminderActions({ schedule, notificationId: created.id, nextRun, lang, now: _now() });
+      } catch (err) {
+        console.warn(`[scheduler] #${schedule.id}: no ntfy buttons (${String(err?.message || err).slice(0, 120)})`);
+      }
+      await deliverNotification(db, { ...created.delivery, ...(ntfy_actions ? { ntfy_actions } : {}) });
+    }
   } catch (err) {
     error = String(err?.message || err).slice(0, 200);
     console.error(`[scheduler] Failed to create notification for #${schedule.id}:`, error);
@@ -176,7 +195,7 @@ async function runNowAsSystem(database, schedule, { runId = null } = {}) {
     if (runId) await finish("failed", JSON.stringify({ error }));
     return { ok: false, error };
   }
-  const error = await deliverReminder(db, schedule, { lang: await instanceLang(db) });
+  const error = await deliverReminder(db, schedule, { lang: await instanceLang(db), nextRun: schedule.next_run ?? null });
   const id = await finish(error ? "failed" : "ok", error ? JSON.stringify({ error }) : null);
   return { ok: !error, runId: id, error };
 }
@@ -229,7 +248,7 @@ async function settleReminder(row, now, { zone, grace, runs, lang }) {
     return;
   }
   console.log(`[scheduler] Fired${once ? " one-shot" : ""}: #${row.id} "${row.task}"${s.late ? " (late)" : ""}${once ? "" : ` — next: ${nextRun || "unknown"}`}`);
-  const error = await deliverReminder(db, row, { late: s.late, lang });
+  const error = await deliverReminder(db, row, { late: s.late, lang, nextRun: once ? null : nextRun });
   if (error && runs) {
     await db.execute({
       sql: "UPDATE schedule_runs SET status = 'failed', detail = ? WHERE schedule_id = ? AND scheduled_for = ?",

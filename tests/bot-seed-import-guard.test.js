@@ -109,6 +109,10 @@ const GUARDED_MODULES = [
   // The profile-key helper (the one module that calls the box for the `profile`
   // purpose): gateway-only, never bot-reachable.
   "servers/gateway/ai/profile-keys.js",
+  // The ntfy reminder buttons' token store (#72 a): a bot that could mint or read these could pause
+  // a reminder or dismiss a notification. Gateway-only; servers/shared/notifications.js (which the
+  // memory server loads) never imports it.
+  "servers/gateway/reminder-action-tokens.js",
 ].map((p) => resolve(ROOT, p));
 
 /** Where those modules live: not a ROOT of the walk, see the header. */

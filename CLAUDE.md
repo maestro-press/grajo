@@ -35,6 +35,8 @@ Enforced in four layers:
 3. Funnel config: never map `/`; use `tailscale funnel --set-path=/blog`. The public-link listener is the only mapping on Funnel port 8443.
 4. The public-link listener routes only `^/a/[A-Za-z0-9_-]{43}(/[^?#]*)?$`, `^/r/[A-Za-z0-9_-]{43}$` and `POST ^/r/[A-Za-z0-9_-]{43}/comment$`, and returns a sandboxed 404 for everything else; the artifact origin returns 403 to any request carrying `Tailscale-Funnel-Request`.
 
+`/reminder-action/{done,stop,resume}` is a session-less, tailnet-only POST route that takes a single-use reminder token (`servers/gateway/routes/reminder-actions.js`, store `servers/gateway/reminder-action-tokens.js`). It is never public; Funnel refuses it.
+
 If you touch any of these, run `tests/auth-network.test.js`.
 
 **Private reports only:** a project listed in the owner file `<CROW_HOME>/secrets/reports-private-projects.json` (never crow.db; `scripts/cli/reports-private.mjs`; records id, uuid and slug, any match counts, an unresolvable project is private) can never reach the public listener: no `/r/<token>` is minted for its reports, existing tokens answer as a missing token, go-live and delivery refuse `email_full`/`both` and tiers `a`/`b`, its email carries titles and severity only, and an unreadable file fails closed (every project private). Enforcement is `servers/gateway/reports/private-only.js`; run `tests/reports-private-only.test.js` if you touch it.

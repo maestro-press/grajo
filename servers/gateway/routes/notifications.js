@@ -14,7 +14,7 @@
 
 import { Router } from "express";
 import { createDbClient } from "../../db.js";
-import { cleanupNotifications } from "../../shared/notifications.js";
+import { cleanupNotifications, dismissNotification } from "../../shared/notifications.js";
 import { collectHealthSignals } from "../dashboard/panels/nest/health-signals.js";
 import * as fixItStore from "../../shared/fix-it/store.js";
 import { readSetting } from "../dashboard/settings/registry.js";
@@ -203,10 +203,7 @@ export default function notificationsRouter(dashboardAuth, { collectSignals = co
         return res.json({ ok: true, snoozed_until: snoozedUntil });
       }
 
-      await db.execute({
-        sql: "UPDATE notifications SET is_dismissed = 1, updated_at = datetime('now') WHERE id = ?",
-        args: [id],
-      });
+      await dismissNotification(db, id);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err.message });
