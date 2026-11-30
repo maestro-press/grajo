@@ -183,12 +183,26 @@ async function broadcastUnread(db) {
 }
 
 /**
+ * Dismiss one notification and refresh the bell badge: the bell's dismiss
+ * (routes/notifications.js) and the reminder action route both use it.
+ * @returns {Promise<number>} rows changed
+ */
+export async function dismissNotification(db, id) {
+  const r = await db.execute({
+    sql: "UPDATE notifications SET is_dismissed = 1, updated_at = datetime('now') WHERE id = ?",
+    args: [id],
+  });
+  await broadcastUnread(db);
+  return Number(r?.rowsAffected || 0);
+}
+
+/**
  * Fan a notification out to the off-dashboard channels (web push, ntfy,
  * email) WITHOUT writing a row. createNotification calls it for every new
  * row; a grouped notification's re-push calls it on its own. Every channel
  * is optional and fails silently.
  */
-export async function deliverNotification(db, { title: rawTitle, body: rawBody = null, action_url = null, priority = "normal", type = "system", ntfy_url, id = null, recurring = false }) {
+export async function deliverNotification(db, { title: rawTitle, body: rawBody = null, action_url = null, priority = "normal", type = "system", ntfy_url, id = null, recurring = false, ntfy_actions }) {
   const title = maskText(rawTitle);
   const body = maskText(rawBody);
   // `ntfy_url` is the one channel that may take a different click target: `null` leaves the ntfy
@@ -215,7 +229,10 @@ export async function deliverNotification(db, { title: rawTitle, body: rawBody =
   // only the click link's base (dashboard-link-base.js), never the message.
   try {
     const { sendNtfyNotification } = await import("../gateway/push/ntfy.js");
-    await sendNtfyNotification({ title, body: body || title, url: ntfy_url === undefined ? action_url : ntfy_url, priority, type, db });
+    // `ntfy_actions` is opaque data the gateway scheduler built for a fired reminder (the Done / Stop
+    // buttons, #72 a); this file never mints or reads a token (the memory server loads it too).
+    const actions = Array.isArray(ntfy_actions) && ntfy_actions.length ? ntfy_actions : undefined;
+    await sendNtfyNotification({ title, body: body || title, url: ntfy_url === undefined ? action_url : ntfy_url, priority, type, db, ...(actions ? { actions } : {}) });
   } catch {
     // ntfy module not available or not configured — skip silently
   }

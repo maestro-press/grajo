@@ -1087,6 +1087,13 @@ app.use(localTokenAuthMiddleware(createDbClient()));
 import mailSyncHookRouter from "./routes/mail-sync-hook.js";
 app.use(mailSyncHookRouter({ createDbClient }));
 
+// The ntfy reminder buttons (#72 a): POST /reminder-action/{done,stop,resume}. Session-less and
+// tailnet-only: a single-use token in the body is the whole authority (routes/reminder-actions.js).
+// After the Funnel middleware (not a public path, so Funnel refuses it), the client classification and
+// the JSON parser; before the dashboard router, so no session is read.
+import reminderActionsRouter from "./routes/reminder-actions.js";
+app.use(reminderActionsRouter({ openDb: () => createDbClient() }));
+
 // --- Instance enrollment (Phase 5-MVP peer pairing) ---
 // Off by default; set CROW_ENROLL_ENABLED=1 during the pairing ceremony.
 try {

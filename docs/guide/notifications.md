@@ -154,6 +154,15 @@ Notification types are mapped to ntfy emoji tags:
 
 Each ntfy notification includes a click URL that opens the relevant page in your Crow's Nest (the notification's `action_url` prepended with your gateway URL).
 
+### Reminder buttons (Done / Stop reminding)
+
+A fired reminder's ntfy message can carry two buttons: **Done** (dismiss that notification) and, for a repeating reminder, **Stop reminding** (pause it). They appear only when `CROW_DASHBOARD_URL` is set to this instance's **https** tailnet address (for example `https://crow.example.ts.net:8444`); without it, or on an instance that publishes for another one (`NTFY_CLICK_BASE_URL` naming a different address), messages keep only their click link.
+
+- A button calls `POST /reminder-action/done` or `/stop` on that address with a single-use token. It works only from your tailnet (never through Funnel), so a phone that is off your network cannot use it.
+- Each token works once, for that one reminder, and expires after 6 hours or at the reminder's next firing, whichever comes first. Editing the reminder's text, timing or time zone also ends it.
+- After **Stop reminding**, the bell shows "Reminder paused from a notification button: …", and the reminder can be turned back on from the Schedule page. The Crow Android app also offers **Undo** for a few minutes.
+- The stock ntfy app shows its own error text when a button fails (for example an expired button); open the reminder to stop it instead.
+
 ## Notification Retention
 
 - Maximum 500 notifications retained

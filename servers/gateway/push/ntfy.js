@@ -57,19 +57,50 @@ function encodeNtfyHeader(value) {
   return `=?utf-8?B?${b64}?=`;
 }
 
+/** One bounded POST to ntfy. → {ok, status?, error?}; never throws. */
+async function postNtfy(url, { headers, body }) {
+  // Bound the send (2c follow-up F2/C2a): createNotification awaits this
+  // sender from the instance-sync apply path — an unbounded hang on a
+  // half-open socket wedges boot or the live apply loop. A timed-out send
+  // lands in the same catch as any other failed send (already tolerated).
+  const timeoutMs = parseInt(process.env.CROW_PUSH_SEND_TIMEOUT_MS, 10) || 10_000;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let result;
+  try {
+    const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
+    // A refused publish (401/403 from an auth-enabled server) used to vanish here.
+    result = res.ok ? { ok: true, status: res.status } : { ok: false, status: res.status, error: `ntfy answered HTTP ${res.status}` };
+    try { await res.body?.cancel?.(); } catch { /* nothing to drain */ }
+  } catch (err) {
+    // ntfy server not available or send timed out — never propagate
+    result = { ok: false, error: err?.name === "AbortError" ? `timed out after ${timeoutMs} ms` : String(err?.message || err) };
+  } finally {
+    clearTimeout(timer);
+  }
+  return result;
+}
+
 /**
+ * @param {Array<object>} [opts.actions] - ntfy actions (a fired reminder's Done / Stop buttons, built by
+ *   the gateway scheduler). A message WITH actions is published as ntfy JSON to the server root (no
+ *   header encoding for the action bodies); if that publish fails it is sent again the usual header
+ *   way WITHOUT actions, so the reminder itself is never lost. Every other message keeps the header
+ *   publish unchanged.
  * @returns {Promise<{ok:boolean, status?:number, error?:string, skipped?:boolean}>} never throws
  */
-export async function sendNtfyNotification({ title, body, url, priority = "normal", type = "system", db = null }) {
+export async function sendNtfyNotification({ title, body, url, priority = "normal", type = "system", db = null, actions }) {
   let cfg;
   try { cfg = resolveNtfyConfig(); } catch { cfg = null; }
   if (!cfg) return { ok: false, skipped: true };
 
-  const ntfyUrl = `http://${cfg.publishHost}:${cfg.publishPort}/${encodeURIComponent(cfg.topic)}`;
+  const root = `http://${cfg.publishHost}:${cfg.publishPort}`;
+  const ntfyUrl = `${root}/${encodeURIComponent(cfg.topic)}`;
+  const priorityText = PRIORITY_MAP[priority] || "3";
 
   const headers = {
     "X-Title": encodeNtfyHeader(title),
-    "X-Priority": PRIORITY_MAP[priority] || "3",
+    "X-Priority": priorityText,
   };
 
   // Build full click URL. Satellite instances (e.g. MPA) should set
@@ -83,10 +114,12 @@ export async function sendNtfyNotification({ title, body, url, priority = "norma
   // then this instance's own registered gateway_url, then CROW_GATEWAY_URL —
   // because on a Tailscale install CROW_GATEWAY_URL is the public Funnel
   // origin, which serves only public paths and 404s /dashboard.
+  let click = null;
   if (url) {
     // Only a RELATIVE url needs a base: an absolute one is passed through, and a push with no url at
     // all costs no database read.
-    headers["X-Click"] = url.startsWith("http") ? url : (await resolveClickBase(db)) + url;
+    click = url.startsWith("http") ? url : (await resolveClickBase(db)) + url;
+    headers["X-Click"] = click;
   }
 
   const tag = TAG_MAP[type];
@@ -94,34 +127,31 @@ export async function sendNtfyNotification({ title, body, url, priority = "norma
     headers["X-Tags"] = tag;
   }
 
-  if (cfg.publishToken) {
-    headers["Authorization"] = `Bearer ${cfg.publishToken}`;
-  }
+  const auth = cfg.publishToken ? { Authorization: `Bearer ${cfg.publishToken}` } : {};
+  Object.assign(headers, auth);
 
-  // Bound the send (2c follow-up F2/C2a): createNotification awaits this
-  // sender from the instance-sync apply path — an unbounded hang on a
-  // half-open socket wedges boot or the live apply loop. A timed-out send
-  // lands in the same catch as any other failed send (already tolerated).
-  const timeoutMs = parseInt(process.env.CROW_PUSH_SEND_TIMEOUT_MS, 10) || 10_000;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let result;
-  try {
-    const res = await fetch(ntfyUrl, {
-      method: "POST",
-      headers,
-      body: body || title,
-      signal: controller.signal,
+  let result = null;
+  if (Array.isArray(actions) && actions.length) {
+    const message = {
+      topic: cfg.topic,
+      title,
+      message: body || title,
+      priority: parseInt(priorityText, 10),
+      tags: tag ? [tag] : [],
+      actions,
+    };
+    if (click) message.click = click;
+    result = await postNtfy(`${root}/`, {
+      headers: { "Content-Type": "application/json", ...auth },
+      body: JSON.stringify(message),
     });
-    // A refused publish (401/403 from an auth-enabled server) used to vanish here.
-    result = res.ok ? { ok: true, status: res.status } : { ok: false, status: res.status, error: `ntfy answered HTTP ${res.status}` };
-    try { await res.body?.cancel?.(); } catch { /* nothing to drain */ }
-  } catch (err) {
-    // ntfy server not available or send timed out — never propagate
-    result = { ok: false, error: err?.name === "AbortError" ? `timed out after ${timeoutMs} ms` : String(err?.message || err) };
-  } finally {
-    clearTimeout(timer);
+    if (!result.ok) {
+      console.warn(`[ntfy] the reminder's button publish failed (${String(result.error).slice(0, 120)}); sending it without buttons`);
+      result = null;
+    }
   }
+  if (!result) result = await postNtfy(ntfyUrl, { headers, body: body || title });
+
   recordNtfyStatus({
     lastPushAt: new Date().toISOString(),
     lastPushOk: result.ok,
