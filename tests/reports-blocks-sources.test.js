@@ -307,6 +307,145 @@ test("http_json reads the array at itemsPath and wraps a scalar item", async () 
     "a hop to a host this report never approved");
 });
 
+/* --------------------------------------------------------- http_json: the columns setting */
+
+const SEC_DOC = () => ({
+  cik: "0001045810",
+  filings: {
+    recent: {
+      accessionNumber: ["0001-26-000003", "0001-26-000002", "0001-26-000001"],
+      form: ["8-K", "10-Q", "4"],
+      filingDate: ["2026-11-20", "2026-11-10", "2026-11-01"],
+      isXBRL: [1, 1, 0],
+    },
+    files: [{ name: "CIK-submissions-001.json" }],
+  },
+});
+
+async function runColumns(columns, doc = SEC_DOC(), extra = {}) {
+  const db = await freshDb();
+  const reportId = await reportWithHost(db);
+  const ctx = blockCtx({ url: "https://example.com/v1/subs", columns, ...extra }, {
+    db, report: { id: reportId }, fetch: async () => response(doc),
+  });
+  return httpJsonBlock.run(ctx, {});
+}
+
+test("http_json columns zips the parallel arrays at path into rows", async () => {
+  const out = await runColumns({ path: "filings.recent" });
+  assert.equal(out.items.length, 3);
+  assert.deepEqual(out.items[0], {
+    accessionNumber: "0001-26-000003", form: "8-K", filingDate: "2026-11-20", isXBRL: 1,
+  });
+  assert.deepEqual(out.items[2].form, "4");
+});
+
+test("http_json columns with keys takes only those keys, in object order of the keys list", async () => {
+  const out = await runColumns({ path: "filings.recent", keys: ["form", "accessionNumber"] });
+  assert.deepEqual(out.items[1], { form: "10-Q", accessionNumber: "0001-26-000002" });
+  assert.deepEqual(Object.keys(out.items[1]), ["form", "accessionNumber"]);
+});
+
+test("http_json columns without keys ignores non-array members", async () => {
+  const doc = SEC_DOC();
+  doc.filings.recent.note = "text";
+  doc.filings.recent.meta = { a: 1 };
+  const out = await runColumns({ path: "filings.recent" }, doc);
+  assert.deepEqual(Object.keys(out.items[0]), ["accessionNumber", "form", "filingDate", "isXBRL"]);
+});
+
+test("http_json columns refuses ragged arrays with columns_ragged and never pads", async () => {
+  const doc = SEC_DOC();
+  doc.filings.recent.form.pop();
+  assert.deepEqual(await runColumns({ path: "filings.recent" }, doc),
+    { sourceError: { message: "columns_ragged" } });
+  // ragged among only the chosen keys is still ragged; a ragged unchosen column is not
+  assert.deepEqual(await runColumns({ path: "filings.recent", keys: ["form", "filingDate"] }, doc),
+    { sourceError: { message: "columns_ragged" } });
+  const ok = await runColumns({ path: "filings.recent", keys: ["accessionNumber", "filingDate"] }, doc);
+  assert.equal(ok.items.length, 3);
+});
+
+test("http_json columns answers distinct codes for a bad path and a bad key", async () => {
+  assert.deepEqual(await runColumns({ path: "filings.nope" }),
+    { sourceError: { message: "columns_not_found" } });
+  assert.deepEqual(await runColumns({ path: "filings.recent", keys: ["form", "missing"] }),
+    { sourceError: { message: "columns_key_missing" } });
+  const doc = SEC_DOC();
+  doc.filings.recent.note = "text";
+  assert.deepEqual(await runColumns({ path: "filings.recent", keys: ["note"] }, doc),
+    { sourceError: { message: "columns_key_missing" } });
+  const none = await runColumns({ path: "cik" });
+  assert.deepEqual(none, { sourceError: { message: "columns_not_found" } });
+  const noArrays = await runColumns({ path: "filings.recent" }, { filings: { recent: { a: 1 } } });
+  assert.deepEqual(noArrays, { sourceError: { message: "columns_not_found" } });
+});
+
+test("http_json columns caps items after zipping and warns items_truncated", async () => {
+  const n = 5003;
+  const doc = { t: { a: Array.from({ length: n }, (_, i) => i), b: Array.from({ length: n }, (_, i) => `x${i}`) } };
+  const out = await runColumns({ path: "t" }, doc);
+  assert.equal(out.items.length, 5000);
+  assert.deepEqual(out.items[4999], { a: 4999, b: "x4999" });
+  assert.deepEqual(out.warnings, [{ code: "items_truncated" }]);
+  const exact = { t: { a: Array.from({ length: 5000 }, (_, i) => i) } };
+  const outExact = await runColumns({ path: "t" }, exact);
+  assert.equal(outExact.items.length, 5000);
+  assert.equal(outExact.warnings, undefined);
+});
+
+test("http_json columns refuses inferred unsafe keys with columns_unsafe_key", async () => {
+  // JSON.parse keeps __proto__ as an own key, so it would be inferred without a keys list.
+  const parsed = '{"t":{"__proto__":[{"polluted":1}],"a":[2]}}';
+  const refused = await runColumns({ path: "t" }, JSON.parse(parsed));
+  assert.deepEqual(refused, { sourceError: { message: "columns_unsafe_key" } });
+  const ctor = await runColumns({ path: "t" }, { t: { constructor: [1], a: [2] } });
+  assert.deepEqual(ctor, { sourceError: { message: "columns_unsafe_key" } });
+  const proto = await runColumns({ path: "t" }, { t: { prototype: [1], a: [2] } });
+  assert.deepEqual(proto, { sourceError: { message: "columns_unsafe_key" } });
+  assert.equal({}.polluted, undefined);
+});
+
+test("http_json columns refuses more than 64 inferred columns with columns_too_many", async () => {
+  const wide = (n) => ({ t: Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, [i]])) });
+  assert.deepEqual(await runColumns({ path: "t" }, wide(65)),
+    { sourceError: { message: "columns_too_many" } });
+  const ok = await runColumns({ path: "t" }, wide(64));
+  assert.equal(Object.keys(ok.items[0]).length, 64);
+});
+
+test("http_json validate accepts columns and rejects bad ones", () => {
+  const base = { url: "https://example.com/x" };
+  assert.deepEqual(httpJsonBlock.validate({ ...base, columns: { path: "filings.recent" } }), []);
+  assert.deepEqual(httpJsonBlock.validate({ ...base, columns: { path: "a", keys: ["form"] } }), []);
+  const bad = (columns, extra = {}) => httpJsonBlock.validate({ ...base, columns, ...extra });
+  assert.ok(bad({ path: "a" }, { itemsPath: "b" }).length, "columns with itemsPath");
+  assert.ok(bad("a").includes("columns"));
+  assert.ok(bad({}).includes("columns.path"));
+  assert.ok(bad({ path: 5 }).includes("columns.path"));
+  assert.ok(bad({ path: "a", extra: 1 }).includes("columns.extra"));
+  assert.ok(bad({ path: "a", keys: "form" }).includes("columns.keys"));
+  assert.ok(bad({ path: "a", keys: [1] }).includes("columns.keys"));
+  assert.ok(bad({ path: "a", keys: [""] }).includes("columns.keys"));
+  assert.ok(bad({ path: "a", keys: Array.from({ length: 65 }, (_, i) => `k${i}`) }).includes("columns.keys"));
+  assert.deepEqual(bad({ path: "a", keys: Array.from({ length: 64 }, (_, i) => `k${i}`) }), []);
+  for (const name of ["__proto__", "constructor", "prototype"]) {
+    assert.ok(bad({ path: "a", keys: [name] }).includes("columns.keys"), `key ${name}`);
+    assert.ok(bad({ path: `x.${name}` }).includes("columns.path"), `path ${name}`);
+  }
+});
+
+test("http_json run refuses columns together with itemsPath and sends no request", async () => {
+  let calls = 0;
+  const db = await freshDb();
+  const reportId = await reportWithHost(db);
+  const ctx = blockCtx({ url: "https://example.com/v1/subs", itemsPath: "a", columns: { path: "b" } }, {
+    db, report: { id: reportId }, fetch: async () => { calls += 1; return response({}); },
+  });
+  assert.deepEqual(await httpJsonBlock.run(ctx, {}), { sourceError: { message: "bad_settings" } });
+  assert.equal(calls, 0);
+});
+
 test("http_json answers fetch_not_available when no seam was injected", async () => {
   const db = await freshDb();
   const reportId = await reportWithHost(db);

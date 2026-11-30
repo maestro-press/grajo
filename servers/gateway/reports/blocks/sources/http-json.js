@@ -2,12 +2,23 @@
  * The `http_json` block: one JSON document from one host the owner approved, and the array of items
  * inside it.
  *
- * Settings: `{url, method: "GET", itemsPath?, credential?: {host}, userAgent?}`.
+ * Settings: `{url, method: "GET", itemsPath?, columns?: {path, keys?}, credential?: {host}, userAgent?}`.
  *   - `method` is GET and nothing else. A report reads; it never writes to a site.
  *   - `itemsPath` is a dotted path to the array (`data.items`), and an empty or absent path means the
  *     document itself is the array. A plain object in the array is an item; anything else (a string, a
  *     number, a list) becomes `{value: <it>}`, so every item is an object the shape blocks can read.
  *     At most `MAX_ITEMS` items are kept.
+ *   - `columns: {path, keys?}` reads column-shaped JSON, where each field is a parallel array (SEC EDGAR's
+ *     `filings.recent`). `path` is a dotted path to an object; with no `keys`, every member of that object
+ *     whose value is an array is a column and the other members are ignored. `keys` (at most
+ *     `MAX_COLUMN_KEYS`) names the columns instead, and a key that is missing or not an array is
+ *     `columns_key_missing`, never an empty column. Inferred keys that are unsafe names answer
+ *     `columns_unsafe_key`, and more than `MAX_COLUMN_KEYS` inferred columns answer `columns_too_many`. Row i is `{key: array[i]}` for each key. The arrays
+ *     must all be the same length: otherwise the block answers `columns_ragged` and pads nothing. The
+ *     `MAX_ITEMS` cap applies after zipping and raises an `items_truncated` warning. `columns` and
+ *     `itemsPath` are mutually exclusive (a settings error). Like every setting it is inside the sealed
+ *     `sourcesHash`. An object that is not there, or holds no array, is `columns_not_found`. A path
+ *     segment or key named `__proto__`, `constructor` or `prototype` is a settings error.
  *   - `credential: {host}` names the site the report's approved credential binding belongs to. It sends
  *     a secret, so it is also the block's strictest path (below).
  *   - `userAgent` is the `User-Agent` this request sends instead of the guarded request's own default. It
@@ -94,7 +105,12 @@ export const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 /** The milliseconds one response may take, every hop and every body read included. */
 export const REQUEST_TIMEOUT_MS = 15000;
 
-const SETTING_KEYS = new Set(["url", "method", "itemsPath", "credential", "userAgent"]);
+/** How many column keys one `columns` setting may name. */
+export const MAX_COLUMN_KEYS = 64;
+
+const SETTING_KEYS = new Set(["url", "method", "itemsPath", "columns", "credential", "userAgent"]);
+
+const UNSAFE_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * A `User-Agent` the owner may set: printable ASCII (0x20 to 0x7e) only, 1 to 120 characters, no leading
@@ -417,6 +433,50 @@ export function itemOf(value) {
   return { value };
 }
 
+/** The error tokens for a `columns` setting. */
+function columnsErrors(columns) {
+  if (!isPlainObject(columns)) return ["columns"];
+  const errors = [];
+  for (const key of Object.keys(columns)) {
+    if (key !== "path" && key !== "keys") errors.push(`columns.${key}`);
+  }
+  if (typeof columns.path !== "string" || columns.path === ""
+    || columns.path.split(".").some((part) => UNSAFE_NAMES.has(part))) {
+    errors.push("columns.path");
+  }
+  if (columns.keys !== undefined) {
+    const keys = columns.keys;
+    if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_COLUMN_KEYS
+      || keys.some((key) => typeof key !== "string" || key === "" || UNSAFE_NAMES.has(key))) {
+      errors.push("columns.keys");
+    }
+  }
+  return errors;
+}
+
+/** Rows from parallel arrays at `columns.path`: `{rows}` or `{code}`. */
+function zipColumns(document, columns) {
+  const object = readPath(document, columns.path);
+  if (!isPlainObject(object)) return { code: "columns_not_found" };
+  let keys = columns.keys;
+  if (keys === undefined) {
+    keys = Object.keys(object).filter((key) => Array.isArray(object[key]));
+    if (!keys.length) return { code: "columns_not_found" };
+    if (keys.some((key) => UNSAFE_NAMES.has(key))) return { code: "columns_unsafe_key" };
+    if (keys.length > MAX_COLUMN_KEYS) return { code: "columns_too_many" };
+  } else if (keys.some((key) => !Object.hasOwn(object, key) || !Array.isArray(object[key]))) {
+    return { code: "columns_key_missing" };
+  }
+  const length = object[keys[0]].length;
+  if (keys.some((key) => object[key].length !== length)) return { code: "columns_ragged" };
+  const rows = [];
+  for (let i = 0; i < Math.min(length, MAX_ITEMS); i += 1) {
+    // fromEntries defines own properties, so a key can never reach the row's prototype.
+    rows.push(Object.fromEntries(keys.map((key) => [key, object[key][i]])));
+  }
+  return { rows, truncated: length > MAX_ITEMS };
+}
+
 function validate(settings) {
   if (!isPlainObject(settings)) return ["settings"];
   const errors = [];
@@ -426,6 +486,10 @@ function validate(settings) {
   if (!httpUrlOf(settings.url)) errors.push("url");
   if (settings.method !== undefined && settings.method !== "GET") errors.push("method");
   if (settings.itemsPath !== undefined && typeof settings.itemsPath !== "string") errors.push("itemsPath");
+  if (settings.columns !== undefined) {
+    errors.push(...columnsErrors(settings.columns));
+    if (settings.itemsPath !== undefined) errors.push("columns.itemsPath");
+  }
   if (settings.userAgent !== undefined) {
     if (!userAgentOk(settings.userAgent)) errors.push("userAgent");
   }
@@ -504,6 +568,10 @@ async function run(ctx, input) {
   const url = httpUrlOf(settings.url);
   if (!url) return refuse("bad_settings");
   if (settings.method !== undefined && settings.method !== "GET") return refuse("bad_method");
+  if (settings.columns !== undefined
+    && (settings.itemsPath !== undefined || columnsErrors(settings.columns).length)) {
+    return refuse("bad_settings");
+  }
 
   // The host is checked before anything reaches the network, and the same list narrows every hop.
   const hostOk = await approvedHostRule(ctx);
@@ -580,6 +648,14 @@ async function run(ctx, input) {
   // holding `"` or `\`, which the document escapes) is not the secret in the raw text, but it is one in
   // the document.
   if (echoed.length && carriesSecretIn(document, echoed)) return refuse("credential_echoed");
+
+  if (settings.columns !== undefined) {
+    const zipped = zipColumns(document, settings.columns);
+    if (zipped.code) return refuse(zipped.code);
+    return zipped.truncated
+      ? { items: zipped.rows, warnings: [{ code: "items_truncated" }] }
+      : { items: zipped.rows };
+  }
 
   const found = readPath(document, settings.itemsPath);
   if (!Array.isArray(found)) return refuse(settings.itemsPath ? "items_not_found" : "bad_response");
