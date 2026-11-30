@@ -139,6 +139,8 @@ Un bot que necesita que elijas entre unas pocas opciones puede preguntarlo con u
 
 **Crear una tarjeta para un bot.** `board_create_item` acepta `assigned_bot` para tarjetas (no para elementos de seguimiento). El bot debe existir, estar habilitado y no ser el bot de voz, o la llamada se rechaza. La tarjeta nueva es **gated** por defecto, así que espera tu aprobación del plan.
 
+**Enviar una tarjeta a un bot desde MCP.** `board_dispatch_card` toma una tarjeta que tú creaste, la pone en el tablero de un bot y arranca el bot en ella: lo mismo que hace **Dar a…** con **Empezar ahora** en el panel. Solo se puede enviar una tarjeta que tú creaste. Una tarjeta hecha por un bot, una que llegó de una instancia emparejada o de una sincronización, y cualquier tarjeta sin creador registrado se rechazan (`not_owner_card`); también las archivadas, las bloqueadas (algo ya la está trabajando) y las terminadas. Solo puede llamarla el token local del operador, nunca el token de tablero de un bot ni una instancia emparejada, y no introduce ningún permiso nuevo. El bot debe existir, estar habilitado y tener tablero. La tarjeta conserva su autonomía **gated**, así que el resultado del bot sigue esperando tu aprobación. Si el bot no puede arrancar (sin canal Perch, motor no listo, sin capacidad), la tarjeta se entrega igual y la respuesta dice `started: false` con un `code`.
+
 ## Permisos y seguridad
 
 Cada agente lleva una política de permisos que gobierna lo que puede hacer sin preguntar:

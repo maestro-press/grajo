@@ -237,7 +237,7 @@ test("actor resolution: label sanitising, and bot headers on an agent token are 
 
 // ---- tools ----
 
-const REFUSED = ["board_approve_plan", "board_decide_result", "board_offer_card", "board_save_plan", "board_report_result", "board_store_briefing", "board_briefing_snapshot", "board_get_briefing", "board_list_briefings"];
+const REFUSED = ["board_approve_plan", "board_decide_result", "board_offer_card", "board_save_plan", "board_report_result", "board_store_briefing", "board_briefing_snapshot", "board_get_briefing", "board_list_briefings", "board_dispatch_card"];
 
 test("the allowed list is exactly the eleven verbs, and every refused verb answers 403", async () => {
   assert.equal(AGENT_TOOLS.size, 11);
@@ -250,6 +250,8 @@ test("the allowed list is exactly the eleven verbs, and every refused verb answe
     board_offer_card: { title: "x" }, board_save_plan: { item_id: id, body_md: "x" },
     board_report_result: { item_id: id, outcome: "success" }, board_store_briefing: { briefing_date: "2026-01-01", content: "x" },
     board_briefing_snapshot: {}, board_get_briefing: {}, board_list_briefings: {},
+    // queue item 22: an agent never starts a bot (an owner-granted agent dispatch is a separate decision)
+    board_dispatch_card: { card_id: id, bot_id: "helper" },
   };
   for (const name of REFUSED) {
     const res = await call(client, name, args[name]);

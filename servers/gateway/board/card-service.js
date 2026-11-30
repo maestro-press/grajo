@@ -59,6 +59,37 @@ function stampTerminal(sets, args, detail, cur, wasTerminal, nowTerminal) {
   }
 }
 
+/**
+ * The CALLER a `create` mutation records, for the one question a card's create
+ * row has to answer later: did the owner make this card? board_mutations'
+ * actor_kind cannot answer it on its own (its CHECK allows only
+ * human | session | bot, and every caller of the board MCP mount that is not a
+ * bot arrives as the same `session` with no id), so a create row carries the
+ * credential's own client id beside it: `{ caller: { client_id, token_scope } }`
+ * in detail_json. That is what board-mcp.js's cardCreatorVerdict reads.
+ *
+ * Only an actor that NAMES its auth client gets one — resolveActor's `session`
+ * actor carries `clientId`/`tokenScope` from authInfo, so the operator's full
+ * local token is `local-mcp` with no scope, a paired peer is `instance:<id>`, an
+ * OAuth client is its client id, and the bots' shared board token is `local-mcp`
+ * with scope `board`. Every other writer (the dashboard's DASHBOARD_ACTOR, Crow's
+ * voice, a bot) names no client and records nothing, which is right: its
+ * actor_kind already says who it was.
+ */
+function callerRecord(actor) {
+  const a = actor || {};
+  const raw = a.clientId;
+  const clientId = typeof raw === "string" && raw.trim() !== "" ? raw.trim() : null;
+  if (clientId === null) return null;
+  return { client_id: clientId, token_scope: a.tokenScope == null ? null : String(a.tokenScope) };
+}
+
+/** The detail a `create` mutation is written with. */
+function createDetail(actor) {
+  const caller = callerRecord(actor);
+  return caller === null ? {} : { caller };
+}
+
 /** INSERT one board_mutations row. `detail` is stored as detail_json. */
 export function recordMutation(tdb, { itemId, verb, actor, detail }) {
   // board_mutations.actor_kind is CHECKed to human/session/bot: an agent board token's actor is
@@ -201,7 +232,7 @@ export async function createCard(tdb, fields, actor, { soleProjectFallback = tru
     ],
   });
   const id = Number(r.lastInsertRowid);
-  await recordMutation(tdb, { itemId: id, verb: "create", actor, detail: {} });
+  await recordMutation(tdb, { itemId: id, verb: "create", actor, detail: createDetail(actor) });
   return { id };
 }
 
@@ -516,6 +547,6 @@ export async function createItem(tdb, boardId, fields, actor) {
     ],
   });
   const id = Number(r.lastInsertRowid);
-  await recordMutation(tdb, { itemId: id, verb: "create", actor, detail: {} });
+  await recordMutation(tdb, { itemId: id, verb: "create", actor, detail: createDetail(actor) });
   return { id };
 }

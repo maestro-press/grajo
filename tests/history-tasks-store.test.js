@@ -690,6 +690,35 @@ test("a card restore keeps an archived card archived", async () => {
     await f.dispose();
   }
 });
+test("a SYSTEM History restore re-inserts the card with a create row that is NOT owner-created (no caller recorded)", async () => {
+  const f = await fixture();
+  try {
+    const cardId = await insert(f.tdb, OWNER, "tasks_items", { title: "restored later", project_id: 12 });
+    await withWriteContext(OWNER, () => f.tdb.execute({ sql: "DELETE FROM tasks_items WHERE id = ?", args: [cardId] }));
+    const deleteVersion = (await versionsOf(f.tdb, "card", cardId)).at(-1);
+    assert.equal(deleteVersion.op, "delete");
+
+    // A restore with a write context that is not a person: a schedule, a sweep.
+    // recordCardReinsert writes actor_kind "session" with a NULL id and NO caller
+    // record, which is exactly the shape a pre-provenance MCP card has — so the
+    // dispatch rule must refuse it rather than read "session/NULL" as the owner.
+    await restoreVersion(f.tdb, { versionId: Number(deleteVersion.id) }, { authorKind: "system" });
+    const row = (await f.tdb.execute({
+      sql: "SELECT actor_kind, actor_id, detail_json FROM board_mutations WHERE item_id = ? AND verb = 'create' ORDER BY id DESC LIMIT 1",
+      args: [cardId],
+    })).rows[0];
+    assert.equal(row.actor_kind, "session");
+    assert.equal(row.actor_id, null);
+    assert.equal(JSON.parse(row.detail_json).caller, undefined, "a restore records no caller");
+
+    const { cardCreatorVerdict, cardCreatedByOperator } = await import("../servers/gateway/board-mcp.js");
+    assert.equal(await cardCreatorVerdict(f.tdb, cardId), "legacy");
+    assert.equal(await cardCreatedByOperator(f.tdb, cardId), false);
+  } finally {
+    await f.dispose();
+  }
+});
+
 test("a deleted card restored from nothing comes back unassigned, gated and on the board's first status, with a create row", async () => {
   const f = await fixture();
   try {
