@@ -440,11 +440,42 @@ test("fix-caddy-proxy-socket.sh: shellcheck passes when available (skips otherwi
   assert.equal(r.status, 0, r.stdout);
 });
 
+test("fix-caddy-proxy-socket.sh: never reads the Sockets property (a service has none)", () => {
+  // `systemctl show -p Sockets --value <service>` prints an empty string with rc 0:
+  // systemd has no Sockets property on a service, so a read of it can never report
+  // "already applied" and every re-run redoes the whole fix.
+  const s = fixSrc();
+  // The script's own comment explains WHY it does not read Sockets, so only the
+  // executable lines are checked here: a read is any non-comment line asking
+  // systemctl for the Sockets property, by either spelling.
+  const reads = s.split("\n")
+    .filter((line) => !/^\s*#/.test(line))
+    .filter((line) => /(?:^|\s)(?:-p|--property[= ])\s*Sockets\b/.test(line));
+  assert.deepEqual(reads, [], "a service has no Sockets property to read back");
+});
+
+test("fix-caddy-proxy-socket.sh: the already-applied check reads TriggeredBy of the gateway unit", () => {
+  const s = fixSrc();
+  // TriggeredBy lists the socket units that hand this service its fds; the
+  // socket-side twin is Triggers. The socket name is matched as a whole word in
+  // a space-padded case, so `crow-gateway-proxy.socket` never matches inside
+  // another unit's name (and no `-p Sockets` read may creep back in).
+  assert.match(s, /GATEWAY_TRIGGERED_BY="\$\(systemctl show -p TriggeredBy --value "\$GATEWAY_UNIT_NAME"/,
+    "the check must read TriggeredBy of the gateway unit");
+  assert.match(s, /case " \$GATEWAY_TRIGGERED_BY " in/);
+  assert.match(s, /\*" \$SOCKET_UNIT_NAME "\*\) ALREADY=1 ;;/, "whole-word (space-padded) socket-name match");
+  assert.match(s, /\[ -f "\$SOCKET_UNIT" \]/, "the unit file is still the other fact");
+  // The socket unit's own Service= already makes the gateway TriggeredBy it, so the
+  // drop-in must be a third fact: a half-finished run (socket, no drop-in) is not "done".
+  assert.match(s, /if \[ -f "\$SOCKET_UNIT" \] && \[ -f "\$DROP_IN" \]; then/,
+    "already-set-up also requires the gateway drop-in");
+});
+
 test("fix-caddy-proxy-socket.sh: installs the socket unit + drop-in, restarts Caddy, verifies /health", () => {
   const s = fixSrc();
-  // Idempotent: BOTH facts — the unit file and the gateway's Sockets= — stop it.
+  // Idempotent: BOTH facts — the unit file and the gateway's TriggeredBy — stop it.
   assert.match(s, /Already set up/);
-  assert.match(s, /systemctl show -p Sockets --value/);
+  assert.match(s, /GATEWAY_TRIGGERED_BY="\$\(systemctl show -p TriggeredBy --value/);
   // The socket unit itself, with the same ownership the installer writes.
   assert.match(s, /SOCKET_UNIT="\/etc\/systemd\/system\/\$SOCKET_UNIT_NAME"/);
   assert.match(s, /^ListenStream=\/run\/crow-proxy\/gateway\.sock$/m);

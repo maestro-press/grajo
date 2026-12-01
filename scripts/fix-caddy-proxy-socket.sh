@@ -100,13 +100,20 @@ fi
 GATEWAY_USER="$(systemctl show -p User --value "$GATEWAY_UNIT_NAME" 2>/dev/null || true)"
 GATEWAY_USER="${GATEWAY_USER:-unknown}"
 
-# Already applied? The socket unit exists AND the gateway's Sockets= names it —
+# Already applied? The socket unit exists AND the gateway is TRIGGERED BY it —
 # then there is nothing to restart. (Two separate facts on purpose: a unit file
-# alone does not prove the gateway uses it.)
-GATEWAY_SOCKETS="$(systemctl show -p Sockets --value "$GATEWAY_UNIT_NAME" 2>/dev/null || true)"
+# alone does not prove the gateway uses it.) The read is TriggeredBy, not Sockets:
+# systemd has NO Sockets property on a service (`show -p Sockets --value <unit>`
+# prints an empty string with rc 0, so this check could never say "already set
+# up"), while TriggeredBy lists the socket units that hand this service its fds.
+# The socket-side twin of TriggeredBy is Triggers.
+GATEWAY_TRIGGERED_BY="$(systemctl show -p TriggeredBy --value "$GATEWAY_UNIT_NAME" 2>/dev/null || true)"
+# The drop-in is a third fact: the socket unit's own Service= already makes the
+# gateway TriggeredBy it, so a half-finished earlier run (socket written, drop-in
+# not) would otherwise read as done and leave the gateway without Requires=/After=.
 ALREADY=0
-if [ -f "$SOCKET_UNIT" ]; then
-  case " $GATEWAY_SOCKETS " in
+if [ -f "$SOCKET_UNIT" ] && [ -f "$DROP_IN" ]; then
+  case " $GATEWAY_TRIGGERED_BY " in
     *" $SOCKET_UNIT_NAME "*) ALREADY=1 ;;
   esac
 fi
