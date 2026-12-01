@@ -1,6 +1,7 @@
 # Crow: the reports door socket. SYSTEMD owns it, exactly as it owns the gateway's
-# Caddy proxy socket, so no process ever creates, chmods or unlinks a path and the
-# mode below is the mode that is in force.
+# Caddy proxy socket, so no process creates, chmods or unlinks the path — systemd makes
+# it from ListenStream= and takes it away again at the end — and the mode below is the
+# mode that is in force.
 #
 # WHY root:crow-artifact-public 0660: the gateway serves this door on the inherited
 # fd (servers/gateway/reports/public-door.js names the unit below and the gateway
@@ -19,6 +20,16 @@
 # stopping or restarting the gateway stop or restart this socket too, so a gateway that
 # was deliberately stopped stays stopped — nothing here can wake it — and the listener
 # answers its 503 page until the operator starts the gateway again.
+#
+# WHY RemoveOnStop=yes: the default is no, so a unit that is stopped and then removed —
+# which is exactly what install.sh's undo does on a failed or unkept run — would leave
+# /run/crow-report-readers/door.sock, and the directory DirectoryMode= created, behind on
+# a host that is meant to be back exactly as it was. With it on, systemd unlinks the
+# socket node itself when this unit stops and rmdirs the directories it created for it
+# (an rmdir, so a directory holding anything else is left alone). Still no process
+# involved. A stopped door is then simply a path that is not there, which is what the
+# listener already expects: it connects to the path per request and answers its 503 page
+# until the socket is back.
 [Unit]
 Description=Crow reports door socket (the public reports door, gateway-owned)
 PartOf=crow-gateway.service
@@ -31,6 +42,7 @@ SocketUser=root
 SocketGroup=crow-artifact-public
 SocketMode=0660
 DirectoryMode=0750
+RemoveOnStop=yes
 
 [Install]
 WantedBy=sockets.target

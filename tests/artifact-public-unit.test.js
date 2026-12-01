@@ -183,9 +183,10 @@ const TEST_UFW_RULE = "ufw allow in on br-test from 192.0.2.2 to 192.0.2.1 port 
  * that answer: `id` says whether the public user exists (`userExists`) and `ufw show added` lists
  * the one rule or nothing (`ufwHasRule`). `deadmanStopRc` and `deadmanResetRc` are what the stub
  * returns for `systemctl stop <deadman>.timer` and `systemctl reset-failed …`, so a stop or a reset
- * that fails can be exercised too.
+ * that fails can be exercised too. `socketActive` is what the door socket answers to
+ * `systemctl is-active --quiet`: false is a socket that did NOT come back with the gateway.
  */
-function runRenderedRestore({ keep = false, state = "", snapshotFiles = {}, installed = {}, userExists = true, ufwHasRule = true, deadmanStopRc = 0, deadmanResetRc = 0 } = {}) {
+function runRenderedRestore({ keep = false, state = "", snapshotFiles = {}, installed = {}, userExists = true, ufwHasRule = true, deadmanStopRc = 0, deadmanResetRc = 0, socketActive = true } = {}) {
   const work = tempDir("artifact-public-restore-run-");
   const bin = join(work, "bin");
   mkdirSync(bin, { recursive: true });
@@ -200,6 +201,7 @@ function runRenderedRestore({ keep = false, state = "", snapshotFiles = {}, inst
     + `case "$*" in\n`
     + `  "stop "*.timer) exit ${deadmanStopRc} ;;\n`
     + `  "reset-failed "*) exit ${deadmanResetRc} ;;\n`
+    + `  "is-active --quiet crow-report-readers.socket") exit ${socketActive ? 0 : 3} ;;\n`
     + `  *"show -p InvocationID"*) n=0; [ -f ${JSON.stringify(counter)} ] && n=$(cat ${JSON.stringify(counter)}); n=$((n + 1)); printf '%s' "$n" > ${JSON.stringify(counter)}; printf 'invocation-%s\\n' "$n" ;;\n`
     + `  *"is-active"*) printf 'active\\n' ;;\n`
     + `esac\n`
@@ -432,6 +434,26 @@ test("the socket unit is root:crow-artifact-public 0660 and named crow-report-re
   assert.equal(one(d, "Install/WantedBy"), "sockets.target");
   // The unit needs no installer value, so it carries no placeholder that could be left unfilled.
   assert.doesNotMatch(read(SOCKET_UNIT), /@[A-Za-z_][A-Za-z0-9_]*@/);
+});
+
+test("the socket unit takes its socket node with it when it stops", () => {
+  const d = unitDirectives(read(SOCKET_UNIT));
+
+  // systemd's default is RemoveOnStop=no, so a restore that stops the socket and then removes the
+  // unit file leaves /run/crow-report-readers/door.sock — and the directory DirectoryMode= made —
+  // behind on a host that is meant to be back exactly as it was before the install. With
+  // RemoveOnStop=yes systemd unlinks the node itself and rmdirs the directories it created for it
+  // (an rmdir, so a directory holding anything else stays). No process, the installer included,
+  // ever creates or removes that path.
+  assert.equal(one(d, "Socket/RemoveOnStop"), "yes",
+    "systemd removes the socket node when this unit stops");
+  assert.equal(one(d, "Socket/DirectoryMode"), "0750", "and the directory is still the unit's 0750");
+
+  // The header says what it is for, so it cannot be dropped as noise.
+  const header = read(SOCKET_UNIT).split("\n").filter((line) => /^\s*#/.test(line)).join("\n");
+  assert.match(header, /RemoveOnStop=yes/, "the header names the directive");
+  assert.match(header, /left the|behind/, "and the leftover it exists to prevent");
+  assert.match(header, /503/, "and the page the listener answers while the node is not there");
 });
 
 test("the door socket is part of the gateway so a stopped gateway stays stopped", () => {
@@ -865,18 +887,25 @@ test("install.sh records the previous unit state and restore.sh puts it back", (
   // The restore reads those values back out of the state file, so a deadman run — with no installer
   // process alive — puts back the same state a hand-run undo would.
   const body = scriptBody(read(INSTALL));
-  assert.match(body, /restore_unit_state "\$SOCKET_UNIT" SOCKET_UNIT_PRESENT PREV_SOCKET_ENABLED PREV_SOCKET_ACTIVE/,
-    "the socket's state is put back");
-  assert.match(body, /restore_unit_state "\$LISTENER_UNIT" LISTENER_UNIT_PRESENT PREV_LISTENER_ENABLED PREV_LISTENER_ACTIVE/,
+  assert.match(body, /restore_unit_state "\$SOCKET_UNIT" SOCKET_UNIT_PRESENT PREV_SOCKET_ENABLED/,
+    "the socket's enablement is put back");
+  assert.match(body, /restore_unit_state "\$LISTENER_UNIT" LISTENER_UNIT_PRESENT PREV_LISTENER_ENABLED/,
     "and the listener's");
+  // The ACTIVE state is where the two units part company: the listener may be started, the socket
+  // may not (its service is the gateway, which is up by then).
+  assert.match(body, /restore_listener_active_state/,
+    "the listener's active state is re-applied by a helper that may start it");
+  assert.match(body, /case "\$\(state_get PREV_LISTENER_ACTIVE\)" in\n    active\|activating\|reloading\)/,
+    "… starting a listener that was running before this install");
 
   const helperAt = body.indexOf("restore_unit_state() {");
   assert.ok(helperAt > 0, "through a helper");
-  const helper = body.slice(helperAt, body.indexOf('\nrestore_unit_state "$SOCKET_UNIT"', helperAt));
+  const helper = body.slice(helperAt, body.indexOf("\n}", helperAt));
   assert.match(helper, /\[ "\$\(state_get "\$flag"\)" != "1" \]/, "a unit this run created has no backup copy");
   assert.match(helper, /systemctl disable "\$unit"/, "so it stays disabled");
   assert.match(helper, /enabled\|enabled-runtime\)/, "an enabled unit is re-enabled");
-  assert.match(helper, /active\|activating\|reloading\)/, "a running unit is started again");
+  assert.doesNotMatch(helper, /systemctl start/,
+    "and that helper starts nothing at all: the socket unit goes through it");
 });
 
 /* ------------------------------------------------------------- the one deadman, armed first */
@@ -1306,8 +1335,8 @@ test("the header states the keep window and the success line prints the remainin
   // typical numbers written out of the named constants, and both caveats in the header.
   assert.match(comments, /THE KEEP WINDOW IS THE DEADMAN'S CAP MINUS THE TIME THIS RUN ACTUALLY TAKES/,
     "the keep window is named and derived");
-  assert.match(comments, /2255 \/ 60 = 37\.6 minutes/, "the typical arithmetic is written out");
-  assert.match(comments, /ABOUT 37 MINUTES/, "with the number an operator can act on");
+  assert.match(comments, /2315 \/ 60 = 38\.6 minutes/, "the typical arithmetic is written out");
+  assert.match(comments, /ABOUT 38 MINUTES/, "with the number an operator can act on");
   assert.match(comments, /`keep` touched\s+# AFTER the deadman has started does nothing/,
     "the first caveat: a keep after the restore has begun does nothing");
   assert.match(comments, /at the operator's own risk/, "the second: a keep before the checks pass is their own risk");
@@ -1718,6 +1747,67 @@ test("restore.sh without keep restores the files and restarts the gateway", () =
   assert.ok(restored.called.some((line) => /^curl .*127\.0\.0\.1:3001\/health$/.test(line)), "and /health is asked");
   assert.ok(restored.called.some((line) => /^logger /.test(line) && /restore complete/.test(line)),
     "with the completion logged");
+});
+
+test("restore.sh never starts the door socket, even when it was active before", () => {
+  // The socket's service IS the gateway, so `systemctl start crow-report-readers.socket` beside a
+  // running gateway is refused by systemd ("Socket service crow-gateway.service already active,
+  // refusing.") — silently, because the undo logs nothing on failure. It only ever looked like it
+  // worked because the gateway restart pulls the socket in. Both halves are pinned here: no start
+  // of the socket is ever run, and the active state it had is ASKED about once the gateway is back.
+  const state = [
+    "LISTENER_UNIT_PRESENT=0",
+    "SOCKET_UNIT_PRESENT=1",
+    "DROP_IN_PRESENT=1",
+    "DROP_IN_DIR_CREATED=0",
+    "GATEWAY_TOUCHED=1",
+    "USER_CREATED=0",
+    "UFW_RULE_ADDED=0",
+    "PREV_SOCKET_ENABLED=enabled",
+    "PREV_SOCKET_ACTIVE=active",
+    "PREV_LISTENER_ENABLED=",
+    "PREV_LISTENER_ACTIVE=",
+    "",
+  ].join("\n");
+  const setup = {
+    state,
+    snapshotFiles: {
+      "report-readers.conf": "[Service]\n# the drop-in this host had before\n",
+      "crow-report-readers.socket": "[Socket]\n# the socket unit this host had before\n",
+    },
+    installed: {
+      dropIn: "[Service]\n# the drop-in this install wrote\n",
+      socketUnit: "[Socket]\n# installed by this run\n",
+    },
+  };
+
+  const restored = runRenderedRestore(setup);
+  assert.equal(restored.run.status, 0, `the undo completed: ${restored.run.stderr}`);
+  assert.equal(restored.called.includes("systemctl start crow-report-readers.socket"), false,
+    `the socket is never started by the undo: ${restored.called.join(" | ")}`);
+  // Its enablement is still restored — that is a fact about the next boot, not a start.
+  assert.ok(restored.called.includes("systemctl enable crow-report-readers.socket"),
+    "the socket is enabled again, as it was");
+  // Its active state is ASKED about, after the gateway restart AND its /health answer.
+  const activeAt = restored.called.indexOf("systemctl is-active --quiet crow-report-readers.socket");
+  assert.ok(activeAt >= 0, `the socket's active state is checked: ${restored.called.join(" | ")}`);
+  const restartAt = restored.called.indexOf("systemctl restart --no-block crow-gateway.service");
+  const healthAt = restored.called.findIndex((line) => /^curl .*\/health$/.test(line));
+  assert.ok(restartAt >= 0 && healthAt > restartAt, "the gateway is restarted, then asked for /health");
+  assert.ok(activeAt > healthAt,
+    `the socket is checked only after the gateway answered: ${restored.called.join(" | ")}`);
+  assert.ok(restored.called.some((line) => /^logger /.test(line) && /is active again, as it was/.test(line)),
+    "the healthy answer is logged under the undo's journal tag");
+
+  // A socket that did NOT come back is a loud line and nothing else: no file is touched, no unit is
+  // started, and the restore's own exit path is unchanged.
+  const missing = runRenderedRestore({ ...setup, socketActive: false });
+  assert.equal(missing.run.status, 0, `an inactive socket does not fail the undo: ${missing.run.stderr}`);
+  assert.match(missing.run.stderr, /ATTENTION: crow-report-readers\.socket was active before this install/);
+  assert.equal(missing.called.includes("systemctl start crow-report-readers.socket"), false,
+    "still no start of the socket, whatever it answers");
+  assert.ok(missing.called.some((line) => /^logger /.test(line) && /restore complete/.test(line)),
+    "and the restore is still reported complete");
 });
 
 test("restore.sh run twice is idempotent", () => {

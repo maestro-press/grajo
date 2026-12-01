@@ -69,7 +69,7 @@
 # fire while the process that armed it is still alive to finish, or to fail loudly. The
 # arithmetic and its result are written out where those constants are.
 #
-# THE WORST-CASE WINDOW IN WHICH PRODUCTION CAN BE DOWN is the deadman's cap (2255 s from the
+# THE WORST-CASE WINDOW IN WHICH PRODUCTION CAN BE DOWN is the deadman's cap (2315 s from the
 # moment it is armed, which is before anything production serves has changed) plus restore.sh's
 # own bounded work (about 1600 s of capped steps and two bounded waits): a little over an hour,
 # and in an ordinary run the gateway is back inside its first 60 s step. That is a ceiling, not
@@ -87,10 +87,10 @@
 # exactly as it was.
 #
 # THE KEEP WINDOW IS THE DEADMAN'S CAP MINUS THE TIME THIS RUN ACTUALLY TAKES. The cap is
-# DEADMAN_AFTER — 2255 s, and 2255 / 60 = 37.6 minutes — added up from the named budgets beside
-# STEP_TIMEOUT: 21 x 60 s of capped steps plus 875 s of bounded waits = 2135 s, a 60 s wall-clock
-# margin = 2195 s, a 30 s kill-after, and a 30 s deadman margin. An ordinary run spends a second or
-# two on those steps rather than their caps, so the operator normally has ABOUT 37 MINUTES to read
+# DEADMAN_AFTER — 2315 s, and 2315 / 60 = 38.6 minutes — added up from the named budgets beside
+# STEP_TIMEOUT: 22 x 60 s of capped steps plus 875 s of bounded waits = 2195 s, a 60 s wall-clock
+# margin = 2255 s, a 30 s kill-after, and a 30 s deadman margin. An ordinary run spends a second or
+# two on those steps rather than their caps, so the operator normally has ABOUT 38 MINUTES to read
 # the checks and run the keep command. Two caveats, and they are the whole of it: a `keep` touched
 # AFTER the deadman has started does nothing at all — the restore has begun, and restore.sh looks at
 # that file only before its first step — and touching `keep` BEFORE these checks have passed is
@@ -129,9 +129,11 @@
 # "kept" and changes nothing. Otherwise it re-does every step
 # — each of the three files back from its copy (or removed when it did not exist, and the
 # drop-in's directory removed only if this run created it), both units stopped, disabled and then
-# returned to the enabled/active state each had before, the system user removed only when the
-# state file says this run created it (and only when that user is really there), the ufw rule
-# deleted only when the state file says this run added it and `ufw show added` still lists it
+# given back the enablement they had before — the listener also its active state, while the socket
+# is never started (systemd refuses a socket whose service is already active) and is left to the
+# gateway's own restart to bring back, with a loud line if it does not — the system user removed
+# only when the state file says this run created it (and only when that user is really there), the
+# ufw rule deleted only when the state file says this run added it and `ufw show added` still lists it
 # (under LC_ALL=C), a daemon-reload, a non-blocking gateway restart, then a bounded wait for a new
 # active InvocationID and a bounded poll of /health — skipping the restart, the wait and the health
 # check entirely when the state file says the gateway was never touched. There are no
@@ -197,9 +199,16 @@ STEP_TIMEOUT=60
 # THE STEP BUDGET: how many single `timeout "$STEP_TIMEOUT"` steps the install path has at most.
 # The vetting reads (systemctl cat, the two systemctl show reads, node -v, the two git reads
 # through git_as_owner, four is-enabled/is-active reads, ufw status, ufw show added), the arm,
-# the useradd, the daemon-reload, enable+start of the socket, the InvocationID read, the restart,
-# and enable+start of the listener.
-CAPPED_STEPS=21
+# the useradd, the daemon-reload, the enable of the socket, the InvocationID read, the restart,
+# enable+start of the listener, and the one door check after it: the is-active of the socket.
+# There is NO `systemctl start` of the socket among them: systemd refuses to start a socket whose
+# service is already active, so the socket comes up with the gateway's own restart (see section 9)
+# — and no `-p Sockets` read either, because systemd has no such property (it prints an empty
+# string and exits 0), so section 10's round trip through the listener is what proves the gateway
+# received the fd. The count stays 22, one step above the list: it is the CEILING the wall clock
+# and the deadman are sized from, never a schedule, so a removed step leaves headroom rather than
+# moving every number the header quotes.
+CAPPED_STEPS=22
 # THE WAIT BUDGET, the three bounded waits on the success path, each a fixed number of tries:
 #   the wait for a NEW active InvocationID, deadline-bounded           300 s (+25 overshoot)
 #   the /health poll, 30 tries x (10 s request cap + 1 s apart)             330 s
@@ -219,8 +228,8 @@ INSTALL_WAIT_BUDGET=$(( GATEWAY_INVOCATION_WAIT + GATEWAY_INVOCATION_SLACK \
 # THE INSTALL'S WHOLE WORST CASE: every capped step at its cap, then every bounded wait.
 INSTALL_WORST_CASE=$(( INSTALL_STEP_BUDGET + INSTALL_WAIT_BUDGET ))
 # THE WALL CLOCK (section 2) is that worst case plus a margin, so this outer `timeout` can never
-# be the reason a run whose every step merely hit its own cap is cut short: 21 x 60 = 1260 s,
-# plus 300 + 25 + 330 + 220 = 875 s of waits = 2135 s, plus 60 s = 2195 s.
+# be the reason a run whose every step merely hit its own cap is cut short: 22 x 60 = 1320 s,
+# plus 300 + 25 + 330 + 220 = 875 s of waits = 2195 s, plus 60 s = 2255 s.
 WALL_CLOCK_MARGIN=60
 WALL_CLOCK_SECONDS=$(( INSTALL_WORST_CASE + WALL_CLOCK_MARGIN ))
 REEXEC_FLAG="CROW_ARTIFACT_PUBLIC_INSTALL_TIMEOUT"
@@ -229,8 +238,8 @@ REEXEC_FLAG="CROW_ARTIFACT_PUBLIC_INSTALL_TIMEOUT"
 # here — the deadman below is what guarantees the undo, and it is armed to outlive this wrapper.
 WALL_CLOCK_KILL_AFTER=30
 # THE DEADMAN'S CAP, and the whole point of the arithmetic: it is the SAME install worst case,
-# plus the wall-clock TERM and kill-after that follow it, plus DEADMAN_MARGIN — 2195 + 30 + 30 =
-# 2255 s. So the deadman always outlives this run: an install that is still working (or that was
+# plus the wall-clock TERM and kill-after that follow it, plus DEADMAN_MARGIN — 2255 + 30 + 30 =
+# 2315 s. So the deadman always outlives this run: an install that is still working (or that was
 # killed) is undone after it, never under it. This is the number the header's worst-case
 # production-down window is quoted from, together with restore.sh's own bounded work.
 DEADMAN_MARGIN=30
@@ -1066,9 +1075,10 @@ timeout "$STEP_TIMEOUT" systemctl daemon-reload >/dev/null 2>&1 && say "ran syst
 
 # The files alone are not the previous state: a re-run over a working install must leave both
 # units as it found them. A unit that did not exist before this install stays stopped and disabled
-# (which is what the stop/disable at the top left it as); a unit that did gets its own state back.
-restore_unit_state() { # restore_unit_state <unit> <PRESENT flag> <enabled key> <active key>
-  local unit="$1" flag="$2" was_enabled="" was_active=""
+# (which is what the stop/disable at the top left it as); a unit that did gets back the enablement
+# it had, which is a fact about the next boot and runs no unit at all.
+restore_unit_state() { # restore_unit_state <unit> <PRESENT flag> <enabled key>
+  local unit="$1" flag="$2" was_enabled=""
   if [ "$(state_get "$flag")" != "1" ]; then
     timeout "$STEP_TIMEOUT" systemctl stop "$unit" >/dev/null 2>&1
     timeout "$STEP_TIMEOUT" systemctl disable "$unit" >/dev/null 2>&1
@@ -1076,19 +1086,56 @@ restore_unit_state() { # restore_unit_state <unit> <PRESENT flag> <enabled key> 
     return 0
   fi
   was_enabled="$(state_get "$3")"
-  was_active="$(state_get "$4")"
   case "$was_enabled" in
     enabled|enabled-runtime) timeout "$STEP_TIMEOUT" systemctl enable "$unit" >/dev/null 2>&1 && say "$unit is enabled again, as it was" ;;
     *) timeout "$STEP_TIMEOUT" systemctl disable "$unit" >/dev/null 2>&1 && say "$unit is disabled again, as it was" ;;
   esac
-  case "$was_active" in
-    active|activating|reloading) timeout "$STEP_TIMEOUT" systemctl start "$unit" >/dev/null 2>&1 && say "$unit is running again, as it was" ;;
-    *) timeout "$STEP_TIMEOUT" systemctl stop "$unit" >/dev/null 2>&1 && say "$unit is stopped again, as it was" ;;
+  return 0
+}
+
+# THE LISTENER IS THE ONLY UNIT THIS SCRIPT STARTS ITSELF. It is a service with no unit of its own
+# to already be active, so a listener that was running before this install is started again and
+# one that was not stays down.
+restore_listener_active_state() {
+  if [ "$(state_get LISTENER_UNIT_PRESENT)" != "1" ]; then
+    return 0
+  fi
+  case "$(state_get PREV_LISTENER_ACTIVE)" in
+    active|activating|reloading) timeout "$STEP_TIMEOUT" systemctl start "$LISTENER_UNIT" >/dev/null 2>&1 && say "$LISTENER_UNIT is running again, as it was" ;;
+    *) timeout "$STEP_TIMEOUT" systemctl stop "$LISTENER_UNIT" >/dev/null 2>&1 && say "$LISTENER_UNIT is stopped again, as it was" ;;
   esac
   return 0
 }
-restore_unit_state "$SOCKET_UNIT" SOCKET_UNIT_PRESENT PREV_SOCKET_ENABLED PREV_SOCKET_ACTIVE
-restore_unit_state "$LISTENER_UNIT" LISTENER_UNIT_PRESENT PREV_LISTENER_ENABLED PREV_LISTENER_ACTIVE
+
+# THE DOOR SOCKET IS NEVER STARTED BY THIS SCRIPT, AND ITS RECORDED ACTIVE STATE IS NOT A PENDING
+# `systemctl start`. systemd refuses to start a socket whose service is already active — its own
+# words are "Socket service crow-gateway.service already active, refusing." — and by the time this
+# runs that gateway is up, so a start here either fails silently or looks like it worked. What
+# brings the socket back is a gateway restart: the drop-in's Wants=/After= pull the door up before
+# the new process exists. So this only ASKS and reports what it finds — it starts nothing, changes
+# nothing and fails nothing. It is called once that restart has answered /health, and also on the
+# path where no restart was needed, because there the only thing that could have taken the socket
+# down is this script's own stop at the top.
+check_door_socket() {
+  if [ "$(state_get SOCKET_UNIT_PRESENT)" != "1" ]; then
+    return 0
+  fi
+  case "$(state_get PREV_SOCKET_ACTIVE)" in
+    active|activating|reloading)
+      if timeout "$STEP_TIMEOUT" systemctl is-active --quiet "$SOCKET_UNIT"; then
+        say "$SOCKET_UNIT is active again, as it was"
+      else
+        say "ATTENTION: $SOCKET_UNIT was active before this install and is not active now. This script never starts it — systemd refuses to start a socket whose service is already active — so it comes back with a gateway restart (the drop-in's Wants=/After= pull the door up), not with a start here. Check 'systemctl status $SOCKET_UNIT' and 'journalctl -u $SOCKET_UNIT -n 50'; if the door stays down, restart $GATEWAY_UNIT, or start the socket once the gateway is stopped."
+      fi
+      ;;
+    *) say "$SOCKET_UNIT was not active before this install, so its state is left as it is" ;;
+  esac
+  return 0
+}
+
+restore_unit_state "$SOCKET_UNIT" SOCKET_UNIT_PRESENT PREV_SOCKET_ENABLED
+restore_unit_state "$LISTENER_UNIT" LISTENER_UNIT_PRESENT PREV_LISTENER_ENABLED
+restore_listener_active_state
 
 # The drop-in is gone, so the gateway has to restart to drop the fd it was handed — but ONLY
 # when this run installed a file the gateway reads. install.sh records GATEWAY_TOUCHED in the
@@ -1112,12 +1159,14 @@ if [ "$(state_get GATEWAY_TOUCHED)" = "1" ]; then
   fi
 else
   say "not restarting $GATEWAY_UNIT: this install installed neither $DROP_IN_DEST nor $SOCKET_UNIT_DEST, so there is no fd for a restart to drop"
+  check_door_socket
   say "restore complete: the listener, its socket, the gateway drop-in, the firewall rule and the system user are back the way they were"
   stop_own_timer
   exit 0
 fi
 
 if check_gateway; then
+  check_door_socket
   say "restore complete: the listener, its socket, the gateway drop-in, the firewall rule and the system user are back the way they were"
   stop_own_timer
   exit 0
@@ -1365,7 +1414,21 @@ else
   log "ufw is not installed or not active here, so no firewall rule was added: allow $CROW_ARTIFACT_SIDECAR_IP to reach $CROW_ARTIFACT_PUBLIC_BIND port $PUBLIC_PORT/tcp yourself, or the sidecar cannot reach the listener"
 fi
 
-# ── 9. Start it: socket first, then the gateway that receives it, then the door ──
+# ── 9. Start it: the socket comes up with the gateway, then the door ────────
+#
+# THE SOCKET IS NEVER STARTED BY HAND HERE, AND THAT IS THE POINT. systemd REFUSES to start a
+# socket whose service is already active — its own words are "Socket service
+# crow-gateway.service already active, refusing." — and the drop-in gives this gateway
+# `Sockets=crow-report-readers.socket`, so that socket's service IS the gateway that is up. A
+# `systemctl start` of the socket therefore fails on every host this installer runs on.
+#
+# THE ORDER RUNS THROUGH THE GATEWAY'S OWN RESTART: the drop-in's `Wants=` and
+# `After=crow-report-readers.socket` make systemd pull the socket up before the new gateway
+# process exists — a restart stops the service first, so by then nothing is "already active" —
+# and `Sockets=` is what hands that new process the fd. `enable` below is all this script does to
+# the socket itself: it is what keeps the door there at the next boot. The check after the restart
+# is what proves the socket really came up with it — the fd itself is proved end to end in
+# section 10, and deliberately not by reading a property back out of systemd (see below).
 #
 # The deadman armed in section 4 is what bounds this whole run: the daemon-reload below is the
 # first thing that changes what the running gateway sees, and from there an outage lasts until a
@@ -1373,7 +1436,6 @@ fi
 # arithmetic beside STEP_TIMEOUT), so nothing here has to watch the clock itself.
 timeout "$STEP_TIMEOUT" systemctl daemon-reload || fail "systemctl daemon-reload failed"
 timeout "$STEP_TIMEOUT" systemctl enable "$SOCKET_UNIT_NAME" >/dev/null || fail "could not enable $SOCKET_UNIT_NAME"
-timeout "$STEP_TIMEOUT" systemctl start "$SOCKET_UNIT_NAME" || fail "$SOCKET_UNIT_NAME did not start"
 
 # The gateway restart is ASKED FOR and then WAITED FOR, never assumed. It is
 # `--no-block` because the gateway's own unit allows TimeoutStartSec=15min: a blocking
@@ -1411,6 +1473,22 @@ wait_for_new_gateway_invocation() {
 if ! wait_for_new_gateway_invocation; then
   fail "$GATEWAY_UNIT_NAME did not produce a new active invocation after the restart, so its /health would still be the old process's answer"
 fi
+
+# THE SOCKET CAME UP WITH THE GATEWAY. That is ASKED, never assumed: the restart is `--no-block`,
+# so nothing so far says the socket's own start was reached. `is-active --quiet` answers in its exit
+# status and prints nothing, and it is checked HERE — after the new invocation is active, before the
+# listener proofs in section 10 — so a socket that stayed down fails with its own name instead of
+# surfacing later as a listener that answers 503.
+#
+# THE FD ITSELF IS NOT READ BACK OUT OF SYSTEMD, AND THAT IS DELIBERATE: systemd has no such property.
+# `systemctl show -p Sockets --value` prints an empty string and exits 0, so a check on its answer
+# fails on every host whatever the drop-in says — the run would abort, the restore would put a
+# correct install back, and production would be restarted a second time for nothing. What proves the
+# gateway holds the door fd is section 10's round trip through the LISTENER: the listener answers its
+# 503 page whenever the door cannot be reached, so the approved sandboxed 404 only comes back when
+# the socket is there AND the gateway is serving it.
+timeout "$STEP_TIMEOUT" systemctl is-active --quiet "$SOCKET_UNIT_NAME" \
+  || fail "$SOCKET_UNIT_NAME is not active after the gateway restart"
 
 # ── 10. Prove it ───────────────────────────────────────────────────────────
 #
