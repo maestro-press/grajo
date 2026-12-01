@@ -58,7 +58,7 @@ import { isKnownLocalModelTargetCached } from "../../servers/gateway/models/loca
 import { cloudDoorEligible, consentVerdict } from "../../servers/shared/cloud-consent.js";
 import { DOOR_ID_PREFIX, doorEntryId, piCompatFor } from "../../servers/shared/pi-compat.js";
 import { AGENT_RO_SUBDIRS } from "./pi_contain.mjs";
-import { doorProviderOf } from "../../servers/shared/bot-bash-policy.js";
+import { doorProviderOf, ownRow } from "../../servers/shared/bot-bash-policy.js";
 import { isDoorPath } from "../../servers/shared/bot-doors.js";
 
 /** Agent files copied from the operator's dir, unchanged. */
@@ -228,6 +228,160 @@ export function doorVouchTargets(rows, providerIds) {
 export const CONTAINED_CLASSIFIER_NO_DOOR =
   "[pi-bots] bash=auto: the safety classifier is not reachable from a contained bot (not a provider door), so commands will be asked (live chat) or refused (unattended)";
 
+/** The line logged when the operator endpoint is moved to THIS gateway's door for that row. */
+const CONTAINED_CLASSIFIER_HOST_MOVED =
+  "[pi-bots] bash=auto: the safety classifier endpoint's host was moved to this gateway's provider door for a contained bot";
+
+/** A base URL reduced to what the endpoint map compares: scheme, host, port and
+ *  path, with only a trailing slash ignored. null when it is not a usable URL. */
+function baseUrlKey(url) {
+  try {
+    const u = new URL(String(url));
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}`;
+  } catch { return null; }
+}
+
+/** A row's model ids, from the camelCase array or the stored JSON text. */
+function rowModelIds(row) {
+  let models = row && row.models;
+  if (typeof models === "string") { try { models = JSON.parse(models); } catch { models = []; } }
+  return (Array.isArray(models) ? models : [])
+    .map((m) => (m && typeof m === "object" ? m.id : m))
+    .filter((x) => typeof x === "string");
+}
+
+/** A camelCase provider object as the snake_case shape `ownRow` reads.
+ *  `instance_id` is copied straight across: `providerRowToObject` always sets the
+ *  key, and `ownRow` reads the origin by that name. */
+function ownRowShape(row) {
+  return { host: row.host, base_url: row.baseUrl ?? row.base_url, instance_id: row.instance_id };
+}
+
+/** Does the row OBJECT carry an origin at all? An absent `instance_id` key is not a
+ *  stored NULL: `ownRow` trusts a NULL/empty origin for a LOOPBACK row (a local
+ *  seed), so a hand-built object that never selected the column must not read as
+ *  that seed. Every rule below that adopts a row asks this first (fail closed). */
+function hasRowOrigin(row) {
+  return Object.prototype.hasOwnProperty.call(row, "instance_id");
+}
+
+/** The endpoint map's row rule WITHOUT the own-host vouch (`doorRow`'s cached
+ *  check) and WITHOUT the own-row check: this instance's own, enabled, OpenAI-shaped
+ *  row that serves the model at that base URL (scheme, host, port and path; a
+ *  trailing slash only). Shared by the map itself, `classifierEndpointVouchTargets`
+ *  and `classifierEndpointForeignRows` below, so none of the three can drift about
+ *  WHICH rows are candidates. */
+function endpointRowShapeMatches(r, want, model) {
+  if (!r || typeof r !== "object" || r.disabled) return false;
+  if (!OPENAI_TYPES.has(r.provider_type)) return false;
+  if (!hasRowOrigin(r)) return false;
+  if (!rowModelIds(r).includes(model)) return false;
+  return baseUrlKey(r.baseUrl ?? r.base_url) === want;
+}
+
+function endpointRowMatches(r, want, model, ownInstanceId) {
+  return endpointRowShapeMatches(r, want, model) && ownRow(ownRowShape(r), ownInstanceId);
+}
+
+/** The same rule with the own-row check inverted: a row that stands at that
+ *  address and serves the model, but was written by ANOTHER instance. */
+function endpointForeignRowMatches(r, want, model, ownInstanceId) {
+  return endpointRowShapeMatches(r, want, model) && !ownRow(ownRowShape(r), ownInstanceId);
+}
+
+/**
+ * The base URLs a RAW classifier endpoint will be judged on by the endpoint map, i.e.
+ * the rows `endpointRowMatches` accepts, BEFORE `doorRow`'s own-host vouch check.
+ *
+ * `ensureLocalModelVouch({targets})` warms the vouch snapshot these addresses are
+ * decided with. Without them a COLD bridge cache judged a row unvouched, dropped the
+ * classifier and rang the owner's bell, while the gateway's already-warm cache showed
+ * Bot Builder's hint as ready — one selection, two answers. Only the candidate rows'
+ * own base URLs go in, nothing else, and nothing is dialled: this fills the snapshot.
+ */
+export function classifierEndpointVouchTargets({ url, model, rows = [], ownInstanceId = null } = {}) {
+  const want = baseUrlKey(url);
+  if (!want) return [];
+  const out = [];
+  for (const r of Array.isArray(rows) ? rows : []) {
+    if (!endpointRowMatches(r, want, model, ownInstanceId)) continue;
+    const at = r.baseUrl ?? r.base_url;
+    if (typeof at === "string" && at && !out.includes(at)) out.push(at);
+  }
+  return out;
+}
+
+/**
+ * THE endpoint map: the one own providers row a RAW classifier endpoint stands
+ * for, or null. Shared by the contained spawn (containedClassifierDoorId, below)
+ * and Bot Builder's hint (dashboard/panels/bot-builder/classifier-status.js), so
+ * the two can never disagree about whether a contained bot could reach it.
+ *
+ * A row matches only when EVERY rule the classifier already relies on holds:
+ *   - this instance's OWN row (bot-bash-policy.js `ownRow`, unchanged — a peer's
+ *     synced row is never ours);
+ *   - enabled (a disabled row serves nothing);
+ *   - door-eligible, INCLUDING the own-host vouch (`doorRow`), and
+ *     OpenAI-shaped, exactly as the named-provider branch requires;
+ *   - it serves the classifier's model; and
+ *   - its base URL equals the endpoint's (scheme, host, port and path; a
+ *     trailing slash only).
+ * Exactly ONE row may match. Zero and more than one are both null: never pick
+ * one of two rows arbitrarily.
+ *
+ * `rows` are the camelCase provider objects (providerRowToObject) — shape the
+ * own-row rule is given through its snake_case fields by name here.
+ */
+export function classifierEndpointRow({ url, model, rows = [], ownInstanceId = null } = {}) {
+  const want = baseUrlKey(url);
+  if (!want) return null;
+  const hits = (Array.isArray(rows) ? rows : []).filter((r) => endpointRowMatches(r, want, model, ownInstanceId) && doorRow(r));
+  return hits.length === 1 ? hits[0] : null;
+}
+
+/**
+ * The rows that stand at a RAW classifier endpoint but are NOT this instance's own
+ * (another instance's `instance_id`), judged by the SAME rules as the endpoint map
+ * (`classifierEndpointRow`) minus the own-row check — so the two cannot drift.
+ *
+ * This only chooses WHICH hint Bot Builder shows. `ownRow` false means a contained
+ * bot can never reach that row (it is another instance's), so the "nothing is served
+ * there" wording would be wrong; the map (and the spawn) answer is still null. Door
+ * eligibility and the own-host vouch are deliberately NOT asked here: the wording is
+ * about who wrote the row, not about whether this spawn could ride it.
+ *
+ * A row that does not carry the origin column at all is neither own nor another
+ * instance's, so it is not returned (fail closed, as the map does).
+ */
+export function classifierEndpointForeignRows({ url, model, rows = [], ownInstanceId = null } = {}) {
+  const want = baseUrlKey(url);
+  if (!want) return [];
+  return (Array.isArray(rows) ? rows : []).filter((r) => endpointForeignRowMatches(r, want, model, ownInstanceId));
+}
+
+/**
+ * The provider-door id a CONTAINED spawn's bash `auto` classifier rides, or null
+ * when a contained bot could not reach it. One answer for the spawn
+ * (containedClassifierBlock) and for Bot Builder's hint.
+ *   - `providerId` (the selection named a row): that exact row's door, and only
+ *     for a door-eligible, OpenAI-shaped row;
+ *   - otherwise a URL that already IS a provider door: that door's id;
+ *   - otherwise the RAW endpoint map (classifierEndpointRow).
+ */
+export function containedClassifierDoorId({ providerId = null, url = null, model = null, rows = [], ownInstanceId = null } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (typeof providerId === "string" && providerId) {
+    // Exact id: the selection named a real row, so a case-folded look-alike is never stood in.
+    const row = doorRow(list.find((r) => r && r.id === providerId) || null);
+    return row && OPENAI_TYPES.has(row.provider_type) ? row.id : null;
+  }
+  const named = doorProviderOf(url);
+  if (named) return named;
+  const row = classifierEndpointRow({ url, model, rows: list, ownInstanceId });
+  return row ? row.id : null;
+}
+
 /**
  * The bash `auto` safety-classifier block for a CONTAINED spawn (bridge.mjs
  * applies this only when the spawn is contained; an uncontained one keeps the
@@ -237,9 +391,12 @@ export const CONTAINED_CLASSIFIER_NO_DOOR =
  *   - the selection names a provider row: `/llm/p/<row>/v1` on this gateway,
  *     and only for a row that really has a provider door AND is OpenAI-shaped
  *     (the door speaks chat-completions). The model is unchanged;
- *   - the operator named an endpoint: rewritten only when its URL is already a
- *     `/llm/p/<row>/v1` door. A bare `/llm/v1`, a `/llm/c/<row>` cloud door or
- *     any plain endpoint is not something this spawn can reach.
+ *   - the operator named a RAW endpoint: rewritten when it is already a
+ *     `/llm/p/<row>/v1` door, or when exactly one of THIS instance's own
+ *     door-eligible rows is served at that base URL and serves the model
+ *     (classifierEndpointRow). A bare `/llm/v1`, a `/llm/c/<row>` cloud door, an
+ *     address no row of this instance stands for, or two candidate rows is not
+ *     something this spawn can reach.
  * Anything else gives null (no classifier block) + the fixed log line, so
  * pi-lab fails closed as it does with no classifier: ask in a live chat,
  * refuse unattended. Never a `/llm/c/` URL: the classifier selection already
@@ -247,32 +404,37 @@ export const CONTAINED_CLASSIFIER_NO_DOOR =
  * The built URL must also still be a door PATH after normalisation: a row id
  * need not be a plain slug, and what the relay would refuse is dropped here
  * rather than handed to pi-lab as a dead URL.
+ *
+ * `onUnreachable` is the owner-notice seam (servers/shared/bot-classifier-bell.js,
+ * wired by bridge.mjs): called once, synchronously, exactly where the drop is
+ * logged. It is NEVER awaited and never fails the drop — a throwing seam is
+ * swallowed and a rejected one is caught here (an unrejected rejection would
+ * take the bridge process down).
  */
-export function containedClassifierBlock(block, sel, { gatewayPort, rows = [], log = (l) => console.error(l) } = {}) {
+export function containedClassifierBlock(block, sel, { gatewayPort, rows = [], ownInstanceId = null, log = (l) => console.error(l), onUnreachable = null } = {}) {
   if (!block) return null;
   const providerId = sel && typeof sel.providerId === "string" && sel.providerId ? sel.providerId : null;
-  let named = null;
-  if (providerId) {
-    // Exact id: the selection named a real row, so a case-folded look-alike is never stood in.
-    const row = doorRow((Array.isArray(rows) ? rows : []).find((r) => r && r.id === providerId) || null);
-    named = row && OPENAI_TYPES.has(row.provider_type) ? row.id : null;
-  } else {
-    named = doorProviderOf(block.url);
-  }
+  const named = containedClassifierDoorId({ providerId, url: block.url, model: block.model, rows, ownInstanceId });
   if (named) {
     const url = providerDoorUrl(doorBaseFor(gatewayPort), named);
     try {
       if (isDoorPath(new URL(url).pathname)) {
-        // An operator endpoint naming another host's door is moved to THIS gateway's door of that
-        // id: say so, since it changes the host the operator chose.
+        // An endpoint naming another host's door (or a raw row endpoint) is moved to THIS
+        // gateway's door of that id: say so, since it changes the host the operator chose.
         if (!providerId && new URL(block.url).host !== `127.0.0.1:${gatewayPort}`) {
-          log("[pi-bots] bash=auto: the safety classifier endpoint's host was moved to this gateway's provider door for a contained bot");
+          log(CONTAINED_CLASSIFIER_HOST_MOVED);
         }
         return { ...block, url };
       }
     } catch { /* not a URL */ }
   }
   log(CONTAINED_CLASSIFIER_NO_DOOR);
+  if (typeof onUnreachable === "function") {
+    try {
+      const pending = onUnreachable();
+      if (pending && typeof pending.catch === "function") pending.catch(() => {});
+    } catch { /* the notice is best-effort: the drop and the spawn go on */ }
+  }
   return null;
 }
 

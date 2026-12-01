@@ -10,6 +10,17 @@
  *                   the Models page; size from the model catalog)
  *   misconfigured   the bot_safety_classifier setting names something that
  *                   is gone, disabled, not local, or not served
+ *   contained-unreachable
+ *                   the setting is a RAW endpoint this instance serves, but no
+ *                   single own model row stands at that address — so a
+ *                   CONTAINED bot's classifier cannot ride a door and is
+ *                   dropped (ask in Perch, refuse in channels). Only on an
+ *                   instance whose bots really run contained. The answer comes
+ *                   from the SAME mapping the contained spawn uses
+ *                   (containedClassifierDoorId), so the two cannot disagree.
+ *                   When the address IS stood for by a row another instance
+ *                   wrote (classifierEndpointForeignRows), the hint says that
+ *                   instead: nothing of OURS serves it, but something does.
  *
  * Without a ready classifier "auto" still works fail-closed: in a Perch chat
  * every command asks, in a channel every command is refused.
@@ -25,6 +36,25 @@ import { getOrCreateLocalInstanceId } from "../../../instance-registry.js";
 import { CLASSIFIER_SETTING_KEY, selectClassifierWithRole, resolveClassifierEndpoint } from "../../../../shared/bot-bash-policy.js";
 import { resolveRole, loadRoleContext } from "../../../../shared/model-roles-store.js";
 import { isCloudKey } from "../../../../shared/model-roles.js";
+import { containedClassifierDoorId, classifierEndpointForeignRows } from "../../../../../scripts/pi-bots/pi_contain_agent.mjs";
+import { piSandboxMode } from "../../../../../scripts/pi-bots/pi_sandbox.mjs";
+
+/** The state name for "selected and responding, but a contained bot could not reach it". */
+export const CONTAINED_UNREACHABLE_STATE = "contained-unreachable";
+
+/**
+ * Do this instance's bots run contained? The FIRST half of the bridge's own
+ * contained-spawn decision (bridge.mjs: `piSandboxMode(process.env) !== "off" &&
+ * containSelected(env, botId)`); the second half is per bot, and this hint is
+ * about the instance. Off is the only mode that never contains anything.
+ * No probe is run: the bridge decides containment from the mode (plus the bot
+ * selection) BEFORE it spawns, not from whether bwrap worked. With
+ * PIBOT_SUPERVISOR=external the gateway's own env is not the bots' env — the
+ * only signal this process has is still this one.
+ */
+export function containedBotsOnThisInstance(env = process.env) {
+  try { return piSandboxMode(env) !== "off"; } catch { return true; }
+}
 
 const CATALOG = join(dirname(fileURLToPath(import.meta.url)), "../../../../../registry/model-catalog.json");
 
@@ -78,11 +108,27 @@ export async function getClassifierStatus(db, { probe = true, fetchImpl = fetch,
     };
   }
   const base = { providerId: sel.providerId || sel.where, model: sel.model, source: sel.source, where: sel.where, here: sel.here };
-  if (!probe) return { state: "ready", ...base };
+  // A RAW endpoint selection (`setting-endpoint`) rides no provider id, so a
+  // contained spawn can only reach it through the endpoint map: exactly one of
+  // THIS instance's own, enabled, door-eligible (vouched) rows at the same base
+  // URL serving the model. No map answer means a contained bot gets no classifier
+  // at all — say so (and only where bots really are contained; an uncontained
+  // instance keeps the plain "ready"). A provider list this render could not
+  // read decides nothing: it never turns a maybe into a warning.
+  const unreachable = sel.source === "setting-endpoint" && containedBotsOnThisInstance() && roleProviders != null &&
+    containedClassifierDoorId({ url: sel.url, model: sel.model, rows: roleProviders, ownInstanceId }) === null;
+  // Why it is unreachable changes the hint's wording, never the state: a row that
+  // matches in every way EXCEPT that it is another instance's means the address is
+  // served, just not by us (same filters as the mapping, minus the own-row check).
+  const foreignRow = unreachable && roleProviders != null &&
+    classifierEndpointForeignRows({ url: sel.url, model: sel.model, rows: roleProviders, ownInstanceId }).length > 0;
+  const unreachableStatus = { state: CONTAINED_UNREACHABLE_STATE, ref: setting == null ? null : String(setting), foreignRow, ...base };
+  if (!probe) return unreachable ? unreachableStatus : { state: "ready", ...base };
   try {
     // Never follow a redirect (same rule as pi-lab's classifier call).
     const r = await fetchImpl(`${sel.url}/models`, { signal: AbortSignal.timeout(timeoutMs), redirect: "error" });
-    return { state: r.ok ? "ready" : "not-responding", ...base };
+    if (!r.ok) return { state: "not-responding", ...base };
+    return unreachable ? unreachableStatus : { state: "ready", ...base };
   } catch {
     return { state: "not-responding", ...base };
   }
@@ -99,6 +145,12 @@ export async function classifierStatusHtml(db, lang, opts = {}) {
   let msg;
   if (st.state === "ready") {
     msg = fill(t("botbuilder.classifierReady", lang), { model: st.model, provider: st.providerId, where });
+  } else if (st.state === CONTAINED_UNREACHABLE_STATE) {
+    // Rendered like the misconfigured state (and with the same Models link): the
+    // setting is not wrong, it just cannot be reached by a contained bot — and
+    // say when the address IS served, by another instance's row.
+    const key = st.foreignRow ? "botbuilder.classifierContainedForeignRow" : "botbuilder.classifierContainedUnreachable";
+    msg = fill(t(key, lang), { ref: st.ref || "?" });
   } else if (st.state === "not-responding") {
     msg = fill(t("botbuilder.classifierNotResponding", lang), { model: st.model, provider: st.providerId, where });
   } else if (st.state === "misconfigured") {

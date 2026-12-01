@@ -19,7 +19,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { containedClassifierBlock, CONTAINED_CLASSIFIER_NO_DOOR } from "../scripts/pi-bots/pi_contain_agent.mjs";
+import { containedClassifierBlock, CONTAINED_CLASSIFIER_NO_DOOR, classifierEndpointForeignRows, classifierEndpointRow } from "../scripts/pi-bots/pi_contain_agent.mjs";
 import { resetLocalModelVouchCache } from "../servers/gateway/models/local-model-servers.js";
 import { isDoorPath } from "../servers/shared/bot-doors.js";
 
@@ -144,4 +144,187 @@ test("the bridge applies the rewrite only to a contained spawn", () => {
   // endpoint; an uncontained one must keep it).
   const src = readFileSync(new URL("../scripts/pi-bots/bridge.mjs", import.meta.url), "utf8");
   assert.match(src, /if \(block && containedSpawn\) \{\s*block = containedClassifierBlock\(block, opts\.botClassifier/);
+});
+
+// ─── a RAW endpoint classifier: map it to this instance's own door row ────────
+//
+// The diagnosed live-install case: `bot_safety_classifier` holds a raw endpoint
+// ({"url":"http://<addr>:8011/v1","model":"qwen3.5-4b"}), so the selection has
+// providerId null. The bridge's rows (providerRowToObject) carry `instance_id`
+// always, so a raw endpoint that IS one of this instance's own door-eligible,
+// vouched rows can ride that row's /llm/p door instead of being dropped.
+
+const OWN_ID = "a".repeat(32);
+const PEER_ID = "b".repeat(32);
+/** A row as the bridge reads it: camelCase, plus the origin every row carries. */
+const ownDoorRow = (o = {}) => ({ ...bundleRow(), instance_id: OWN_ID, ...o });
+const endpointSel = (o = {}) => sel({ source: "setting-endpoint", ...o });
+/** A recorder for the owner-notice seam. */
+const bellSeam = () => { const hits = []; return { hits, onUnreachable: () => { hits.push(1); } }; };
+
+test("a raw classifier endpoint maps to this instance's own vouched row's door", () => {
+  const out = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [ownDoorRow()], ownInstanceId: OWN_ID, ...quiet,
+  });
+  assert.deepEqual(out, { url: doorOf("crow-voice"), model: "qwen3.5-4b", timeout_ms: 6000 },
+    "the model stays; the URL becomes this gateway's door for the matching row");
+  assert.equal(isDoorPath(new URL(out.url).pathname), true);
+  // The row need not be the first one, and an unrelated row changes nothing.
+  const later = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [lanRow({ instance_id: OWN_ID }), ownDoorRow()], ownInstanceId: OWN_ID, ...quiet,
+  });
+  assert.equal(later.url, doorOf("crow-voice"));
+});
+
+test("the endpoint map keeps every rule: own, enabled, door-eligible, vouched, OpenAI-shaped, serving the model", () => {
+  const cases = {
+    "another instance's row": { rows: [ownDoorRow({ instance_id: PEER_ID })], block: BLOCK },
+    "a synced row with no origin at all": { rows: [bundleRow()], block: BLOCK },
+    "a disabled row": { rows: [ownDoorRow({ disabled: true })], block: BLOCK },
+    "a row no provider door serves": { rows: [{ ...lanRow(), instance_id: OWN_ID }], block: BLOCK },
+    "an own-host row nothing vouches for": {
+      rows: [ownDoorRow({ id: "unvouched", baseUrl: "http://127.0.0.1:18298/v1" })],
+      block: { ...BLOCK, url: "http://127.0.0.1:18298/v1" },
+    },
+    "a row that does not serve the model": { rows: [ownDoorRow({ models: [{ id: "other-model" }] })], block: BLOCK },
+    "a row that speaks another API than chat-completions": { rows: [ownDoorRow({ provider_type: "anthropic" })], block: BLOCK },
+  };
+  for (const [name, { rows, block }] of Object.entries(cases)) {
+    const logs = [];
+    const bell = bellSeam();
+    const out = containedClassifierBlock(block, endpointSel(), {
+      gatewayPort: GW, rows, ownInstanceId: OWN_ID, log: (l) => logs.push(l), onUnreachable: bell.onUnreachable,
+    });
+    assert.equal(out, null, name);
+    assert.deepEqual(logs, [CONTAINED_CLASSIFIER_NO_DOOR], name);
+    assert.equal(bell.hits.length, 1, name + ": the owner notice is requested");
+  }
+});
+
+test("two own matching rows are ambiguous: no door, and the owner notice is requested", () => {
+  const bell = bellSeam();
+  const out = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [ownDoorRow(), ownDoorRow({ id: "second-voice" })], ownInstanceId: OWN_ID, ...quiet,
+    onUnreachable: bell.onUnreachable,
+  });
+  assert.equal(out, null, "two rows serve that address: never pick one arbitrarily");
+  assert.equal(bell.hits.length, 1);
+  // One of the two is not door-eligible: exactly one match, so the door is built.
+  const one = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [ownDoorRow({ id: "second-voice", bundleId: null, gpuPolicy: null }), ownDoorRow()],
+    ownInstanceId: OWN_ID, ...quiet,
+  });
+  assert.equal(one.url, doorOf("crow-voice"));
+});
+
+test("the endpoint map compares scheme, host, port and path — only a trailing slash is ignored", () => {
+  const rows = [ownDoorRow()];
+  const match = (url) => containedClassifierBlock({ ...BLOCK, url }, endpointSel(), {
+    gatewayPort: GW, rows, ownInstanceId: OWN_ID, ...quiet,
+  });
+  assert.equal(match("http://127.0.0.1:18299/v1/").url, doorOf("crow-voice"), "a trailing slash still matches");
+  assert.equal(match("http://127.0.0.1:18299/v1").url, doorOf("crow-voice"));
+  for (const url of [
+    "http://127.0.0.1:18298/v1",        // another port
+    "http://localhost:18299/v1",        // another host spelling
+    "http://127.0.0.1:18299/v2",        // another path
+    "https://127.0.0.1:18299/v1",       // another scheme
+  ]) assert.equal(match(url), null, url);
+});
+
+test("a named provider and an existing door URL are decided exactly as before (the map is not consulted)", () => {
+  // Two rows would make the endpoint map ambiguous, the named-provider branch does not care.
+  const rows = [ownDoorRow(), ownDoorRow({ id: "second-voice" })];
+  const bell = bellSeam();
+  const named = containedClassifierBlock(BLOCK, sel({ providerId: "crow-voice" }), {
+    gatewayPort: GW, rows, ownInstanceId: OWN_ID, ...quiet, onUnreachable: bell.onUnreachable,
+  });
+  assert.equal(named.url, doorOf("crow-voice"));
+  const door = containedClassifierBlock({ ...BLOCK, url: "http://100.64.20.9:3001/llm/p/crow-voice/v1" }, sel(), {
+    gatewayPort: GW, rows, ownInstanceId: OWN_ID, ...quiet, onUnreachable: bell.onUnreachable,
+  });
+  assert.equal(door.url, doorOf("crow-voice"));
+  assert.deepEqual(bell.hits, [], "neither path was unreachable");
+});
+
+test("a row object that carries no instance_id key never maps (an absent origin is not a stored NULL)", () => {
+  // providerRowToObject always sets the key, so this is the hand-built / partially
+  // selected row object. `ownRow` trusts a NULL/empty origin on a LOOPBACK row (a local
+  // seed), so a row that never selected the column must not read as one — the map
+  // refuses it instead of adopting the endpoint onto a row it cannot vouch for.
+  const noKey = ownDoorRow();
+  delete noKey.instance_id;
+  assert.equal(Object.prototype.hasOwnProperty.call(noKey, "instance_id"), false);
+  const logs = [];
+  const bell = bellSeam();
+  assert.equal(containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [noKey], ownInstanceId: OWN_ID, log: (l) => logs.push(l), onUnreachable: bell.onUnreachable,
+  }), null);
+  assert.deepEqual(logs, [CONTAINED_CLASSIFIER_NO_DOOR]);
+  assert.equal(bell.hits.length, 1, "the drop is still an owner notice");
+  // The stored-NULL origin is the case that IS trusted: a loopback local seed still maps.
+  const seeded = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [ownDoorRow({ instance_id: null })], ownInstanceId: OWN_ID, ...quiet,
+  });
+  assert.equal(seeded.url, doorOf("crow-voice"));
+});
+
+test("a failing owner notice never fails the drop, and a rejected one is not left unhandled", async () => {
+  const thrown = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [], ownInstanceId: OWN_ID, ...quiet,
+    onUnreachable: () => { throw new Error("no db"); },
+  });
+  assert.equal(thrown, null, "a throwing notice swallows: the classifier is still dropped, the spawn goes on");
+  const rejected = containedClassifierBlock(BLOCK, endpointSel(), {
+    gatewayPort: GW, rows: [], ownInstanceId: OWN_ID, ...quiet,
+    onUnreachable: () => Promise.reject(new Error("no db")),
+  });
+  assert.equal(rejected, null);
+  await new Promise((r) => setTimeout(r, 10));
+});
+
+// ─── the endpoint map's FOREIGN rows: which hint Bot Builder shows ─────────────
+//
+// Bot Builder says "no model on the Models page is served there" — wrong when the
+// address IS stood for by a row that matches in every way except that it is not
+// this instance's own (another instance's instance_id). classifierEndpointForeignRows
+// answers that question with the endpoint map's own filters MINUS the own-row check,
+// so the answer cannot drift from the map. It only chooses the hint's wording: the
+// mapping (classifierEndpointRow / containedClassifierDoorId) is unchanged.
+
+test("classifierEndpointForeignRows: the endpoint map's filters minus the own-row check", () => {
+  const ask = (row, extra = {}) => classifierEndpointForeignRows({ url: BLOCK.url, model: "qwen3.5-4b", rows: [row], ownInstanceId: OWN_ID, ...extra });
+  const peer = ownDoorRow({ instance_id: PEER_ID });
+  assert.deepEqual(ask(peer).map((r) => r.id), ["crow-voice"], "another instance's matching row is foreign");
+  assert.equal(classifierEndpointRow({ url: BLOCK.url, model: "qwen3.5-4b", rows: [peer], ownInstanceId: OWN_ID }), null,
+    "the mapping is unchanged: a foreign-only endpoint still maps no door");
+  // This instance's own row is never "foreign" — the map already answers that case.
+  assert.deepEqual(ask(ownDoorRow()), []);
+  // A stored-NULL origin on a loopback row IS this instance's own local seed.
+  assert.deepEqual(ask(ownDoorRow({ instance_id: null })), []);
+  // A row object that never selected the origin column cannot be called another
+  // instance's either (fail closed, exactly as the map does).
+  const noKey = ownDoorRow();
+  delete noKey.instance_id;
+  assert.deepEqual(ask(noKey), []);
+  // Door eligibility / the own-host vouch do NOT decide the TEXT: a row with no
+  // provider door, and a row at an unvouched own-host port, both still "serve" it.
+  assert.equal(ask(ownDoorRow({ id: "plain", instance_id: PEER_ID, bundleId: null, gpuPolicy: null })).length, 1);
+  assert.equal(ask(
+    ownDoorRow({ id: "unvouched", instance_id: PEER_ID, baseUrl: "http://127.0.0.1:18298/v1" }),
+    { url: "http://127.0.0.1:18298/v1" },
+  ).length, 1);
+  // Every other rule of the map still holds.
+  assert.deepEqual(ask(ownDoorRow({ instance_id: PEER_ID, disabled: true })), [], "a disabled row serves nothing");
+  assert.deepEqual(ask(ownDoorRow({ instance_id: PEER_ID, provider_type: "anthropic" })), [], "not a chat-completions shape");
+  assert.deepEqual(ask(ownDoorRow({ instance_id: PEER_ID, models: [{ id: "other-model" }] })), [], "does not serve the model");
+  assert.deepEqual(ask(ownDoorRow({ instance_id: PEER_ID, baseUrl: "http://127.0.0.1:18298/v1" })), [], "another port");
+  assert.deepEqual(ask(peer, { model: "other-model" }), [], "the classifier's model is required");
+  assert.deepEqual(classifierEndpointForeignRows({ url: "not a url", model: "qwen3.5-4b", rows: [peer] }), [], "an unusable endpoint has none");
+  // A trailing slash still matches (the map's URL key), and several foreign rows are all answers.
+  assert.equal(ask({ ...peer, baseUrl: "http://127.0.0.1:18299/v1/" }).length, 1);
+  assert.equal(classifierEndpointForeignRows({
+    url: BLOCK.url, model: "qwen3.5-4b", ownInstanceId: OWN_ID,
+    rows: [peer, ownDoorRow({ id: "second-peer", instance_id: "c".repeat(32) }), ownDoorRow()],
+  }).length, 2, "own rows are filtered out, every foreign match is returned");
 });

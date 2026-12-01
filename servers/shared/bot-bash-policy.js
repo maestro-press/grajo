@@ -117,8 +117,12 @@ function servedHere(url, ownAddresses) {
   return !!(ownAddresses && typeof ownAddresses.has === "function" && ownAddresses.has(h));
 }
 
-/** Written by THIS instance (providers rows sync between paired instances). */
-function ownRow(row, ownInstanceId) {
+/** Written by THIS instance (providers rows sync between paired instances).
+ *  Exported for the contained spawn's endpoint map (pi_contain_agent.mjs), so the
+ *  classifier and that map answer "is this row ours" with one rule. It reads a
+ *  SNAKE_CASE providers row: a caller holding a camelCase provider object must
+ *  hand it `{ instance_id, host, base_url }` by name. */
+export function ownRow(row, ownInstanceId) {
   // Fail closed on shape: a caller that did not select instance_id cannot
   // vouch for the row's origin (that was a dead check — both callers once
   // omitted the column, so every row looked locally written).

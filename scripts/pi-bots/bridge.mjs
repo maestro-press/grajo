@@ -31,7 +31,7 @@
 import { NARROWING_LOCK, ALLOW_ONLY_PREFIX, mentionsLock, allowEntryMatches } from "./narrowing-lock.mjs";
 import { nonPerchChannels, effectiveShellMode } from "../../servers/shared/bot-permission-policy.js";
 import { createStderrDiag } from "./pi-stderr-diag.mjs";
-import { classifierPolicyBlock, normalizeStoredBashPolicy } from "../../servers/shared/bot-bash-policy.js";
+import { classifierPolicyBlock, normalizeStoredBashPolicy, doorProviderOf } from "../../servers/shared/bot-bash-policy.js";
 import { buildBotBaseEnv, botEnvScrubbed, PEER_CREDENTIAL_ENV, stripPeerCredentialEnv, OWNER_ONLY_ADDON_ENV } from "../../servers/shared/bot-env.js";
 import { appendDates } from "../../servers/shared/relative-dates.js";
 import { stripContextEcho } from "../../servers/gateway/voice/context-echo.js";
@@ -62,7 +62,10 @@ import { resolveCrowHome } from "../../servers/shared/crow-home.js";
 import { ENTRY_MARK } from "./pi_netns_entry.mjs";
 import { readWorkspacePin } from "../../servers/shared/project-workspace-pins.js";
 import { containSelected, containExcluded, prepareAgentShadow, sweepStaleContainDirs, containOwnWorldRoot, ContainRefused } from "./pi_contain.mjs";
-import { containedClassifierBlock, containedCloudTokenPath, pinOfBaseUrl, doorVouchTargets } from "./pi_contain_agent.mjs";
+import { containedClassifierBlock, containedCloudTokenPath, pinOfBaseUrl, doorVouchTargets, classifierEndpointVouchTargets } from "./pi_contain_agent.mjs";
+// The owner notice for a contained spawn whose bash "auto" classifier rides no door
+// (host side: the bridge spawns pi, a bot never loads this).
+import { notifyClassifierUnreachable, CLASSIFIER_UNREACHABLE_WRITE_FAILED } from "../../servers/shared/bot-classifier-bell.js";
 import { botContainment, defToolNames, recordContainment, formatContainmentLine } from "./containment-status.mjs";
 import { gatewayListenPort } from "../../servers/gateway/listen-port.js";
 import { providerRowToObject } from "../../servers/shared/provider-row.js";
@@ -233,6 +236,18 @@ function withCrowDbReadonly(fn) {
  */
 function readProviderRows() {
   return withCrowDbReadonly((conn) => conn.prepare("SELECT * FROM providers").all().map(providerRowToObject));
+}
+
+/**
+ * This instance's own id, or null when it cannot be read. The classifier
+ * selection (bot-classifier.mjs) trusts a providers row only when the row's
+ * origin is this id, so the contained spawn's endpoint map (which may adopt a
+ * raw classifier endpoint onto one of these rows) asks for the same thing.
+ * Null fails CLOSED there: only a loopback row with no recorded origin can still
+ * be vouched for.
+ */
+function localInstanceId() {
+  try { return getOrCreateLocalInstanceId() || null; } catch { return null; }
 }
 
 /**
@@ -885,7 +900,10 @@ export function _setWrapPiSpawnForTest(fn) { wrapPiSpawnForTest = typeof fn === 
  * The own-host base URLs a spawn of `opts` will judge for provider doors: the provider rows
  * `new PiRpc` builds doors for (the turn's row, its pi provider id, the bash classifier's
  * row), mapped by pi_contain_agent.mjs's own helper so this cannot drift from `doorRow`.
- * Empty for an uncontained spawn. Never throws.
+ * A bash classifier that is a RAW endpoint (no provider id) names no row, so the rows its
+ * endpoint map COULD adopt it onto contribute their base URLs too (the map's own helper: own,
+ * enabled, OpenAI-shaped, serving the model, at that normalized address) — that vouch check is
+ * the one this refresh exists for. Empty for an uncontained spawn. Never throws.
  */
 export function vouchTargetsFor(opts) {
   try {
@@ -895,9 +913,26 @@ export function vouchTargetsFor(opts) {
     const piProvider = typeof opts.piProvider === "string" && opts.piProvider ? opts.piProvider : piProviderIdHere(opts.resolved.provider);
     const inputs = containModelInputs(opts.resolved, piProvider, opts.lockedPin || null);
     const ids = inputs.providerIds.slice();
-    const cls = opts.botClassifier && opts.botClassifier.providerId;
-    if (typeof cls === "string" && cls && !ids.includes(cls)) ids.push(cls);
-    return doorVouchTargets(inputs.rows, ids);
+    const sel = opts.botClassifier || null;
+    const cls = sel && typeof sel.providerId === "string" && sel.providerId ? sel.providerId : null;
+    if (cls && !ids.includes(cls)) ids.push(cls);
+    const targets = doorVouchTargets(inputs.rows, ids);
+    // A RAW endpoint selection (`botClassifier` with NO providerId) names no row: the spawn's
+    // endpoint map (pi_contain_agent.mjs classifierEndpointRow) can still adopt it onto ONE of
+    // this instance's own rows, but only one `doorRow` vouches for — and that judgement is SYNC
+    // inside `new PiRpc`. Warm the addresses the map would judge, through the map's own helper, or
+    // a cold cache here drops the classifier and rings the bell while the gateway's warm cache
+    // shows Bot Builder's hint as ready. A selection that already names a door (`/llm/p/<id>/v1`)
+    // never consults the map, exactly as containedClassifierDoorId decides it. Nothing else is
+    // added and nothing is dialled: this only fills the vouch snapshot those addresses are
+    // decided on.
+    if (sel && !cls && !doorProviderOf(sel.url)) {
+      const endpointTargets = classifierEndpointVouchTargets({
+        url: sel.url, model: sel.model, rows: inputs.rows, ownInstanceId: localInstanceId(),
+      });
+      for (const url of endpointTargets) if (!targets.includes(url)) targets.push(url);
+    }
+    return targets;
   } catch { return []; }
 }
 
@@ -1091,7 +1126,28 @@ export class PiRpc {
       // provider/endpoint URL would be refused by the relay; the classifier
       // rides a door instead (or is dropped, and pi-lab fails closed).
       if (block && containedSpawn) {
-        block = containedClassifierBlock(block, opts.botClassifier, { gatewayPort: gatewayListenPort(), rows: containModels.rows });
+        block = containedClassifierBlock(block, opts.botClassifier, {
+          gatewayPort: gatewayListenPort(),
+          rows: containModels.rows,
+          // The map's own-row rule is the classifier selection's own (bot-classifier.mjs read
+          // it from this same id): a row a PEER instance wrote is never this spawn's row.
+          ownInstanceId: localInstanceId(),
+          // Exactly where the drop is logged: the owner hears about it, at most once a
+          // day per instance. NEVER awaited — a bell must not delay or fail a spawn.
+          // Its own connection, opened for the one write and closed again (a spawn
+          // mutates no first state: the handler takes a stamp row and a notification).
+          onUnreachable: () => {
+            try {
+              const conn = db(CROW_DB);
+              return notifyClassifierUnreachable({ db: betterSqliteDb(conn) })
+                .finally(() => { try { conn.close(); } catch { /* already closed */ } });
+            } catch (e) {
+              // The store could not even be opened: same one line, same swallow.
+              console.warn(CLASSIFIER_UNREACHABLE_WRITE_FAILED + String((e && e.message) || e));
+              return null;
+            }
+          },
+        });
       }
       if (block) piPolicy.classifier = block;
     }
