@@ -9,6 +9,10 @@
  * second applier on the same crow.db (an orphan or overlapping gateway) is still safe: every transition is a CAS,
  * a close-time claim carries this process's APPLIER_ID and a lease, every later transition is owner-checked (a lost
  * final CAS reports `skipped`, never a second notification), and recoverStranded only takes rows whose lease ran out.
+ *
+ * The same tick is the only place Crow ever learns a document's editor session ENDED, so it is also where an
+ * ONLYOFFICE-saved .docx/.xlsx/.pptx is made Word-compatible (queue/word-repack.js), just before any queued change is
+ * applied — but only for a file this worker actually saw held by an editor.
  */
 import { stat, getFile, resolveRef } from "../nc/dav.js";
 import { splitPath } from "../nc/paths.js";
@@ -17,6 +21,7 @@ import { MAX_EDIT_BYTES } from "../write-protocol.js";
 import { filesWithWork, nextApplicable, releaseExpiredLeases, expireOld, recoverStranded, get, setPath } from "./store.js";
 import { applyQueued, verifyLive } from "./apply.js";
 import { notifyChange } from "./notify.js";
+import { repackOnClose, beginRepackTick } from "./word-repack.js";
 
 async function statFile(cfg, db, f) {
   try { return await stat(cfg, splitPath(f.path)); }
@@ -35,6 +40,19 @@ const staleNotified = new Set();
 /** fileId → {sig: key+etag, at}: the first tick that saw a known key with no users on an unlocked file. */
 const emptySeen = new Map();
 export const EMPTY_CONFIRM_MS = 10000;
+/**
+ * fileId → the etag of a file this worker has SEEN held by an editor session (an editor lock or a live session). It is
+ * the memory that lets a later tick say "that session ended, and ONLYOFFICE saved this file"; a close this process
+ * never saw open is never treated as a close (see queue/word-repack.js). Bounded: ids and etags, never content.
+ */
+const seenOpen = new Map();
+export const SEEN_OPEN_MAX = 256;
+/** Remember (or refresh) one file's "seen held by an editor" entry, oldest first out beyond SEEN_OPEN_MAX. */
+function noteSeenOpen(fileId, etag) {
+  const k = String(fileId);
+  seenOpen.delete(k); seenOpen.set(k, etag);
+  for (const old of seenOpen.keys()) { if (seenOpen.size <= SEEN_OPEN_MAX) break; seenOpen.delete(old); }
+}
 async function notifyStaleOnce(db, fileId) {
   if (staleNotified.has(fileId)) return; staleNotified.add(fileId);
   const r = (await db.execute({ sql: "SELECT * FROM workspace_pending_changes WHERE file_id=? AND state='pending' ORDER BY seq LIMIT 1", args: [fileId] })).rows[0];
@@ -61,6 +79,7 @@ export async function processFile(ctx, db, f) {
 export function makeTick({ db, getConfig, clock }) {
   return async function tick() {
     const cfg = getConfig(); const ctx = Object.freeze({ getConfig, clock });
+    beginRepackTick(); // this tick's repack budget (queue/word-repack.js: REPACK_PER_TICK_MAX files, one at a time)
     await releaseExpiredLeases(db, clock.now());
     await recoverStranded(db, clock.now()); // an applier that died mid-apply: lease run out → unknown_after_claim
     for (const id of await expireOld(db, clock.now())) await notifyChange(db, await get(db, id), "expired");
@@ -70,6 +89,8 @@ export function makeTick({ db, getConfig, clock }) {
       try {
         const e = await statFile(cfg, db, f);
         if (e.lock) {
+          // an editor lock is a session in progress: when it ends, its saved file may need the Word-compatibility repack
+          if (e.lockType === 1) noteSeenOpen(f.file_id, e.etag);
           // stale = the document server forgot the key (`known`); a cached key with no users is the post-close save
           if (e.lockType === 1) { const s = await docSession(cfg, e.fileId).catch(() => ({ known: true })); if (!s.known) await notifyStaleOnce(db, f.file_id); }
           continue; // any lock: wait (a person's lock, a live session — also a phone viewing it — or a stale one)
@@ -81,13 +102,26 @@ export function makeTick({ db, getConfig, clock }) {
         // EMPTY_CONFIRM_MS ago. An editor whose connection blipped (users [] for a moment, edits not yet saved) is
         // back in `users` or has saved (new etag) by then; the connector's lock is not the only safeguard.
         const s = await docSession(cfg, e.fileId).catch(() => ({ live: true }));
-        if (s.live) { emptySeen.delete(f.file_id); continue; }
+        if (s.live) { emptySeen.delete(f.file_id); noteSeenOpen(f.file_id, e.etag); continue; }
         if (s.known) {
+          noteSeenOpen(f.file_id, e.etag); // a session exists (cached key, nobody in it): it ended here
           const seen = emptySeen.get(f.file_id), sig = `${s.key}\u0000${e.etag}`;
           if (!seen || seen.sig !== sig) { emptySeen.set(f.file_id, { sig, at: clock.now() }); continue; }
           if (clock.now() - seen.at < EMPTY_CONFIRM_MS) continue;
         }
         emptySeen.delete(f.file_id);
+        // The session is over. ONLYOFFICE saved the file itself (Crow never sees that callback), so its container may
+        // need the standard one desktop Word reads — before any queued change is applied, and only if we actually saw
+        // this file held by an editor (a close we never saw open cannot be observed as a close). The checks are
+        // serialized and capped per tick (queue/word-repack.js), so a file over the cap is left ENTIRELY for a later
+        // tick — "seen open" and its queued work both kept, since the repack has to come before that write.
+        if (seenOpen.has(String(f.file_id))) {
+          let later = false;
+          try { later = (await repackOnClose(cfg, { db, clock }, { file_id: f.file_id, path: e.path })).skipped === "later"; }
+          catch (err) { console.warn(`[workspace] repack: file ${f.file_id}: ${err?.code || "error"}`); }
+          if (later) continue;
+          seenOpen.delete(String(f.file_id));
+        }
         await processFile(ctx, db, { file_id: f.file_id, path: e.path });
       } catch (err) { console.warn(`[workspace] queue: file ${f.file_id}: ${err.code || ""} ${err.message}`); }
     }

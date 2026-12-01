@@ -64,6 +64,17 @@ export async function nextApplicable(db, fileId, states = ["pending", "unknown_a
 export async function filesWithWork(db) {
   return (await db.execute({ sql: "SELECT file_id, MIN(path) AS path FROM workspace_pending_changes WHERE state IN ('pending','unknown_after_claim','claimed_live') OR (state='applied_live' AND verified=0) GROUP BY file_id", args: [] })).rows;
 }
+/**
+ * Is a close-time write still coming for this file? True for every non-terminal state except applied_live (the
+ * plugin already wrote through the editor). The Word-compatibility repack skips such a file: the change's own write
+ * goes through the write protocol, whose container is standard, so a separate version would be a second version for
+ * one close — and a change that then fails must leave the person's saved file untouched.
+ */
+export async function awaitsWrite(db, fileId) {
+  const states = STATES.filter((s) => !TERMINAL.has(s) && s !== "applied_live");
+  const r = await db.execute({ sql: `SELECT 1 AS x FROM workspace_pending_changes WHERE file_id=? AND state IN (${states.map(() => "?").join(",")}) LIMIT 1`, args: [Number(fileId), ...states] });
+  return r.rows.length > 0;
+}
 export async function byKey(db, key) { return (await db.execute({ sql: "SELECT * FROM workspace_pending_changes WHERE doc_key=? ORDER BY file_id, seq", args: [String(key)] })).rows; }
 
 /** pending for more than 7 days → expired; returns the ids that this call expired. */

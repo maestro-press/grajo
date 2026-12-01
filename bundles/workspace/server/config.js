@@ -48,6 +48,9 @@ export function getConfig() {
     ownerUids,
     // Set (bootstrap: a duplicate owner display name) → the comment watcher does nothing.
     commentLoopBlocked: e.WORKSPACE_COMMENT_LOOP_BLOCKED || "",
+    // Desktop Word refuses ONLYOFFICE's own zip container; ON (the default) re-writes such a file when its editor
+    // session closes. Only an explicit WORKSPACE_REPACK_FOR_WORD=0/off/false/no turns it off.
+    repackForWord: !["0", "off", "false", "no"].includes(String(e.WORKSPACE_REPACK_FOR_WORD ?? "").trim().toLowerCase()),
     // Nextcloud's instance id (the "<instanceid>_" of people.xml uids), when the editor has not shown it yet.
     ncInstanceId: /^[A-Za-z0-9]{1,64}$/.test(e.WORKSPACE_NC_INSTANCE_ID || process.env.WORKSPACE_NC_INSTANCE_ID || "") ? (e.WORKSPACE_NC_INSTANCE_ID || process.env.WORKSPACE_NC_INSTANCE_ID) : "",
   });

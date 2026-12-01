@@ -142,9 +142,10 @@ const tryLabel = (cfg, fileId, versionId, text) => labelVersion(cfg, fileId, ver
  * Label the before/after versions and build the result. `afterIsOurs(after)` says whether the current file is
  * still what THIS write produced (PUT etag, or the restored revision's mtime); if not, the after row belongs to
  * someone else's later write and is never labelled. If the version list cannot be read, nothing is labelled
- * (a row might carry a person's label we cannot see).
+ * (a row might carry a person's label we cannot see). `labelBefore: false` leaves the previous version's label
+ * alone (the close-time Word-compatibility repack changes no content, so "Before Crow: …" would describe nothing).
  */
-async function finish(cfg, segs, fileId, beforeVersion, out, label, clock, { putEtag = "", afterIsOurs } = {}) {
+async function finish(cfg, segs, fileId, beforeVersion, out, label, clock, { putEtag = "", afterIsOurs, labelBefore = true } = {}) {
   lastWriteOf(clock).set(fileId, clock.now());
   const after = await stat(cfg, segs);
   const ours = afterIsOurs ? afterIsOurs(after) : true;
@@ -160,7 +161,7 @@ async function finish(cfg, segs, fileId, beforeVersion, out, label, clock, { put
   else {
     // Review I9: never overwrite a label a person gave a version; only fill empty or Crow-written ones.
     const before = beforeVersion === "0" ? null : rows.find((v) => v.versionId === beforeVersion);
-    if (before && mayLabel(before)) okB = await tryLabel(cfg, fileId, beforeVersion, `Before ${label}: ${summary}`);
+    if (before && labelBefore && mayLabel(before)) okB = await tryLabel(cfg, fileId, beforeVersion, `Before ${label}: ${summary}`);
     // Review r2: after a restore, after.mtime IS the restored revision's existing row; apply the same rule.
     const afterRow = rows.find((v) => v.versionId === String(after.mtime));
     if (!ours) okA = false;
@@ -192,7 +193,7 @@ const queueOrThrow = (sig, queue) => { if (sig instanceof QueueSignal) return qu
 const MAX_423_RETRIES = 2;
 const lockedOut = () => new WsError("locked", "The file keeps getting locked; nothing was changed. Try again shortly.");
 
-export async function withFileWrite(cfg, ref, mutate, { waitS: waitS0 = 0, ifOpen = "queue", label = "Crow", clock = systemClock, queue = null } = {}) {
+export async function withFileWrite(cfg, ref, mutate, { waitS: waitS0 = 0, ifOpen = "queue", label = "Crow", clock = systemClock, queue = null, labelBefore = true } = {}) {
   const { segs, e0 } = await guard(cfg, ref);
   return serialized(e0.fileId, async () => {
     let dropped = false, retried412 = false, n423 = 0, waitS = waitS0;
@@ -213,7 +214,7 @@ export async function withFileWrite(cfg, ref, mutate, { waitS: waitS0 = 0, ifOpe
       if (res.status === 423) { if (++n423 > MAX_423_RETRIES) throw lockedOut(); if (n423 === 2) waitS = 0; continue; }
       if (!res.ok) throw putSent(httpFail(res, "save the change"));
       const putEtag = putEtagOf(res);
-      try { return await finish(cfg, segs, e.fileId, String(cur.mtime), out, label, clock, { putEtag, afterIsOurs: (a) => !putEtag || normEtag(a.etag) === putEtag }); }
+      try { return await finish(cfg, segs, e.fileId, String(cur.mtime), out, label, clock, { putEtag, labelBefore, afterIsOurs: (a) => !putEtag || normEtag(a.etag) === putEtag }); }
       catch (err) { throw putSent(err); }
     }
   });
