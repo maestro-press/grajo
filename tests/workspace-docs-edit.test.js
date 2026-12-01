@@ -225,7 +225,7 @@ test("no full-document replace tool exists (D7 guardrail)", async () => {
     const tools = (await conn.client.listTools()).tools;
     const docs = tools.filter((t) => t.name.startsWith("ws_docs_")).map((t) => t.name).sort();
     // exactly the §4.3 Docs tools + the §4.4 comment tools — nothing else can replace a whole document
-    assert.deepEqual(docs, ["ws_docs_add_comment", "ws_docs_append", "ws_docs_apply_comment_edit", "ws_docs_create", "ws_docs_find_replace", "ws_docs_format_text", "ws_docs_get_structure", "ws_docs_insert_at_heading", "ws_docs_insert_image", "ws_docs_list_comments", "ws_docs_read", "ws_docs_read_section", "ws_docs_replace_section", "ws_docs_reply_comment", "ws_docs_resolve_comment", "ws_docs_rewrite_passages"]);
+    assert.deepEqual(docs, ["ws_docs_add_comment", "ws_docs_append", "ws_docs_apply_comment_edit", "ws_docs_create", "ws_docs_find_replace", "ws_docs_format_text", "ws_docs_get_structure", "ws_docs_insert_at_heading", "ws_docs_insert_image", "ws_docs_list_changes", "ws_docs_list_comments", "ws_docs_read", "ws_docs_read_section", "ws_docs_replace_section", "ws_docs_reply_comment", "ws_docs_resolve_comment", "ws_docs_rewrite_passages"]);
     for (const t of tools) {
       assert.doesNotMatch(t.name, /^ws_docs_(replace|write|overwrite|set|update)(_all|_document|_content)?$/, t.name);
       assert.doesNotMatch(t.description, /(replace|overwrite)s? (the )?(whole|entire|full) (document|file|contents?)/i, `${t.name} describes a whole-document replace`);

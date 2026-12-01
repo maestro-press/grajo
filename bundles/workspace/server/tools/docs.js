@@ -10,6 +10,7 @@ import { splitFolder, splitPath } from "../nc/paths.js";
 import { createFile } from "../write-protocol.js";
 import { openDocx, topBlocks } from "../ooxml/docx-model.js";
 import { toMarkdown, structure, sectionRange } from "../ooxml/docx-read.js";
+import { listChanges, countPending } from "../ooxml/docx-revisions.js";
 import { findReplace, rewritePassages, formatText, appendMarkdown, insertAtHeading, replaceSection, insertImage } from "../ooxml/docx-edit.js";
 import { imageSize } from "../ooxml/image-size.js";
 
@@ -23,16 +24,24 @@ export async function loadDocx(cfg, ref) { const { entry, model } = await loadOo
 /** Run fn(d) on the live file inside the write protocol; one save → one version. */
 export const docxWrite = (ctx, args, fn, label = "Crow") => ooxmlWrite(ctx, args, DOCX, fn, label);
 
+/** A read result says a redline is present, and says nothing at all when it is not. */
+const withPending = (d) => (countPending(d) > 0 ? { has_tracked_changes: true } : {});
+
+const DELETED_TEXT_NOTE = " Deleted text appears as ~~text~~ in reads and is not searchable by ws_docs_find_replace, so do not copy it into a find.";
+
 export const docsReadDefs = [
-  { name: "ws_docs_read", description: "Read a .docx as markdown (headings, lists, bold/italic, links, tables). Always reads the live file.",
+  { name: "ws_docs_read", description: `Read a .docx as markdown (headings, lists, bold/italic, links, tables). Always reads the live file.${DELETED_TEXT_NOTE}`,
     schema: { ...fileRef },
-    run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, file_id: entry.fileId, title: entry.name.replace(/\.docx$/i, ""), etag: entry.etag, markdown: toMarkdown(d) }; } },
+    run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, file_id: entry.fileId, title: entry.name.replace(/\.docx$/i, ""), etag: entry.etag, markdown: toMarkdown(d), ...withPending(d) }; } },
+  { name: "ws_docs_list_changes", description: `List the tracked changes (insertions and deletions) in a .docx: id, type, author, date, text, paragraph_index and context. A change is identified by type plus id. Never truncated silently: total counts every match before the limit. Change kinds this build cannot name (formatting, move, paragraph mark) are counted under unsupported.${DELETED_TEXT_NOTE}`,
+    schema: { ...fileRef, author: z.string().max(200).optional(), type: z.enum(["insert", "delete"]).optional(), limit: z.number().int().min(1).max(500).optional().default(500) },
+    run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, file_id: entry.fileId, ...listChanges(d, { author: args.author, type: args.type, limit: args.limit }) }; } },
   { name: "ws_docs_get_structure", description: "Heading outline of a .docx: [{level, text, index}].",
     schema: { ...fileRef },
     run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, headings: structure(d) }; } },
-  { name: "ws_docs_read_section", description: "Markdown of one section: from the heading to the next heading of the same or higher level.",
+  { name: "ws_docs_read_section", description: `Markdown of one section: from the heading to the next heading of the same or higher level.${DELETED_TEXT_NOTE}`,
     schema: { ...fileRef, heading: z.string().min(1).max(500) },
-    run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); const r = sectionRange(d, args.heading); return { path: entry.path, heading: args.heading, markdown: toMarkdown(d, topBlocks(d).slice(r.start, r.end)) }; } },
+    run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); const r = sectionRange(d, args.heading); return { path: entry.path, heading: args.heading, markdown: toMarkdown(d, topBlocks(d).slice(r.start, r.end)), ...withPending(d) }; } },
 ];
 
 /** Spec §4.3 edit tools. Deliberately NO full-document replace (D7): edits are find/replace, section- or paragraph-scoped. */
@@ -42,7 +51,13 @@ export const docsWriteDefs = [
     run: (args, ctx) => {
       const pairs = args.pairs || (args.find !== undefined && args.replace !== undefined ? [{ find: args.find, replace: args.replace }] : null);
       if (!pairs) throw new WsError("bad_args", "Provide find+replace or pairs");
-      return docxWrite(ctx, args, (d) => { const r = findReplace(d, pairs, args.match_case); return { changed: r.total, summary: `replace ${pairs.map((p) => `"${p.find}"`).join(", ")}`, data: { results: r.results, total_changes: r.total } }; });
+      return docxWrite(ctx, args, (d) => {
+        const pending = countPending(d);
+        const r = findReplace(d, pairs, args.match_case);
+        const data = { results: r.results, total_changes: r.total };
+        if (pending > 0) data.tracked_changes_pending = pending;
+        return { changed: r.total, summary: `replace ${pairs.map((p) => `"${p.find}"`).join(", ")}`, data };
+      });
     } },
   { name: "ws_docs_append", description: "Append markdown at the end of a .docx (headings, lists, bold/italic, links, tables).",
     schema: { ...fileRef, markdown: z.string().min(1).max(200000), ...writeOpts },

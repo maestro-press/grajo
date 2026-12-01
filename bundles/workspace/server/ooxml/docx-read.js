@@ -5,6 +5,13 @@ import { relTarget } from "./opc.js";
 
 const W = NS.w;
 const escMd = (s) => s.replace(/([\\`*_[\]|])/g, "\\$1");
+/** The text of a deletion: w:delText runs, a tab as a tab. Nothing else in the paragraph inherits it. */
+function deletedText(n) {
+  let s = "";
+  const walk = (x) => { for (const c of kids(x, W)) { if (c.localName === "delText") s += c.textContent; else if (c.localName === "tab") s += "\t"; else walk(c); } };
+  walk(n);
+  return s;
+}
 function inline(d, p) {
   const walk = (n) => {
     let out = "";
@@ -18,6 +25,9 @@ function inline(d, p) {
       } else if (c.localName === "hyperlink") {
         const id = attr(c, NS.r, "id"); const url = id ? relTarget(d.pkg, d.part, id) : null;
         const inner = walk(c); out += url ? `[${inner}](${url})` : inner;
+      } else if (c.localName === "del") {
+        const t = deletedText(c); if (!t) continue;
+        out += `~~${escMd(t)}~~`;
       } else if (RUN_CONTAINERS.has(c.localName)) out += walk(c);
     }
     return out;
