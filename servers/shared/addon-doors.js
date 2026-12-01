@@ -45,9 +45,12 @@ export const ADDON_DOORS = deepFreeze({
     { method: "GET", path: "/api/studio/agent/songs", prefix: true },
     { method: "POST", path: "/api/studio/agent/songs", prefix: true },
   ],
-  // browser's container control (restart / recreate its own container).
+  // browser's container control (restart / recreate its own container), and the
+  // name lookups its private-address gate needs where its own namespace has no
+  // resolver (the walled browser).
   browser: [
     { method: "POST", path: "/api/addon-doors/browser/container" },
+    { method: "POST", path: "/api/addon-doors/browser/resolve" },
   ],
 });
 

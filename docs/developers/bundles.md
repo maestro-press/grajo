@@ -191,7 +191,7 @@ A manifest default is not a choice the owner made. A default address is bound on
 
 ### `doors`
 
-A few first-party bundles may talk to the gateway through a door (the kiosk display state, Studio's song hub, the browser container's restart). The door sets live in Crow's core table (`ADDON_DOORS`); a manifest can name its own set but never add one. The example above uses a placeholder id: a `doors` entry only means something for a bundle id Crow ships a set for — `kiosk`, `studio` and `browser` today — and for every other id the field is left out.
+A few first-party bundles may talk to the gateway through a door (the kiosk display state, Studio's song hub, the browser container's restart and, for a walled browser, the name lookups its private-address gate needs). The door sets live in Crow's core table (`ADDON_DOORS`); a manifest can name its own set but never add one. The example above uses a placeholder id: a `doors` entry only means something for a bundle id Crow ships a set for — `kiosk`, `studio` and `browser` today — and for every other id the field is left out.
 
 **An add-on cannot name another add-on's doors.** A listed door whose name is not the bundle's own id is refused, a door listed for an id Crow ships no set for is refused, and doors are for first-party bundles only. Leave the field out unless you are shipping one of those bundles: an omitted `doors` gives a first-party bundle its own set when one exists, and nothing otherwise.
 

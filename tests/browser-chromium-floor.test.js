@@ -18,8 +18,9 @@
  *   (e) entrypoint.sh carries the downgrade guard, after the instance marker and before
  *       Xvfb starts, with the sleep before the exit;
  *   (f) manifest.json is the release that shipped the SIGTERM close-window gate fix
- *       (now 1.9.4; that fix first shipped in 1.9.2, and 1.9.4 only adds the
- *       `COPY manifest.json ./` version marker the Fix-it card reads).
+ *       (now 1.9.6; that fix first shipped in 1.9.2, 1.9.4 only added the
+ *       `COPY manifest.json ./` version marker the Fix-it card reads, and 1.9.5/1.9.6
+ *       are the walled browser's DNS door); the bundle must be at least 1.9.4.
  *
  * Static + read-only: no docker, no build.
  */
@@ -167,5 +168,18 @@ test("(e) entrypoint.sh carries the downgrade guard, after the instance marker a
 });
 
 test("(f) manifest.json is the release that shipped the SIGTERM close-window gate fix", () => {
-  assert.equal(readJson("manifest.json").version, "1.9.4");
+  // 1.9.4 was the marker release (the `COPY manifest.json ./` the Fix-it card reads);
+  // later releases only add code, so the floor is that release, parsed numerically.
+  const parse = (v) => String(v).split(".").map((n) => Number(n));
+  const atLeast = (actual, minimum) => {
+    const a = parse(actual);
+    const b = parse(minimum);
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const d = (a[i] || 0) - (b[i] || 0);
+      if (d !== 0) return d > 0;
+    }
+    return true;
+  };
+  const version = readJson("manifest.json").version;
+  assert.equal(atLeast(version, "1.9.4"), true, `manifest.json is ${version}, older than 1.9.4`);
 });

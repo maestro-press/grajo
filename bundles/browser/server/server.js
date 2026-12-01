@@ -37,6 +37,7 @@ import {
   relayOwnsExitCleanup,
 } from "./private-address.js";
 import { closePagesBeforeRestart } from "./safe-restart.js";
+import { privateAddressResolveOptions } from "./door-resolve.js";
 import { GATE_INTENT_HEADER, GATE_INTENT_VALUE, sendGuardReady, readGateStatus } from "./gate-client.js";
 import { filterLinks, parseUrlFilter, urlContainsFilter } from "./safe-filter.js";
 import { withDownloadsAllowed, resetDownloadsOnNewSession } from "./download-behavior.js";
@@ -216,6 +217,14 @@ export function createBrowserServer(options = {}) {
   // exception list (read from the add-on's own settings, re-read per connect).
   let privateGuard = null;
   let privateExceptions = exceptionsFromEnv();
+  /**
+   * How the private-address rule looks a name up. Empty when this spawn reaches
+   * the network itself (unwalled: private-address.js's own dns.promises.lookup).
+   * A WALLED spawn has a network namespace with no resolver in it, so its lookups
+   * go to the gateway's door instead (door-resolve.js) — otherwise every named
+   * site would be refused as "host did not resolve".
+   */
+  const privateResolve = privateAddressResolveOptions();
 
   // Does the RELAY own the exit cleanup for the connection that is CURRENT? True only when
   // the relay accepted this connection's `Crow.guardReady` (`relayGuardReadyAccepted`) — it
@@ -286,6 +295,7 @@ export function createBrowserServer(options = {}) {
         privateGuard = await installPrivateAddressGuard(context, {
           exceptions: privateExceptions,
           log: (line) => console.error(line),
+          ...privateResolve,
         });
       } catch (err) {
         console.error("[browser] could not install the private-address guard:", err?.message || err);
@@ -628,7 +638,7 @@ export function createBrowserServer(options = {}) {
         // Start each navigation with a clean slate: a refusal left by an earlier
         // tool call must not be reported as this one's.
         privateGuard?.clearRefusals?.();
-        const chk = await checkUrl(url, { exceptions: privateExceptions });
+        const chk = await checkUrl(url, { exceptions: privateExceptions, ...privateResolve });
         if (!chk.ok) {
           console.error(`[browser] refused a navigation to ${chk.host}: ${chk.reason}`);
           return refusalResult(chk);
@@ -979,7 +989,7 @@ export function createBrowserServer(options = {}) {
 
         // Navigate to saved URL first (needed for storage access)
         if (sessionData.url && sessionData.url !== "about:blank") {
-          const chk = await checkUrl(sessionData.url, { exceptions: privateExceptions });
+          const chk = await checkUrl(sessionData.url, { exceptions: privateExceptions, ...privateResolve });
           if (!chk.ok) {
             console.error(`[browser] refused a saved session URL on ${chk.host}: ${chk.reason}`);
             return refusalResult(chk);
@@ -1630,7 +1640,7 @@ export function createBrowserServer(options = {}) {
         for (const m of order) {
           try {
             if (isBlockedUrl(candidateUrl(m))) { attempts.push(`${m}: blocked host`); continue; }
-            const chk = await checkUrl(candidateUrl(m), { exceptions: privateExceptions });
+            const chk = await checkUrl(candidateUrl(m), { exceptions: privateExceptions, ...privateResolve });
             if (!chk.ok) { attempts.push(`${m}: private address`); continue; }
             await p.goto(candidateUrl(m), { waitUntil: "domcontentloaded", timeout: 30000 });
             await delay(800, 1600);
@@ -1696,7 +1706,7 @@ export function createBrowserServer(options = {}) {
           let res;
           try {
             // Every redirect hop is judged before it is followed (node-side fetch).
-            res = await guardedFetch(url_or_path, { exceptions: privateExceptions });
+            res = await guardedFetch(url_or_path, { exceptions: privateExceptions, ...privateResolve });
           } catch (e) {
             return { content: [{ type: "text", text: String(e?.message || e) }], isError: true };
           }

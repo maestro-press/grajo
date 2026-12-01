@@ -98,7 +98,7 @@ The answer is cached for a moment and asked again on every connection, so a port
 
 ## Doors
 
-A few first-party add-ons need to ask the gateway for something only the gateway can do: the kiosk display state, Studio's song hub, the browser container's restart. That is a **door**.
+A few first-party add-ons need to ask the gateway for something only the gateway can do: the kiosk display state, Studio's song hub, the browser container's restart, and (for a walled browser) the name lookups its private-address gate needs because the wall's own network namespace has no resolver. That is a **door**. The browser's resolve door lets a walled browser have the gateway look a name up, and the gateway resolves it with its own DNS client (c-ares) off its threadpool, so a name whose nameserver never answers cannot tie the gateway up.
 
 - The door sets live in Crow's core table (`ADDON_DOORS`). A manifest can name its own set; it can never add one.
 - A manifest can only ever name its own id's set. **An add-on cannot name another add-on's doors**: a listed door whose name is not its own id is refused, and doors are for first-party add-ons only.

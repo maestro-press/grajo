@@ -14,6 +14,11 @@
  * viewer, is not limited by it. The exception list is owner-set only, from the
  * environment (CROW_BROWSER_ALLOW_PRIVATE), never from a tool argument, and
  * cloud-metadata addresses are never excepted.
+ *
+ * Name lookups default to this process's own `dns.promises.lookup`. A WALLED
+ * spawn has no resolver in its network namespace, so server.js hands these checks
+ * a `resolve` that asks the gateway's door instead (door-resolve.js); unwalled,
+ * that option is absent and nothing about the default changes.
  */
 import { promises as dnsPromises } from "node:dns";
 import { request as httpRequest } from "node:http";
