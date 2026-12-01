@@ -77,12 +77,19 @@ export function serversClientJS(lang) {
             return r.json().catch(function() { return {}; }).then(function(d) { return { ok: r.ok, status: r.status, data: d || {} }; });
           });
         }
+        // A reason code the owner can act on becomes words; every other code stays as it is.
+        // pin_refused (satellites/manage.js, satellites/poller.js) means the satellite's row is
+        // not at its pinned address: the fix is a re-pin on the Crow host, never a retry.
+        function reasonText(code) {
+          if (code === "pin_refused") return '${T("pinRefused")}';
+          return String(code);
+        }
         function errText(res) {
           var e = res && res.data && res.data.error;
           if (e === "update_first") return '${T("updateFirst")}';
           if (e === "unreachable") return '${T("unreachable")}';
           if (e === "installed_locally") return '${T("installedLocally")}';
-          return e ? String(e) : '${T("failed")}';
+          return e ? reasonText(e) : '${T("failed")}';
         }
 
         // ── modal ───────────────────────────────────────────────────────────
@@ -142,7 +149,7 @@ export function serversClientJS(lang) {
           addFact(dl, '${T("skew")}', c.skew_ms == null ? "?" : (c.skew_ms / 1000).toFixed(1) + " s");
           addFact(dl, '${T("checked")}', c.polled_at ? new Date(c.polled_at).toLocaleString() : '${T("never")}');
           card.appendChild(dl);
-          if (c.error) card.appendChild(el("p", { "class": "sat-msg sat-msg--error" }, c.error));
+          if (c.error) card.appendChild(el("p", { "class": "sat-msg sat-msg--error" }, reasonText(c.error)));
 
           var ul = el("ul", { "class": "sat-card__bundles" });
           (c.installed || []).forEach(function(b) {

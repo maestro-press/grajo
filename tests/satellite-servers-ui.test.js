@@ -114,6 +114,46 @@ test("#servers shows the view and renders cards from GET /api/satellites with te
   }
 });
 
+test("pin_refused renders the owner-approved sentence, never the raw code (card error and a refused action)", async () => {
+  const PIN_SENTENCE = t("extensions.servers.pinRefused", "en");
+  assert.equal(
+    PIN_SENTENCE,
+    "This satellite's address changed. Ask Claude to re-pin it on the Crow host, or unpair it and pair it again.",
+    "the approved EN sentence is exactly this",
+  );
+  assert.ok(t("extensions.servers.pinRefused", "es").length > 0, "an ES string exists (draft, for owner review)");
+  assert.notEqual(t("extensions.servers.pinRefused", "es"), PIN_SENTENCE, "the ES string is a real translation");
+
+  // The poller records a refused address pin as the row's error (satellites/poller.js); it is
+  // rendered on the card's error line.
+  const list = { satellites: [{ id: SAT, name: "box", status: "active", card: { error: "pin_refused", installed: [] } }], crow: {} };
+  const b = boot({ hash: "servers", fetchImpl: (url, init) => {
+    const post = init && init.method === "POST";
+    return { ok: !post, status: post ? 409 : 200, json: () => Promise.resolve(post ? { error: "pin_refused" } : list) };
+  } });
+  await b.flush(); await b.flush();
+  const card = b.document.querySelector(`.sat-card[data-satellite=${SAT}]`);
+  const line = card.querySelector(".sat-msg.sat-msg--error");
+  assert.ok(line, "the card shows the reason");
+  assert.equal(line.textContent, PIN_SENTENCE);
+  assert.ok(!card.textContent.includes("pin_refused"), "the raw code never reaches the owner");
+
+  // A refused action answers {error:"pin_refused"} (satellites/manage.js relay gate): errText goes
+  // through the same map, so the owner still sees the sentence and not the code.
+  b.click([...card.querySelectorAll("button")].find((x) => x.textContent === "Update now"));
+  await b.flush(); await b.flush();
+  const say = [...card.querySelectorAll(".sat-msg")].pop();
+  assert.equal(say.textContent, PIN_SENTENCE);
+});
+
+test("a reason code with no words of its own is still shown as it is", async () => {
+  const list = { satellites: [{ id: SAT, name: "box", status: "active", card: { error: "clock_skew", installed: [] } }], crow: {} };
+  const b = boot({ hash: "servers", fetchImpl: () => ({ ok: true, status: 200, json: () => Promise.resolve(list) }) });
+  await b.flush(); await b.flush();
+  const card = b.document.querySelector(`.sat-card[data-satellite=${SAT}]`);
+  assert.equal(card.querySelector(".sat-msg.sat-msg--error").textContent, "clock_skew");
+});
+
 test("client script has no backtick; every extensions.servers.* / signals.satellites.* key has en and es", () => {
   assert.equal(scriptOf(serversClientJS("en")).includes("`"), false);
   const src = readFileSync(new URL("../servers/gateway/dashboard/shared/i18n.js", import.meta.url), "utf8");

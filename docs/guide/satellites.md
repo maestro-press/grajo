@@ -84,7 +84,13 @@ The restore reads a file that sits on the satellite, so you need *some* way to l
 
 ## When a satellite's address changes
 
-This satellite's address changed. Re-pin it with `node scripts/cli/satellite-pin.js <id> <host>`, or unpair and pair it again.
+This satellite's address changed. Ask Claude to re-pin it on the Crow host, or unpair it and pair it again.
+
+On the Crow host, re-pin it with:
+
+```bash
+node scripts/cli/satellite-pin.js <id> <host>
+```
 
 ## Before you turn on the off-site timers
 

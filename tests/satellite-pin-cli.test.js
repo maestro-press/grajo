@@ -32,8 +32,10 @@ const { SATELLITE_DDL } = await import("../servers/shared/satellite-schema.js");
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-// The operator-approved sentence, verbatim (D7): shown under a row-differs line and in the guide.
+// The sentence the CLI prints under a `row-differs` line, verbatim (D7).
 const MOVED_TEXT = "This satellite's address changed. Re-pin it with `node scripts/cli/satellite-pin.js <id> <host>`, or unpair and pair it again.";
+// The owner-approved sentence the guide (docs/guide/satellites.md) and the Servers card carry.
+const GUIDE_MOVED_TEXT = "This satellite's address changed. Ask Claude to re-pin it on the Crow host, or unpair it and pair it again.";
 const HOST_A = "sat-a.example.ts.net";
 const HOST_B = "sat-b.example.ts.net";
 const HOST_C = "sat-c.example.ts.net";
@@ -175,6 +177,9 @@ test("an id that already has a pin may be re-pinned even when the db holds no su
   assert.equal(again.code, 0, again.out);
   assert.equal(pinStore(s.pins)[SAT_A].pinned_host, HOST_B);
 });
-test("the approved moved-address sentence is in the guide verbatim", () => {
-  assert.ok(readFileSync(join(REPO, "docs", "guide", "satellites.md"), "utf8").includes(MOVED_TEXT));
+test("the approved moved-address sentence is in the guide verbatim, then the re-pin command", () => {
+  const guide = readFileSync(join(REPO, "docs", "guide", "satellites.md"), "utf8");
+  assert.ok(guide.includes(GUIDE_MOVED_TEXT), "the approved sentence is the section's first paragraph");
+  assert.ok(guide.includes("On the Crow host, re-pin it with:"), "the one-line lead-in");
+  assert.ok(guide.includes("```bash\nnode scripts/cli/satellite-pin.js <id> <host>\n```"), "the fenced command block");
 });

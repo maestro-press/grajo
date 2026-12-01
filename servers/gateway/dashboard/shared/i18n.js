@@ -1372,6 +1372,9 @@ export const translations = {
   "extensions.servers.noCommand": { en: "The install command is not available on this Crow.", es: "El comando de instalación no está disponible en este Crow." },
   "extensions.servers.noExtensions": { en: "No extensions yet", es: "Aún no hay extensiones" },
   "extensions.servers.none": { en: "No servers yet. Add one to run extensions on it.", es: "Aún no hay servidores. Agrega uno para ejecutar extensiones en él." },
+  // A satellite's row is no longer at the address it was paired at (servers/shared/satellite-pins.js).
+  // OWNER-APPROVED, EN and ES (11-30).
+  "extensions.servers.pinRefused": { en: "This satellite's address changed. Ask Claude to re-pin it on the Crow host, or unpair it and pair it again.", es: "La dirección de este satélite cambió. Pídele a Claude que lo vuelva a fijar en el equipo de Crow, o desvincúlalo y vuélvelo a vincular." },
   "extensions.servers.pressure": { en: "Memory pressure", es: "Presión de memoria" },
   "extensions.servers.refresh": { en: "Refresh", es: "Actualizar" },
   "extensions.servers.remove": { en: "Remove", es: "Quitar" },
