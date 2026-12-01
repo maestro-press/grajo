@@ -3267,15 +3267,26 @@ export function perchHubJs(lang = "en") {
      rather than leaving a dead card on screen. */
   function answerAsk(card,choice){
     var mySid=current.sid;
+    var answered=card&&card.requestId;       /* the card THIS answer was for */
     return perchApi('POST','/interactive/'+encodeURIComponent(mySid)+'/answer',
                     answerPayloadFor(card,choice)).then(function(r){
       if(current.sid!==mySid) return;
-      clearEl(el('perch-ask'));
-      askShown=null;
-      syncAttn();                              /* the banner dies with the card, unless a password card waits */
+      /* Two approvals back to back: the engine clears its slot synchronously, so
+         pi's NEXT ask_user card can reach this pane before this answer's own
+         response does. If a DIFFERENT card is on screen now, the pane, askShown
+         and the banner are that card's — this answer owns none of them, and
+         clearing them left the engine holding a card nothing could answer. */
+      var newer=!!(askShown&&answered&&askShown.requestId!==answered);
+      if(!newer){
+        clearEl(el('perch-ask'));
+        askShown=null;
+        syncAttn();                            /* the banner dies with the card, unless a password card waits */
+      }
       /* request_expired: the question timed out or the turn was parked
-         before this answer arrived — nothing was run, and the note says so. */
-      if(r.status===409) appendNote(r.j&&r.j.error==='request_expired'?ASK_EXPIRED:ASK_STALE);
+         before this answer arrived — nothing was run, and the note says so.
+         Only while its card is the one shown: about a card the operator can no
+         longer see, it would be a note with nothing on screen to explain. */
+      if(r.status===409&&!newer) appendNote(r.j&&r.j.error==='request_expired'?ASK_EXPIRED:ASK_STALE);
     });
   }
 

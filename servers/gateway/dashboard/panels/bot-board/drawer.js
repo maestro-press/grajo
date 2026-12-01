@@ -727,11 +727,17 @@ export function birdDrawerJs(lang) {
     var payload=Object.assign({requestId:bd.pendingCard.requestId},value);
     var asked=bd.pendingCard;
     perchApi('POST','/interactive/'+encodeURIComponent(bd.sid)+'/answer',payload).then(function(r){
-      if(r.ok) bdCollapseAsk(label);
+      // Two approvals back to back: the engine clears its slot synchronously, so
+      // the NEXT ask_user card's frame can be rendered BEFORE this answer's own
+      // response lands. A newer card on screen is not ours to touch — collapsing
+      // or re-rendering it left pi waiting on a card nothing could answer.
+      var cur=bd.askShown||bd.pendingCard;
+      var mine=!(cur&&asked&&cur.requestId!==asked.requestId);
+      if(r.ok){ if(mine) bdCollapseAsk(label); }
       else if(r.j&&r.j.error==='request_expired'){
         // 2026-10-20: the question expired before this answer arrived; nothing ran.
         crowToast('${tJs("perch.askExpired", lang)}',{type:'error'});
-        bdRenderAsk(Object.assign({},asked,{expired:true}));
+        if(mine) bdRenderAsk(Object.assign({},asked,{expired:true}));
       }
       else crowToast((r.j&&r.j.error)||'${tJs("botboard.bdAnswerFailed", lang)}',{type:'error'});
     }).catch(function(){ crowToast('${tJs("botboard.bdAnswerFailed", lang)}',{type:'error'}); });
