@@ -7,10 +7,12 @@ import express from "express";
 import { createDbClient } from "../servers/db.js";
 import { initPhoneTables } from "../bundles/phone/server/init-tables.js";
 import * as store from "../bundles/phone/server/store.js";
-import { validatePlan } from "../bundles/phone/server/plan.js";
+import { validatePlan, approvalViewHash } from "../bundles/phone/server/plan.js";
+import { ensureKey } from "../servers/shared/token-mac.js";
+import { createPhoneApprovals } from "../servers/shared/phone-approval-seal.js";
 // I4 (spec 2026-10-01): every approval names the plan_hash the owner was shown.
 async function approveFresh(d, id, o = {}) {
-  return store.approveCall(d, id, { expectedHash: (await store.getCall(d, id)).plan_hash, ...o });
+  return store.approveCall(d, id, { expectedHash: approvalViewHash(await store.getCall(d, id)), ...o });
 }
 
 
@@ -22,6 +24,9 @@ before(async () => {
   process.env.CROW_HOME = s.home;
   process.env.CROW_APP_ROOT = join(import.meta.dirname, "..");
   s.db = createDbClient(join(s.home, "crow.db"));
+  // Phone 0.2.12: the approve route seals with the token-mac key in this CROW_HOME.
+  ensureKey({ crowHome: s.home, allowCreate: true, mirrorConverted: false, h1ValuesExist: false });
+  s.approvals = createPhoneApprovals({ crowHome: s.home });
   await s.db.executeMultiple(`CREATE TABLE dashboard_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')));
     INSERT INTO dashboard_settings (key, value) VALUES ('phone_tcpa_ack','true'), ('phone_owner_name','Casey');
     CREATE TABLE providers (id TEXT PRIMARY KEY, base_url TEXT, api_key TEXT, host TEXT, disabled INTEGER DEFAULT 0);
@@ -32,7 +37,11 @@ before(async () => {
   const { default: phoneRouter } = await import("../bundles/phone/panel/routes.js");
   const auth = (req, res, next) => { const sess = req.headers["x-test-session"]; if (!sess) return res.status(401).end(); req.dashboardSession = sess; next(); };
   const router = phoneRouter(auth, {
-    db: s.db, startDispatcher: false, onInit: () => { s.inits++; }, csrf: (req, res, next) => next(),
+    db: s.db, startDispatcher: false, approvals: s.approvals, onInit: () => { s.inits++; }, csrf: (req, res, next) => next(),
+    // The voice judge's seams (round 3): the test cloud host resolves to a documentation address and
+    // the test local port counts as vouched.
+    voiceGuard: { lookupFn: (h, o, cb) => (h === "x.example" ? cb(null, [{ address: "203.0.113.10", family: 4 }]) : cb(new Error("ENOTFOUND"))),
+      knownLocalTargetFn: async () => ({ local: true }) },
     runner: { farend: async (id, text) => { s.farend.push([id, text]); return { ok: true }; }, stop: async (id) => { s.stops.push(id); return { ok: true }; },
       events: async () => ({ events: [], done: false, active: s.runnerActive }) },
     authority: { isLocalDashboardSession: async (_db, req) => req?.dashboardSession === "local", stepUpOk: async (code) => code === "123456", totpRequired: async () => s.totpOn === true },
@@ -49,7 +58,10 @@ after(async () => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 });
 
-const hashOf = async (id) => (await store.getCall(s.db, id)).plan_hash;
+// The hash the page was SERVED (review round 2: it also covers the approval preview).
+// A day inside the 30-day approval window (round 3), as YYYY-MM-DD.
+const DAY = new Date(Date.now() + 10 * 86400e3).toISOString().slice(0, 10);
+const hashOf = async (id) => (await fetch(s.base + `/api/phone/calls/${id}`, { headers: { "x-test-session": "local" } }).then((r) => r.json())).call.plan_hash;
 let planN = 0; // distinct bot ids keep every test clear of the per-bot plan rate limit
 async function newPlan() {
   const p = validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en" });
@@ -79,9 +91,18 @@ test("approve refused until the owner acknowledged the AI-call notice", async ()
   await s.db.execute({ sql: "UPDATE dashboard_settings SET value='true' WHERE key='phone_tcpa_ack'", args: [] });
 });
 
+/** Owner-approve through the route, then do what the dispatcher does between its claim and
+ *  runner.start (status 'starting', the approval spent, a start token): the token the runner gets. */
+async function dialled(id) {
+  assert.equal((await post(`/api/phone/calls/${id}/approve`, { totp: "123456", business_confirmed: true, plan_hash: await hashOf(id) })).status, 200);
+  await s.db.execute({ sql: "UPDATE phone_calls SET status='starting' WHERE id=?", args: [id] });
+  assert.equal(s.approvals.consume(await store.getCall(s.db, id)), true);
+  return store.issueStartToken(s.db, id);
+}
+
 test("verify: runner secret required, token single-use", async () => {
   const id = await newPlan();
-  const { token } = await approveFresh(s.db, id, { session: "local", allowCloud: false });
+  const token = await dialled(id);
   const v = (auth) => fetch(s.base + "/api/phone/verify", { method: "POST", headers: { "Content-Type": "application/json", ...(auth ? { Authorization: `Bearer ${auth}` } : {}) }, body: JSON.stringify({ call_id: id, token }) });
   assert.equal((await v(null)).status, 401);
   assert.equal((await v("wrong")).status, 401);
@@ -120,7 +141,7 @@ test("call reads never expose token_hash or approved_by_session", async () => {
 
 test("verify with wrong secret does not burn the token", async () => {
   const id = await newPlan();
-  const { token } = await approveFresh(s.db, id, { session: "local", allowCloud: false });
+  const token = await dialled(id);
   const v = (a) => fetch(s.base + "/api/phone/verify", { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${a}` }, body: JSON.stringify({ call_id: id, token }) });
   assert.equal((await v("wrong")).status, 401);
   assert.deepEqual(await (await v(s.secret)).json(), { ok: true });
@@ -254,7 +275,7 @@ test("I4: approve needs the plan_hash that was shown — missing 400, stale 409,
 });
 
 test("approve run_after: null clears a proposed time; a bad time is 400", async () => {
-  const p = validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en", run_after: "2030-01-01T15:00:00Z" });
+  const p = validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en", run_after: `${DAY}T15:00:00Z` });
   const mk = async () => (await store.createPlan(s.db, p, { kind: "bot", id: "bobby-" + (++planN) }, null)).call_id;
   const a = await mk();
   assert.equal((await post(`/api/phone/calls/${a}/approve`, { totp: "123456", business_confirmed: true, plan_hash: await hashOf(a), run_after: null })).status, 200);
@@ -277,12 +298,18 @@ test("backlog P7: run_after must be null, absent, or a strict ISO-8601 instant w
     assert.equal((await r.json()).error, "invalid_run_after", JSON.stringify(bad));
     assert.equal((await store.getCall(s.db, id)).status, "awaiting_approval", JSON.stringify(bad));
   }
-  for (const [good, want] of [["2030-01-01T15:30:00.000Z", "2030-01-01T15:30:00.000Z"], ["2030-01-01T15:30Z", "2030-01-01T15:30:00.000Z"],
-    ["2030-01-01T09:30:00-06:00", "2030-01-01T15:30:00.000Z"], ["2028-02-29T12:00:00Z", "2028-02-29T12:00:00.000Z"]]) {
+  // Good instants inside the 30-day approval window (round 3); a further one is run_after_too_far.
+  for (const [good, want] of [[`${DAY}T15:30:00.000Z`, `${DAY}T15:30:00.000Z`], [`${DAY}T15:30Z`, `${DAY}T15:30:00.000Z`],
+    [`${DAY}T09:30:00-06:00`, `${DAY}T15:30:00.000Z`], [`${DAY}T12:00:00Z`, `${DAY}T12:00:00.000Z`]]) {
     const id = await mk();
     const r = await post(`/api/phone/calls/${id}/approve`, { totp: "123456", business_confirmed: true, plan_hash: await hashOf(id), run_after: good });
     assert.equal(r.status, 200, good);
     assert.equal((await store.getCall(s.db, id)).run_after, want, good);
+  }
+  {
+    const id = await mk();
+    const r = await post(`/api/phone/calls/${id}/approve`, { totp: "123456", business_confirmed: true, plan_hash: await hashOf(id), run_after: "2099-01-01T15:30:00Z" });
+    assert.equal(r.status, 400); assert.equal((await r.json()).error, "run_after_too_far");
   }
   const { parseIsoInstant } = await import("../bundles/phone/server/plan.js");
   assert.equal(parseIsoInstant("2027-02-29T12:00:00Z"), null, "not a leap year");
@@ -339,7 +366,7 @@ test("I5: GET /perch/:sid/calls — local only, this session's bot only, no secr
   const mine = (await store.createPlan(s.db, p, { kind: "bot", id: "hank" }, { kind: "perch", session_id: "perch-R1" })).call_id;
   await store.createPlan(s.db, p, { kind: "bot", id: "ivy" }, { kind: "perch", session_id: "perch-R1" }); // ivy's child forged only the thread
   await store.createPlan(s.db, p, { kind: "bot", id: "ivy" }, { kind: "perch", session_id: "perch-R2" });
-  await store.approveCall(s.db, mine, { session: "local", allowCloud: false, expectedHash: await hashOf(mine) });
+  await approveFresh(s.db, mine, { session: "local", allowCloud: false });
   const get = (path, session) => fetch(s.base + path, { headers: session ? { "x-test-session": session } : {} });
   assert.equal((await get("/api/phone/perch/perch-R1/calls")).status, 401);
   const sso = await get("/api/phone/perch/perch-R1/calls", "sso");
@@ -350,6 +377,8 @@ test("I5: GET /perch/:sid/calls — local only, this session's bot only, no secr
   for (const k of ["plan_hash", "status", "transcript", "allow_cloud", "outcome", "summary", "deliver_to"]) assert.ok(k in j.calls[0], k);
   assert.ok(!("token_hash" in j.calls[0]));
   assert.ok(!("approved_by_session" in j.calls[0]));
+  for (const k of ["approval_mac", "approval_generation", "approval_context_json"]) assert.ok(!(k in j.calls[0]), k);
+  assert.ok("approval_preview" in j.calls[0], "the page gets the owner name and voice preview");
   assert.deepEqual((await (await get("/api/phone/perch/no-such-session/calls", "local")).json()).calls, []);
 });
 

@@ -96,6 +96,26 @@ const ALLOW = [
     why: "SELECT * row; the key itself is read through providerRowToObject (the heal of the sql window)",
   },
   {
+    file: "bundles/phone/panel/routes.js",
+    line: /const voiceKey = ep\.api_key;/,
+    why: "the judged endpoint's key is providerRowToObject's plaintext from liveLookup, not the stored providers cell",
+  },
+  {
+    file: "bundles/phone/panel/routes.js",
+    line: /voiceKey: endpoint \? endpoint\.api_key : undefined/,
+    why: "the approve route seals the judged endpoint's key, which is providerRowToObject's plaintext, not the stored cell",
+  },
+  {
+    file: "bundles/phone/server/dispatcher.js",
+    line: /const liveKey = live && live\.credential !== false \? live\.api_key : undefined;/,
+    why: "the dial re-check reads the judged endpoint's key, providerRowToObject's plaintext from liveLookup, not the stored cell",
+  },
+  {
+    file: "bundles/phone/server/dispatcher.js",
+    line: /if \(liveKey\) model\.api_key = liveKey;/,
+    why: "hands that judged plaintext to the runner; it never reads the providers cell",
+  },
+  {
     file: "servers/gateway/ai/add-provider.js",
     line: /row\.storedKey \?\? row\.api_key/,
     why: "the reuse-by-key check: passes the cell to sameKeyCell (the one door) and never returns it",

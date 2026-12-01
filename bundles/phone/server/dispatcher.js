@@ -1,5 +1,12 @@
 import * as store from "./store.js";
-import { checkNumberPolicy, OUTCOMES } from "./plan.js";
+import { checkNumberPolicy, OUTCOMES, approvalContext, sameApprovalContext } from "./plan.js";
+
+/** The fixed reason a row whose owner approval does not verify carries (phone 0.2.12). */
+export const APPROVAL_UNVERIFIED = "approval could not be verified";
+/** The fixed reason when the owner name or the voice endpoint changed after approval (review round 2). */
+export const SETTINGS_CHANGED = "the call settings changed after approval";
+/** The fixed reason when the voice model address fails the gateway's self-target rules (round 3). */
+export const VOICE_REFUSED = "Crow will not contact the voice model address";
 import { deliverPhoneResult } from "./deliver.js";
 import { pushCallCard } from "./card.js";
 
@@ -68,23 +75,116 @@ export function createDispatcher({ db, runner, deps, settings }) {
     }
   }
 
+  // Phone 0.2.12: a row whose owner approval does not verify is never dialled. It is failed ONCE
+  // with a fixed reason, marked delivered (the bot it names hears nothing: its deliver_to is as
+  // forgeable as the rest of the row) and gets no card frame; the owner is rung at most once per
+  // window however many such rows a bot plants.
+  const REFUSAL_NOTE_WINDOW_MS = 10 * 60 * 1000;
+  let lastRefusalNote = -Infinity;
+  async function refuseUnverified(call, reason) {
+    await store.finalizeCall(db, call.id, { outcome: "failed", booking: null, summary: null, error: APPROVAL_UNVERIFIED });
+    await store.markDelivered(db, call.id);
+    try { await store.audit(db, call.id, "service", "approval_unverified", { reason: String(reason || "unknown").slice(0, 60) }); } catch { /* best effort */ }
+    console.warn(`[phone] refused ${call.id}: ${APPROVAL_UNVERIFIED} (${reason}); it was not dialled`);
+    if (Date.now() - lastRefusalNote < REFUSAL_NOTE_WINDOW_MS || !deps.notify) return;
+    lastRefusalNote = Date.now();
+    try {
+      await deps.notify(db, { title: "Phone: a call was not placed because its approval could not be verified", body: null,
+        type: "system", source: "phone", priority: "high", action_url: `/dashboard/phone?call=${call.id}` });
+    } catch (e) { console.warn(`[phone] owner notification failed for ${call.id}: ${e.message}`); }
+  }
+
+  // A full do-not-call list refuses every dial; the owner is told once per process.
+  let listFullNoted = false;
+  async function noteListFull(id) {
+    if (listFullNoted || !deps.notify) return;
+    listFullNoted = true;
+    try {
+      await deps.notify(db, { title: "Phone: the do-not-call list is full, so calls are paused until it is cleared", body: null,
+        type: "system", source: "phone", priority: "high", action_url: `/dashboard/phone?call=${id}` });
+    } catch (e) { console.warn(`[phone] owner notification failed for ${id}: ${e.message}`); }
+  }
+
+  // Review rounds 2 and 3: the owner name or the voice endpoint resolved and JUDGED now differs from
+  // what the owner approved (or the voice address is now refused). The approval is SPENT in the same
+  // locked ledger step the dial would use (never a swallowed revoke): a busy lock hands the call
+  // back for the next tick, which judges it again. The owner is told once per call.
+  async function refuseChanged(call, reason) {
+    const r = deps.approvals.consumeAndRecord(call, { blocked: reason });
+    if (!r.ok && r.code === "busy") { touched.delete(call.id); return store.unclaim(db, call.id); }
+    if (!r.ok && r.code === "spent") return refuseUnverified(call, "spent");
+    await fail(call, "failed", reason);
+    try { await store.audit(db, call.id, "service", "approval_settings_changed", { reason }); } catch { /* best effort */ }
+    console.warn(`[phone] refused ${call.id}: ${reason}; it was not dialled`);
+    if (!deps.notify) return;
+    try {
+      await deps.notify(db, { title: reason === VOICE_REFUSED ? "Phone: a call was not placed because Crow will not contact its voice model address"
+        : "Phone: a call was not placed because the call settings changed after approval", body: null,
+        type: "system", source: "phone", priority: "high", action_url: `/dashboard/phone?call=${call.id}` });
+    } catch (e) { console.warn(`[phone] owner notification failed for ${call.id}: ${e.message}`); }
+  }
+
   async function startNext() {
     const call = await store.claimNextDue(db);
     if (!call) return;
+    // The seal is checked on the object the call is BUILT from (runner.start gets this same object),
+    // so nothing written to crow.db after this read reaches the runner.
+    const approvals = deps.approvals;
+    const v = approvals ? approvals.verify(call) : { ok: false, reason: "no-verifier" };
+    if (!v.ok) return refuseUnverified(call, v.reason);
     touched.add(call.id);
     const s = settings();
+    // I2 + round 3 (d): re-resolve the owner name and the voice endpoint, JUDGE the endpoint against
+    // the gateway's self-target rules again (deps.judgeVoice, injected by the gateway; none means no
+    // dial), and refuse on anything that differs from the sealed context: the pinned address
+    // included, and the key, through the ledger's fingerprint.
+    const resolved = s.model(call);
+    let live = null;
+    if (resolved) {
+      const j = typeof deps.judgeVoice === "function" ? await deps.judgeVoice(resolved) : { ok: false };
+      if (!j || !j.ok) return refuseChanged(call, VOICE_REFUSED);
+      live = j.endpoint;
+    }
+    const liveCtx = approvalContext({ ownerName: s.ownerName, endpoint: live });
+    const liveKey = live && live.credential !== false ? live.api_key : undefined;
+    if (!sameApprovalContext(liveCtx, call.approval_context) || !approvals.voiceKeyMatches(call, liveKey)) return refuseChanged(call, SETTINGS_CHANGED);
+    // Everything crow.db can say only ever ADDS a refusal: the number policy (with its suppression
+    // rows), its cap (it can only lower the owner's), its call count and its repeat rule.
+    let blocked = null;
     try {
-      checkNumberPolicy(call.number_e164, { ownerNumber: s.ownerNumber, suppressed: await store.suppressedSet(db) });
-    } catch (e) { return fail(call, "failed", e.message); }
-    if ((await store.callsTodayCount(db)) >= (s.dailyCap ?? 10)) return fail(call, "failed", "daily call cap reached");
-    if (await store.recentCallToNumber(db, call.number_e164, 10)) return fail(call, "failed", "called this number less than 10 minutes ago");
-    const model = s.model(call);
-    if (!model) return fail(call, "not_admissible", "no model allowed for this call (enable a local model, or allow cloud on approval)");
+      const dbSuppressed = await store.suppressedSet(db);
+      checkNumberPolicy(call.number_e164, { ownerNumber: s.ownerNumber, suppressed: dbSuppressed });
+    } catch (e) { blocked = e.message || "number blocked"; }
+    const dbCap = Math.max(1, Math.min(50, Math.floor(Number(s.dailyCap ?? 10)) || 10));
+    const dbToday = await store.callsTodayCount(db);
+    const dbRecent = !!(await store.recentCallToNumber(db, call.number_e164, 10));
+    // I4: one locked step spends the approval, applies the do-not-call list, the cap and the
+    // 10-minute rule, and records the dial, so two dispatchers on one ledger never both pass.
+    const r = approvals.consumeAndRecord(call, { blocked, dbCap, dbToday, dbRecent, noModel: !live });
+    if (!r.ok) {
+      if (r.code === "busy") { touched.delete(call.id); return store.unclaim(db, call.id); } // M6: next tick
+      if (r.code === "spent") return refuseUnverified(call, "spent");
+      if (r.code === "list_full") await noteListFull(call.id);
+      return fail(call, r.code === "no_model" ? "not_admissible" : "failed", r.code === "ledger" ? "phone approval ledger unavailable" : r.message);
+    }
+    // No voice endpoint, or no sealed one: refused BEFORE any start token exists (round 4).
+    const sealed = call.approval_context;
+    if (!live || !sealed || !sealed.voice) return fail(call, "not_admissible", "no model allowed for this call (enable a local model, or allow cloud on approval)");
     // Fresh single-use start token bound to the plan hash; the approval token never leaves the gateway.
     const token = await store.issueStartToken(db, call.id);
     if (!token) return fail(call, "failed", "could not issue start token");
+    // The runner gets the SEALED owner name and endpoint (equal to the judged live ones, checked
+    // above), the key only when it may ride, and the address to open its socket to: for the own
+    // class the sealed literal (equal to this dial's, by the context check); for the remote class
+    // one of the answers judged at THIS dial. The runner reconnects only to that literal and never
+    // re-resolves during the call.
+    const model = { label: live.label, base_url: sealed.voice.base_url, model: sealed.voice.model,
+      dial_address: sealed.voice.class === "own" ? sealed.voice.address : (live.dial_address ?? null) };
+    if (liveKey) model.api_key = liveKey;
+    // Runner down (connection refused, timeout, a 5xx): the call fails ONCE here ("runner start
+    // failed: …"), the delivery sweep tells the owner once, and the row is done — never retried.
     try {
-      await runner.start(call, token, model, s.ownerName, s.line);
+      await runner.start(call, token, model, sealed.owner_name, s.line);
     } catch (e) { return stopAndFail(call.id, "runner start failed: " + e.message); }
     if (!(await store.markLive(db, call.id, model.label || model.model))) {
       await Promise.resolve().then(() => runner.stop(call.id)).catch(() => {});
@@ -120,7 +220,16 @@ export function createDispatcher({ db, runner, deps, settings }) {
       if (!OUTCOMES.includes(d.outcome)) {
         await fail(live, "failed", "invalid outcome from runner");
       } else {
-        if (d.do_not_call) { const c = await store.getCall(db, live.id); await store.addSuppression(db, c.number_e164, "business asked not to be called"); }
+        if (d.do_not_call) {
+          const c = await store.getCall(db, live.id);
+          await store.addSuppression(db, c.number_e164, "business asked not to be called");
+          // The list that counts lives outside crow.db (a bot can delete the table's rows), and it
+          // takes the number that was DIALLED (recorded in the ledger at the claim), never the
+          // row's number_e164, which a bot can rewrite while the call is live.
+          try {
+            if (!deps.approvals?.suppressDialled(live.id)) console.warn(`[phone] could not record the do-not-call for ${live.id} (no dialled number, or the list is full)`);
+          } catch (e) { console.warn(`[phone] could not record the do-not-call for ${live.id}: ${e.message}`); }
+        }
         await store.finalizeCall(db, live.id, { outcome: d.outcome, booking: cleanBooking(d.booking), summary: cap(d.summary), error: cap(d.error) });
       }
     }

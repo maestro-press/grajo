@@ -63,7 +63,10 @@ const limitsSchema = (z) => z.object({
   notes: z.string().optional(),
 }).optional();
 
-export function createPhoneMcpServer({ db, ownerNumber, McpServer, z, notify, notifyCard, verifyActor } = {}) {
+/** `approvals` is the gateway's owner-approval ledger (servers/shared/phone-approval-seal.js,
+ *  host-only, injected by the /phone mount): a cancel voids the call's approval there before the
+ *  row changes (review round 2, I3). */
+export function createPhoneMcpServer({ db, ownerNumber, McpServer, z, notify, notifyCard, verifyActor, approvals } = {}) {
   const actorOf = (extra) => resolvePhoneActor(extra, verifyActor);
   // Spec 2026-10-01 §4.2: keep the requesting Perch chat's call card current (I3-checked).
   const pushCard = async (id) => {
@@ -72,7 +75,7 @@ export function createPhoneMcpServer({ db, ownerNumber, McpServer, z, notify, no
     catch (e) { console.warn(`[phone] card push failed for ${id}: ${e.message}`); }
   };
   if (!McpServer || !z) throw new Error("createPhoneMcpServer needs the gateway's McpServer and z (dependency injection)");
-  const server = new McpServer({ name: "crow-phone", version: "0.2.11" });
+  const server = new McpServer({ name: "crow-phone", version: "0.2.12" });
 
   server.tool("phone_plan_call",
     "Propose a phone call to a BUSINESS for the owner. This never dials: the owner must approve the plan (in this chat's call card, or in Crow's Nest → Phone). Give the goal, the limits the agent may agree to, and only the personal details the business needs.",
@@ -115,7 +118,7 @@ export function createPhoneMcpServer({ db, ownerNumber, McpServer, z, notify, no
 
   server.tool("phone_cancel", "Cancel a call plan you proposed that has not started yet.",
     { call_id: z.string() },
-    wrap(async ({ call_id }, extra) => { await store.cancelCall(db, call_id, actorOf(extra)); await pushCard(call_id); return { call_id, status: "cancelled" }; }));
+    wrap(async ({ call_id }, extra) => { await store.cancelCall(db, call_id, actorOf(extra), { revoke: approvals ? (id) => approvals.revoke(id) : undefined }); await pushCard(call_id); return { call_id, status: "cancelled" }; }));
 
   return server;
 }

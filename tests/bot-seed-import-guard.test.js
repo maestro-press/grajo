@@ -109,6 +109,11 @@ const GUARDED_MODULES = [
   // The profile-key helper (the one module that calls the box for the `profile`
   // purpose): gateway-only, never bot-reachable.
   "servers/gateway/ai/profile-keys.js",
+  // The Phone owner-approval seal and dial ledger (phone 0.2.12): it mints and checks the
+  // approval MAC under the token-mac key and writes <CROW_HOME>/secrets/phone-approval-
+  // generations.json. Only the gateway (bundles/phone/panel/routes.js) loads it; a bot that
+  // could import it could seal its own call.
+  "servers/shared/phone-approval-seal.js",
   // The ntfy reminder buttons' token store (#72 a): a bot that could mint or read these could pause
   // a reminder or dismiss a notification. Gateway-only; servers/shared/notifications.js (which the
   // memory server loads) never imports it.

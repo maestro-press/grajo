@@ -9,6 +9,8 @@ const T = {
     noLimits: "none", dates: "dates", days: "days", hours: "hours", maxPrice: "max price", duration: "duration", minutes: "min", limitNotes: "notes",
     editShare: "Edit what may be shared (clear a field to withhold it)", cloudIs: "cloud model", noCloud: "no cloud model configured",
     proposed: "Proposed time",
+    language: "Language", notes: "Notes", callsFor: "Calls for", voice: "Voice model", voiceCloud: "Voice model if cloud is allowed", noVoice: "none set",
+    voiceAt: "on this computer at", voiceRemote: "remote host, its address checked again when the call is placed", voiceNoKey: "no key sent", voiceRefused: "refused: Crow will not contact this address",
     pollLost: "Lost touch with Phone — updates stopped.", retry: "Retry",
     // Backlog P6: the routes' refusal codes, in the owner's language.
     errors: { local_login_required: "Sign in on this Crow with your password to do this (peer sign-in is not enough).",
@@ -23,7 +25,10 @@ const T = {
       local_not_proven_local: "The local model must run on a provider Crow can prove is local.",
       rate_limited: "Too many call plans from this bot right now.", empty: "Type what the business said first.",
       plan_hash_required: "This page is out of date — reload it and review the plan again.", invalid_number: "That phone number is not valid.",
-      number_blocked: "That number cannot be called.", not_cancellable: "This call is already running or finished." },
+      number_blocked: "That number cannot be called.", not_cancellable: "This call is already running or finished.",
+      voice_target_refused: "Crow will not contact that voice model address. Check the model provider settings.",
+      owner_name_too_long: "Your name in Phone settings is too long (at most 64 characters).",
+      run_after_too_far: "A call can be scheduled at most 30 days ahead." },
     outcomes: { booked: "Booked", info_gathered: "Got the info", needs_callback: "Needs a callback", no_answer: "No answer",
       voicemail: "Reached voicemail", busy: "Line busy", not_in_service: "Number not in service", refused: "Business declined",
       phone_busy: "Your phone was busy", phone_unreachable: "Phone not reachable", line_lost: "Call moved to your phone",
@@ -38,6 +43,8 @@ const T = {
     noLimits: "ninguno", dates: "fechas", days: "días", hours: "horario", maxPrice: "precio máximo", duration: "duración", minutes: "min", limitNotes: "notas",
     editShare: "Edita lo que se puede compartir (vacía un campo para no compartirlo)", cloudIs: "modelo en la nube", noCloud: "no hay modelo en la nube configurado",
     proposed: "Hora propuesta",
+    language: "Idioma", notes: "Notas", callsFor: "Llama de parte de", voice: "Modelo de voz", voiceCloud: "Modelo de voz si se permite la nube", noVoice: "no configurado",
+    voiceAt: "en este equipo en", voiceRemote: "servidor remoto, su dirección se vuelve a comprobar al hacer la llamada", voiceNoKey: "sin enviar clave", voiceRefused: "rechazado: Crow no contactará esta dirección",
     pollLost: "Se perdió el contacto con Teléfono — ya no se actualiza.", retry: "Reintentar",
     errors: { local_login_required: "Inicia sesión en este Crow con tu contraseña para hacer esto (el inicio de sesión de un par no basta).",
       totp_required: "Escribe tu código 2FA actual.", business_confirmation_required: "Marca primero \u201cEs un negocio\u201d.",
@@ -50,7 +57,10 @@ const T = {
       local_not_proven_local: "El modelo local debe ejecutarse en un proveedor que Crow pueda confirmar como local.",
       rate_limited: "Demasiados planes de llamada de este bot por ahora.", empty: "Primero escribe lo que dijo el negocio.",
       plan_hash_required: "Esta página está desactualizada — recárgala y revisa el plan de nuevo.", invalid_number: "Ese número de teléfono no es válido.",
-      number_blocked: "No se puede llamar a ese número.", not_cancellable: "Esta llamada ya está en curso o terminó." },
+      number_blocked: "No se puede llamar a ese número.", not_cancellable: "Esta llamada ya está en curso o terminó.",
+      voice_target_refused: "Crow no contactará esa dirección del modelo de voz. Revisa los ajustes del proveedor del modelo.",
+      owner_name_too_long: "Tu nombre en los ajustes de Teléfono es demasiado largo (máximo 64 caracteres).",
+      run_after_too_far: "Una llamada se puede programar como máximo con 30 días de anticipación." },
     outcomes: { booked: "Cita reservada", info_gathered: "Información obtenida", needs_callback: "Hay que volver a llamar", no_answer: "No contestaron",
       voicemail: "Buzón de voz", busy: "Línea ocupada", not_in_service: "Número fuera de servicio", refused: "El negocio se negó",
       phone_busy: "Tu teléfono estaba ocupado", phone_unreachable: "Teléfono no disponible", line_lost: "La llamada pasó a tu teléfono",
@@ -63,6 +73,7 @@ export default {
   id: "phone", name: "Phone", icon: "phone", route: "/dashboard/phone", navOrder: 60,
   async handler(req, res, { layout, lang }) {
     const t = T[lang === "es" ? "es" : "en"];
+    // approval_preview (owner name, voice endpoints) is shown in describe() below (review round 2).
     const L = JSON.stringify(t).replace(/</g, "\\u003c");
     const content = `
 <section class="phone-panel">
@@ -99,7 +110,10 @@ export default {
       "  var lastLiveCallId = null;" +
       "  var pollFails = 0, pollStopped = false, pollOwner = {};" +
       "  function errText(j) { j = j || {}; return (j.error && Object.prototype.hasOwnProperty.call(L.errors, j.error)) ? L.errors[j.error] : (j.message || j.error || 'error'); }" +
-      "  function esc(s) { return String(s == null ? '' : s).replace(/[&<>\"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]; }); }" +
+      // Review round 2 (M9): every control, bidi, zero-width and BOM character shows as a visible
+      // [U+XXXX] (plan.js visibleText is the same rule); esc applies it to all text it escapes.
+      "  function vis(s) { return String(s == null ? '' : s).replace(/[\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF]/g, function (ch) { var h = ch.charCodeAt(0).toString(16).toUpperCase(); while (h.length < 4) h = '0' + h; return '[U+' + h + ']'; }); }" +
+      "  function esc(s) { return vis(s).replace(/[&<>\"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;' }[c]; }); }" +
       "  function api(method, path, body, opts) {" +
       "    opts = opts || {};" +
       "    return fetch('/api/phone' + path, { method: method, headers: { 'Content-Type': 'application/json' }, body: body ? JSON.stringify(body) : undefined })" +
@@ -125,7 +139,16 @@ export default {
       "  function describe(c) {" +
       "    var sh = c.shareable || {};" +
       "    var shared = Object.keys(sh).map(function (k) { return '<li>' + esc(k) + ': ' + esc(sh[k]) + '</li>'; }).join('');" +
-      "    return '<b>' + esc(c.business_name) + '</b> ' + esc(c.number_e164) + '<br>' + esc(L.goal) + ': ' + esc(c.goal) +" +
+      "    var pv = (c.approval_preview && typeof c.approval_preview === 'object') ? c.approval_preview : {};" +
+      "    function ep(e) { if (!e || typeof e !== 'object') return L.noVoice; var t = String(e.provider || '') + '/' + String(e.model || '') + ' (' + String(e.base_url || '') + ')';" +
+      "      if (e.refused === true) return t + ' — ' + L.voiceRefused;" +
+      "      if (e.class === 'remote') t += ' — ' + L.voiceRemote; else if (e.address) t += ' — ' + L.voiceAt + ' ' + e.address;" +
+      "      if (e.credential === false) t += ' (' + L.voiceNoKey + ')'; return t; }" +
+      "    return '<b>' + esc(c.business_name) + '</b> ' + esc(c.number_e164) + '<br>' + esc(L.language) + ': ' + (c.language === 'es' ? 'Español' : 'English') +" +
+      "      '<br>' + esc(L.goal) + ': ' + esc(c.goal) +" +
+      "      (c.notes ? '<br>' + esc(L.notes) + ': ' + esc(c.notes) : '') +" +
+      "      '<br>' + esc(L.callsFor) + ': ' + esc(pv.owner_name || '') + '<br>' + esc(L.voice) + ': ' + esc(ep(pv.local)) +" +
+      "      (pv.cloud ? '<br>' + esc(L.voiceCloud) + ': ' + esc(ep(pv.cloud)) : '') +" +
       "      (c.run_after ? '<br>' + esc(L.proposed) + ': ' + esc(fmtWhen(c.run_after)) : '') +" +
       "      '<br>' + esc(L.limits) + ': ' + esc(fmtLimits(c.limits)) + '<br>' + esc(L.share) + ':' + (shared ? '<ul class=\\'phone-share\\'>' + shared + '</ul>' : ' ' + esc(L.noLimits));" +
       "  }" +

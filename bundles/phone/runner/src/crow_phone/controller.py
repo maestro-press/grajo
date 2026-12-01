@@ -4,7 +4,7 @@ import re
 import time
 
 from . import policy
-from .brain import TOOLS, WRAPUP_TOOL, system_prompt, wrapup_messages
+from .brain import TOOLS, WRAPUP_TOOL, VOICE_CONNECTION_LOST, VoiceConnectionLost, system_prompt, wrapup_messages
 from .markup import sanitize
 from .tools import ToolState
 
@@ -90,7 +90,8 @@ class CallController:
                 self.emit("state", {"state": "answered"})
                 return self._finish(await self._converse())
             except Exception as e:  # run() never raises
-                res = self.result("failed", error=f"{type(e).__name__}: {e}")
+                # A lost voice connection carries one fixed reason (the brain never redials).
+                res = self.result("failed", error=VOICE_CONNECTION_LOST if isinstance(e, VoiceConnectionLost) else f"{type(e).__name__}: {e}")
                 try:
                     self.emit("result", res)
                 except Exception:

@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { createDbClient } from "../servers/db.js";
 import { initPhoneTables } from "../bundles/phone/server/init-tables.js";
 import * as store from "../bundles/phone/server/store.js";
-import { validatePlan } from "../bundles/phone/server/plan.js";
+import { validatePlan, approvalViewHash } from "../bundles/phone/server/plan.js";
 // I4 (spec 2026-10-01): every approval names the plan_hash the owner was shown.
 async function approveFresh(d, id, o = {}) {
-  return store.approveCall(d, id, { expectedHash: (await store.getCall(d, id)).plan_hash, ...o });
+  return store.approveCall(d, id, { expectedHash: approvalViewHash(await store.getCall(d, id)), ...o });
 }
 
 
@@ -246,7 +246,7 @@ test("approveCall requires the shown plan_hash (I4)", async () => {
 
 test("an edit between render and approve is never approved blind (plan_changed)", async () => {
   const { call_id } = await store.createPlan(db, plan(), bot, null);
-  const shown = (await store.getCall(db, call_id)).plan_hash;
+  const shown = approvalViewHash(await store.getCall(db, call_id));
   await store.editCall(db, call_id, { goal: "Book two cleanings" });
   await assert.rejects(store.approveCall(db, call_id, { session: "s", allowCloud: false, expectedHash: shown }), (e) => e.code === "plan_changed");
   const c = await store.getCall(db, call_id);
@@ -255,7 +255,7 @@ test("an edit between render and approve is never approved blind (plan_changed)"
 
 test("owner edits check the SHOWN hash, then store the edited plan's hash", async () => {
   const { call_id } = await store.createPlan(db, plan(), bot, null);
-  const shown = (await store.getCall(db, call_id)).plan_hash;
+  const shown = approvalViewHash(await store.getCall(db, call_id));
   const { token } = await store.approveCall(db, call_id, { session: "s", allowCloud: false, expectedHash: shown, edits: { shareable: { name: "" } } });
   const c = await store.getCall(db, call_id);
   assert.equal(c.status, "approved");
@@ -266,7 +266,7 @@ test("owner edits check the SHOWN hash, then store the edited plan's hash", asyn
 
 test("the approve CAS itself carries plan_hash (an edit landing between read and UPDATE loses)", async () => {
   const { call_id } = await store.createPlan(db, plan(), bot, null);
-  const shown = (await store.getCall(db, call_id)).plan_hash;
+  const shown = approvalViewHash(await store.getCall(db, call_id));
   let raced = false;
   const racy = {
     execute: async (q) => {
@@ -284,15 +284,17 @@ test("the approve CAS itself carries plan_hash (an edit landing between read and
 });
 
 test("approve: 'now' (null) clears a proposed run_after; absent keeps it; a time sets it", async () => {
-  const proposed = () => validatePlan({ business_name: "Smile Dental", number: "512-555-0101", goal: "Book", language: "en", run_after: "2030-01-01T15:00:00Z" });
+  // Inside the 30-day approval window (round 3).
+  const d1 = new Date(Date.now() + 5 * 86400e3).toISOString().slice(0, 10), t2 = new Date(Date.now() + 9 * 86400e3).toISOString();
+  const proposed = () => validatePlan({ business_name: "Smile Dental", number: "512-555-0101", goal: "Book", language: "en", run_after: `${d1}T15:00:00Z` });
   const mk = async () => (await store.createPlan(db, proposed(), bot, null)).call_id;
   const a = await mk(), b = await mk(), c = await mk();
   await approveFresh(db, a, { session: "s", allowCloud: false, runAfter: null });
   await approveFresh(db, b, { session: "s", allowCloud: false });
-  await approveFresh(db, c, { session: "s", allowCloud: false, runAfter: "2031-02-03T04:05:00.000Z" });
+  await approveFresh(db, c, { session: "s", allowCloud: false, runAfter: t2 });
   assert.equal((await store.getCall(db, a)).run_after, null, "Approve now means now");
-  assert.equal((await store.getCall(db, b)).run_after, "2030-01-01T15:00:00.000Z", "absent keeps the stored time");
-  assert.equal((await store.getCall(db, c)).run_after, "2031-02-03T04:05:00.000Z");
+  assert.equal((await store.getCall(db, b)).run_after, `${d1}T15:00:00.000Z`, "absent keeps the stored time");
+  assert.equal((await store.getCall(db, c)).run_after, t2);
 });
 
 // ---- spec 2026-10-01 I5: per-session scoping ----

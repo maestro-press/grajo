@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { validatePlan, planHash } from "./plan.js";
+import { validatePlan, planHash, approvalViewHash, RUN_AFTER_MAX_DAYS } from "./plan.js";
 
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
 const J = (v) => (v == null ? null : JSON.stringify(v));
@@ -9,7 +9,8 @@ function fail(code, msg) { const e = new Error(msg); e.code = code; return e; }
 function hydrate(r) {
   if (!r) return null;
   return { ...r, created_by: P(r.created_by, {}), deliver_to: P(r.deliver_to), limits: P(r.limits_json, {}),
-    shareable: P(r.shareable_json, {}), booking: P(r.booking_json), transcript: P(r.transcript_json, []), allow_cloud: !!r.allow_cloud };
+    shareable: P(r.shareable_json, {}), booking: P(r.booking_json), transcript: P(r.transcript_json, []), allow_cloud: !!r.allow_cloud,
+    approval_context: P(r.approval_context_json) };
 }
 
 export async function audit(db, callId, actor, event, detail = null) {
@@ -108,49 +109,105 @@ async function applyEdits(db, id, plan) {
   });
 }
 
-export async function approveCall(db, id, { session, allowCloud, edits, runAfter, expectedHash } = {}) {
+/** The approval time as SQLite's datetime('now') writes it ("YYYY-MM-DD HH:MM:SS", UTC), computed
+ *  here so the owner's seal can cover the exact value the row stores. */
+const sqlNow = () => new Date().toISOString().slice(0, 19).replace("T", " ");
+
+/**
+ * The owner's approval. `seal` (phone 0.2.12) is the gateway's sealApproval
+ * (servers/shared/phone-approval-seal.js, host-only, injected by panel/routes.js — this file is
+ * bot-reachable and never imports it): it gets the HYDRATED values this UPDATE writes and returns
+ * the keyed MAC plus commit/abandon. The dispatcher dials only a row whose MAC verifies, so a call
+ * approved without a seal (a caller that passed none) is stored but never dialled.
+ */
+export async function approveCall(db, id, { session, allowCloud, edits, runAfter, expectedHash, seal, preview = null, context = null, voiceKey } = {}) {
   // I4 (spec 2026-10-01): approve exactly what was shown. The caller names the
   // plan_hash it rendered; the pre-check gives a clean error and the CAS below
   // re-checks it in the same UPDATE, so an edit landing in between still loses.
   if (typeof expectedHash !== "string" || !expectedHash) throw fail("plan_hash_required", "approval must name the plan_hash that was shown");
-  const row = await getCall(db, id);
+  // ONE raw read: the hydrated row the checks and the seal use, and the raw column values the
+  // UPDATE's compare-and-swap pins (so a write landing in between makes it match no row).
+  const raw = (await db.execute({ sql: "SELECT * FROM phone_calls WHERE id = ?", args: [id] })).rows[0];
+  const row = hydrate(raw);
   if (!row) throw fail("not_found", "no such call");
   if (row.status !== "awaiting_approval") throw fail("not_pending", "call is not awaiting approval");
-  if (row.plan_hash !== expectedHash) throw fail("plan_changed", "the plan changed since it was shown; review it again");
-  // Validate the edited plan (if any) before the CAS. The CAS compares the SHOWN
-  // hash; the row then carries the edited plan's hash.
-  let plan = row;
-  if (edits) {
-    plan = planFromRow(row, edits);
-  }
+  // Review round 1: bind to what was SHOWN, never to a hash column. The posted hash must equal the
+  // view hash recomputed from the row's own fields (what the routes served), and the stored
+  // plan_hash must equal planHash of those same fields (a row whose column disagrees with its
+  // content is refused rather than trusted either way).
+  if (approvalViewHash(row, preview) !== expectedHash || planHash(row) !== row.plan_hash) throw fail("plan_changed", "the plan changed since it was shown; review it again");
+  // Review round 2 (C1): the row's plan must BE its validated form. The pages show only the
+  // validated fields (whitelisted limits and shareable keys, bounded strings, en/es), so a row
+  // carrying anything else (an extra or nested limits key, `__proto__`, an over-long goal, another
+  // language) would seal content the owner never saw: it is refused, never stripped silently.
+  let valid;
+  try { valid = planFromRow(row, {}); } catch (e) { throw fail("invalid_plan", "this plan is not valid (" + e.message + "); reject it"); }
+  if (planHash(valid) !== planHash(row)) throw fail("invalid_plan", "this plan carries content the approval page cannot show; reject it");
+  // The sealed plan is always a validated object: the row's own (proven equal above) or the edited one.
+  const plan = edits ? planFromRow(row, edits) : valid;
   // "Approve now" means now: runAfter undefined keeps the stored time (a bot's
   // proposal, which the card and the Phone panel show and prefill), null clears it,
   // a string sets it.
   const runAt = runAfter === undefined ? (row.run_after ?? null) : (runAfter || null);
+  // Round 3: an approval is not open-ended. A time further out than RUN_AFTER_MAX_DAYS (the owner's
+  // or the bot's proposal kept) is refused; the ledger expires approvals a day after that.
+  if (runAt && !Number.isFinite(Date.parse(runAt))) throw fail("invalid_run_after", "run_after is not a valid date and time");
+  if (runAt && Date.parse(runAt) > Date.now() + RUN_AFTER_MAX_DAYS * 86400e3) throw fail("run_after_too_far", `a call can be scheduled at most ${RUN_AFTER_MAX_DAYS} days ahead`);
   const token = randomBytes(24).toString("hex");
   const newHash = planHash(plan);
-  const r = await db.execute({
-    sql: `UPDATE phone_calls SET status='approved', business_name=?, number_e164=?, goal=?, limits_json=?, shareable_json=?, language=?, notes=?, plan_hash=?, token_hash=?, approved_by_session=?, approved_at=datetime('now'), allow_cloud=?, run_after=?, updated_at=datetime('now')
-          WHERE id=? AND status='awaiting_approval' AND plan_hash=?`,
-    args: [plan.business_name, plan.number_e164, plan.goal, J(plan.limits), J(plan.shareable), plan.language, plan.notes, newHash, sha(token + ":" + id + ":" + newHash), sha(session || ""), allowCloud ? 1 : 0, runAt, id, expectedHash],
-  });
+  const approvedAt = sqlNow();
+  const approvedBy = sha(session || "");
+  // The values as getCall will read them back (JSON round-tripped exactly as stored).
+  const sealed = typeof seal === "function" ? seal({
+    id, created_by: row.created_by, deliver_to: row.deliver_to ?? null, business_name: plan.business_name, number_e164: plan.number_e164,
+    goal: plan.goal, limits: P(J(plan.limits), {}), shareable: P(J(plan.shareable), {}), language: plan.language, notes: plan.notes ?? null,
+    allow_cloud: !!allowCloud, run_after: runAt, plan_hash: newHash, approved_at: approvedAt, approved_by_session: approvedBy,
+    approval_context: P(J(context)),
+  }, { voiceKey }) : null;
+  let r;
+  try {
+    r = await db.execute({
+      sql: `UPDATE phone_calls SET status='approved', business_name=?, number_e164=?, goal=?, limits_json=?, shareable_json=?, language=?, notes=?, plan_hash=?, token_hash=?, approved_by_session=?, approved_at=?, allow_cloud=?, run_after=?, approval_mac=?, approval_generation=?, approval_context_json=?, updated_at=datetime('now')
+            WHERE id=? AND status='awaiting_approval' AND plan_hash IS ? AND created_by IS ? AND deliver_to IS ? AND business_name IS ? AND number_e164 IS ?
+              AND goal IS ? AND limits_json IS ? AND shareable_json IS ? AND language IS ? AND notes IS ? AND run_after IS ? AND allow_cloud IS ?`,
+      args: [plan.business_name, plan.number_e164, plan.goal, J(plan.limits), J(plan.shareable), plan.language, plan.notes ?? null, newHash, sha(token + ":" + id + ":" + newHash), approvedBy, approvedAt, allowCloud ? 1 : 0, runAt,
+        sealed ? sealed.approval_mac : null, sealed ? sealed.approval_generation : null, J(context), id,
+        raw.plan_hash, raw.created_by, raw.deliver_to, raw.business_name, raw.number_e164, raw.goal, raw.limits_json, raw.shareable_json, raw.language, raw.notes, raw.run_after, raw.allow_cloud],
+    });
+  } catch (e) { if (sealed) sealed.abandon(); throw e; }
   if (!r.rowsAffected) {
+    if (sealed) sealed.abandon();
     const now = await getCall(db, id);
     if (now && now.status === "awaiting_approval") throw fail("plan_changed", "the plan changed since it was shown; review it again");
     throw fail("not_pending", "call is not awaiting approval");
   }
-  await audit(db, id, "owner", "approved", { allowCloud: !!allowCloud, runAfter: runAt });
+  if (sealed) {
+    // M7: the row says approved; if the ledger cannot record it, the row goes back to pending
+    // (nothing could verify it anyway) and the owner gets the error, never a silent half-approval.
+    try { sealed.commit(); }
+    catch (e) {
+      try {
+        await db.execute({ sql: "UPDATE phone_calls SET status='awaiting_approval', token_hash=NULL, approved_at=NULL, approved_by_session=NULL, approval_mac=NULL, approval_generation=NULL, approval_context_json=NULL, updated_at=datetime('now') WHERE id=? AND status='approved' AND approval_mac=?",
+          args: [id, sealed.approval_mac] });
+      } catch (e2) { console.warn(`[phone] could not roll back ${id} after a failed approval: ${e2.message}`); }
+      try { sealed.abandon(); } catch { /* the ledger is the problem */ }
+      throw e;
+    }
+  }
+  await audit(db, id, "owner", "approved", { allowCloud: !!allowCloud, runAfter: runAt, sealed: !!sealed });
   return { token };
 }
 
-export async function editCall(db, id, edits) {
+/** `revoke` (the gateway's approvals.revoke) runs after the edit validated and before the row changes. */
+export async function editCall(db, id, edits, { revoke } = {}) {
   const row = await getCall(db, id);
   if (!row) throw fail("not_found", "no such call");
   if (!["awaiting_approval", "approved"].includes(row.status)) throw fail("not_editable", "call can no longer be edited");
   const plan = planFromRow(row, edits);
   const newHash = planHash(plan);
+  if (typeof revoke === "function") revoke(id);
   const r = await db.execute({
-    sql: `UPDATE phone_calls SET business_name=?, number_e164=?, goal=?, limits_json=?, shareable_json=?, language=?, notes=?, plan_hash=?, status='awaiting_approval', token_hash=NULL, approved_at=NULL, approved_by_session=NULL, updated_at=datetime('now')
+    sql: `UPDATE phone_calls SET business_name=?, number_e164=?, goal=?, limits_json=?, shareable_json=?, language=?, notes=?, plan_hash=?, status='awaiting_approval', token_hash=NULL, approved_at=NULL, approved_by_session=NULL, approval_mac=NULL, approval_generation=NULL, approval_context_json=NULL, updated_at=datetime('now')
           WHERE id=? AND status IN ('awaiting_approval','approved')`,
     args: [plan.business_name, plan.number_e164, plan.goal, J(plan.limits), J(plan.shareable), plan.language, plan.notes, newHash, id],
   });
@@ -158,16 +215,21 @@ export async function editCall(db, id, edits) {
   await audit(db, id, "owner", "edited", Object.keys(edits));
 }
 
-export async function rejectCall(db, id) {
-  await db.execute({ sql: "UPDATE phone_calls SET status='rejected', token_hash=NULL, updated_at=datetime('now') WHERE id=? AND status IN ('awaiting_approval','approved')", args: [id] });
+/** `revoke` (the gateway's approvals.revoke) runs BEFORE the row changes (review round 2, I3). */
+export async function rejectCall(db, id, { revoke } = {}) {
+  if (typeof revoke === "function") revoke(id);
+  await db.execute({ sql: "UPDATE phone_calls SET status='rejected', token_hash=NULL, approval_mac=NULL, updated_at=datetime('now') WHERE id=? AND status IN ('awaiting_approval','approved')", args: [id] });
   await audit(db, id, "owner", "rejected");
 }
 
-export async function cancelCall(db, id, actor) {
+export async function cancelCall(db, id, actor, { revoke } = {}) {
   const row = await getCall(db, id);
   if (!row) throw fail("not_found", "no such call");
   if (actor && typeof actor === "object" && actor.kind !== "session" && (actor.kind !== "bot" || !actor.id || row.created_by?.id !== actor.id)) throw fail("forbidden", "not your call plan");
-  const r = await db.execute({ sql: "UPDATE phone_calls SET status='cancelled', token_hash=NULL, updated_at=datetime('now') WHERE id=? AND status IN ('awaiting_approval','approved')", args: [id] });
+  if (!["awaiting_approval", "approved"].includes(row.status)) throw fail("not_cancellable", "call is already running or finished");
+  // I3: void the approval in the ledger first; if that cannot be written the cancel does not happen.
+  if (typeof revoke === "function") revoke(id);
+  const r = await db.execute({ sql: "UPDATE phone_calls SET status='cancelled', token_hash=NULL, approval_mac=NULL, updated_at=datetime('now') WHERE id=? AND status IN ('awaiting_approval','approved')", args: [id] });
   if (!r.rowsAffected) throw fail("not_cancellable", "call is already running or finished");
   await audit(db, id, actor || "owner", "cancelled");
 }
@@ -198,14 +260,20 @@ export async function expirePlans(db) {
 }
 
 export async function claimNextDue(db) {
+  // M10: the claimed id comes back from the claiming statement itself.
   const r = await db.execute({
     sql: `UPDATE phone_calls SET status='starting', updated_at=datetime('now')
           WHERE id = (SELECT id FROM phone_calls WHERE status='approved' AND (run_after IS NULL OR run_after <= strftime('%Y-%m-%dT%H:%M:%fZ','now')) ORDER BY approved_at ASC, rowid ASC LIMIT 1)
-          AND NOT EXISTS (SELECT 1 FROM phone_calls WHERE status IN ('starting','live'))`,
+          AND NOT EXISTS (SELECT 1 FROM phone_calls WHERE status IN ('starting','live'))
+          RETURNING id`,
     args: [] });
-  if (!r.rowsAffected) return null;
-  const next = (await db.execute({ sql: "SELECT id FROM phone_calls WHERE status='starting' ORDER BY updated_at DESC LIMIT 1", args: [] })).rows[0];
-  return next ? getCall(db, next.id) : null;
+  const id = r.rows?.[0]?.id;
+  return id ? getCall(db, id) : null;
+}
+
+/** Hand a claimed call back (the approval ledger was busy, nothing was spent): the next tick retries. */
+export async function unclaim(db, id) {
+  await db.execute({ sql: "UPDATE phone_calls SET status='approved', updated_at=datetime('now') WHERE id=? AND status='starting'", args: [id] });
 }
 
 export async function markLive(db, id, modelUsed) {

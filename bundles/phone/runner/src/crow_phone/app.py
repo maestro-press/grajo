@@ -67,7 +67,7 @@ def make_app(
         return verify
 
     brain_factory = brain_factory or (
-        lambda m: OpenAIBrain(m["base_url"], m.get("api_key") or "none", m["model"])
+        lambda m: OpenAIBrain(m["base_url"], m.get("api_key") or None, m["model"], dial_address=m.get("dial_address"))
     )
     verify_factory = verify_factory or default_verify_factory
     line_factory = line_factory or (lambda kind: InteractiveFakeLine())
@@ -98,21 +98,29 @@ def make_app(
 
     async def run_call(call_id, ctrl, line, brain, body):
         try:
-            await brain.warmup(system_prompt(body.plan, body.owner_name), TOOLS)
-        except Exception as e:
-            log.append(
-                call_id,
-                "result",
-                {
-                    "outcome": "not_admissible",
-                    "booking": None,
-                    "summary": "",
-                    "do_not_call": False,
-                    "error": f"model warm-up failed: {e}",
-                },
-            )
-            return
-        await run_safe(call_id, ctrl, line)
+            try:
+                await brain.warmup(system_prompt(body.plan, body.owner_name), TOOLS)
+            except Exception as e:
+                log.append(
+                    call_id,
+                    "result",
+                    {
+                        "outcome": "not_admissible",
+                        "booking": None,
+                        "summary": "",
+                        "do_not_call": False,
+                        "error": f"model warm-up failed: {e}",
+                    },
+                )
+                return
+            await run_safe(call_id, ctrl, line)
+        finally:
+            # The voice model client is closed when the call ends, however it ends (round 4).
+            if hasattr(brain, "aclose"):
+                try:
+                    await brain.aclose()
+                except Exception:
+                    pass
 
     @app.get("/health")
     async def health():

@@ -2309,6 +2309,9 @@ async function phoneRouterNoSeam() {
   const { default: express } = await import("express");
   const { createDbClient } = await import("../servers/db.js");
   const { default: phoneRouter } = await import("../bundles/phone/panel/routes.js");
+  // Phone 0.2.12: the approve route seals under the token-mac key of this CROW_HOME.
+  const { ensureKey } = await import("../servers/shared/token-mac.js");
+  ensureKey({ crowHome: CROW_HOME, allowCreate: true, mirrorConverted: false, h1ValuesExist: false });
   const db = createDbClient(DB_FILE);
   await db.execute({ sql: "INSERT INTO dashboard_settings (key, value) VALUES ('phone_tcpa_ack','true'),('phone_owner_name','Casey') ON CONFLICT(key) DO UPDATE SET value=excluded.value", args: [] });
   const router = phoneRouter((req, res, next) => { req.dashboardSession = "local"; next(); }, {
@@ -2322,12 +2325,14 @@ async function phoneRouterNoSeam() {
   await fetch(base + "/api/phone/whoami");           // first request runs init (initPhoneTables)
   return { db, http, base };
 }
-async function perchPlanFor(db, botId, sessionId) {
+async function perchPlanFor(db, botId, sessionId, base) {
   const store = await import("../bundles/phone/server/store.js");
-  const { validatePlan } = await import("../bundles/phone/server/plan.js");
+  const { validatePlan, approvalViewHash } = await import("../bundles/phone/server/plan.js");
   const { call_id } = await store.createPlan(db, validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en" }),
     { kind: "bot", id: botId }, { kind: "perch", session_id: sessionId });
-  return { call_id, plan_hash: (await store.getCall(db, call_id)).plan_hash };
+  // The hash the page is SERVED (review round 2: it also covers the owner name and voice preview).
+  if (base) return { call_id, plan_hash: (await fetch(base + `/api/phone/calls/${call_id}`).then((r) => r.json())).call.plan_hash };
+  return { call_id, plan_hash: approvalViewHash(await store.getCall(db, call_id)) };
 }
 const approveVia = (base, c) => fetch(base + `/api/phone/calls/${c.call_id}/approve`, { method: "POST", headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ plan_hash: c.plan_hash, business_confirmed: true, totp: "" }) });
@@ -2341,7 +2346,7 @@ test("phone routes' default notifyCard reaches the process engine singleton (no 
   const sink = await collect(engine, s.sessionId);
   const { db, http, base } = await phoneRouterNoSeam();
   try {
-    const c = await perchPlanFor(db, "hank", s.sessionId);
+    const c = await perchPlanFor(db, "hank", s.sessionId, base);
     assert.equal((await approveVia(base, c)).status, 200);
     assert.deepEqual(sink.ofType("phone_call"), [{ type: "phone_call", call_id: c.call_id, status: "approved", event_seq: 0 }]);
   } finally {
@@ -2357,7 +2362,7 @@ test("with no engine in the process, pushes are dropped and no_engine is logged 
   const warns = []; const orig = console.warn; console.warn = (...a) => { warns.push(a.join(" ")); };
   const { db, http, base } = await phoneRouterNoSeam();
   try {
-    for (let i = 0; i < 2; i++) assert.equal((await approveVia(base, await perchPlanFor(db, "ivy-" + i, "perchlive-none"))).status, 200);
+    for (let i = 0; i < 2; i++) assert.equal((await approveVia(base, await perchPlanFor(db, "ivy-" + i, "perchlive-none", base))).status, 200);
     assert.equal(warns.filter((w) => /no Perch engine/.test(w)).length, 1);
     assert.equal(getInteractiveEngine({ createIfMissing: false }), null, "a push never creates the engine");
   } finally {

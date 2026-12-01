@@ -1,3 +1,5 @@
+import { runnerPlan } from "./plan.js";
+
 export function createRunnerClient({ baseUrl = "http://127.0.0.1:3065", secret, fetchImpl = fetch } = {}) {
   const h = { "Content-Type": "application/json", Authorization: `Bearer ${secret}` };
   async function req(method, path, body) {
@@ -10,8 +12,8 @@ export function createRunnerClient({ baseUrl = "http://127.0.0.1:3065", secret, 
   return {
     start: (call, token, model, ownerName, line) => req("POST", `/calls/${call.id}/start`, {
       call_id: call.id, token, owner_name: ownerName, line,
-      plan: { business_name: call.business_name, number_e164: call.number_e164, goal: call.goal, limits: call.limits,
-              shareable: call.shareable, language: call.language, notes: call.notes },
+      // Review round 2 (C1): whitelisted keys only, from the sealed object the dispatcher verified.
+      plan: runnerPlan(call),
       model }),
     stop: (id) => req("POST", `/calls/${id}/stop`),
     farend: (id, text) => req("POST", `/calls/${id}/farend`, { text }),

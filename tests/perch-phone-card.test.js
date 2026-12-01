@@ -121,10 +121,14 @@ test("S4: the proposed time prefills a datetime-local value; bad input gives ''"
 });
 
 test("limits render as plain text", () => {
-  const phoneLimits = extract(perchPhoneCardJs("en"), "phoneLimits", "var PH_NO_LIMITS='none';");
+  const js = perchPhoneCardJs("en");
+  const vis = js.slice(js.indexOf("function phoneVis("), js.indexOf("function phoneEndpoint("));
+  const phoneLimits = extract(js, "phoneLimits", "var PH_NO_LIMITS='none';" + vis);
   assert.equal(phoneLimits(null), "none");
   assert.equal(phoneLimits({ days_of_week: ["tue", "thu"], time_window: { start: "15:00", end: "18:00", tz: "America/Chicago" } }),
     "tue, thu; 15:00–18:00 America/Chicago");
+  // M9: a bidi override in a limits note shows as a visible code point.
+  assert.equal(phoneLimits({ notes: "ok\u202Eyes" }), "ok[U+202E]yes");
 });
 
 test("six identity guards in the snippet (perch-hub-client.test.js counts them hub-wide)", () => {
@@ -140,7 +144,7 @@ test("S12: the two unlabelled inputs carry aria-labels", () => {
 test("every perch.phone* key the card uses exists in EN and ES and they differ", () => {
   const src = readFileSync(new URL("../servers/gateway/dashboard/perch-hub/phone-card.js", import.meta.url), "utf8");
   const keys = [...src.matchAll(/tJs\("(perch\.phone[A-Za-z]+)"/g)].map((m) => m[1]);
-  assert.equal(keys.length, 76);
+  assert.equal(keys.length, 88);
   for (const k of keys) {
     assert.ok(translations[k] && translations[k].en && translations[k].es, k);
     assert.notEqual(translations[k].en, translations[k].es, k);

@@ -598,7 +598,10 @@ export async function mountMcpServers(app, deps) {
       // S2: bot actor headers count only with a signature from the per-boot
       // key that lives in this process's memory (scripts/pi-bots/actor-sig.mjs).
       initGatewayActorKey();
-      mountMcpServer(app, "/phone", () => createPhoneMcpServer({ db: phoneDb, ownerNumber, McpServer, z, notify: createNotification, notifyCard, verifyActor: verifyActorSig }), sessionManager, authMiddleware, peerExposureGate);
+      // The owner-approval ledger (host-only): a bot's phone_cancel voids the approval there too.
+      const { createPhoneApprovals } = await import("../../shared/phone-approval-seal.js");
+      const phoneApprovals = createPhoneApprovals();
+      mountMcpServer(app, "/phone", () => createPhoneMcpServer({ db: phoneDb, ownerNumber, McpServer, z, notify: createNotification, notifyCard, verifyActor: verifyActorSig, approvals: phoneApprovals }), sessionManager, authMiddleware, peerExposureGate);
       console.log("[gateway] phone MCP mounted at /phone/mcp");
     }
   } catch (err) {

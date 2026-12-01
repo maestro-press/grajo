@@ -60,6 +60,8 @@ before(async () => {
 
   const mod = await import("../bundles/phone/panel/routes.js");
   s.resolveModelSpec = mod.resolveModelSpec;
+  // The full endpoint (main's shape plus the provider id) is the branch's own function.
+  s.resolveVoiceEndpoint = mod.resolveVoiceEndpoint;
   const auth = (req, res, next) => { const sess = req.headers["x-test-session"]; if (!sess) return res.status(401).end(); req.dashboardSession = sess; next(); };
   s.ready = new Promise((r) => { s.onDispatcher = r; });
   const router = mod.default(auth, {
@@ -122,7 +124,7 @@ test("local role rebound to cloud fails closed at refresh", async () => {
   assert.equal((await post({ localModel: "role:voice" })).status, 200);
   await s.disp.refresh();
   const live = s.disp.settings().model({ allow_cloud: false });
-  assert.deepEqual(live, { base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" }, "positive control: the row lookup of the resolved key");
+  assert.deepEqual(live, { provider: "local-voice", base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" }, "positive control: the row lookup of the resolved key");
 
   assert.deepEqual(await setBinding(s.db, "voice", { model: "cloud-a/m9" }), { ok: true });
   s.warns.length = 0;
@@ -155,10 +157,13 @@ test("local slot judges the live row it dials, not a stale context", async () =>
 });
 
 test("raw keys: the endpoint lookup is unchanged; the local slot applies the strict check", async () => {
+  // Main's shape, which `resolveModelSpec` still returns exactly.
   assert.deepEqual(await s.resolveModelSpec(s.db, "local-voice/m2"),
     { base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" });
-  assert.deepEqual(await s.resolveModelSpec(s.db, "local-voice/m2", { local: true }),
-    { base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" });
+  assert.deepEqual(await s.resolveVoiceEndpoint(s.db, "local-voice/m2"),
+    { provider: "local-voice", base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" });
+  assert.deepEqual(await s.resolveVoiceEndpoint(s.db, "local-voice/m2", { local: true }),
+    { provider: "local-voice", base_url: "http://127.0.0.1:8011/v1", api_key: "none", model: "m2", label: "local-voice/m2" });
   // A raw cloud key in the local slot is refused.
   const r = await post({ localModel: "cloud-a/m9" });
   assert.equal(r.status, 400);
@@ -290,5 +295,5 @@ test("delete confirm lists roles", async () => {
 
 test("manifest bumped", () => {
   const manifest = JSON.parse(readFileSync(join(ROOT, "bundles", "phone", "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "0.2.11");
+  assert.equal(manifest.version, "0.2.12");
 });

@@ -35,6 +35,41 @@ export function perchPhoneCardJs(lang = "en") {
   var PH_GOAL='${tJs("perch.phoneGoal", lang)}';
   var PH_LIMITS='${tJs("perch.phoneLimits", lang)}';
   var PH_NO_LIMITS='${tJs("perch.phoneNoLimits", lang)}';
+  var PH_NOTES='${tJs("perch.phoneNotes", lang)}';
+  var PH_CALLS_FOR='${tJs("perch.phoneCallsFor", lang)}';
+  var PH_VOICE='${tJs("perch.phoneVoice", lang)}';
+  var PH_VOICE_CLOUD='${tJs("perch.phoneVoiceCloud", lang)}';
+  var PH_NO_VOICE='${tJs("perch.phoneNoVoice", lang)}';
+  var PH_VOICE_AT='${tJs("perch.phoneVoiceAt", lang)}';
+  var PH_VOICE_REMOTE='${tJs("perch.phoneVoiceRemote", lang)}';
+  var PH_VOICE_NO_KEY='${tJs("perch.phoneVoiceNoKey", lang)}';
+  var PH_VOICE_REFUSED='${tJs("perch.phoneVoiceRefused", lang)}';
+  /* Review round 2 (M9): bot-written text shows every control, bidi, zero-width and BOM character
+     as a visible [U+XXXX] (plan.js visibleText is the same rule). */
+  function phoneVis(s){
+    /* Char codes, not a regex: escapes here would be evaluated by this template literal. */
+    s=String(s==null?'':s); var out='';
+    for(var i=0;i<s.length;i++){
+      var c=s.charCodeAt(i);
+      if((c<32&&c!==9&&c!==10)||(c>=127&&c<=159)||c===1564||(c>=8203&&c<=8207)||(c>=8234&&c<=8238)||(c>=8288&&c<=8297)||c===65279){
+        var h=c.toString(16).toUpperCase(); while(h.length<4) h='0'+h; out+='[U+'+h+']';
+      } else out+=s.charAt(i);
+    }
+    return out;
+  }
+  /* Review round 2 (I2): the voice endpoint the call would use, as the approval page shows it. */
+  function phoneEndpoint(e){
+    if(!e||typeof e!=='object') return PH_NO_VOICE;
+    var t=phoneVis(String(e.provider||'')+'/'+String(e.model||'')+' ('+String(e.base_url||'')+')');
+    /* Round 3: the address the call is pinned to, whether the key rides, or the refusal. */
+    if(e.refused===true) return t+' — '+PH_VOICE_REFUSED;
+    /* Round 4: this host shows the literal it is pinned to; a remote host shows no IP (its
+       answers are judged again at each dial). */
+    if(e.class==='remote') t+=' — '+PH_VOICE_REMOTE;
+    else if(e.address) t+=' — '+PH_VOICE_AT+' '+phoneVis(e.address);
+    if(e.credential===false) t+=' ('+PH_VOICE_NO_KEY+')';
+    return t;
+  }
   var PH_PROPOSED='${tJs("perch.phoneProposedTime", lang)}';
   var PH_SHARE_LABEL='${tJs("perch.phoneShareLabel", lang)}';
   var PH_SHARE='${tJs("perch.phoneShare", lang)}';
@@ -90,7 +125,10 @@ export function perchPhoneCardJs(lang = "en") {
     empty:'${tJs("perch.phoneErrEmpty", lang)}',
     invalid_number:'${tJs("perch.phoneErrInvalidNumber", lang)}',
     number_blocked:'${tJs("perch.phoneErrNumberBlocked", lang)}',
-    forbidden:'${tJs("perch.phoneErrForbidden", lang)}'
+    forbidden:'${tJs("perch.phoneErrForbidden", lang)}',
+    voice_target_refused:'${tJs("perch.phoneErrVoiceRefused", lang)}',
+    owner_name_too_long:'${tJs("perch.phoneErrOwnerNameLong", lang)}',
+    run_after_too_far:'${tJs("perch.phoneErrRunAfterFar", lang)}'
   };
   /* Backlog P5: the live poll backs off on failures and stops after this many in a row. */
   var PH_POLL_MS=1500, PH_POLL_MAX_MS=30000, PH_POLL_MAX_FAILS=5;
@@ -243,7 +281,7 @@ export function perchPhoneCardJs(lang = "en") {
     if(l.max_price) out.push('≤ '+String(l.max_price.amount)+' '+String(l.max_price.currency||''));
     if(l.duration_minutes) out.push(String(l.duration_minutes)+' min');
     if(l.notes) out.push(String(l.notes));
-    return out.length?out.join('; '):PH_NO_LIMITS;
+    return out.length?phoneVis(out.join('; ')):PH_NO_LIMITS;
   }
   function phoneStatusText(status){
     var v=phoneView(status);
@@ -370,7 +408,7 @@ export function perchPhoneCardJs(lang = "en") {
       clearEl(rec.node);
       var pill=view==='pending'?['wait',PH_ST_PENDING]:view==='queued'?['neutral',PH_STARTING]:view==='live'?['live',PH_LIVE]:phoneTerminalPill(c);
       if(view==='queued'&&phoneQueuedAt(c)) pill[1]=PH_SCHEDULED;
-      rec.pill=phoneHead(rec.node,String(c.business_name||'')||PH_TITLE,pill[0],pill[1]);
+      rec.pill=phoneHead(rec.node,phoneVis(c.business_name||'')||PH_TITLE,pill[0],pill[1]);
       rec.node.appendChild(line('ph-meta',phoneNumberText(c.number_e164)+' · '+(c.language==='es'?'Español':'English')));
       if(rec.flash){ rec.node.appendChild(line('ph-err',rec.flash)); rec.flash=''; }
       var ctl=phoneControls(who,view);
@@ -382,13 +420,19 @@ export function perchPhoneCardJs(lang = "en") {
   }
   function phoneRenderPending(rec,c,sid,who,ctl,keepTotp){
     var n=rec.node;
-    phoneSection(n,PH_GOAL,'ph-goal',String(c.goal||''));
+    phoneSection(n,PH_GOAL,'ph-goal',phoneVis(c.goal||''));
     phoneSection(n,PH_LIMITS,'ph-limits',phoneLimits(c.limits));
+    if(c.notes) phoneSection(n,PH_NOTES,'ph-notes',phoneVis(c.notes));
+    /* I2: who the assistant says it calls for, and the voice model; the approval seals these. */
+    var pv=(c.approval_preview&&typeof c.approval_preview==='object')?c.approval_preview:{};
+    n.appendChild(line('ph-owner',PH_CALLS_FOR+': '+phoneVis(pv.owner_name||'')));
+    n.appendChild(line('ph-voice',PH_VOICE+': '+phoneEndpoint(pv.local)));
+    if(pv.cloud) n.appendChild(line('ph-voice',PH_VOICE_CLOUD+': '+phoneEndpoint(pv.cloud)));
     var proposed=c.run_after?new Date(c.run_after):null;
     if(proposed&&!isNaN(proposed.getTime())) n.appendChild(line('ph-proposed',PH_PROPOSED+': '+proposed.toLocaleString()));
     var sh=(c.shareable&&typeof c.shareable==='object')?c.shareable:{}, keys=Object.keys(sh);
     if(!ctl.approve){
-      if(keys.length) phoneSection(n,PH_SHARE_LABEL,'ph-share',keys.join(', '));
+      if(keys.length) phoneSection(n,PH_SHARE_LABEL,'ph-share',phoneVis(keys.join(', ')));
       n.appendChild(line('ph-note',PH_LOCAL_ONLY));
       return;
     }

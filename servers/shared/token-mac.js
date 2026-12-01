@@ -147,6 +147,10 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // canonical form and the replay counter; the family domain here is what keeps a bot's
   // definition MAC from ever being replayed as a token verifier, and vice versa.
   "bot:def",
+  // The Phone bundle's owner approval (`phone_calls.approval_mac`): one MAC per approved call over
+  // the fields that decide what and whom it dials, its generation and the ledger epoch. See
+  // `servers/shared/phone-approval-seal.js` (host-only); the dispatcher dials nothing else.
+  "phone:approval",
   // §1c / §2.2 — the dashboard password (the `p2$` form below).
   "password",
 ]);

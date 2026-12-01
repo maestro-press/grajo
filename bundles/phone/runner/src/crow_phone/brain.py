@@ -124,15 +124,64 @@ class ScriptedBrain:
         return True
 
 
+# The fixed reason a call fails with when its one voice-model connection is gone (review round 3).
+VOICE_CONNECTION_LOST = "the voice model connection was lost"
+
+
+class VoiceConnectionLost(Exception):
+    """The voice model could not be reached at the pinned address (a connect refused, a dropped
+    request, a timeout). The call fails with VOICE_CONNECTION_LOST."""
+
+
+def voice_transport():
+    """The voice model transport, through httpx's public API: at most one connection open at a
+    time, no connect retries, no proxy environment. The pool may open a NEW connection when the
+    server closed an idle one (llama-server keeps a connection about 5 s, a cloud load balancer
+    about a minute), but always to the URL's host, which is the pinned literal the gateway judged at
+    this call's dial: the name is never resolved again during the call. A connect that fails ends
+    the call (VoiceConnectionLost).
+    FOLLOW-UP (tracked): a per-connect listener-identity check in the runner, like the gateway's
+    verified connect for its own model calls.
+    The client drops an idle connection after 4 s, before llama-server's 5 s, so a turn rarely
+    writes into a connection the server is closing."""
+    return httpx.AsyncHTTPTransport(retries=0, trust_env=False, http1=True, http2=False,
+                                    limits=httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=4.0))
+
+
 class OpenAIBrain:
-    def __init__(self, base_url, api_key, model, client=None, timeout=20.0):
-        self.url = base_url.rstrip("/") + "/chat/completions"
-        self.headers = {"Authorization": f"Bearer {api_key}"}
+    """The voice model client. `dial_address` is the address the gateway JUDGED for base_url's host
+    (review round 3: the gateway's self-target rules, pinned into the owner's approval): the socket
+    opens to that literal, the original host rides the Host header and the TLS SNI (so https keeps
+    its certificate check), and no second DNS lookup can move the call. No `api_key` means no
+    Authorization header at all (the gateway never hands a key for a target on its own host).
+    Redirects are never followed and proxy environment variables are ignored."""
+
+    def __init__(self, base_url, api_key, model, client=None, timeout=20.0, dial_address=None):
+        url = httpx.URL(base_url.rstrip("/") + "/chat/completions")
+        self.headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+        self.extensions = {}
+        if dial_address:
+            host = url.host
+            default = {"http": 80, "https": 443}.get(url.scheme)
+            self.headers["Host"] = host if url.port in (None, default) else f"{host}:{url.port}"
+            if url.scheme == "https":
+                self.extensions["sni_hostname"] = host
+            url = url.copy_with(host=dial_address)
+        self.url = url
         self.model = model
-        self.client = client or httpx.AsyncClient(timeout=timeout)
+        # Review round 4: one connection at a time, reconnecting only to the pinned literal (the URL
+        # host above); see voice_transport.
+        self.client = client or httpx.AsyncClient(timeout=timeout, trust_env=False, follow_redirects=False,
+                                                  transport=voice_transport())
+
+    async def aclose(self):
+        await self.client.aclose()
 
     async def _post(self, body):
-        r = await self.client.post(self.url, headers=self.headers, json=body)
+        try:
+            r = await self.client.post(self.url, headers=self.headers, json=body, extensions=self.extensions or None)
+        except httpx.TransportError as e:
+            raise VoiceConnectionLost(VOICE_CONNECTION_LOST) from e
         r.raise_for_status()
         return r.json()
 

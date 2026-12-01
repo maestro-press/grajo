@@ -47,7 +47,9 @@ export async function initPhoneTables(db) {
   // SCHEMA_GENERATION). Guarded: the /phone mount and the panel router both run
   // this at boot, so a concurrent duplicate ALTER is expected and ignored.
   const cols = new Set((await db.execute("PRAGMA table_info(phone_calls)")).rows.map((r) => r.name));
-  for (const [name, ddl] of [["delivery_busy", "INTEGER NOT NULL DEFAULT 0"], ["delivery_retry_at", "TEXT"]]) {
+  // Phone 0.2.12: the owner's approval seal (servers/shared/phone-approval-seal.js). An existing
+  // row gets NULL, which the dispatcher refuses: a call approved before the seal needs a fresh approval.
+  for (const [name, ddl] of [["delivery_busy", "INTEGER NOT NULL DEFAULT 0"], ["delivery_retry_at", "TEXT"], ["approval_mac", "TEXT"], ["approval_generation", "INTEGER"], ["approval_context_json", "TEXT"]]) {
     if (cols.has(name)) continue;
     try { await db.execute(`ALTER TABLE phone_calls ADD COLUMN ${name} ${ddl}`); }
     catch (e) { if (!/duplicate column/i.test(String(e.message))) throw e; }

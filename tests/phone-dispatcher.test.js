@@ -6,11 +6,40 @@ import { join } from "node:path";
 import { createDbClient } from "../servers/db.js";
 import { initPhoneTables } from "../bundles/phone/server/init-tables.js";
 import * as store from "../bundles/phone/server/store.js";
-import { validatePlan } from "../bundles/phone/server/plan.js";
-import { createDispatcher } from "../bundles/phone/server/dispatcher.js";
-// I4 (spec 2026-10-01): every approval names the plan_hash the owner was shown.
+import { validatePlan, approvalViewHash, approvalContext } from "../bundles/phone/server/plan.js";
+import { createDispatcher as createDispatcherRaw } from "../bundles/phone/server/dispatcher.js";
+import { ensureKey } from "../servers/shared/token-mac.js";
+import { createPhoneApprovals } from "../servers/shared/phone-approval-seal.js";
+
+// Phone 0.2.12: the dispatcher dials only a row whose owner approval verifies. Each test db gets
+// its own approvals (its own CROW_HOME: key + ledger), used both to seal the approval and by
+// every dispatcher built over that db. tests/phone-approval-seal.test.js covers the refusals.
+const approvalsByDb = new WeakMap();
+function approvalsFor(db) {
+  let a = approvalsByDb.get(db);
+  if (!a) {
+    const home = mkdtempSync(join(tmpdir(), "phone-disp-home-"));
+    ensureKey({ crowHome: home, allowCreate: true, mirrorConverted: false, h1ValuesExist: false });
+    a = createPhoneApprovals({ crowHome: home });
+    approvalsByDb.set(db, a);
+  }
+  return a;
+}
+// The gateway's voice judge (round 3) stands aside: these tests are about the dispatcher's own flow.
+const createDispatcher = (o) => createDispatcherRaw({ ...o, deps: { approvals: approvalsFor(o.db), judgeVoice: async (ep) => ({ ok: true, endpoint: ep }), ...o.deps } });
+// I4 (spec 2026-10-01): every approval names the plan_hash the owner was shown; the owner's approval is sealed.
+const DEFAULT_SETTINGS = () => ({ ownerName: "Casey", ownerNumber: "+15125550100", dailyCap: 10, line: "fake", model: () => ({ base_url: "http://m", api_key: "k", model: "x", label: "local" }) });
+// Review round 2 (I2): an owner approval seals the owner name and the voice endpoint the dispatcher
+// will see; `settings` is the dispatcher settings function the test runs with.
+function contextFor(settings, allowCloud = false) {
+  const s = settings();
+  const ep = s.model ? s.model({ allow_cloud: !!allowCloud }) : null;
+  return { context: approvalContext({ ownerName: s.ownerName, endpoint: ep }), voiceKey: ep ? ep.api_key : undefined };
+}
 async function approveFresh(d, id, o = {}) {
-  return store.approveCall(d, id, { expectedHash: (await store.getCall(d, id)).plan_hash, ...o });
+  const { settings = DEFAULT_SETTINGS, ...rest } = o;
+  return store.approveCall(d, id, { expectedHash: approvalViewHash(await store.getCall(d, id)), seal: approvalsFor(d).sealApproval,
+    ...contextFor(settings, rest.allowCloud), ...rest });
 }
 
 
@@ -19,10 +48,10 @@ async function setup({ runner, settings } = {}) {
   await initPhoneTables(db);
   const plan = validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en" });
   const { call_id } = await store.createPlan(db, plan, { kind: "bot", id: "bobby" }, null);
-  const { token } = await approveFresh(db, call_id, { session: "s", allowCloud: false });
+  const { token } = await approveFresh(db, call_id, { session: "s", allowCloud: false, settings: settings || DEFAULT_SETTINGS });
   const delivered = [];
   const d = createDispatcher({ db, runner, deps: { notify: async () => {}, deliver: async (_db, c) => { delivered.push(c.id); return { via: "notify_only" }; } },
-    settings: settings || (() => ({ ownerName: "Casey", ownerNumber: "+15125550100", dailyCap: 10, line: "fake", model: () => ({ base_url: "http://m", api_key: "k", model: "x", label: "local" }) })) });
+    settings: settings || DEFAULT_SETTINGS });
   return { db, call_id, token, d, delivered };
 }
 
@@ -200,12 +229,13 @@ async function perchSetup(runner, log, { approve = true } = {}) {
   await initPhoneTables(db);
   const plan = validatePlan({ business_name: "Smile", number: "512-555-0101", goal: "Book", language: "en" });
   const { call_id } = await store.createPlan(db, plan, { kind: "bot", id: "hank" }, { kind: "perch", session_id: "perch-1" });
-  if (approve) await approveFresh(db, call_id, { session: "s", allowCloud: false });
+  const settings = () => ({ ownerName: "K", ownerNumber: null, dailyCap: 10, line: "fake", model: () => ({ label: "l" }) });
+  if (approve) await approveFresh(db, call_id, { session: "s", allowCloud: false, settings });
   const d = createDispatcher({ db, runner,
     deps: { notify: async () => {},
       deliver: async (_db, c) => { log.push(["deliver", c.id]); return { via: "perch" }; },
       notifyCard: async (sid, frame, opts) => { log.push(["card", sid, frame, opts]); return { delivered: true, botId: opts.botId }; } },
-    settings: () => ({ ownerName: "K", ownerNumber: null, dailyCap: 10, line: "fake", model: () => ({ label: "l" }) }) });
+    settings });
   return { db, call_id, d };
 }
 

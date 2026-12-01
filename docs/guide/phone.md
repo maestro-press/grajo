@@ -119,6 +119,53 @@ phone line (your own phone over Bluetooth) comes in the next release.
 The phone runner uses host networking so it can reach Crow and your local models, but it listens on `127.0.0.1:3065` only and opens no network ports to other machines. Because host networking is a privileged capability, installing the bundle asks for your explicit consent.
 
 ## Safety rails
+- **Only your approval places a call.** Your approval is sealed: Crow signs exactly what you
+  approved (the number, goal, limits, the details it may share, language, notes, the time, the
+  cloud choice and where the result goes) with a key bots cannot read, and checks that seal right
+  before dialing and again when the call starts. A call that was never approved by you, or was
+  changed after you approved it, is never dialed: it is marked failed with "approval could not be
+  verified" and you get one notification. One approval is one call.
+- **Your approval covers what you were shown.** The approve button sends a fingerprint of exactly
+  what the page showed you (business, number, goal, limits, details to share, language, notes, the
+  proposed time, the bot that asked, the chat the result goes to, the name the assistant gives for
+  you, and the voice model with the address it runs at). If anything changed after the page
+  loaded, the approval is refused and the page asks you to review it again.
+- **A plan with anything the page cannot show is refused.** A plan whose limits carry an extra
+  field, or whose text is longer than the plan rules allow, cannot be approved: reject it and ask
+  the bot for a fresh plan. The phone runner only ever receives the fields the page shows.
+  Hidden or direction-changing characters in a business name, goal or notes appear on the page as
+  `[U+XXXX]` so they cannot disguise the text.
+- **Your name and the voice model are part of the approval.** If either one, or the model's key,
+  changes after you approve (in Phone settings, or in the model provider settings), the call is
+  not placed: it is marked failed with "the call settings changed after approval" and you get a
+  notification. Approve it again to place it with the new settings.
+- **The voice model's address is checked like every other model call Crow makes.** Crow will not
+  send a call (or the model key) to a cloud-metadata or other forbidden address, to a name that
+  does not resolve, or to Crow itself. A model on this computer is used only on a port Crow knows
+  runs a model server, only at its chat path, and never with the provider key; the approval page
+  shows the address on this computer, and the call goes to exactly that address. For a remote
+  model the page shows the host, not an address (cloud hosts change addresses), and every address
+  the host resolves to is checked again when the call is placed: if any of them is off limits or
+  is this computer, the call is not placed. During a call the phone runner reconnects to the
+  model only at the address checked when the call was placed, never looking the name up again;
+  if it cannot reconnect, the call fails ("the voice model connection was lost"). (Follow-up: a
+  per-connect check in the runner of which process is listening, like the one Crow does for its
+  own model calls.)
+- **Approvals expire.** A call can be scheduled at most 30 days ahead, and an approval that has
+  not been used after about a month no longer places the call. Your name in Phone settings can be
+  at most 64 characters.
+- **Cancelling or rejecting voids the approval for good.** A call a bot cancels or that you reject
+  can never be placed under its old approval.
+- The daily cap, the 10-minute rule for calling the same number again, and the list of businesses
+  that asked not to be called are kept beside that key, outside the database bots can write, so a
+  bot cannot lift them. A business is added to that list from the call that was actually placed,
+  and if the list is ever full, Crow stops placing calls and tells you once rather than forgetting
+  a business that asked not to be called. To make room, run `node scripts/cli/phone-dnc.mjs status`,
+  then `remove <number>` (to take one business off the list) or `clear-full` (to resume calls and
+  keep every number listed) as the user Crow runs as. Since 0.2.12 the daily cap you saved before is read as 10 until you save
+  it again in Phone settings.
+- After upgrading to 0.2.12, a call you had approved but that had not started yet needs a fresh
+  approval (it fails with "approval could not be verified"). Finished calls are unchanged.
 - Only US/Canada business numbers. Never 911 or other N11 codes, 900/976, or your own number.
 - The assistant cannot press keys except in automated menus, cannot agree to anything
   outside your limits, and never shares payment card numbers.

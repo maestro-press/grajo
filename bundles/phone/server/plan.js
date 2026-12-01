@@ -83,12 +83,12 @@ function limits(l = {}) {
   }
   if (l?.time_window) {
     const { start, end, tz } = l.time_window;
-    if (!TIME.test(start) || !TIME.test(end) || start >= end || !tz) throw fail("invalid_plan", "time_window invalid");
+    if (!TIME.test(start) || !TIME.test(end) || start >= end || !tz || String(tz).length > 64) throw fail("invalid_plan", "time_window invalid");
     out.time_window = { start, end, tz: String(tz) };
   }
   if (l?.max_price) {
     const amount = Number(l.max_price.amount);
-    if (!Number.isFinite(amount) || amount < 0) throw fail("invalid_plan", "max_price invalid");
+    if (!Number.isFinite(amount) || amount < 0 || String(l.max_price.currency || "USD").length > 8) throw fail("invalid_plan", "max_price invalid");
     out.max_price = { amount, currency: String(l.max_price.currency || "USD") };
   }
   if (l?.duration_minutes != null) {
@@ -126,6 +126,81 @@ function canonical(v) {
   if (Array.isArray(v)) return v.map(canonical);
   if (v && typeof v === "object") return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical(v[k])]));
   return v;
+}
+
+/**
+ * What the approval page shows about WHO the call is for and WHICH voice model places it (review
+ * round 2, I2): the owner name the assistant says, and the local and cloud voice endpoints
+ * (provider id, base URL, model) as they resolve now. Never a key. All of it is bot-writable in
+ * crow.db (dashboard_settings, providers, role bindings, local marks), so the page shows it, the
+ * view hash covers it, and the approval seals the one endpoint the call will use (`approvalContext`).
+ */
+export function endpointView(ep) {
+  if (!ep || typeof ep !== "object") return null;
+  const v = { provider: ep.provider == null ? null : String(ep.provider), base_url: ep.base_url == null ? null : String(ep.base_url), model: ep.model == null ? null : String(ep.model),
+    // Review round 3 (d): the address the gateway judged and pins the call to, and whether the
+    // provider key rides the call (never for a target on this host). Set by the gateway's judge.
+    address: ep.address == null ? null : String(ep.address), credential: ep.credential == null ? null : !!ep.credential,
+    // Round 4: "own" (this host: the literal is sealed) or "remote" (the canonical endpoint is
+    // sealed; the address is judged again at each dial).
+    class: ep.class == null ? null : String(ep.class), endpoint: ep.endpoint == null ? null : String(ep.endpoint) };
+  if (ep.refused === true) v.refused = true;
+  return v;
+}
+/** The longest owner name a call may carry (review round 3). */
+export const OWNER_NAME_MAX = 64;
+/** How far ahead an approval may schedule a call (review round 3); the ledger's max age is a day more. */
+export const RUN_AFTER_MAX_DAYS = 30;
+export function approvalPreview({ ownerName, local, cloud } = {}) {
+  return { owner_name: String(ownerName ?? ""), local: endpointView(local), cloud: endpointView(cloud) };
+}
+/** The sealed call context: the owner name and the ONE endpoint this call dials (cloud only when
+ *  the owner allowed it and one is set, the dispatcher's own rule). */
+export function approvalContext({ ownerName, endpoint } = {}) {
+  return { owner_name: String(ownerName ?? ""), voice: endpointView(endpoint) };
+}
+export function sameApprovalContext(a, b) {
+  return JSON.stringify(canonical(a ?? null)) === JSON.stringify(canonical(b ?? null));
+}
+
+/**
+ * Bot-written text as a page shows it (review round 2, M9): every C0/C1 control character
+ * (a newline and a tab excepted), bidi override/isolate/mark, zero-width and BOM character is
+ * replaced by a visible "[U+XXXX]", so a business name cannot hide or reorder what the owner reads.
+ * The two pages carry a copy of this rule in their client code (VISIBLE_RE below is its source).
+ */
+export const VISIBLE_RE_SOURCE = "[\\u0000-\\u0008\\u000B-\\u001F\\u007F-\\u009F\\u061C\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF]";
+const VISIBLE_RE = new RegExp(VISIBLE_RE_SOURCE, "g");
+export function visibleText(s) {
+  return String(s ?? "").replace(VISIBLE_RE, (c) => "[U+" + c.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0") + "]");
+}
+
+/**
+ * The plan the runner gets (review round 2, C1): exactly the validated form's keys (the limits
+ * and shareable whitelists included), never a key the approval page does not show.
+ */
+export function runnerPlan(call) {
+  const c = call || {};
+  const l = limits(c.limits && typeof c.limits === "object" ? c.limits : {});
+  const shareable = {};
+  for (const k of SHAREABLE_FIELDS) if (c.shareable?.[k] != null && String(c.shareable[k]).trim()) shareable[k] = String(c.shareable[k]).trim().slice(0, 200);
+  return { business_name: String(c.business_name ?? ""), number_e164: String(c.number_e164 ?? ""), goal: String(c.goal ?? ""), limits: l, shareable,
+    language: c.language === "es" ? "es" : "en", notes: c.notes == null ? null : String(c.notes) };
+}
+
+/**
+ * The hash of what an approval page is SHOWN (phone 0.2.12, review rounds 1 and 2). The routes
+ * serve it as `plan_hash` and the approve route compares the posted value with this hash
+ * RECOMPUTED from the row's own fields and the preview resolved at that moment, never with the
+ * stored `plan_hash` column (a bot can write that column). It covers the plan fields (through
+ * planHash) plus who asked (`created_by`), where the result goes (`deliver_to`), the proposed time
+ * (`run_after`) and the approval preview (owner name, voice endpoints), so a swap of any of them
+ * after the page rendered is a refusal, not an approval of content the owner never saw.
+ */
+export function approvalViewHash(call, preview = null) {
+  const c = call || {};
+  const view = { plan: planHash(c), created_by: c.created_by ?? null, deliver_to: c.deliver_to ?? null, run_after: c.run_after ?? null, preview: preview ?? null };
+  return createHash("sha256").update("phone-approval-view-v2\0" + JSON.stringify(canonical(view))).digest("hex");
 }
 
 export function planHash(plan) {
