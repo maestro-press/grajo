@@ -191,22 +191,35 @@ export async function earlierSessions(db, projectId, { limit = SESSION_LIMIT } =
   });
 }
 
-/** Map<threadId, label> for the given perch-live threads (the newest row's label; none when unset). */
-async function sessionLabels(db, sids) {
+/**
+ * Map<threadId, title> for the given perch-live threads: the newest row's
+ * label, else the transcript's first message — the SAME rule the session card
+ * uses (label, first message, else "Untitled session"). The first message is
+ * read only when no row of the thread carries a label, and the caller's list
+ * is a handful of rows (the Needs-you lane's limit).
+ */
+async function sessionTitles(db, sids) {
   const out = new Map();
   if (!sids.length) return out;
+  const labels = new Map();
+  const newest = new Map();
   try {
     const { rows } = await db.execute({
-      sql: `SELECT gateway_thread_id, label FROM bot_sessions WHERE kind = 'perch-live'
+      sql: `SELECT gateway_thread_id, label, pi_session_dir, pi_session_id FROM bot_sessions WHERE kind = 'perch-live'
               AND gateway_thread_id IN (SELECT value FROM json_each(?)) ORDER BY id`,
       args: [JSON.stringify(sids)],
     });
     for (const r of rows) {
+      const sid = String(r.gateway_thread_id);
+      newest.set(sid, r);
       const l = r.label != null && String(r.label).trim() !== "" ? String(r.label) : null;
-      if (l) out.set(String(r.gateway_thread_id), l);
+      if (l) labels.set(sid, l);
     }
   } catch (err) {
     if (!ABSENT_RE.test(String(err && err.message))) throw err;
+  }
+  for (const [sid, r] of newest) {
+    out.set(sid, labels.get(sid) || readFirstUserMessage(resolveTranscriptPath(r.pi_session_dir, r.pi_session_id)));
   }
   return out;
 }
@@ -234,9 +247,9 @@ export async function loadProjectHome(db, project, { engine = null, tasksDbPath,
   const needsYou = items.cards.map((c) => (c.kind === "draft" && c.stagedId
     ? { title: String(c.title || ""), kind: c.kind, conversation: false, href: `/dashboard/staged/${encodeURIComponent(String(c.stagedId))}` }
     : { title: String(c.title || ""), kind: c.kind, ...links(c) }));
-  const labels = await sessionLabels(db, items.waiting.map((w) => w.sid));
+  const titles = await sessionTitles(db, items.waiting.map((w) => w.sid));
   for (const w of items.waiting) {
-    needsYou.push({ title: labels.get(w.sid) || null, kind: null, waiting: true, href: `/dashboard/perch?project=${encodeURIComponent(project.slug)}#${encodeURIComponent(w.sid)}` });
+    needsYou.push({ title: titles.get(w.sid) || null, kind: null, waiting: true, href: `/dashboard/perch?project=${encodeURIComponent(project.slug)}#${encodeURIComponent(w.sid)}` });
   }
 
   const sessions = await earlierSessions(db, id);

@@ -769,7 +769,7 @@ test("forget is sticky: no new summary until the transcript changes after it", a
     env: { CROW_SESSION_SUMMARIES: "1" }, now: () => Date.parse("2026-10-27T10:00:00Z"), log: () => {}, trigger: "close", sessionModelKey: "crow-local/big",
     resolveRole: async (_db, key) => (key === "role:quick" ? { key: "crow-local/quick" } : { key: null }),
     where: () => "here",
-    complete: async (req) => { calls.push(req); return "SUMMARY: The bot planned three beds with the operator.\nTITLE: (leave empty)"; },
+    complete: async (req) => { calls.push(req); return "SUMMARY: The bot planned three beds with you.\nTITLE: (leave empty)"; },
     syncManager: { feedsDisabled: false, emitChange: async () => null },
   };
   const job = () => withDb((db) => summarizeSessionByThread(db, tid, deps));

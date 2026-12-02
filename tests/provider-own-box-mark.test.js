@@ -225,7 +225,7 @@ test("session summary: a marked row's session ranks as another box (1), not the 
   const r = await summarizeSession(db, { threadId, sessionModelKey: "second-box/m1", transcriptPath: file, tainted: false }, {
     env: { CROW_SESSION_SUMMARIES: "1" },
     now: () => Date.parse("2026-10-29T12:00:00Z"),
-    complete: async () => "SUMMARY: The operator asked the bot to rename the report files.\nTITLE: Renaming files",
+    complete: async () => "SUMMARY: You asked the bot to rename the report files.\nTITLE: Renaming files",
     instanceId: "0123456789abcdef0123456789abcdef",
     syncManager: null,
     log: () => {},

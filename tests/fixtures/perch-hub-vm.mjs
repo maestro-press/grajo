@@ -45,6 +45,11 @@ export function makeFakeElement(tag) {
     type: "",
     files: null,
     appendChild(child) {
+      // A real DOM MOVES a child it is given: it leaves its old parent first.
+      // renderArchivedCards depends on it (while(link.firstChild) box.appendChild(...)).
+      if (child && typeof child === "object" && child.parentNode && child.parentNode !== this) {
+        child.parentNode.removeChild(child);
+      }
       this.children.push(child);
       if (child && typeof child === "object") child.parentNode = this;
       if (ID_REGISTRY && child && child.id) ID_REGISTRY[child.id] = child;
@@ -55,6 +60,18 @@ export function makeFakeElement(tag) {
       if (i >= 0) this.children.splice(i, 1);
       if (child && typeof child === "object") child.parentNode = null;
       return child;
+    },
+    replaceChild(next, old) {
+      const i = this.children.indexOf(old);
+      if (i < 0) return old;
+      if (next && typeof next === "object") {
+        if (next.parentNode && next.parentNode !== this) next.parentNode.removeChild(next);
+        next.parentNode = this;
+      }
+      this.children[i] = next;
+      if (old && typeof old === "object") old.parentNode = null;
+      if (ID_REGISTRY && next && next.id) ID_REGISTRY[next.id] = next;
+      return old;
     },
     insertBefore(node2, ref) {
       const i = ref ? this.children.indexOf(ref) : -1;
@@ -138,9 +155,10 @@ export function stdFetch(overrides = {}) {
 /**
  * Mount the real emitted script in a fresh vm context.
  *   fetchImpl(method, path, opts) → response; storage: a makeStorage(); lang; project: a project
- *   row the session is filed in (drives the warning's Services link).
+ *   row the session is filed in (drives the warning's Services link); sheet: mount the session
+ *   sheet, which puts the client in new mode (the session CARDS, shared/session-cards.js).
  */
-export async function mountHub({ fetchImpl, storage, lang = "en", project = { id: 7, slug: "home", name: "Home" } } = {}) {
+export async function mountHub({ fetchImpl, storage, lang = "en", project = { id: 7, slug: "home", name: "Home" }, sheet = false } = {}) {
   const { perchHubJs } = await import("../../servers/gateway/dashboard/perch-hub/client.js");
   const js = perchHubJs(lang);
 
@@ -166,6 +184,15 @@ export async function mountHub({ fetchImpl, storage, lang = "en", project = { id
     "perch-projects"];
   const els = {};
   for (const id of IDS) els[id] = makeFakeElement(id === "perch-plan-mode" ? "input" : "div");
+  // New mode is the session sheet existing (client.js CARDS_MODE).
+  if (sheet) {
+    const d = makeFakeElement("dialog");
+    d.open = false;
+    d.showModal = function () { this.open = true; };
+    d.close = function () { this.open = false; this._dispatch("close", {}); };
+    d.removeAttribute = function () {};
+    els["perch-session-sheet"] = d;
+  }
   els["perch-projects"].textContent = JSON.stringify(project ? [project] : []);
   els["perch-input"].tagName = "TEXTAREA";
 

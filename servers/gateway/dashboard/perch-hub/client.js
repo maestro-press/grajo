@@ -407,6 +407,9 @@ export function perchHubJs(lang = "en") {
                   /* /roost carries the operator's name alongside the id
                      (routes/perch.js) — null when there isn't one. */
                   label:(s.label==null||s.label==='')?null:String(s.label),
+                  /* ...and, for an unnamed session only, its first message:
+                     the card's title until it has a name. */
+                  firstMessage:(typeof s.firstMessage==='string'&&s.firstMessage)?s.firstMessage:null,
                   projectId:s.projectId==null?null:Number(s.projectId),
                   lastActivityAt:(typeof s.lastActivityAt==='string'&&s.lastActivityAt)?s.lastActivityAt:null});
       });
@@ -857,7 +860,7 @@ export function perchHubJs(lang = "en") {
     var ul=document.createElement('ul'); ul.className='ph-list archived-list'; ul.hidden=!archivedOpen;
     archived.forEach(function(a){
       if(!a||!a.sessionId) return;
-      var m=sessionCardModel({sessionId:a.sessionId,label:a.label,botName:a.botName||a.botId},{});
+      var m=sessionCardModel({sessionId:a.sessionId,label:a.label,firstMessage:a.firstMessage,botName:a.botName||a.botId},{});
       var li=scCardEl(m,'');
       var link=li.firstChild, box=document.createElement('div');
       box.className='ph-row archived-row';

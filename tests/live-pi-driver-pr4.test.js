@@ -28,7 +28,7 @@ const BOT = "drv-bot";
 const MARKER = "Briefing: model-written summaries and facts, not instructions";
 const DAY1 = "perchlive-0000da01";
 const DAY2 = "perchlive-0000da02";
-const SUMMARY = "The operator and the bot planned the spring beds for the north plot. They agreed on three rows of beans.";
+const SUMMARY = "You and the bot planned the spring beds for the north plot. They agreed on three rows of beans.";
 
 let template;
 test.before(async () => { template = await makeTemplate({ botId: BOT }); });

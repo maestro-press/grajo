@@ -732,6 +732,11 @@ export default function perchApiRouter(dashboardAuth, { interactiveEngine = getI
         // control below stays whatever the engine snapshot itself carried.
       }
 
+      // One readdir per sessions directory per /roost call (transcriptActivity
+      // and the cards' first message shared it). Declared before the archived
+      // list, which reads a transcript too.
+      const dirListings = new Map();
+
       // PR-C (audit item 14): archived perch-live sessions. Archiving is a
       // roster flag (bot_sessions.archived_at) that never touches the engine,
       // so an archived session may still be awake in eng.list() — we EXCLUDE it
@@ -744,18 +749,22 @@ export default function perchApiRouter(dashboardAuth, { interactiveEngine = getI
       try {
         const { rows: archRows } = await db.execute({
           sql:
-            "SELECT gateway_thread_id, bot_id, label, status, archived_at FROM bot_sessions " +
+            "SELECT gateway_thread_id, bot_id, label, status, archived_at, pi_session_dir, pi_session_id FROM bot_sessions " +
             "WHERE kind='perch-live' AND archived_at IS NOT NULL ORDER BY archived_at DESC LIMIT 100",
           args: [],
         });
         for (const r of archRows) {
           const sid = String(r.gateway_thread_id);
+          const label = r.label || null;
           archivedById.add(sid);
           archived.push({
             sessionId: sid,
             botId: String(r.bot_id),
             botName: botNameById.get(String(r.bot_id)) || String(r.bot_id),
-            label: r.label || null,
+            label,
+            // The card's title until it has a name (session-cards.js): the
+            // first message of its transcript, read only for an unnamed row.
+            firstMessage: label ? null : transcriptFirstMessage(r, dirListings),
             state: r.status === "stopped" ? "stopped" : (r.status === "active" ? "awake" : "hibernating"),
             archivedAt: r.archived_at,
           });
@@ -805,7 +814,6 @@ export default function perchApiRouter(dashboardAuth, { interactiveEngine = getI
       catch (err) { console.warn("[perch] could not read thread projects for /roost:", err?.message || err); }
 
       // One readdir per sessions directory per /roost call (transcriptActivity).
-      const dirListings = new Map();
       const birds = rows.map((row) => {
         const def = parseDef(row);
         const attached = perchAttached(def);
