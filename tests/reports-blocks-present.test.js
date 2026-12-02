@@ -365,6 +365,86 @@ test("chart carries only the fields its spec reads, and warns when it drops rows
     "a chart drawn from fewer rows than the run carries says so");
 });
 
+/** One chart block run over the given items, and the spec the fence it wrote carries. */
+function chartFence(spec, items) {
+  const out = chartBlock.run(
+    { block: { settings: { spec } }, blockId: "c1" },
+    { items, sections: [] },
+  );
+  const { markdown } = out.sections.at(-1);
+  assert.match(markdown, /^```vega-lite\n/);
+  assert.match(markdown, /\n```$/);
+  return { out, chart: JSON.parse(markdown.slice("```vega-lite\n".length, -"\n```".length)) };
+}
+
+const FOLD_SPEC = {
+  transform: [{ fold: ["revenue", "cost"], as: ["key", "value"] }],
+  mark: { type: "bar" },
+  encoding: {
+    x: { field: "quarter", type: "nominal" },
+    y: { field: "value", type: "quantitative" },
+    color: { field: "key", type: "nominal" },
+  },
+};
+const FOLD_ITEMS = [
+  { quarter: "Q1", revenue: 5, cost: 3, unused: "an unused column" },
+  { quarter: "Q2", revenue: 7, cost: 4, unused: "an unused column" },
+];
+
+test("chart keeps every folded column of a fold transform, and drops the others", async () => {
+  const { out, chart } = chartFence(FOLD_SPEC, FOLD_ITEMS);
+  assert.equal(out.warnings, undefined, "nothing was dropped, so no warning");
+  assert.deepEqual(chart.data.values, [
+    { revenue: 5, cost: 3, quarter: "Q1" },
+    { revenue: 7, cost: 4, quarter: "Q2" },
+  ], "the fold names its columns where no `field` does, and both survive");
+});
+
+test("chart unescapes a field, so an escaped column keeps its own row key", async () => {
+  const { out, chart } = chartFence(
+    {
+      mark: { type: "bar" },
+      encoding: {
+        x: { field: "a\\.b\\[0\\]", type: "nominal" },
+        y: { field: "count", type: "quantitative" },
+      },
+    },
+    [{ "a.b[0]": "left", count: 4, unused: "an unused column" }],
+  );
+  assert.equal(out.warnings, undefined);
+  assert.deepEqual(chart.data.values, [{ "a.b[0]": "left", count: 4 }],
+    "the backslashes are Vega-Lite's, never part of the row key");
+});
+
+test("chart keeps the top-level key of a nested path, not the path itself", async () => {
+  const { chart } = chartFence(
+    { mark: { type: "bar" }, encoding: { x: { field: "address.city", type: "nominal" } } },
+    [{ address: { city: "Oslo" }, unused: "an unused column" }],
+  );
+  assert.deepEqual(chart.data.values, [{ address: { city: "Oslo" } }],
+    "`address.city` is a path into the row, so `address` is the column it reads");
+});
+
+test("chart runs a spec whose lookup carries inline values, untouched and with no warning", async () => {
+  const labels = [{ key: "revenue", label: "Revenue" }, { key: "cost", label: "Cost" }];
+  const spec = {
+    ...FOLD_SPEC,
+    transform: [
+      ...FOLD_SPEC.transform,
+      { lookup: "key", from: { data: { values: labels }, key: "key", fields: ["label"] } },
+    ],
+    encoding: { ...FOLD_SPEC.encoding, color: { field: "label", type: "nominal" } },
+  };
+  const { out, chart } = chartFence(spec, FOLD_ITEMS);
+  assert.equal(out.warnings, undefined, "a lookup over inline values is not external data");
+  assert.deepEqual(chart.transform[1].from.data.values, labels,
+    "the lookup's own inline values are passed through exactly as written");
+  assert.deepEqual(chart.data.values, [
+    { revenue: 5, cost: 3, quarter: "Q1" },
+    { revenue: 7, cost: 4, quarter: "Q2" },
+  ], "and its `label` key is not a column of the rows");
+});
+
 /* ------------------------------------------------------------------------ the map block */
 
 test("map emits SVG with no script and no external href", async () => {

@@ -8,10 +8,13 @@
  * count out of the markdown it writes).
  *
  * ONLY THE FIELDS THE SPEC READS GO IN: every `field`/`groupby` the spec names (in `encoding`, a
- * `transform`, a tooltip, a sort) is collected, and each row is written with just those keys, so a
- * 2000-row chart does not carry every column of every item into a version. When rows have to be dropped
- * to fit 64 KB (or the row cap), the run gets a warning with the code word `chart_rows_dropped`: a chart
- * that quietly shows fewer rows than the report is a wrong report.
+ * `transform`, a tooltip, a sort) and every column a `fold` transform folds are collected, and each row
+ * is written with just those keys, so a 2000-row chart does not carry every column of every item into a
+ * version. A `field` value is read the way Vega-Lite reads it, never literally: the backslash escapes
+ * come off (so `a\.b\[0\]` names the row key `a.b[0]`), and a field with an unescaped `.` or `[` is a
+ * path, so the row key it reads is the path's first segment. When rows have to be dropped to fit 64 KB
+ * (or the row cap), the run gets a warning with the code word `chart_rows_dropped`: a chart that quietly
+ * shows fewer rows than the report is a wrong report.
  *
  * The renderer turns the fence into an SVG at save time. When its renderer is down the version keeps the
  * fence as code under `RENDERER_DOWN_NOTE` (the artifact renderer's own note), which is why a refused
@@ -23,6 +26,10 @@ const EXTERNAL_KEYS = new Set(["url", "href", "datasets"]);
 
 /** The spec keys that name the data fields a chart reads. */
 const FIELD_KEYS = new Set(["field", "groupby"]);
+/** A `fold` transform names its input columns in its own key, not under a `field`. */
+const FOLD_KEY = "fold";
+/** The characters a backslash escapes in a Vega-Lite field name. */
+const ESCAPABLE = new Set([".", "[", "]", "\\"]);
 
 function isPlainObject(value) {
   return value != null && typeof value === "object" && !Array.isArray(value);
@@ -68,11 +75,40 @@ function jsonBytes(value) {
 }
 
 /**
- * Every field name a spec reads, from any `field` or `groupby` it carries: an encoding channel, a
- * transform, a tooltip, a sort. A spec that names none of them has no data to narrow.
+ * The row key a Vega-Lite `field` value reads. The backslash escapes come off — Vega-Lite removes a
+ * backslash before `.`, `[`, `]` or `\`, so `a\.b\[0\]` names the row key `a.b[0]` — and an unescaped
+ * `.` or `[` starts a nested path, so only the segment before it names the row's own key.
+ */
+function rowKey(field) {
+  let key = "";
+  for (let index = 0; index < field.length; index += 1) {
+    const character = field[index];
+    if (character === "\\" && index + 1 < field.length && ESCAPABLE.has(field[index + 1])) {
+      key += field[index + 1];
+      index += 1;
+      continue;
+    }
+    if (character === "." || character === "[") break;
+    key += character;
+  }
+  return key;
+}
+
+/**
+ * Every field name a spec reads, from any `field` or `groupby` it carries — an encoding channel, a
+ * transform, a tooltip, a sort — and from every `fold` transform's own input columns. A spec that names
+ * none of them has no data to narrow.
  */
 function referencedFields(spec) {
   const fields = new Set();
+  const collect = (value) => {
+    const entries = Array.isArray(value) ? value : [value];
+    for (const entry of entries) {
+      if (typeof entry !== "string" || !entry) continue;
+      const key = rowKey(entry);
+      if (key) fields.add(key);
+    }
+  };
   const walk = (node, depth) => {
     if (depth > 24) return;
     if (Array.isArray(node)) {
@@ -81,12 +117,7 @@ function referencedFields(spec) {
     }
     if (!isPlainObject(node)) return;
     for (const [key, value] of Object.entries(node)) {
-      if (FIELD_KEYS.has(key)) {
-        if (typeof value === "string" && value) fields.add(value);
-        else if (Array.isArray(value)) {
-          for (const entry of value) if (typeof entry === "string" && entry) fields.add(entry);
-        }
-      }
+      if (FIELD_KEYS.has(key) || key === FOLD_KEY) collect(value);
       walk(value, depth + 1);
     }
   };
