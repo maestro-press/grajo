@@ -39,6 +39,31 @@
  * version map, so the write is refused up front (`artifacts_outdated`) or, when the version was written
  * but unmapped, reported as `artifacts_outdated` instead of pretending the run was recorded.
  *
+ * THE DESIGN KIT: the artifact renderer draws a fenced vega-lite/mermaid/d2 spec into an SVG only when it
+ * is handed the Design kit (`bundles/artifacts/server/render.js` `renderVersion`'s `if (kit)`), so a
+ * version written without it shows every chart as a code block. The bridge therefore builds the same
+ * seam the artifacts mount builds (`servers/gateway/boot/mcp-mounts.js`): the INSTALLED bundle's own
+ * `design.js`, `createDesign({ crowHome: resolveCrowHome(), db })` over the client the store writes
+ * through, passed in the version write's options. A seam that cannot be loaded (an older installed copy
+ * with no `design.js`, a broken import) logs ONE warning line carrying only an error code and continues
+ * with `design: null`: charts stay code, and a run is never failed over it. Nothing else about the render
+ * changes here, and no caller of a run can supply a kit; the renderer's own chart cap (12 specs per
+ * document) simply applies to a report version now that the kit reaches it.
+ *
+ * ONE BAD CHART DOES NOT FAIL THE RUN: a renderer that ANSWERS and refuses a chart (a data-driven Vega
+ * error, an SVG over the size cap, an SVG the renderer's own output checks refuse) makes `renderVersion`
+ * throw the render code rather than fall back to code (it keeps the fences as code only for
+ * `render_unavailable`). The Design kit's own front door refuses a spec for its CONTENT the same way
+ * (`bad_spec`: a backslash, a `//` URL, a `click`/`link` directive, a Windows path in a node label), and
+ * that text comes from the report's own data, not from anything the report chose. A report body is a
+ * bot's prose plus whatever its data turned out to be, so one undrawable chart must not cost the owner
+ * the whole report: when `addVersion` throws one of `CHART_FALLBACK_RENDER_CODES`, the SAME write is
+ * retried ONCE with `design: null`, which is exactly the pre-kit render — every fence stays code — and the
+ * run records `CHART_FALLBACK_NOTE` as its advisory note (`run.js` `blockLog.warnings`). Every other
+ * render code behaves as before: `too_many_specs` (the renderer's own cap), a store failure and
+ * `render_unavailable` (which the renderer already absorbs) fail the run, and nothing is ever retried
+ * twice.
+ *
  * PREVIEWS NEVER TOUCH THE SEAL: a preview is unapproved text, and a recipient never sees one. Once a
  * report carries a go-live seal (`live_rev` is non-null: live, or paused with the seal kept), a preview
  * writes into its OWN artifact (`<title> (preview)`, owner session actor, untrusted, no bot access),
@@ -104,6 +129,32 @@ export const ARTIFACTS_OUTDATED_TEXT =
 
 /** The sentence a run is failed with when a preview would have become a version of the sealed artifact. */
 export const PREVIEW_INTO_LIVE_TEXT = "A preview never writes into the report's sealed artifact.";
+
+/**
+ * The render codes that mean "one chart in this document could not be drawn", never "this document cannot
+ * be written": a renderer that answered and refused the chart (`render_failed`, which `render.js` also
+ * uses for an unsafe or a not-well-formed SVG), output over its size cap (`render_too_large`), and a spec
+ * the Design kit's own front door refused for its content (`bad_spec`: a backslash, a `//` URL, a
+ * `click`/`link` directive). `bad_spec` belongs here and not in the failing set because the refused text
+ * is a property of the run's DATA: a report builds its fences from item text, so a URL or a Windows path
+ * inside a node label is a value a source wrote, not a mistake in the report.
+ *
+ * FROZEN ON PURPOSE, and only these three: `render_unavailable` never reaches here (`renderVersion` keeps
+ * the fences as code and adds its own note), `too_many_specs` is the renderer's own cap on what a document
+ * may hold (a document that asks for 13 charts is not one chart failing), and a store failure is not a
+ * render at all. Each of those behaves exactly as it did before this list existed.
+ */
+export const CHART_FALLBACK_RENDER_CODES = Object.freeze(["render_failed", "render_too_large", "bad_spec"]);
+
+/**
+ * The sentence a run carries when a chart could not be drawn and the version kept every fence as code
+ * (fixed text, operator-visible: it is recorded on the run, never in the document).
+ */
+export const CHART_FALLBACK_NOTE =
+  "A chart in this report could not be drawn, so this version shows its charts as code.";
+
+/** The run-log entry that note is recorded as (`run.js` `blockLog.warnings`). */
+const CHART_FALLBACK_WARNING = Object.freeze({ source: "charts", message: CHART_FALLBACK_NOTE });
 
 /** The `report_state` key a report's own preview artifact id lives under. */
 export const PREVIEW_ARTIFACT_STATE_KEY = "preview_artifact_id";
@@ -223,6 +274,34 @@ function hasSeal(report) {
 let cachedRuntime = null;
 
 /**
+ * The Design kit seam the artifacts mount builds, or null.
+ *
+ * `servers/gateway/boot/mcp-mounts.js` builds it as
+ * `createDesign({ crowHome: resolveCrowHome(), db: artDb })` from the INSTALLED copy's `design.js`; this
+ * is that same call over the client this loader resolved, so a report version renders its charts exactly
+ * as the artifacts page does. The kit itself is still used only when it is installed on this instance:
+ * `design.kit()` answers null otherwise, and the renderer then keeps every fence as code.
+ *
+ * A copy too old to carry `design.js`, or one whose import throws, is NOT a run failure: one warning
+ * line carries only the error code (never the error's own text, which can hold a path) and the caller
+ * continues with null.
+ *
+ * @param {string} dir the installed bundle's `server/` directory
+ * @param {object} db the client the artifact store writes through
+ * @param {(file: string) => Promise<object>} imp imports one module from `dir`
+ * @returns {Promise<object|null>} `{ kit, houseStyleFor }`, or null when the seam cannot be loaded
+ */
+async function loadDesignSeam(dir, db, imp) {
+  try {
+    const mod = await imp("design.js");
+    return await mod.createDesign({ crowHome: resolveCrowHome(), db });
+  } catch (e) {
+    console.warn(`[reports] the Design kit seam could not be loaded (${(e && e.code) || "error"}); charts stay code`);
+    return null;
+  }
+}
+
+/**
  * The artifacts runtime the bridge writes through.
  *
  * `deps.artifacts` (a test, or a caller that already mounted the bundle) wins and is used as given. Else
@@ -233,9 +312,12 @@ let cachedRuntime = null;
  * A bundle that is not installed throws `code: "artifacts_missing"` and nothing is cached: a later run
  * after the owner installs the bundle must be able to succeed in the same process.
  *
+ * The Design kit seam rides along (`design`): the same `createDesign(...)` the artifacts mount builds,
+ * from this installed copy, or null when it cannot be loaded.
+ *
  * @param {{artifacts?: object, db?: object}} [deps]
  * @returns {Promise<{store: object, initArtifactsTables: Function, blobs: object,
- *   markdownBlocks: Function, limits: object}>}
+ *   markdownBlocks: Function, limits: object, design: object|null}>}
  * @throws {Error} `artifacts_missing` when the installed bundle has no `store.js`
  */
 export async function loadArtifactsRuntime(deps = {}) {
@@ -257,7 +339,10 @@ export async function loadArtifactsRuntime(deps = {}) {
   const client = (deps && deps.db) || createDbClient();
   await initArtifactsTables(client);
   const blobs = await createBlobStore(client, resolveDataDir());
-  cachedRuntime = { store, initArtifactsTables, blobs, markdownBlocks, limits: limits.LIMITS };
+  // Built once per runtime, like the mount's own seam: the kit is re-read from the installed copy by
+  // `design.js` itself (its manifest mtime), so caching the seam never pins an old kit.
+  const design = await loadDesignSeam(dir, client, imp);
+  cachedRuntime = { store, initArtifactsTables, blobs, markdownBlocks, limits: limits.LIMITS, design };
   return cachedRuntime;
 }
 
@@ -494,7 +579,20 @@ export function normalizeAllowedLinks(links) {
  * @throws {Error} `artifacts_missing`, `artifacts_outdated`, `artifact_unsealed`, `preview_into_live`,
  *   `storage_nearly_full`, `not_found`, `bad_input`
  */
-export async function writeRunVersion(db, deps, { report, run, source, allowedLinks = [] } = {}) {
+export async function writeRunVersion(db, deps, input) {
+  return (await writeRunVersionWithNote(db, deps, input)).n;
+}
+
+/**
+ * The write `writeRunVersion` performs, plus the one thing the run log needs to know about it: whether the
+ * version fell back to code because a chart could not be drawn (`chartFallback`).
+ *
+ * @param {object} db
+ * @param {object} deps
+ * @param {{report: object, run: object, source: object, allowedLinks?: string[]}} input
+ * @returns {Promise<{n: number, chartFallback: boolean}>}
+ */
+async function writeRunVersionWithNote(db, deps, { report, run, source, allowedLinks = [] } = {}) {
   if (!report || typeof report !== "object" || !report.id) throw fail("bad_input", "report");
   if (!run || typeof run !== "object" || !run.id) throw fail("bad_input", "run");
   const trigger = text(run.trigger);
@@ -536,31 +634,36 @@ export async function writeRunVersion(db, deps, { report, run, source, allowedLi
   // moment ago writes into the artifact a go-live will seal (see the guard in `extraStatements`).
   const previewOnPrimary = trigger === "preview" && !sealed;
   const links = normalizeAllowedLinks(allowedLinks);
+  const design = rt.design ?? null;
+  // The same write, twice at most: the second attempt is the SAME batch and the SAME map row with the
+  // Design kit dropped, so every fence stays code (the exact pre-kit render).
+  const add = (attemptDesign) => rt.store.addVersion(db, rt.blobs, {
+    artifactId,
+    source,
+    actor: { kind: "session" },
+    untrusted: true,
+    changeNote: changeNoteFor(run),
+    extraStatements: (n) => {
+      const args = [artifactId, n, report.id, run.id, trigger, JSON.stringify(links), clockOf(deps)];
+      if (!previewOnPrimary) {
+        return [{ sql: REPORT_VERSION_INSERT, args }];
+      }
+      // The map row IS the race guard here: its report_id comes from a subquery that answers NULL once
+      // the report carries a seal, so the NOT NULL column aborts the batch and the version rolls back
+      // with it. No second insert: on this path this row is the version's only `report_versions` row.
+      return [{
+        sql: `INSERT INTO report_versions
+                (artifact_id, n, report_id, run_id, "trigger", allowed_links_json, created_at)
+              VALUES (?, ?, (SELECT id FROM reports WHERE id = ? AND live_seal IS NULL AND live_rev IS NULL),
+                      ?, ?, ?, ?)`,
+        args,
+      }];
+    },
+  }, { markdownBlocks: rt.markdownBlocks, design: attemptDesign });
   let written;
+  let chartFallback = false;
   try {
-    written = await rt.store.addVersion(db, rt.blobs, {
-      artifactId,
-      source,
-      actor: { kind: "session" },
-      untrusted: true,
-      changeNote: changeNoteFor(run),
-      extraStatements: (n) => {
-        const args = [artifactId, n, report.id, run.id, trigger, JSON.stringify(links), clockOf(deps)];
-        if (!previewOnPrimary) {
-          return [{ sql: REPORT_VERSION_INSERT, args }];
-        }
-        // The map row IS the race guard here: its report_id comes from a subquery that answers NULL once
-        // the report carries a seal, so the NOT NULL column aborts the batch and the version rolls back
-        // with it. No second insert: on this path this row is the version's only `report_versions` row.
-        return [{
-          sql: `INSERT INTO report_versions
-                  (artifact_id, n, report_id, run_id, "trigger", allowed_links_json, created_at)
-                VALUES (?, ?, (SELECT id FROM reports WHERE id = ? AND live_seal IS NULL AND live_rev IS NULL),
-                        ?, ?, ?, ?)`,
-          args,
-        }];
-      },
-    }, { markdownBlocks: rt.markdownBlocks });
+    written = await add(design);
   } catch (err) {
     // Only a constraint refusal that a re-read explains is the race; every other failure, and a report
     // that reads back unsealed (or gone), is rethrown exactly as the store threw it.
@@ -573,7 +676,13 @@ export async function writeRunVersion(db, deps, { report, run, source, allowedLi
       // the caller is told that instead of a database constraint's own message.
       if (now == null) throw fail("not_found", "report");
     }
-    throw err;
+    // ONE BAD CHART DOES NOT FAIL THE RUN (see the header): the chart could not be drawn, so the run is
+    // written WITHOUT the kit — every fence a code block, exactly as before the kit existed — and the run
+    // carries `CHART_FALLBACK_NOTE`. Retried ONCE, and only when a kit was there to drop: a document the
+    // renderer will refuse whatever it is handed, and every other code, is rethrown as the store threw it.
+    if (design == null || !CHART_FALLBACK_RENDER_CODES.includes(text(err == null ? "" : err.code))) throw err;
+    written = await add(null);
+    chartFallback = true;
   }
   const n = Number(written.n);
   // The map row is written by the batch; a store that ignored `extraStatements` wrote the version
@@ -581,7 +690,7 @@ export async function writeRunVersion(db, deps, { report, run, source, allowedLi
   if (!(await reportVersionFor(db, artifactId, n))) {
     throw fail("artifacts_outdated", ARTIFACTS_OUTDATED_TEXT);
   }
-  return n;
+  return { n, chartFallback };
 }
 
 /* ------------------------------------------------------------------------ the seam */
@@ -614,8 +723,15 @@ function sourceFromResult(report, result) {
  * bridge routes it to the report's preview artifact (`ensurePreviewArtifact`), and the row's own
  * primary artifact when nothing is sealed.
  *
+ * `warnings` is what the run engine records beside the blocks' own advisory notes (it fails no run and is
+ * recorded as `blockLog.warnings` on the run row): one `{source, message}` entry carrying
+ * `CHART_FALLBACK_NOTE` when the version fell back to code because a chart could not be drawn, and an
+ * empty list otherwise.
+ *
  * @param {object} [deps] the bridge deps (`artifacts` in a test, `db` for the loader's own client)
- * @returns {Function} `(db, {report, run, live, result}) => Promise<{artifactVersion: number}>`
+ * @returns {Function} `(db, {report, run, live, result}) => Promise<{artifactVersion: number,
+ *   artifactId: string|null, markdown: string, allowedLinksJson: string,
+ *   warnings: {source: string, message: string}[]}>`
  */
 export function makeWriteVersion(deps = {}) {
   return async function writeVersion(db, { report, run, live, result } = {}) {
@@ -630,15 +746,19 @@ export function makeWriteVersion(deps = {}) {
     }
     const source = sourceFromResult(report, result);
     const allowedLinks = result == null ? [] : result.allowedLinks;
-    const n = await writeRunVersion(db, deps, { report: target, run, source, allowedLinks });
+    const { n, chartFallback } = await writeRunVersionWithNote(db, deps, {
+      report: target, run, source, allowedLinks,
+    });
     // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
     // markdown and the exact `allowed_links_json` text the map row stored. The artifact id is the live
-    // set's for an approved run; a preview is never sealed, so it answers none.
+    // set's for an approved run; a preview is never sealed, so it answers none. `warnings` rides along so
+    // the engine records the fallback on the run, where the owner's run history counts it.
     return {
       artifactVersion: n,
       artifactId: live && !preview ? text(target.artifact_id).trim() : null,
       markdown: source.markdown,
       allowedLinksJson: JSON.stringify(normalizeAllowedLinks(allowedLinks)),
+      warnings: chartFallback ? [CHART_FALLBACK_WARNING] : [],
     };
   };
 }

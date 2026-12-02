@@ -54,8 +54,10 @@
  *   - `deliver(db, {report, run, live, status, artifactVersion, result})`: required for `schedule` and
  *     `manual`. `result` is what `runBlocks` answered (`document`, `allowedLinks`, a custom step's own
  *     `email`), so the outgoing step builds the mail from the run's own content and not from a re-read.
- *   - `writeVersion(db, {report, run, live, result})` -> `{artifactVersion}`: optional; absent, the run
- *     keeps no artifact version.
+ *   - `writeVersion(db, {report, run, live, result})` -> `{artifactVersion, warnings?}`: optional; absent,
+ *     the run keeps no artifact version. A `warnings` list is the version write's own advisory note (a
+ *     chart that could not be drawn, so the version keeps its charts as code) and is recorded beside the
+ *     blocks' notes in the same block log: it fails no run.
  *   - `autoResolveRecipientThreads(db, {report})`: optional, and only ever called for a non-preview run;
  *     the default closes the reader threads the report's comment window has passed. Best effort: its
  *     outcome never changes the run's status.
@@ -617,6 +619,23 @@ async function runClaimed(db, d, runId, processRunId) {
       });
       const version = Number(written?.artifactVersion);
       artifactVersion = Number.isFinite(version) ? version : null;
+      // A note the VERSION WRITE itself carries (`reports/artifact-bridge.js`: a chart could not be drawn,
+      // so the version shows its charts as code) joins the blocks' own advisory notes, in the same block
+      // log and by the same rule: it is recorded, it fails no run, and a write with no note leaves the
+      // log's shape exactly as it was.
+      const versionWarnings = (Array.isArray(written?.warnings) ? written.warnings : [])
+        .map((entry) => ({
+          source: redactedText(entry?.source, secrets, MESSAGE_MAX),
+          message: redactedText(entry?.message, secrets, MESSAGE_MAX),
+        }))
+        .filter((entry) => entry.source || entry.message);
+      if (versionWarnings.length) {
+        const base = blockLog ?? { items: 0, sourceErrors: [] };
+        blockLog = {
+          ...base,
+          warnings: [...(Array.isArray(base.warnings) ? base.warnings : []), ...versionWarnings],
+        };
+      }
     } catch (err) {
       status = "failed";
       written = null;
