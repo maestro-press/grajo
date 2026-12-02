@@ -39,6 +39,7 @@ This is the master routing skill. Consult this **before every task** to determin
 | "teams", "microsoft teams" | "teams", "microsoft teams" | microsoft-teams | microsoft-teams |
 | "repo", "issue", "PR", "commit", "github" | "repositorio", "issue", "PR", "commit" | github | github |
 | "search", "look up", "find out", "what is" | "buscar", "averiguar", "qué es" | web-search | crow-projects (crow_web_search), brave-search |
+| "showtimes", "what's playing", "movie times", "concerts near", "events this weekend", "what's on tonight" | "cartelera", "horarios de cine", "qué hay hoy", "eventos cerca" | local-events | crow-browser, brave-search |
 | "file", "download", "document", "folder" | "archivo", "descargar", "documento", "carpeta" | filesystem | filesystem |
 | "citation", "zotero", "library", "reference" | "cita", "zotero", "biblioteca", "referencia" | research-pipeline | zotero |
 | "who are you", "crow.md", "customize behavior", "set up platform" | "quién eres", "crow.md", "personalizar", "configurar plataforma" | crow-context | crow-memory |

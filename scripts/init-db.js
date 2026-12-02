@@ -2561,6 +2561,7 @@ Example: [crow checkpoint: About to create research project "Climate Policy Anal
 | "data backend", "connect database" | data-backends | crow-projects |
 | "install", "add-on", "extension" | add-ons | (registry) |
 | "teach me", "explain", "tutor" | tutoring | crow-memory |
+| "showtimes", "what's playing", "movie times", "concerts near", "events this weekend", "what's on tonight" | local-events | crow-browser, brave-search |
 
 **Compound workflows:** Daily briefing, meeting prep, research kickoff, team updates, project organization — combine multiple skills in sequence.
 

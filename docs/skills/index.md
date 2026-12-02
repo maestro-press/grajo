@@ -27,6 +27,7 @@ Skills are markdown files in `skills/` that define behavioral prompts for the AI
 | **Crow Context** | `crow-context.md` | Manages the crow.md cross-platform behavioral context document. This document defines how Crow behaves across all AI pla |
 | **Data Backends** | `data-backends.md` | Guides connecting external data systems (Postgres, APIs, SaaS) through MCP servers and capturing query results into Crow |
 | **Ideation** | `ideation.md` | Universal notes-to-plans — organize raw notes, brain dumps, and scattered ideas into structured plans |
+| **Local Events** | `local-events.md` | Finds movie showtimes, concerts, local events and a venue's opening hours from the venue's own page, with the date, time zone and source on every time. |
 | **Network Setup** | `network-setup.md` | Tailscale setup guidance for secure remote Crow's Nest access |
 | **Onboarding** | `onboarding.md` | Guide new users through setting up Crow's P2P sharing layer for the first time. Handles identity generation, first conta |
 | **Onboarding Tour** | `onboarding-tour.md` | First-run tour showing new users what Crow can do |
