@@ -9,7 +9,10 @@
  * grid of widgets (widgets/registry.js, widgets/grid-html.js): the server draws them in that order,
  * and the device rearranges, resizes and removes them in Edit mode (widgets/grid-client.js), its
  * layout kept in localStorage and never synced. ?view=customize turns a section on or off (which now
- * decides whether the widget is offered at all) and sets the weather city.
+ * decides whether the widget is offered at all) and sets the weather city. With no weather city
+ * saved, the chip falls back to the home city in `<CROW_HOME>/secrets/home-location.json`
+ * (servers/shared/home-location.js) — its CITY only: the street, region and postal code never
+ * reach the geocoder or the forecast service.
  *
  * Gates, in this order, on every method:
  *   - CROW_FOR_YOU must be "1" (forYouEnabled), else 404;
@@ -27,6 +30,7 @@ import { isLocalPasswordSessionOn } from "../local-session.js";
 import { forYouEnabled } from "../../for-you/flag.js";
 import { readForYouSettings, writeForYouSettings, normalizeSettings, CITY_MAX, SECTIONS } from "../../for-you/settings.js";
 import { geocodeCity, weatherFor } from "../../for-you/weather.js";
+import { readHomeLocation } from "../../../shared/home-location.js";
 import { loadNews } from "../../for-you/news.js";
 import { loadNeedsMe } from "../../widgets/needs-me.js";
 import { loadWidgets, widgetsForPage, WIDGET_TIMEOUT_MS } from "../../widgets/registry.js";
@@ -49,15 +53,28 @@ import { forYouClientJs } from "./for-you/client.js";
 
 const FLASHES = new Set(["saved", "notfound", "failed"]);
 
-/** Test seams: the geocoder, the weather fetch, the project list and the "What needs me" read. null restores each. */
+/** Test seams: the geocoder, the weather fetch, the home-location read, the project list and the "What needs me" read. null restores each. */
 let geocode = geocodeCity;
 let weather = weatherFor;
+let homeLocation = readHomeLocation;
 let listProjects = activeProjects;
 let needsMeForPage = loadNeedsMeForPage;
-export function _setForYouSeamsForTest({ geocode: g, weather: w, projects: p, needsMe: n } = {}) {
-  geocode = g || geocodeCity; weather = w || weatherFor; listProjects = p || activeProjects;
+export function _setForYouSeamsForTest({ geocode: g, weather: w, home: h, projects: p, needsMe: n } = {}) {
+  geocode = g || geocodeCity; weather = w || weatherFor; homeLocation = h || readHomeLocation;
+  listProjects = p || activeProjects;
   needsMeForPage = n || loadNeedsMeForPage;
 }
+
+/**
+ * The places this process geocoded for the home city, keyed by the city string. For You settings
+ * never hold them (an owner-edited city is the only thing the customize form stores), and nothing
+ * is written to crow.db: this is a cache of one geocoder answer per city, for as long as the
+ * gateway runs, so the home-city fallback does not geocode on every page.
+ */
+const homePlaces = new Map();
+const HOME_PLACES_MAX = 32;
+/** Forget every cached home-city place (tests). */
+export function _clearForYouHomePlaceCacheForTest() { homePlaces.clear(); }
 
 /**
  * The "What needs me" summary this page draws as its first widget (widgets/needs-me.js). Its own
@@ -143,11 +160,35 @@ function dateText(now, tz, lang) {
  */
 export function forYouContext(db, { settings, crowHome, now, tz, lang }) {
   let wx = null;
+  /**
+   * Today's weather: the owner's saved place when there is one, else the home city from
+   * <CROW_HOME>/secrets/home-location.json (the CITY only — the street, region and postal code
+   * never reach the geocoder or the forecast). A home file that cannot be read is no chip, with
+   * one code-only line; a postal-only home has no city to geocode, so it is no chip either.
+   */
+  const weatherFromHome = async () => {
+    const home = homeLocation({ crowHome });
+    if (!home || home.missing) return null;
+    if (home.fault) {
+      console.warn(`[for-you] home location unreadable: ${home.fault}`);
+      return null;
+    }
+    const city = String((home.location && home.location.city) || "").trim();
+    if (!city) return null;
+    let place = homePlaces.get(city);
+    if (!place) {
+      place = await geocode(city);
+      if (!place) return null;
+      homePlaces.set(city, place);
+      while (homePlaces.size > HOME_PLACES_MAX) homePlaces.delete(homePlaces.keys().next().value);
+    }
+    return weather(place);
+  };
   const weatherOf = () => {
     if (!wx) {
-      wx = settings.sections.weather && settings.place
+      wx = settings.sections.weather
         ? Promise.resolve()
-          .then(() => weather(settings.place))
+          .then(() => (settings.place ? weather(settings.place) : weatherFromHome()))
           .catch((err) => { console.warn(`[for-you] weather failed: ${err && err.message}`); return null; })
         : Promise.resolve(null);
     }

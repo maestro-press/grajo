@@ -54,8 +54,12 @@ export const LEGACY_GROUP_ALIASES = {
  *     - hiddenUnless: "peer" — shown in the menu only once a trusted second
  *                  Crow is paired (see hasTrustedPeer in menu-renderer.js)
  *     - icon:      string — inline SVG markup
- *     - getPreview({ settings, db, lang }): Promise<string> — menu subtitle
+ *     - getPreview({ settings, db, lang, req }): Promise<string> — menu subtitle
  *                  (keep it to cheap reads: it runs on every menu load)
+ *     - visibleTo(req, db): Promise<boolean> — a PER-REQUEST visibility rule
+ *                  (owner-only sections: see isSectionVisible below). A section
+ *                  that does not declare it is visible to every signed-in
+ *                  visitor, exactly as before.
  *     - handleAction({ req, res, db, action }): Promise<boolean | { renderSection: string }>
  *                  — return { renderSection: id } to render a section as the
  *                  POST response instead of redirecting (one-time reveals)
@@ -74,6 +78,34 @@ export function registerSettingsSection(manifest) {
   // A missing or unknown group lands in Advanced rather than vanishing.
   if (group !== manifest.group || !GROUPS[group]) manifest = { ...manifest, group: GROUPS[group] ? group : "advanced" };
   sections.set(manifest.id, manifest);
+}
+
+/**
+ * Is this section visible to THIS request?
+ *
+ * `hidden` and `hiddenUnless` are static (they never look at the session), so an
+ * owner-only page — one that must have no menu entry and must 404 on a direct
+ * visit for every other kind of session — needs a per-request rule. A section
+ * that declares `visibleTo(req, db)` is visible only when it answers `true`;
+ * the menu renderer drops the row and the panel answers 404 for the direct
+ * route. A section with no `visibleTo` is visible to everyone (unchanged).
+ *
+ * A missing request or a throw is a NO: a rule that cannot be evaluated must
+ * never open the page.
+ *
+ * @param {object} section a section manifest
+ * @param {object|undefined} req the request being served
+ * @param {object} db crow.db client
+ * @returns {Promise<boolean>}
+ */
+export async function isSectionVisible(section, req, db) {
+  if (typeof section?.visibleTo !== "function") return true;
+  if (!req) return false;
+  try {
+    return (await section.visibleTo(req, db)) === true;
+  } catch {
+    return false;
+  }
 }
 
 /**

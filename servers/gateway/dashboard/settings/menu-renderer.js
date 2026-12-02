@@ -2,7 +2,7 @@
  * Settings Menu Renderer — iOS/Android-style grouped menu
  */
 
-import { GROUPS, readSettings } from "./registry.js";
+import { GROUPS, readSettings, isSectionVisible } from "./registry.js";
 import { t } from "../shared/i18n.js";
 import { escapeHtml } from "../shared/components.js";
 import { getOrCreateLocalInstanceId } from "../../instance-registry.js";
@@ -28,9 +28,12 @@ export async function hasTrustedPeer(db) {
  * @param {object[]} sections - Sorted section manifests
  * @param {object} db - Database client
  * @param {string} lang - Language code
+ * @param {object} [req] - The request being served; a section's per-request
+ *   `visibleTo(req, db)` rule is asked with it (a section that declares one
+ *   and gets no request is left out — fail closed).
  * @returns {Promise<string>} HTML string
  */
-export async function renderSettingsMenu(sections, db, lang) {
+export async function renderSettingsMenu(sections, db, lang, req) {
   // Merge globals + this-instance overrides. Section.getPreview() expects the
   // effective values; reading dashboard_settings alone would leave stale rows
   // in the preview row (e.g. Theme would show old mode after a local save).
@@ -44,6 +47,9 @@ export async function renderSettingsMenu(sections, db, lang) {
   for (const section of sections) {
     if (section.hidden) continue;
     if (section.hiddenUnless === "peer" && !peer) continue;
+    // A per-request rule (owner-only pages) gates the row too, so a session that
+    // would 404 on the section never sees a menu entry pointing at it.
+    if (!(await isSectionVisible(section, req, db))) continue;
     const group = section.group || "advanced";
     if (!grouped[group]) grouped[group] = [];
     grouped[group].push(section);
@@ -100,7 +106,7 @@ export async function renderSettingsMenu(sections, db, lang) {
       let preview = "";
       try {
         if (section.getPreview) {
-          preview = await section.getPreview({ settings, db, lang }) || "";
+          preview = await section.getPreview({ settings, db, lang, req }) || "";
         }
       } catch {}
 

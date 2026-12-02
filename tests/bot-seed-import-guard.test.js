@@ -118,6 +118,10 @@ const GUARDED_MODULES = [
   // a reminder or dismiss a notification. Gateway-only; servers/shared/notifications.js (which the
   // memory server loads) never imports it.
   "servers/gateway/reminder-action-tokens.js",
+  // The HOME LOCATION store: the owner's address at <CROW_HOME>/secrets/home-location.json. Only
+  // the gateway reads it (For You's weather falls back to the home city), and a bot that could
+  // import the reader could read the address — the file lives in the directory no sandbox binds.
+  "servers/shared/home-location.js",
 ].map((p) => resolve(ROOT, p));
 
 /** Where those modules live: not a ROOT of the walk, see the header. */

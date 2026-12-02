@@ -6559,6 +6559,26 @@ export const translations = {
   "projectReports.recipients.addressMissing": { en: "Enter an email address.", es: "Escribe un correo electrónico." },
   "projectReports.error.generic": { en: "Something went wrong. Try again.", es: "Algo salió mal. Inténtalo de nuevo." },
   "projectReports.error.goLiveNeeded": { en: "This report needs a preview and a new go live. Open the report to do it.", es: "Este informe necesita una vista previa y volver a activarse. Abre el informe para hacerlo." },
+  // Home location (Settings → Home location): the owner's street, city, region and postal code,
+  // kept in <CROW_HOME>/secrets/home-location.json (servers/shared/home-location.js).
+  "settings.section.homeLocation": { en: "Home location", es: "Ubicación de casa" },
+  "settings.homeLocation.description": { en: "Where you live, so Crow can answer questions like \"what's the weather near me?\"", es: "Dónde vives, para que Crow pueda responder preguntas como \"¿qué tiempo hace cerca de mí?\"" },
+  "settings.homeLocation.street": { en: "Street address (optional)", es: "Dirección (opcional)" },
+  "settings.homeLocation.city": { en: "City", es: "Ciudad" },
+  "settings.homeLocation.region": { en: "State or region", es: "Estado o región" },
+  "settings.homeLocation.postal": { en: "ZIP or postal code", es: "Código postal" },
+  "settings.homeLocation.help": { en: "Enter at least a city or a ZIP code.", es: "Escribe al menos una ciudad o un código postal." },
+  "settings.homeLocation.clear": { en: "Clear", es: "Borrar" },
+  "settings.homeLocation.saved": { en: "Saved", es: "Guardada" },
+  "settings.homeLocation.notSet": { en: "Not set", es: "Sin guardar" },
+  "settings.homeLocation.alreadySaved": { en: "A home location is saved. To change it, enter the new one and save; it replaces the old one.", es: "Hay una ubicación de casa guardada. Para cambiarla, escribe la nueva y guarda; reemplaza la anterior." },
+  "settings.homeLocation.privacy": { en: "Your home location stays on this Crow. It is not synced to your other Crows, not included in backups, and never given to bots. Crow's AI sees your city and ZIP code, and your street address only when you ask about distance or directions.", es: "Tu ubicación de casa se queda en este Crow. No se sincroniza con tus otros Crows, no se incluye en las copias de seguridad y nunca se da a los bots. La IA de Crow ve tu ciudad y código postal, y tu dirección solo cuando preguntas por distancias o cómo llegar." },
+  "settings.homeLocation.forYou": { en: "For You's weather uses this city when you haven't chosen a weather city there.", es: "El tiempo de Para ti usa esta ciudad cuando no has elegido una ciudad allí." },
+  "settings.homeLocation.successSaved": { en: "Home location saved.", es: "Ubicación de casa guardada." },
+  "settings.homeLocation.successCleared": { en: "Home location cleared.", es: "Ubicación de casa borrada." },
+  "settings.homeLocation.errorNeedCityOrPostal": { en: "Enter at least a city or a ZIP code.", es: "Escribe al menos una ciudad o un código postal." },
+  "settings.homeLocation.errorControlChars": { en: "Some of that text can't be saved. Remove any unusual characters and try again.", es: "Parte de ese texto no se puede guardar. Quita los caracteres poco comunes e inténtalo de nuevo." },
+  "settings.homeLocation.errorTooLong": { en: "That is too long to save.", es: "Es demasiado largo para guardarlo." },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];

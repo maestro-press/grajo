@@ -17,6 +17,7 @@ import {
   getSettingsSections,
   getSettingsSection,
   dispatchAction,
+  isSectionVisible,
   loadAddonSettings,
 } from "../settings/registry.js";
 import { checkSyncKeyDrift } from "../settings/sync-allowlist.js";
@@ -57,6 +58,7 @@ import remoteBotManagementSection from "../settings/sections/remote-bot-manageme
 import otherCrowsSharingSection from "../settings/sections/other-crows-sharing.js";
 import botRuntimeSection from "../settings/sections/bot-runtime.js";
 import historySection from "../settings/sections/history.js";
+import homeLocationSection from "../settings/sections/home-location.js";
 // NOTE: ai-provider.js + providers.js deleted; their responsibilities are
 // absorbed by llmSection.providers-tab (cloud add + registry view). The
 // four remaining profile sections (ai-profiles, tts-profiles, stt-profiles,
@@ -88,6 +90,7 @@ registerSettingsSection(sharedStorageSection);
 registerSettingsSection(auditLogSection);
 registerSettingsSection(sharedContextSection);
 registerSettingsSection(connectionsSection);
+registerSettingsSection(homeLocationSection);
 registerSettingsSection(helpSetupSection);
 registerSettingsSection(integrationsSection);
 registerSettingsSection(blogSection);
@@ -131,6 +134,12 @@ export default {
       // standalone section that owns the same action.
       let handled = false;
       const own = req.query?.section ? getSettingsSection(req.query.section) : null;
+      // A section with a per-request visibility rule (an owner-only page) answers
+      // 404 for a POST too — BEFORE its handler runs, so nothing is written.
+      if (own && !(await isSectionVisible(own, req, db))) {
+        res.status(404).type("text").send("Not found");
+        return null;
+      }
       if (own?.handleAction) handled = await own.handleAction({ req, res, db, action, lang });
       if (!handled) handled = await dispatchAction(getSettingsSections(), { req, res, db, action, lang });
       // A section may ask to render itself as the POST response (a one-time
@@ -155,6 +164,12 @@ export default {
       }
       const section = getSettingsSection(sectionId);
       if (!section) return res.redirect("/dashboard/settings");
+      // An owner-only section (visibleTo) is a 404 for every other session: not a
+      // redirect to the menu, which would still confirm the page exists.
+      if (!(await isSectionVisible(section, req, db))) {
+        res.status(404).type("text").send("Not found");
+        return null;
+      }
       const html = await section.render({ req, res, db, lang });
       const sectionLabel = t(section.labelKey, lang);
       // Breadcrumb: "← Settings / <Section>" so the active location is obvious
@@ -175,7 +190,7 @@ export default {
     }
 
     // Main menu: grouped menu rows
-    const menu = await renderSettingsMenu(getSettingsSections(), db, lang);
+    const menu = await renderSettingsMenu(getSettingsSections(), db, lang, req);
     return layout({ title: t("settings.pageTitle", lang), content: menu });
   },
 };
