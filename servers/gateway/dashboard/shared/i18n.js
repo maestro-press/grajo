@@ -4500,8 +4500,22 @@ export const translations = {
   "perch.askSendAnswers": { en: "Send answers", es: "Enviar respuestas" },
   "perch.askSendAnswer": { en: "Send answer", es: "Enviar respuesta" },
   "perch.askSending": { en: "Sending…", es: "Enviando…" },
-  "perch.askMultiHint": { en: "(select all that apply)", es: "(seleccione todas las que correspondan)" },
-  "perch.askOtherPlaceholder": { en: "Other — type your own answer", es: "Otro — escriba su propia respuesta" },
+  "perch.askMultiHint": { en: "Pick all that apply", es: "Elige todas las que correspondan" },
+  "perch.askOtherPlaceholder": { en: "Other: type your own answer", es: "Otro: escribe tu propia respuesta" },
+  // #101 question cards (owner copy, 2026-12-02): the sheet's own words. The
+  // multiline rows keep the {n}/{i} placeholders the client fills.
+  "perch.askNeedOne": {
+    en: "Pick an option or type your own answer to send.",
+    es: "Elige una opción o escribe tu propia respuesta para enviar.",
+  },
+  "perch.askNeedMany": { en: "{n} questions left before you can send.", es: "Faltan {n} preguntas para poder enviar." },
+  "perch.askNeedManyOne": { en: "1 question left before you can send.", es: "Falta 1 pregunta para poder enviar." },
+  "perch.askStep": { en: "Question {i} of {n}", es: "Pregunta {i} de {n}" },
+  "perch.askNext": { en: "Next", es: "Siguiente" },
+  "perch.askBack": { en: "Back", es: "Atrás" },
+  "perch.askSelected": { en: "Selected", es: "Seleccionada" },
+  "perch.askChoicesHidden": { en: "{n} choices hidden while you type", es: "{n} opciones ocultas mientras escribes" },
+  "perch.askShowChoices": { en: "Show choices", es: "Mostrar opciones" },
   "perch.attachFile": { en: "Attach image", es: "Adjuntar imagen" },
   "perch.fileQueued": { en: "Image attached to the next message.", es: "Imagen adjunta al siguiente mensaje." },
   "perch.fileFailed": { en: "The image did not upload.", es: "La imagen no se subió." },
@@ -4940,8 +4954,8 @@ export const translations = {
   "perch.stagedRetry": { en: "Retry", es: "Reintentar" },
   "perch.stagedNotFound": { en: "This draft is no longer here.", es: "Este borrador ya no está aquí." },
   "perch.waitingBanner": {
-    en: "Waiting on your answer — respond to the question card below.",
-    es: "Esperando tu respuesta — contesta la tarjeta de abajo.",
+    en: "Waiting for your answer. The question is below.",
+    es: "Esperando tu respuesta. La pregunta está abajo.",
   },
   "perch.fileQueuedPath": {
     en: "File uploaded — its path rides your next message.",
@@ -4967,6 +4981,9 @@ export const translations = {
   "perch.toolNameGrep": { en: "Search in files", es: "Buscar en archivos" },
   "perch.toolNameFind": { en: "Find files", es: "Buscar archivos" },
   "perch.toolNameLs": { en: "List a folder", es: "Listar una carpeta" },
+  // #101: a question is not a tool run — the chip says who is waiting.
+  "perch.toolNameAskUser": { en: "Question for you", es: "Pregunta para ti" },
+  "perch.toolWaiting": { en: "waiting for you", es: "esperando tu respuesta" },
   // R1.2 PR 2: a turn's tool chips fold into one "See what happened" line (new mode).
   "perch.toolGroupSee": { en: "See what happened", es: "Ver qué pasó" },
   // Every step is done, but the model is still writing its reply.

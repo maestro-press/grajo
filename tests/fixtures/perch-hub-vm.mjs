@@ -209,6 +209,8 @@ export async function mountHub({ fetchImpl, storage, lang = "en", project = { id
     documentElement: makeFakeElement("html"),
     getElementById(id) { return els[id] || dynamic[id] || null; },
     createElement(tag) { return makeFakeElement(tag); },
+    /* The ask sheet's tick / info icons are SVG nodes (#101). */
+    createElementNS(_ns, tag) { return makeFakeElement(tag); },
     createTextNode(text) { const n = makeFakeElement("#text"); n.textContent = String(text == null ? "" : text); return n; },
     activeElement: null,
     querySelector() { return null; },

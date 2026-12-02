@@ -496,6 +496,16 @@ export function perchHubJs(lang = "en") {
   var ASK_SENDING='${tJs("perch.askSending", lang)}';
   var ASK_MULTI_HINT='${tJs("perch.askMultiHint", lang)}';
   var ASK_OTHER_PH='${tJs("perch.askOtherPlaceholder", lang)}';
+  /* #101: the question sheet's own words (owner copy, 2026-12-02). */
+  var ASK_STEP='${tJs("perch.askStep", lang)}';
+  var ASK_NEXT='${tJs("perch.askNext", lang)}';
+  var ASK_BACK='${tJs("perch.askBack", lang)}';
+  var ASK_SELECTED='${tJs("perch.askSelected", lang)}';
+  var ASK_CHOICES_HIDDEN='${tJs("perch.askChoicesHidden", lang)}';
+  var ASK_SHOW_CHOICES='${tJs("perch.askShowChoices", lang)}';
+  var ASK_NEED_ONE='${tJs("perch.askNeedOne", lang)}';
+  var ASK_NEED_MANY='${tJs("perch.askNeedMany", lang)}';
+  var ASK_NEED_MANY_ONE='${tJs("perch.askNeedManyOne", lang)}';
   var NO_ATTACHED_BOTS='${tJs("perch.noAttachedBots", lang)}';
   var MODEL_BOT_DEFAULT='${tJs("perch.modelBotDefault", lang)}';
   var MODEL_BOT_RESOLVES='${tJs("perch.modelBotResolves", lang)}';
@@ -561,6 +571,12 @@ export function perchHubJs(lang = "en") {
     edit:'${tJs("perch.toolNameEdit", lang)}', write:'${tJs("perch.toolNameWrite", lang)}',
     grep:'${tJs("perch.toolNameGrep", lang)}', find:'${tJs("perch.toolNameFind", lang)}',
     ls:'${tJs("perch.toolNameLs", lang)}' };
+  /* #101: a question is not a tool run. pi registers the tool as ask_user
+     (bridge.mjs appends exactly that name); the dash/camel spellings are here
+     so a different engine build still reads as a question, never as an id. */
+  var ASK_TOOL='${tJs("perch.toolNameAskUser", lang)}';
+  var ASK_TOOL_WAITING='${tJs("perch.toolWaiting", lang)}';
+  TOOL_N.ask_user=ASK_TOOL; TOOL_N['ask-user']=ASK_TOOL; TOOL_N.askUser=ASK_TOOL;
   /* R1.2 PR 2: the "See what happened" line (new mode only). */
   var TG_S={ see:'${tJs("perch.toolGroupSee", lang)}', running:TOOL_RUNNING,
     finishing:'${tJs("perch.toolGroupFinishing", lang)}',
@@ -3356,11 +3372,27 @@ export function perchHubJs(lang = "en") {
     }
     /* PR-A: the combined multi-question card gets its own layout. */
     if(card.method==='questions'){ renderAskCombined(pane,card); return; }
+    /* #101: the single-question cards wear the same sheet shape as the question
+       card — a head (title/message), a body (the controls, the only scroller)
+       and a foot (Cancel). Tapping an option still answers at once, exactly as
+       before: this is the card's shape, not its delivery. */
     var frame=document.createElement('div'); frame.className='ask-card';
-    if(card.title) frame.appendChild(line('ask-title',card.title));
-    if(card.message) frame.appendChild(line('ask-message',card.message));
+    var head=document.createElement('div'); head.className='ask-head';
+    if(card.title) head.appendChild(line('ask-title',card.title));
+    if(card.message) head.appendChild(line('ask-message',card.message));
+    if(head.children.length) frame.appendChild(head);
 
-    var controls=document.createElement('div'); controls.className='ask-controls';
+    var body=document.createElement('div'); body.className='ask-body';
+    var controls;
+    /* The options ARE the body (a button each, so a select card's first option
+       is the body's first child); an input card puts its field and Answer in
+       an .ask-controls wrapper inside it. */
+    if(card.method==='confirm'||card.method==='select'){
+      body.className='ask-body ask-controls'; controls=body;
+    } else {
+      controls=document.createElement('div'); controls.className='ask-controls';
+      body.appendChild(controls);
+    }
 
     if(card.method==='confirm'){
       var yes=document.createElement('button'); yes.type='button'; yes.textContent=ASK_CONFIRM;
@@ -3398,27 +3430,70 @@ export function perchHubJs(lang = "en") {
     }
 
     /* Every card gets a cancel: without it, a card whose options do not fit
-       the situation blocks the turn with no way out. */
-    var cancel=document.createElement('button'); cancel.type='button'; cancel.textContent=ASK_CANCEL;
+       the situation blocks the turn with no way out. It lives in the foot, so
+       it never scrolls away with the body. */
+    var cancel=document.createElement('button'); cancel.type='button'; cancel.className='quiet'; cancel.textContent=ASK_CANCEL;
     cancel.onclick=function(){ answerAsk(card,{cancelled:true}); };
-    controls.appendChild(cancel);
+    var foot=document.createElement('div'); foot.className='ask-foot';
+    foot.appendChild(cancel);
 
-    frame.appendChild(controls);
+    frame.appendChild(body);
+    frame.appendChild(foot);
     pane.appendChild(frame);
     syncAttn();                                /* Wave 1: say why the bot went quiet */
     pinTranscript();
   }
 
-  /* PR-A (audit item 5): the combined multi-question ask card. Renders every
-     question at once — optional header chip, question text, tappable options
-     (bold label + dim description), an "Other…" free-text field — behind ONE
-     Send-answers action. Submitting posts answers[] once; the engine replays
-     them into the child's blocking dialog queue (the answer dance). Mirrors
-     pi-lab's AskCard. Built with createElement/textContent only — never
-     innerHTML — and className (not classList) to match the rest of the file.
-     No async continuation lives here beyond answerAsk's own: the one POST is
-     answerAsk's (which already carries the mySid identity guard), and its
-     verdict only releases the Send lock below. */
+  /* ── #101 THE QUESTION SHEET ──────────────────────────────────────────────
+     Two small helpers shared by the question card. Display-only em-dash
+     cleanup (decision Q2): a bot's " — " reads as a comma and a bare em dash
+     as a hyphen, in a question's text and in an option's DESCRIPTION. An
+     option's LABEL is never touched: it is echoed back as the answer and the
+     engine matches it byte for byte against what pi sent. */
+  function askPlain(s){
+    return String(s==null?'':s).replace(/ \\u2014 /g,', ').replace(/\\u2014/g,'-');
+  }
+  /* The sheet's two inline stroke icons (never a font glyph, never markup):
+     the hint's info circle, and the tick that sits in a picked option's mark. */
+  function askIcon(kind){
+    var ns='http://www.w3.org/2000/svg';
+    var s=document.createElementNS(ns,'svg');
+    s.setAttribute('viewBox','0 0 24 24');
+    s.setAttribute('fill','none');
+    s.setAttribute('stroke','currentColor');
+    s.setAttribute('stroke-linecap','round');
+    s.setAttribute('aria-hidden','true');
+    s.setAttribute('focusable','false');
+    if(kind==='tick'){
+      s.setAttribute('class','ask-ico ask-tick');
+      s.setAttribute('stroke-width','3.2');
+      s.setAttribute('stroke-linejoin','round');
+      var tp=document.createElementNS(ns,'path'); tp.setAttribute('d','M5 12.5l4.5 4.5L19 7.5');
+      s.appendChild(tp);
+      return s;
+    }
+    s.setAttribute('class','ask-ico');
+    s.setAttribute('stroke-width','2');
+    var c=document.createElementNS(ns,'circle');
+    c.setAttribute('cx','12'); c.setAttribute('cy','12'); c.setAttribute('r','9.5'); s.appendChild(c);
+    var l=document.createElementNS(ns,'path'); l.setAttribute('d','M12 11v6'); s.appendChild(l);
+    var d=document.createElementNS(ns,'circle');
+    d.setAttribute('cx','12'); d.setAttribute('cy','7.5'); d.setAttribute('r','.7');
+    d.setAttribute('fill','currentColor'); d.setAttribute('stroke','none'); s.appendChild(d);
+    return s;
+  }
+
+  /* The multi-question ask card (#101). ONE question at a time behind ONE
+     Send-answers action: an optional header chip, the step line ("Question i
+     of n" and, for a multi-select question, its hint), the question text,
+     tappable options (bold label — echoed back byte-verbatim — plus a display
+     cleaned description), an "Other" free-text field and a hint line that says
+     what Send still needs. Submitting posts answers[] once; the engine replays
+     them into the child's blocking dialog queue (the answer dance). Built with
+     createElement/textContent only — never innerHTML — and className (not
+     classList) to match the rest of the file. No async continuation lives here
+     beyond answerAsk's own: the one POST is answerAsk's (which already carries
+     the mySid identity guard), and its verdict only releases the Send lock. */
   function renderAskCombined(pane,card){
     var qs=Array.isArray(card.questions)?card.questions:[];
     if(!qs.length&&!card.message){ syncAttn(); return; }
@@ -3436,68 +3511,186 @@ export function perchHubJs(lang = "en") {
       pinTranscript();
       return;
     }
-    /* The questions live in their own scroller (.ask-body) so that, when the
-       pane is short (a phone), the options scroll and the Send / Cancel foot
-       below stays on screen — css.js's "THE ASK PANE FITS ITS SPACE". */
+    /* ONE question at a time (decision Q1). The head carries the step line and
+       the question and never scrolls; .ask-body is the ONLY scroller; the foot
+       carries the hint and Back / Next / Send answers / Cancel and never
+       scrolls. Answers are kept across Back and Next, and the whole card still
+       posts answers[] ONCE, at the end (the answer dance is unchanged). */
+    var head=document.createElement('div'); head.className='ask-head';
+    var stepLine=document.createElement('div'); stepLine.className='ask-step';
+    /* A step change is announced: the line is a polite, atomic live region, so
+       the new "Question i of n" is read out when it changes. It carries no
+       word of its own — the announcement is the step line as it already is. */
+    stepLine.setAttribute('aria-live','polite');
+    stepLine.setAttribute('aria-atomic','true');
+    var stepWord=document.createElement('span'); stepWord.className='ask-stepword';
+    var multiWord=document.createElement('span'); multiWord.className='ask-multi';
+    stepLine.appendChild(stepWord); stepLine.appendChild(multiWord);
+    head.appendChild(stepLine);
+    var hdr=document.createElement('span'); hdr.className='ask-h'; hdr.hidden=true;
+    head.appendChild(hdr);
+    /* The question itself: a long one clamps to three lines and a tap expands
+       it. aria-expanded is the state — the card adds no word for it. */
+    var qBtn=document.createElement('button'); qBtn.type='button'; qBtn.className='ask-q';
+    qBtn.setAttribute('aria-expanded','false');
+    qBtn.onclick=function(){
+      qBtn.setAttribute('aria-expanded',qBtn.getAttribute('aria-expanded')==='true'?'false':'true');
+    };
+    head.appendChild(qBtn);
+    frame.appendChild(head);
     var qbody=document.createElement('div'); qbody.className='ask-body';
-    var sel=qs.map(function(){ return []; });
-    var other=qs.map(function(){ return ''; });
-    var otherInputs=[];                               /* the "Other" fields, so a strip can show */
-    var optBtns=qs.map(function(){ return []; });   /* per question: [{btn,label}] */
-    var sent=false;
-    var sendBtn=null;
+    var qd=document.createElement('div'); qd.className='ask-qb';
+    /* Typing your own answer folds the choices into this one row, so the
+       question and the field both stay above the keyboard. */
+    var fold=document.createElement('div'); fold.className='ask-fold'; fold.hidden=true;
+    var foldTxt=document.createElement('span'); foldTxt.className='ask-fold-txt';
+    var showBtn=document.createElement('button'); showBtn.type='button'; showBtn.className='ask-show';
+    showBtn.textContent=ASK_SHOW_CHOICES;
+    fold.appendChild(foldTxt); fold.appendChild(showBtn);
+    var opts=document.createElement('div'); opts.className='ask-opts';
+    var otherWrap=document.createElement('div'); otherWrap.className='ask-other-wrap';
+    var oi=document.createElement('input'); oi.type='text'; oi.className='ask-other';
+    otherWrap.appendChild(oi);
+    qd.appendChild(fold); qd.appendChild(opts); qd.appendChild(otherWrap);
+    qbody.appendChild(qd);
 
-    function ready(){
-      return qs.every(function(q,i){ return sel[i].length>0 || (other[i]&&other[i].trim()!==''); });
-    }
-    function repaint(qi){
-      optBtns[qi].forEach(function(ob){
-        ob.btn.className=(sel[qi].indexOf(ob.label)>=0)?'ask-opt sel':'ask-opt';
-      });
-    }
-    function refresh(){ if(sendBtn) sendBtn.disabled=(!ready()||sent); }
+    var sel=qs.map(function(){ return []; });          /* the labels picked, per question */
+    var other=qs.map(function(){ return ''; });        /* the "Other" text, per question */
+    var optBtns=[];                                    /* the CURRENT question's [{btn,mk,word,label}] */
+    var step=0, sent=false, typing=false, unfolded=false;
+    var sendBtn=null, backBtn=null;
 
-    qs.forEach(function(q,qi){
-      var qd=document.createElement('div'); qd.className='ask-q';
-      if(q.header){ var h=document.createElement('span'); h.className='ask-h'; h.textContent=String(q.header); qd.appendChild(h); }
-      var t=document.createElement('div'); t.className='ask-t'; t.textContent=(q.question==null?'':String(q.question));
-      if(q.multiSelect){ var mh=document.createElement('span'); mh.className='ask-multi'; mh.textContent=' '+ASK_MULTI_HINT; t.appendChild(mh); }
-      qd.appendChild(t);
-      var opts=document.createElement('div'); opts.className='ask-opts';
-      (Array.isArray(q.options)?q.options:[]).forEach(function(o){
+    function answered(i){ return sel[i].length>0 || !!(other[i]&&other[i].trim()!==''); }
+    function unanswered(){ var n=0; for(var i=0;i<qs.length;i++) if(!answered(i)) n++; return n; }
+    function ready(){ return unanswered()===0; }
+    function lastStep(){ return step>=qs.length-1; }
+    function currentOptions(){
+      var q=qs[step]; return (q&&Array.isArray(q.options))?q.options:[];
+    }
+    /* A picked option is never colour-only: a tick in its mark, a 2 px edge,
+       the word, and aria-pressed for a screen reader. */
+    function paintOpt(ob,picked){
+      ob.btn.className='ask-opt'+(qs[step]&&qs[step].multiSelect?' multi':'')+(picked?' sel':'');
+      ob.btn.setAttribute('aria-pressed',picked?'true':'false');
+      clearEl(ob.mk);
+      ob.word.textContent=picked?ASK_SELECTED:'';
+      if(picked) ob.mk.appendChild(askIcon('tick'));
+    }
+    function repaint(){
+      optBtns.forEach(function(ob){ paintOpt(ob,sel[step].indexOf(ob.label)>=0); });
+    }
+    function paintFold(){
+      var n=currentOptions().length;
+      var hide=typing&&!unfolded&&n>0;
+      foldTxt.textContent=ASK_CHOICES_HIDDEN.replace('{n}',String(n));
+      fold.hidden=!hide;
+      opts.hidden=hide;
+    }
+    /* What the foot says Send still needs. One question: its own sentence.
+       Several: how many are left, counted over the WHOLE card. */
+    function refresh(){
+      if(!sendBtn) return;
+      var n=unanswered();
+      var need=(qs.length>1)?(n===1?ASK_NEED_MANY_ONE:ASK_NEED_MANY.replace('{n}',String(n))):ASK_NEED_ONE;
+      hintTxt.textContent=n>0?need:'';
+      hint.hidden=n===0;
+      if(sent) return;                        /* the Send lock owns the label in flight */
+      sendBtn.textContent=lastStep()?(qs.length>1?ASK_SEND_ANSWERS:ASK_SEND_ANSWER):ASK_NEXT;
+      var can=lastStep()?ready():answered(step);
+      sendBtn.setAttribute('aria-disabled',can?'false':'true');
+    }
+    /* Not ready: Send sends nothing and moves focus to the first unanswered
+       question (jumping back a step when that one is behind us). */
+    function focusFirstUnanswered(){
+      var i=0; while(i<qs.length&&answered(i)) i++;
+      if(i>=qs.length) i=step;
+      if(i!==step){ step=i; paint(); }
+      if(qBtn.focus) qBtn.focus();
+    }
+    /* Redraws the head and the body for the CURRENT question. Every option
+       button is rebuilt here, so a step change never leaves the previous
+       question's handlers behind. Back is NOT rebuilt: it keeps its node and
+       its place in the tab order and is only hidden on the first step.
+       Returns focus to the button that moved the step (Back or Next) while it
+       is still on screen, and otherwise to the new question's first option, so
+       a step change never drops the operator's place back to <body>. */
+    function paint(refocus){
+      var q=qs[step]||{};
+      var many=qs.length>1;
+      stepWord.textContent=ASK_STEP.replace('{i}',String(step+1)).replace('{n}',String(qs.length));
+      stepWord.hidden=!many;
+      multiWord.textContent=q.multiSelect?ASK_MULTI_HINT:'';
+      multiWord.hidden=!q.multiSelect;
+      stepLine.hidden=!(many||q.multiSelect);
+      hdr.textContent=(q.header==null?'':String(q.header));
+      hdr.hidden=hdr.textContent==='';
+      qBtn.textContent=askPlain(q.question);
+      qBtn.setAttribute('aria-expanded','false');      /* a new question starts clamped */
+      clearEl(opts);
+      optBtns=[];
+      currentOptions().forEach(function(o){
         var label=(o&&o.label!=null)?String(o.label):'';
         var b=document.createElement('button'); b.type='button'; b.className='ask-opt';
-        var lb=document.createElement('b'); lb.textContent=label; b.appendChild(lb);
-        if(o&&o.description){ var sp=document.createElement('span'); sp.textContent=String(o.description); b.appendChild(sp); }
+        var mk=document.createElement('span'); mk.className='ask-mk';
+        var lbx=document.createElement('span'); lbx.className='ask-lb';
+        /* The LABEL goes in byte-verbatim: it is echoed back as the answer and
+           matched exactly by pi. Only the description is display-cleaned. */
+        var lb=document.createElement('b'); lb.textContent=label; lbx.appendChild(lb);
+        if(o&&o.description){
+          var sp=document.createElement('span'); sp.className='ask-desc';
+          sp.textContent=askPlain(o.description); lbx.appendChild(sp);
+        }
+        var word=document.createElement('span'); word.className='ask-selword';
+        b.appendChild(mk); b.appendChild(lbx); b.appendChild(word);
+        var ob={ btn:b, mk:mk, word:word, label:label };
+        paintOpt(ob,sel[step].indexOf(label)>=0);
         b.onclick=function(){
           if(sent) return;
           if(q.multiSelect){
-            var ix=sel[qi].indexOf(label);
-            if(ix>=0) sel[qi].splice(ix,1); else sel[qi].push(label);
+            var ix=sel[step].indexOf(label);
+            if(ix>=0) sel[step].splice(ix,1); else sel[step].push(label);
           } else {
-            sel[qi]=(sel[qi].indexOf(label)>=0)?[]:[label];
+            sel[step]=(sel[step].indexOf(label)>=0)?[]:[label];
           }
-          repaint(qi); refresh();
+          repaint(); refresh();
         };
         opts.appendChild(b);
-        optBtns[qi].push({btn:b,label:label});
+        optBtns.push(ob);
       });
-      qd.appendChild(opts);
-      var oi=document.createElement('input'); oi.type='text'; oi.className='ask-other'; oi.placeholder=ASK_OTHER_PH;
-      oi.oninput=function(){ other[qi]=oi.value; refresh(); };
-      qd.appendChild(oi);
-      otherInputs.push(oi);
-      qbody.appendChild(qd);
-    });
-    frame.appendChild(qbody);
+      oi.value=other[step]||'';
+      oi.placeholder=ASK_OTHER_PH;
+      typing=false; unfolded=false;
+      backBtn.hidden=!(step>0);            /* on the first step there is nowhere back to */
+      paintFold();
+      refresh();
+      if(!refocus) return;
+      var target=(refocus.parentNode&&!refocus.hidden)?refocus:null;
+      if(!target&&optBtns.length) target=optBtns[0].btn;
+      if(!target) target=qBtn;
+      if(target&&target.focus) target.focus();
+    }
+
+    oi.oninput=function(){ other[step]=oi.value; refresh(); };
+    oi.onfocus=function(){ typing=true; paintFold(); };
+    oi.onblur=function(){ typing=false; unfolded=false; paintFold(); };
+    showBtn.onclick=function(){ unfolded=true; paintFold(); };
 
     var foot=document.createElement('div'); foot.className='ask-foot';
+    var hint=document.createElement('div'); hint.className='ask-hint';
+    hint.appendChild(askIcon('info'));
+    var hintTxt=document.createElement('span'); hint.appendChild(hintTxt);
+    foot.appendChild(hint);
+    var btns=document.createElement('div'); btns.className='ask-btns';
     sendBtn=document.createElement('button'); sendBtn.type='button'; sendBtn.className='ask-send primary';
     sendBtn.textContent=(qs.length>1?ASK_SEND_ANSWERS:ASK_SEND_ANSWER);
-    sendBtn.disabled=true;
+    sendBtn.setAttribute('aria-disabled','true');
+    backBtn=document.createElement('button'); backBtn.type='button'; backBtn.className='quiet';
+    backBtn.textContent=ASK_BACK;
+    backBtn.hidden=true;                   /* in the DOM from the start, shown from step 2 */
+    backBtn.onclick=function(){ if(sent) return; if(step>0){ step--; paint(backBtn); } };
     /* One submit for every question; "ack" is the paste warning's choice for the whole card. */
     function submitAnswers(ack){
-      sent=true; sendBtn.disabled=true;
+      sent=true; sendBtn.setAttribute('aria-disabled','true');
       /* The label this button already had, captured before the swap: a send
          that never landed puts it back, so the card never invents new wording. */
       var wasLabel=sendBtn.textContent;
@@ -3512,7 +3705,7 @@ export function perchHubJs(lang = "en") {
         /* A delivered answer retires the card, so the lock may stay: there is
            nothing left to tap. One that never landed leaves the card drawn and
            pi still blocked on it (#273), so the lock must come off — otherwise
-           the operator is stuck on "Sending…" with a disabled Send and a Cancel
+           the operator is stuck on "Sending…" with a locked Send and a Cancel
            that returns early, and the turn waits forever. */
         if(delivered) return;
         sent=false;
@@ -3521,7 +3714,14 @@ export function perchHubJs(lang = "en") {
       });
     }
     sendBtn.onclick=function(){
-      if(!ready()||sent) return;
+      if(sent) return;
+      /* The field is the card's one free text: read it before judging. */
+      if(oi&&oi.value!=null) other[step]=oi.value;
+      /* Not answered yet: nothing is sent and nothing advances; the operator
+         lands on the question that still needs them. */
+      if(!answered(step)){ focusFirstUnanswered(); return; }
+      if(!lastStep()){ step++; paint(sendBtn); return; }
+      if(!ready()){ focusFirstUnanswered(); return; }
       /* Credential card (B2): the "Other" fields are free text, so the same warning runs before
          the one submit. "Remove it" strips them here and stays on the card. */
       var bad=null;
@@ -3532,20 +3732,22 @@ export function perchHubJs(lang = "en") {
         for(var j=0;j<qs.length;j++){
           if(!other[j]||!secretWarnNeeded(other[j])) continue;
           other[j]=secStrip(other[j]).text;
-          if(otherInputs[j]) otherInputs[j].value=other[j];
         }
+        if(oi) oi.value=other[step]||'';
         refresh();
       });
     };
     var cancel=document.createElement('button'); cancel.type='button'; cancel.className='quiet'; cancel.textContent=ASK_CANCEL;
     cancel.onclick=function(){ if(sent) return; answerAsk(card,{cancelled:true}); };
-    foot.appendChild(sendBtn); foot.appendChild(cancel);
+    btns.appendChild(backBtn); btns.appendChild(sendBtn); btns.appendChild(cancel);
+    foot.appendChild(btns);
+    frame.appendChild(qbody);
     frame.appendChild(foot);
 
     pane.appendChild(frame);
     syncAttn();
     pinTranscript();
-    refresh();
+    paint();
   }
 
   function attachFile(file){
@@ -4293,7 +4495,9 @@ export function perchHubJs(lang = "en") {
        in this transcript. */
     name.textContent=(typeof toolDisplayName==='function')?toolDisplayName(d&&d.name):String((d&&d.name)||'?');
     chip.setAttribute('title',String((d&&d.name)||''));
-    var status=document.createElement('span'); status.textContent=TOOL_RUNNING;
+    var status=document.createElement('span');
+    /* #101: a question's chip says who is waiting, not that a command runs. */
+    status.textContent=/^ask[_-]?user$/i.test(String((d&&d.name)||''))?ASK_TOOL_WAITING:TOOL_RUNNING;
     chip.appendChild(spin); chip.appendChild(name); chip.appendChild(status);
     var details=document.createElement('div'); details.className='tool-details'; details.hidden=true;
     if(d&&d.argsText!=null){

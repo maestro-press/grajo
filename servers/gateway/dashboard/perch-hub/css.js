@@ -296,30 +296,64 @@ border-collapse:collapse;margin:0 0 8px;font-size:13px}
 #perch-hub-root .what.md th{background:var(--sky);font-weight:600}
 #perch-hub-root .what.md img{max-width:100%;height:auto}
 #perch-hub-root .note{color:var(--dim);font-size:12.5px;font-style:italic}
-#perch-hub-root .ask-card{border:1px solid var(--line);border-radius:10px;padding:11px 12px;display:grid;gap:8px;background:var(--sky)}
+#perch-hub-root .ask-card{border:1px solid var(--line);border-bottom:none;border-radius:14px 14px 0 0;padding:0;display:flex;flex-direction:column;min-height:0;gap:0;background:var(--card);box-shadow:0 -4px 16px rgba(0,0,0,.08)}
+#perch-hub-root .ask-card > .ask-message{padding:11px 12px 0;white-space:pre-wrap}
 #perch-hub-root .ask-title{font-weight:600}
 #perch-hub-root .ask-message{white-space:pre-wrap}
 #perch-hub-root .ask-expired{font-size:.85rem;color:var(--dim);font-style:italic}
+#perch-hub-root .ask-card-expired{background:var(--sky);border:1px solid var(--line);border-radius:10px;padding:11px 12px;display:grid;gap:8px}
 #perch-hub-root .ask-controls{display:flex;flex-wrap:wrap;gap:6px}
-/* PR-A (audit item 5): the combined multi-question ask card. One card carries
-   up to four questions, each with tappable options (bold label + dim
-   description), an "Other…" free-text field, and ONE Send-answers action —
-   pi-lab's AskCard layout, in the hub's palette. All selectors scoped to
-   #perch-hub-root (the page test forbids bare ones). */
-#perch-hub-root .ask-combined{gap:13px}
-#perch-hub-root .ask-q{display:grid;gap:7px}
+/* #101 QUESTION CARDS (owner-approved design, 2026-12-02). ONE docked sheet for
+   every card type: a head (step line + question — never scrolls), a body
+   (choices + Other, the ONLY scroller) and a foot (hint + Back/Next/Send and
+   Cancel — never scrolls). Nothing here is shown by colour alone: a picked
+   option has a tick in its mark, a 2 px edge and the word "Selected".
+   All selectors scoped to #perch-hub-root (the page test forbids bare ones). */
+#perch-hub-root .ask-head{flex:0 0 auto;padding:10px 12px 6px;border-bottom:1px solid var(--line);display:grid;gap:4px}
+#perch-hub-root .ask-step{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:12.5px;color:var(--dim)}
+#perch-hub-root .ask-step[hidden]{display:none}
 #perch-hub-root .ask-h{justify-self:start;font-size:11px;text-transform:uppercase;letter-spacing:.07em;font-weight:700;color:var(--teal);background:var(--teal-soft);border-radius:6px;padding:2px 8px}
-#perch-hub-root .ask-t{font-weight:600;line-height:1.35}
+#perch-hub-root .ask-h[hidden]{display:none}
+/* The question: a button, because a long one clamps to three lines and a tap
+   expands it (aria-expanded is the state; there is no extra word for it). */
+#perch-hub-root .ask-q{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+width:100%;min-height:0;padding:0;border:none;background:none;text-align:left;font-family:inherit;
+font-size:15px;font-weight:650;line-height:1.35;color:var(--ink);cursor:pointer}
+#perch-hub-root .ask-q[aria-expanded="true"]{display:block;overflow:visible;-webkit-line-clamp:none}
+#perch-hub-root .ask-q:focus-visible{outline:2px solid var(--teal);outline-offset:2px}
 #perch-hub-root .ask-multi{font-weight:400;color:var(--dim);font-size:12.5px}
+#perch-hub-root .ask-qb{display:grid;gap:6px;min-width:0}
 #perch-hub-root .ask-opts{display:grid;gap:6px}
-#perch-hub-root .ask-opt{display:grid;gap:2px;text-align:left;padding:9px 12px;min-height:44px}
-#perch-hub-root .ask-opt b{font-weight:600}
-#perch-hub-root .ask-opt span{color:var(--dim);font-size:12.5px;font-weight:400}
-#perch-hub-root .ask-opt.sel{border-color:var(--teal);background:var(--teal-soft)}
+#perch-hub-root .ask-opts[hidden]{display:none}
+#perch-hub-root .ask-opt{display:flex;align-items:flex-start;gap:10px;width:100%;text-align:left;
+min-height:46px;padding:9px 12px;background:var(--card);color:var(--ink);font-family:inherit;border:1px solid var(--line);border-radius:12px}
+#perch-hub-root .ask-opt.sel{border:2px solid var(--teal);background:var(--teal-soft)}
 #perch-hub-root .ask-opt.sel b{color:var(--teal)}
-#perch-hub-root .ask-foot{display:flex;gap:8px;align-items:center}
-#perch-hub-root .ask-send{flex:1}
-#perch-hub-root .ask-send:disabled{opacity:.45;cursor:default}
+#perch-hub-root .ask-mk{flex:none;width:20px;height:20px;margin-top:1px;border:2px solid var(--wire);border-radius:50%;display:grid;place-items:center}
+#perch-hub-root .ask-opt.multi .ask-mk{border-radius:5px}
+#perch-hub-root .ask-opt.sel .ask-mk{border-color:var(--teal);background:var(--teal);color:var(--card)}
+#perch-hub-root .ask-lb{display:grid;gap:2px;min-width:0}
+#perch-hub-root .ask-opt b{font-weight:600}
+#perch-hub-root .ask-desc{color:var(--dim);font-size:12.5px;font-weight:400}
+#perch-hub-root .ask-selword{margin-left:auto;flex:none;font-size:12px;font-weight:700;color:var(--teal)}
+#perch-hub-root .ask-ico{flex:none;width:14px;height:14px}
+/* Typing your own answer folds the choices into this one row, so the question
+   and the field both stay above the keyboard. */
+#perch-hub-root .ask-fold{display:flex;align-items:center;justify-content:space-between;gap:8px;
+font-size:13px;border:1px dashed var(--wire);border-radius:10px;padding:8px 10px}
+#perch-hub-root .ask-fold[hidden]{display:none}
+#perch-hub-root .ask-show{border:none;background:none;padding:0;min-height:0;font-family:inherit;font-size:13px;font-weight:700;color:var(--ink);text-decoration:underline}
+#perch-hub-root .ask-other-wrap{min-width:0}
+#perch-hub-root .ask-other{width:100%;min-height:44px;font-size:16px;background:var(--card);border:1px solid var(--wire);border-radius:12px;padding:9px 12px}
+#perch-hub-root .ask-other:focus{border:2px solid var(--teal)}
+#perch-hub-root .ask-foot{display:grid;gap:6px;flex:0 0 auto;padding:6px 12px calc(10px + max(0px, env(safe-area-inset-bottom, 0px)));border-top:1px solid var(--line)}
+#perch-hub-root .ask-hint{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink)}
+#perch-hub-root .ask-hint[hidden]{display:none}
+#perch-hub-root .ask-btns{display:flex;gap:8px;align-items:center}
+#perch-hub-root .ask-send{flex:1;min-height:46px}
+/* Send never LOOKS disabled: aria-disabled carries the state and the hint line
+   above says what is missing, so the button keeps full contrast at all times. */
+#perch-hub-root .ask-foot .quiet{min-height:46px;padding:0 14px}
 /* THE ASK PANE FITS ITS SPACE (2026-10-02, Casey's Pixel 9a report). #perch-ask
    is a flex child of the #perch-tab-chat column, between the transcript and
    the composer. Before this it had no rule at all, so it kept the flex default
@@ -334,9 +368,8 @@ border-collapse:collapse;margin:0 0 8px;font-size:13px}
    ask_user blocks the turn, so it must not scroll away inside the
    transcript), but let the pane SHRINK. min-height:0 lets it give up height
    only when the column is out of room — on a desktop it fits and nothing
-   moves — and inside it the questions scroll while the Send answer / Cancel
-   foot stays put. The single-question cards (confirm/select/input) have no
-   separate foot; the whole card scrolls inside the pane there. */
+   moves — and inside it the choices scroll (#101: .ask-body is the ONLY
+   scroller) while the foot with Send answer / Cancel stays put. */
 #perch-ask{flex:0 1 auto;min-height:0;display:flex;flex-direction:column}
 /* ...but never below the foot plus a row of options: on a landscape phone
    (915x412) there is no room at all once the banner and composer are placed,
@@ -350,10 +383,24 @@ border-collapse:collapse;margin:0 0 8px;font-size:13px}
   #perch-hub-root .attn-banner{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;padding:6px 12px}
   #perch-hub-root #perch-composer textarea{min-height:44px}
 }
-#perch-hub-root #perch-ask > .ask-card{min-height:0;overflow-y:auto;overscroll-behavior:contain}
+#perch-hub-root #perch-ask > .ask-card{min-height:0;overflow:hidden}
 #perch-hub-root #perch-ask > .ask-combined{display:flex;flex-direction:column;overflow:hidden}
-#perch-hub-root .ask-body{display:grid;gap:13px;flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+#perch-hub-root .ask-body{display:grid;gap:6px;flex:0 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 #perch-hub-root .ask-combined .ask-foot{flex-shrink:0}
+/* While the on-screen keyboard is up, the banner and the transcript give their
+   room to the card (the choices are folded into one row by the client), so the
+   question and the field both stay above the keyboard. */
+body[data-perch-kb] #perch-hub-root .attn-banner{display:none}
+body[data-perch-kb] #perch-hub-root #perch-transcript{min-height:0}
+/* A phone on its side (915x412) is the one place the pane's floor is smaller
+   than the head plus the foot: there the card scrolls AS A WHOLE rather than
+   clipping its foot (the pre-existing backstop), and the body keeps a row of
+   choices so the question is never squeezed out. Every other size is the one
+   docked sheet: only .ask-body scrolls. */
+@media (max-height:500px){
+  #perch-hub-root #perch-ask > .ask-card{overflow-y:auto}
+  #perch-hub-root .ask-body{min-height:96px}
+}
 /* Credential card (spec 10): the password card's own pane under the ask pane. It never
    scrolls away with the transcript, every target is 44 px, the field's 16 px text stops iOS
    zooming on focus, and a long bot label wraps instead of widening the column. */
@@ -605,8 +652,9 @@ border:0;border-bottom:1px solid var(--line);border-radius:0;background:none;col
 /* Wave 1: the attention banner (html.js's #perch-attn). [hidden] on an id
    with its own display rule needs the attribute selector to outrank it —
    (1,1,0) over (1,0,0), same discipline as the tab sections. */
-#perch-hub-root .attn-banner{display:flex;align-items:center;gap:8px;background:var(--teal-soft);border:1px solid var(--attn);color:var(--attn);border-radius:10px;padding:9px 12px;font-size:13px;font-weight:500;margin:8px 0 0;flex-shrink:0}
+#perch-hub-root .attn-banner{display:flex;align-items:center;gap:8px;background:var(--card);border:1.5px solid var(--ink);color:var(--ink);border-radius:10px;padding:8px 12px;font-size:13px;font-weight:600;margin:8px 0 0;flex-shrink:0}
 #perch-hub-root .attn-banner[hidden]{display:none}
+#perch-hub-root .attn-ico{width:18px;height:18px;flex:none;stroke:currentColor}
 #perch-back{align-self:flex-start}
 #perch-hub-root .perch-ident{min-width:0}
 /* Queue item 13 (plan 2026-10-14 rev 2): on phones and tablets the CHAT view

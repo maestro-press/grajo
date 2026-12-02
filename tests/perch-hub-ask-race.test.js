@@ -323,13 +323,38 @@ test("answerAsk resolves whether the answer was DELIVERED: true on 200 and 409, 
 
 // ---- the combined (multi-question) card, mounted with the REAL answerAsk ---
 
-/** A minimal element: what the card builder touches (appendChild, className,
- *  textContent, value, disabled, onclick/oninput). */
+/** A minimal element: what the card builder touches (appendChild/removeChild/
+ *  insertBefore, className, textContent, value, attributes, hidden,
+ *  onclick/oninput, focus). #101 moved the card onto attributes
+ *  (aria-expanded / aria-pressed / aria-disabled), so a bare `disabled` field
+ *  is no longer how its state is read. */
 function El(tag) {
   this.tag = tag; this.children = []; this.className = ""; this.textContent = "";
   this.value = ""; this.placeholder = ""; this.type = ""; this.disabled = false;
+  this.hidden = false; this.parentNode = null; this._attrs = {};
 }
-El.prototype.appendChild = function (c) { this.children.push(c); return c; };
+El.prototype.appendChild = function (c) { this.children.push(c); if (c) c.parentNode = this; return c; };
+El.prototype.removeChild = function (c) {
+  const i = this.children.indexOf(c);
+  if (i >= 0) this.children.splice(i, 1);
+  if (c) c.parentNode = null;
+  return c;
+};
+El.prototype.insertBefore = function (n, ref) {
+  const i = ref ? this.children.indexOf(ref) : -1;
+  if (i < 0) this.children.push(n); else this.children.splice(i, 0, n);
+  if (n) n.parentNode = this;
+  return n;
+};
+El.prototype.setAttribute = function (k, v) { this._attrs[k] = String(v); };
+El.prototype.getAttribute = function (k) {
+  return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+};
+El.prototype.removeAttribute = function (k) { delete this._attrs[k]; };
+El.prototype.focus = function () { this._focused = true; };
+Object.defineProperty(El.prototype, "firstChild", {
+  get() { return this.children[0] || null; },
+});
 
 /** Depth-first collect of descendants matching `pred`. */
 function walk(node, pred, out = []) {
@@ -369,15 +394,21 @@ async function mountCombinedAsk() {
     calls.push(entry);
     return entry.done;
   };
-  const documentStub = { createElement: (tag) => new El(tag) };
+  const documentStub = {
+    createElement: (tag) => new El(tag),
+    createElementNS: (_ns, tag) => new El(tag),   /* the sheet's tick/info icons */
+  };
 
   const wrapper = new Function(
     "perchApi", "current", "answerPayloadFor", "el", "clearEl", "syncAttn", "appendNote",
     "document", "line", "pinTranscript",
     "ASK_EXPIRED", "ASK_STALE", "ASK_CANCEL", "ASK_SEND_ANSWERS", "ASK_SEND_ANSWER",
     "ASK_SENDING", "ASK_MULTI_HINT", "ASK_OTHER_PH",
+    "ASK_STEP", "ASK_NEXT", "ASK_BACK", "ASK_SELECTED", "ASK_CHOICES_HIDDEN",
+    "ASK_SHOW_CHOICES", "ASK_NEED_ONE", "ASK_NEED_MANY", "ASK_NEED_MANY_ONE",
     "secretWarnNeeded", "secretWarnDraw", "secStrip",
-    "var askShown=null;\n" + fn("answerAsk") + "\n" + fn("renderAskCombined") + "\n" +
+    "var askShown=null;\n" + fn("answerAsk") + "\n" + fn("askPlain") + "\n" +
+    fn("askIcon") + "\n" + fn("renderAskCombined") + "\n" +
     "return { answerAsk: answerAsk, renderAskCombined: renderAskCombined, " +
     "shown: function(){ return askShown; }, setShown: function(c){ askShown=c; } };"
   );
@@ -385,7 +416,7 @@ async function mountCombinedAsk() {
     perchApi, current,
     (card, choice) => Object.assign({ requestId: card && card.requestId }, choice),
     (id) => (id === "perch-ask" ? pane : null),
-    (node) => { state.clears++; if (node) node.children.length = 0; },
+    (node) => { if (node === pane) state.clears++; if (node) node.children.length = 0; },
     () => { state.syncs++; },
     (note) => { state.notes.push(note); },
     documentStub,
@@ -393,24 +424,36 @@ async function mountCombinedAsk() {
     () => {},
     "ASK_EXPIRED", "ASK_STALE", "Cancel", "Send answers", "Send answer", "Sending",
     "multi-hint", "Other…",
+    "Question {i} of {n}", "Next", "Back", "Selected", "{n} choices hidden while you type",
+    "Show choices", "Pick an option or type your own answer to send.",
+    "{n} questions left before you can send.", "1 question left before you can send.",
     () => false, () => {}, (v) => ({ text: v })
   );
 
   return { pane, current, calls, state, api };
 }
 
-/** Render COMBINED_CARD, answer both questions with a real option tap, and
- *  hand back the Send and Cancel buttons the card drew. */
+/** Render COMBINED_CARD and answer BOTH questions with real option taps, the
+ *  way the sheet now takes them: one question at a time — Q1 on the first
+ *  step, Next, Q2 on the last — and hand back the primary action and Cancel as
+ *  the card leaves them (on its last step). */
 function renderAnsweredCombined(h) {
   h.api.renderAskCombined(h.pane, COMBINED_CARD);
   const send = byCls(h.pane, "ask-send")[0];
   const cancel = walk(h.pane, (n) => n.tag === "button" && n.textContent === "Cancel")[0];
-  assert.ok(send, "the card drew its ONE send action");
-  assert.ok(cancel, "and its cancel");
-  const opts = byCls(h.pane, "ask-opt");
+  assert.ok(send, "the card drew its ONE primary action");
+  assert.ok(cancel, "and its cancel — present on every step");
+  let opts = byCls(h.pane, "ask-opt");
+  assert.equal(opts.length, 2, "one question at a time: only Q1's options are on screen");
   opts[0].onclick();                      // Q1: Session
-  opts[2].onclick();                      // Q2: a
-  assert.equal(send.disabled, false, "precondition: every question is answered, so Send is live");
+  assert.equal(send.textContent, "Next", "a middle step's action is Next");
+  send.onclick();                         // → question 2
+  opts = byCls(h.pane, "ask-opt");
+  assert.equal(opts.length, 2, "Q2's options replaced Q1's — same card, next step");
+  opts[0].onclick();                      // Q2: a
+  assert.equal(send.textContent, "Send answers", "the last step's action is Send answers");
+  assert.equal(send.getAttribute("aria-disabled"), "false",
+    "precondition: every question is answered, so Send is live");
   return { send, cancel };
 }
 
@@ -422,7 +465,7 @@ test("a combined card whose send never landed unlocks: sent is false again, Send
 
   send.onclick();
   assert.equal(h.calls.length, 1, "the answers went out as one POST");
-  assert.equal(send.disabled, true, "in flight: Send is locked");
+  assert.equal(send.getAttribute("aria-disabled"), "true", "in flight: Send is locked");
   assert.equal(send.textContent, "Sending", "and says so");
 
   // fetch() itself rejected (dropped socket, tunnel, gateway restart).
@@ -430,7 +473,8 @@ test("a combined card whose send never landed unlocks: sent is false again, Send
   await flush();
 
   assert.equal(h.pane.children.length, 1, "the card stays on screen — pi is still blocked on it");
-  assert.equal(send.disabled, false, "and Send is tappable again, so the answer can be retried");
+  assert.equal(send.getAttribute("aria-disabled"), "false",
+    "and Send is tappable again, so the answer can be retried");
   assert.equal(send.textContent, label,
     "restored to the label it HAD — never a new string, and never left on the sending label");
 
@@ -456,7 +500,8 @@ test("a combined card whose send got a 5xx unlocks too: Send re-enabled with its
   await flush();
 
   assert.equal(h.pane.children.length, 1, "a 5xx keeps the card, exactly as #273 made it");
-  assert.equal(send.disabled, false, "but not locked: a server hiccup must not brick the card");
+  assert.equal(send.getAttribute("aria-disabled"), "false",
+    "but not locked: a server hiccup must not brick the card");
   assert.equal(send.textContent, label, "the label it had before the send is back");
 
   // A retry is a fresh POST with the same answers, not a dead button.
@@ -472,6 +517,36 @@ test("a combined card whose send got a 5xx unlocks too: Send re-enabled with its
 
   cancel.onclick();
   assert.equal(h.calls.length, 2, "while the retry IS in flight the lock still holds — Cancel stays inert");
+});
+
+// A Send that is already in flight must not post twice: the card sets its lock
+// (sent) before the POST leaves and the button cannot be reached into again
+// while answerAsk's promise is unresolved. The lock is the SAME one the
+// retry tests above rely on, seen from the tap side: after a failed delivery it
+// is released, so one more tap posts the answers again.
+test("a second Send while the first is still in flight posts nothing; after a failed delivery one more click posts again", async () => {
+  const h = await mountCombinedAsk();
+  const { send } = renderAnsweredCombined(h);
+
+  send.onclick();
+  assert.equal(h.calls.length, 1, "the first tap posts the answers[]");
+  assert.equal(send.textContent, "Sending", "and the card says so");
+
+  // The answerAsk promise is still unresolved: this is a double tap, not a retry.
+  send.onclick();
+  send.onclick();
+  assert.equal(h.calls.length, 1, "two more taps while the POST is in flight post NOTHING");
+  assert.equal(send.getAttribute("aria-disabled"), "true", "the lock still holds");
+
+  // Delivered nothing (dropped socket): the lock releases, exactly as above.
+  h.calls[0].resolve({ ok: false, status: 0, j: null });
+  await flush();
+  assert.equal(send.getAttribute("aria-disabled"), "false", "precondition: the failure released the lock");
+
+  send.onclick();
+  assert.equal(h.calls.length, 2, "after a failed delivery one more click posts again");
+  assert.deepEqual(h.calls[1].payload, h.calls[0].payload,
+    "the same answers, as a second — and only a second — POST");
 });
 
 test("a combined card whose send DID land retires exactly as before", async () => {

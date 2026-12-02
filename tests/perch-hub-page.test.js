@@ -572,7 +572,13 @@ test("the attention banner ships hidden, inside the chat tab, above the transcri
   const attn = html.indexOf('id="perch-attn"');
   const tr = html.indexOf('id="perch-transcript"');
   assert.ok(chatTab < attn && attn < tr, "it sits above the transcript, inside the chat tab");
-  assert.ok(/⚠ [^<]+</.test(html.slice(attn, tr)), "and it carries a visible sentence");
+  // #101: a question icon + the words. The old ⚠ read as an error, and a
+  // banner whose meaning is a colour is not allowed.
+  const seg = html.slice(attn, tr);
+  assert.match(seg, /<svg class="attn-ico"/, "the banner carries a question-mark icon");
+  assert.match(seg, /aria-hidden="true"/, "the icon is decoration — the words carry the meaning");
+  assert.match(seg, /<span>Waiting for your answer\. The question is below\.<\/span>/, "and a visible sentence");
+  assert.doesNotMatch(seg, /⚠/, "no warning glyph on a question");
 });
 
 test("the Wave-1 CSS: grow ceiling, copy chrome, banner [hidden] discipline", async () => {

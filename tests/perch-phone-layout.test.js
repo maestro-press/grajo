@@ -188,7 +188,7 @@ const ASK_GEOMETRY = `(function(){
   function hit(e){ var b=e.getBoundingClientRect(); var x=b.left+b.width/2, y=b.top+b.height/2;
     var t=document.elementFromPoint(x,y); return !!t&&(t===e||e.contains(t)); }
   var send=document.querySelector('#perch-ask .ask-send');
-  var cancel=document.querySelector('#perch-ask .ask-foot .quiet');
+  var cancel=document.querySelector('#perch-ask .ask-foot .ask-btns .quiet:last-child');
   var tc=document.getElementById('perch-tab-chat');
   var tr=document.getElementById('perch-transcript');
   var body=document.querySelector('#perch-ask .ask-body');
@@ -198,7 +198,8 @@ const ASK_GEOMETRY = `(function(){
     ask:box(document.getElementById('perch-ask')), composer:box(document.getElementById('perch-composer')),
     tabs:box(document.getElementById('perch-tabs')), transcriptH:tr.getBoundingClientRect().height,
     tabChatOverflow:tc.scrollHeight-tc.clientHeight, contentBodyScroll:cb.scrollHeight-cb.clientHeight,
-    bodyScrolls:body.scrollHeight>body.clientHeight+1 });
+    bodyScrolls:body.scrollHeight>body.clientHeight+1, bodyOver:body.scrollHeight-body.clientHeight,
+    cardOver:document.querySelector('#perch-ask > .ask-card').scrollHeight-document.querySelector('#perch-ask > .ask-card').clientHeight });
 })()`;
 
 // 412x760 is the Pixel 9a's portrait viewport with the browser's own bars
@@ -228,8 +229,137 @@ test("live @1280x900: the desktop card is untouched — full height, nothing scr
   if (!available) return t.skip("no CDP endpoint at " + CDP);
   const m = await measure(1280, 900, ASK_GEOMETRY);
   assert.equal(m.sendHit, true);
-  assert.equal(m.bodyScrolls, false, "the desktop card must show every option without an inner scroll");
+  assert.equal(m.bodyScrolls, false, "the desktop card must show every option without an inner scroll: " + JSON.stringify(m));
   assert.equal(m.contentBodyScroll, 0);
+});
+
+// ─── #101: the question sheet, at the two sizes the owner reviewed ────────
+// One docked sheet: head (step line + question) and foot (hint + buttons)
+// never scroll, the body is the ONLY scroller. The card itself never scrolls.
+const SHEET_GEOMETRY = `(function(){
+  function box(e){ var b=e.getBoundingClientRect(); return {top:b.top,bottom:b.bottom,h:b.height}; }
+  function hit(e){ if(!e) return false; var b=e.getBoundingClientRect();
+    var x=b.left+b.width/2, y=b.top+b.height/2;
+    if(y<0||y>innerHeight||x<0||x>innerWidth) return false;
+    var t=document.elementFromPoint(x,y); return !!t&&(t===e||e.contains(t)); }
+  function reach(e, scrollers){ for(var i=0;i<scrollers.length;i++){ var s=scrollers[i];
+    if(!s) continue; var st=s.scrollTop;
+    s.scrollTop=0; if(hit(e)){ s.scrollTop=st; return true; }
+    s.scrollTop=s.scrollHeight; var b=hit(e);
+    s.scrollTop=st; if(b) return true; }
+    return false; }
+  var card=document.querySelector('#perch-ask > .ask-card');
+  var head=document.querySelector('#perch-ask .ask-head');
+  var body=document.querySelector('#perch-ask .ask-body');
+  var foot=document.querySelector('#perch-ask .ask-foot');
+  var send=document.querySelector('#perch-ask .ask-send');
+  var q=document.querySelector('#perch-ask .ask-q');
+  var cb=document.querySelector('.content-body');
+  var out={ vh:innerHeight, card:box(card), head:box(head), body:box(body), foot:box(foot),
+    headTopBefore:head.getBoundingClientRect().top,
+    cardOver:card.scrollHeight-card.clientHeight,
+    cardOverflowY:getComputedStyle(card).overflowY,
+    bodyScrolls:body.scrollHeight>body.clientHeight+1,
+    qExpanded:q.getAttribute("aria-expanded"), qGapTop:q.getBoundingClientRect().top-card.getBoundingClientRect().top,
+    pageScroll:cb.scrollHeight-cb.clientHeight,
+    docScrollX:document.documentElement.scrollWidth-innerWidth };
+  out.sendReachable=reach(send,[card,body,cb]);
+  /* The honest reach test: the choices scrolled to their end, then the page
+     (a landscape phone scrolls the page to the card — the pre-existing
+     backstop), so Send is not left under the composer. */
+  var stC=card.scrollTop, stB=body.scrollTop, stP=cb.scrollTop;
+  card.scrollTop=card.scrollHeight; body.scrollTop=body.scrollHeight;
+  cb.scrollTop=0; out.hitPageTop=hit(send);
+  cb.scrollTop=cb.scrollHeight; out.hitPageEnd=hit(send);
+  out.sendReachable=out.sendReachable||out.hitPageTop||out.hitPageEnd;
+  cb.scrollTop=stP; card.scrollTop=stC; body.scrollTop=stB;
+  body.scrollTop=body.scrollHeight;
+  out.bodyScrolled=body.scrollTop;
+  out.headTopAfter=head.getBoundingClientRect().top;
+  body.scrollTop=0;
+  return JSON.stringify(out);
+})()`;
+
+for (const [w, h] of [[390, 844], [915, 412]]) {
+  test(`live @${w}x${h} (#101): one docked sheet — head and foot stay, only the body scrolls`, async (t) => {
+    if (!available) return t.skip("no CDP endpoint at " + CDP);
+    const m = await measure(w, h, SHEET_GEOMETRY);
+    assert.ok(m.head.top >= m.card.top - 1 && m.head.bottom <= m.body.top + 1,
+      "the head sits above the body: " + JSON.stringify(m));
+    assert.ok(m.body.bottom <= m.foot.top + 1, "the body sits above the foot: " + JSON.stringify(m));
+    assert.ok(m.qGapTop >= 0, "the question's place is at the top of the card: " + JSON.stringify(m));
+    assert.equal(m.qExpanded, "false", "a long question starts clamped; a tap expands it");
+    if (m.cardOver === 0) {
+      assert.equal(m.bodyScrolls, true,
+        "the choices scroll inside the body, never the card: " + JSON.stringify(m));
+      assert.ok(m.bodyScrolled > 0, "the body is the scroller: " + JSON.stringify(m));
+      assert.equal(m.headTopAfter, m.headTopBefore,
+        "the question stays pinned while the choices scroll under it: " + JSON.stringify(m));
+    } else {
+      // A phone on its side: the pane's floor is smaller than head + foot, so
+      // the card scrolls as a whole (the pre-existing backstop) — it must
+      // scroll, never clip its foot.
+      assert.equal(m.cardOverflowY, "auto", "a card that cannot fit scrolls instead of clipping: " + JSON.stringify(m));
+    }
+    assert.equal(m.sendReachable, true, "Send answers can be reached: " + JSON.stringify(m));
+    assert.equal(m.docScrollX, 0, "nothing scrolls sideways: " + JSON.stringify(m));
+  });
+}
+
+// With the sheet knocked back to the old "the whole card scrolls" rule, the
+// head scrolls away — that is exactly what #101 removed.
+test("live @390x844 (#101): knocking the body scroller out makes the question scroll away", async (t) => {
+  if (!available) return t.skip("no CDP endpoint at " + CDP);
+  const m = await measure(390, 844, SHEET_GEOMETRY, {
+    css: "#perch-ask > .ask-card{overflow-y:auto !important}#perch-ask .ask-body{overflow:visible !important;min-height:auto !important}",
+  });
+  assert.ok(m.headTopAfter < m.headTopBefore || m.cardOver > 0,
+    "with the fix knocked out the head must scroll with the choices: " + JSON.stringify(m));
+});
+
+// Typing your own answer (or any text field in the card) folds the choices
+// into one row, so the question and the field stay above the keyboard.
+const FOLD_GEOMETRY = `(function(){
+  var oi=document.querySelector('#perch-ask .ask-other');
+  var fold=document.querySelector('#perch-ask .ask-fold');
+  var opts=document.querySelector('#perch-ask .ask-opts');
+  var q=document.querySelector('#perch-ask .ask-q');
+  var card=document.querySelector('#perch-ask > .ask-card');
+  var qGap=q.getBoundingClientRect().top-card.getBoundingClientRect().top;
+  var optsHBefore=opts.getBoundingClientRect().height;
+  oi.focus();
+  var out={ foldShown:!fold.hidden, optsHidden:opts.hidden, foldText:fold.textContent,
+    showChoices:!!fold.querySelector('.ask-show'),
+    qGapBefore:qGap, qGapAfter:q.getBoundingClientRect().top-card.getBoundingClientRect().top,
+    foldH:fold.getBoundingClientRect().height, optsHBefore:optsHBefore,
+    qVisible:q.getBoundingClientRect().top>=card.getBoundingClientRect().top-1 };
+  var show=fold.querySelector('.ask-show');
+  show.click();
+  out.afterShow={ foldShown:!fold.hidden, optsHidden:opts.hidden };
+  /* A fresh fold, then leaving the field: blur unfolds them again. */
+  oi.blur();
+  oi.focus();
+  out.refolded={ foldShown:!fold.hidden, optsHidden:opts.hidden };
+  oi.blur();
+  out.afterBlur={ foldShown:!fold.hidden, optsHidden:opts.hidden };
+  return JSON.stringify(out);
+})()`;
+
+test("live @390x844 (#101): typing folds the choices into one row; Show choices (and leaving the field) brings them back", async (t) => {
+  if (!available) return t.skip("no CDP endpoint at " + CDP);
+  const m = await measure(390, 844, FOLD_GEOMETRY);
+  assert.equal(m.foldShown, true, "the choices folded away while the field has focus: " + JSON.stringify(m));
+  assert.equal(m.optsHidden, true, "and the option rows are gone: " + JSON.stringify(m));
+  assert.match(m.foldText, /4 choices hidden while you type/);
+  assert.equal(m.showChoices, true, "with a Show choices button");
+  assert.ok(m.foldH * 2 < m.optsHBefore,
+    "the fold really is ONE row, not a list: " + JSON.stringify(m));
+  assert.equal(m.qVisible, true, "the question is still on screen above the field: " + JSON.stringify(m));
+  assert.ok(Math.abs(m.qGapAfter - m.qGapBefore) <= 1,
+    "and stays pinned at the top of the card: " + JSON.stringify(m));
+  assert.deepEqual(m.afterShow, { foldShown: false, optsHidden: false }, "Show choices unfolds them");
+  assert.deepEqual(m.refolded, { foldShown: true, optsHidden: true }, "typing again folds them once more");
+  assert.deepEqual(m.afterBlur, { foldShown: false, optsHidden: false }, "leaving the field unfolds them too");
 });
 
 // ─── phone transcript: full-width messages under 600px ────────────────────

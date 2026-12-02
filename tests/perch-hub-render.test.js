@@ -1675,10 +1675,12 @@ test("classic render is unchanged", async () => {
   // #perch-secret-warn pane above the composer (the paste warning, spec 10.3).
   // Re-pinned for #36: the fourth tab is Board (was Activity); its section holds the board panel
   // and the activity lines in a collapsed Activity section. The head is unchanged.
+  // Re-pinned for #101: the chat's waiting banner carries a question icon and the approved
+  // sentence (the old ⚠ and its orange text are gone). The head is unchanged.
   const PINS = {
-    en: { tabs: "7ed91b62318d8585cd955fd28d08a4697faacb991670ee6f1f9270a9c2cc9d95",
+    en: { tabs: "dc590abf940663b6a6fdf139cd92b4d739944ca51e0b1fef6c5e912d40e88fea",
       head: "048286e387d9721effbaa09b37155f48a4df2b60c5b157ef27b745061ff43096" },
-    es: { tabs: "7e550a8d5ad514b8c53aa3242cdcbd7c34dac766a598c10bc6b22bdfbb721f23",
+    es: { tabs: "f49b15d739860a8978ec299a8906a7281134f5b57829ec56c1040c07fb3a92cf",
       head: "f2a1635b13058fef450e71b7a0cf277d0ab112469bc1717a5cd586a6f7f014b6" },
   };
   const actual = {};

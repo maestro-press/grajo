@@ -23,6 +23,11 @@ const PLUS_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" str
 const CLOSE_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>`;
 const CHEVRON_SVG = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>`;
 
+/** #101: the waiting banner's question mark. The banner means icon + words +
+ *  its place above the chat — never a colour, and never a warning glyph (the
+ *  old ⚠ read as an error). */
+const QUESTION_SVG = `<svg class="attn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9.5"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.6"/><circle cx="12" cy="17" r=".6" fill="currentColor" stroke="none"/></svg>`;
+
 /** New mode (R1.2 PR 2): the bot name is the button that opens the session
  *  sheet. #perch-bot-name keeps its id (showHeader writes it) and becomes a
  *  span, since a button holds phrasing content only. */
@@ -305,7 +310,7 @@ ${listHead('<h2 class="ph-h">' + escapeHtml(t("perch.sessionsHeading", lang)) + 
          says why the bot went quiet. Toggled by renderAsk/answerAsk — the
          same pendingUi lifecycle the list row's "waiting on you" state and
          the engine's replay-on-subscribe already ride. -->
-    <div id="perch-attn" class="attn-banner" hidden>⚠ ${escapeHtml(t("perch.waitingBanner", lang))}</div>
+    <div id="perch-attn" class="attn-banner" hidden>${QUESTION_SVG}<span>${escapeHtml(t("perch.waitingBanner", lang))}</span></div>
     <!-- Wave 2: plan execution progress bar — visible only while a plan is
          enabled/executing with steps, fed by the same plan_state frames the
          Activity rail prints. The step checklist lives in the Session tab. -->

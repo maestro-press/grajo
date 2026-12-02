@@ -726,6 +726,9 @@ async function mountHub({ fetchImpl, confirmImpl, promptImpl, initialHash = "", 
     documentElement: makeFakeElement("html"),
     getElementById(id) { return els[id] || dynamic[id] || null; },
     createElement(tag) { return makeFakeElement(tag); },
+    /* The ask sheet's tick / info icons are SVG nodes (#101): the same fake
+       element stands in for them, so the card's structure is observable. */
+    createElementNS(_ns, tag) { return makeFakeElement(tag); },
     createTextNode(text) { const n = makeFakeElement("#text"); n.textContent = String(text == null ? "" : text); return n; },
     activeElement: null,
   });
@@ -3933,21 +3936,38 @@ function byClass(node, cls) {
 }
 const combinedCard = (hub) => hub.els["perch-ask"].children[0];
 
-test("PR-A: a questions card renders the combined layout (header, options, other, ONE send)", async () => {
+test("PR-A: a questions card renders the sheet — head, one scroller, foot, one question at a time", async () => {
   const hub = await mountHub({ fetchImpl: stdFetch() });
   await openChatSession(hub);
   FakeEventSource.instances[0]._serverFrame("ask_user", { requestId: "r1", method: "questions", title: "", questions: COMBINED_QS });
   await new Promise((r) => setTimeout(r, 0));
   const card = combinedCard(hub);
   assert.equal(card.className, "ask-card ask-combined");
-  assert.equal(byClass(card, "ask-q").length, 2, "one block per question");
-  assert.equal(byClass(card, "ask-h").length, 1, "only Q1 has a header");
-  assert.equal(byClass(card, "ask-h")[0].textContent, "Auth");
-  assert.equal(byClass(card, "ask-opt").length, 5, "2 + 3 option buttons");
-  assert.equal(byClass(card, "ask-multi").length, 1, "the multi-select question carries the hint");
-  assert.equal(byClass(card, "ask-other").length, 2, "one Other field per question");
-  assert.equal(byClass(card, "ask-send").length, 1, "ONE send action for the whole card");
-  assert.equal(byClass(card, "ask-send")[0].disabled, true, "send starts disabled");
+  // #101: one docked sheet — a head that never scrolls, a body that is the
+  // ONLY scroller, and a foot that never scrolls.
+  assert.equal(byClass(card, "ask-head").length, 1);
+  assert.equal(byClass(card, "ask-body").length, 1);
+  assert.equal(byClass(card, "ask-foot").length, 1);
+  const head = byClass(card, "ask-body")[0].parentNode.children.indexOf(byClass(card, "ask-head")[0]);
+  const body = byClass(card, "ask-body")[0].parentNode.children.indexOf(byClass(card, "ask-body")[0]);
+  const foot = byClass(card, "ask-body")[0].parentNode.children.indexOf(byClass(card, "ask-foot")[0]);
+  assert.deepEqual([head < body, body < foot], [true, true], "head, then body, then foot");
+  // One question at a time (decision Q1) with its own step line.
+  assert.equal(byClass(card, "ask-q").length, 1, "one question at a time");
+  assert.equal(byClass(card, "ask-q")[0].textContent, "Which auth?");
+  assert.equal(byClass(card, "ask-q")[0].getAttribute("aria-expanded"), "false",
+    "a long question starts clamped to three lines; a tap expands it");
+  assert.equal(byClass(card, "ask-stepword")[0].textContent, "Question 1 of 2");
+  assert.equal(byClass(card, "ask-h")[0].textContent, "Auth", "the header chip stays");
+  assert.equal(byClass(card, "ask-opt").length, 2, "Q1's options only");
+  assert.equal(byClass(card, "ask-other").length, 1, "one Other field, for the question on screen");
+  assert.equal(byClass(card, "ask-send").length, 1, "ONE primary action for the whole card");
+  assert.equal(byClass(card, "ask-send")[0].disabled, false, "Send is never `disabled`");
+  assert.equal(byClass(card, "ask-send")[0].getAttribute("aria-disabled"), "true",
+    "not ready yet — and that is aria-disabled, so it keeps full contrast");
+  assert.equal(byClass(card, "ask-hint").length, 1, "the hint line says what Send still needs");
+  assert.match(byClass(card, "ask-hint")[0].children.map((c) => c.textContent).join(""),
+    /2 questions left before you can send/);
   assert.equal(hub.els["perch-attn"].hidden, false, "a pending card raises the banner");
 });
 
@@ -3957,29 +3977,42 @@ test("PR-A: single-select is radio, multi-select toggles; submit posts answers[]
   FakeEventSource.instances[0]._serverFrame("ask_user", { requestId: "r1", method: "questions", title: "", questions: COMBINED_QS });
   await new Promise((r) => setTimeout(r, 0));
   const card = combinedCard(hub);
-  const opts = byClass(card, "ask-opt");      // [Session, Token, a, b, c]
+  let opts = byClass(card, "ask-opt");      // Q1: [Session, Token]
 
   opts[1].onclick();                            // Token
   opts[0].onclick();                            // switch to Session — radio clears Token
-  assert.equal(opts[0].className, "ask-opt sel");
-  assert.equal(opts[1].className, "ask-opt", "radio cleared the prior single-select pick");
+  assert.match(opts[0].className, /\bsel\b/);
+  assert.equal(opts[0].getAttribute("aria-pressed"), "true", "a picked option is pressed, and says so");
+  assert.equal(opts[1].getAttribute("aria-pressed"), "false", "radio cleared the prior single-select pick");
+  assert.equal(byClass(opts[0], "ask-selword")[0].textContent, "Selected", "the word, not colour alone");
+  assert.equal(byClass(opts[0], "ask-mk")[0].children.length, 1, "and a tick in its mark");
 
-  opts[2].onclick(); opts[4].onclick();         // multi: a + c
-  assert.equal(opts[2].className, "ask-opt sel");
-  assert.equal(opts[3].className, "ask-opt", "b not picked");
-  assert.equal(opts[4].className, "ask-opt sel");
-  opts[4].onclick();                            // toggle c off, then back on
-  opts[4].onclick();
-  assert.equal(opts[4].className, "ask-opt sel");
-
+  // Q2, the multi-select one, is the NEXT step.
   const send = byClass(card, "ask-send")[0];
-  assert.equal(send.disabled, false, "every question answered → send enabled");
+  assert.equal(send.textContent, "Next", "a middle step advances");
+  send.onclick();
+  opts = byClass(card, "ask-opt");              // a, b, c
+  assert.equal(opts.length, 3, "Q2's options replaced Q1's");
+  assert.match(opts[0].className, /\bmulti\b/, "a multi-choice option has a square mark");
+  assert.match(byClass(card, "ask-multi").filter((m) => m.textContent)[0].textContent, /Pick all that apply/);
+
+  opts[0].onclick(); opts[2].onclick();         // multi: a + c
+  assert.match(opts[0].className, /\bsel\b/);
+  assert.doesNotMatch(opts[1].className, /\bsel\b/, "b not picked");
+  assert.match(opts[2].className, /\bsel\b/);
+  opts[2].onclick();                            // toggle c off, then back on
+  opts[2].onclick();
+  assert.match(opts[2].className, /\bsel\b/);
+
+  assert.equal(send.textContent, "Send answers", "the last step sends the answers");
+  assert.equal(send.getAttribute("aria-disabled"), "false", "every question answered → Send is live");
+  assert.equal(send.disabled, false, "still never `disabled`");
   send.onclick();
   await new Promise((r) => setTimeout(r, 0));
 
-  const post = hub.fetchCalls.filter((c) => c.path.endsWith("/answer")).pop();
-  assert.ok(post, "one answer POST went out");
-  assert.deepEqual(JSON.parse(post.opts.body), {
+  const posts = hub.fetchCalls.filter((c) => c.path.endsWith("/answer"));
+  assert.equal(posts.length, 1, "ONE answer POST for the whole card, at the end");
+  assert.deepEqual(JSON.parse(posts[0].opts.body), {
     requestId: "r1",
     answers: [
       { question: "Which auth?", selected: ["Session"], other: null },
@@ -3990,7 +4023,7 @@ test("PR-A: single-select is radio, multi-select toggles; submit posts answers[]
   assert.equal(hub.els["perch-attn"].hidden, true, "banner dropped");
 });
 
-test("PR-A: an Other field carries trimmed free text; send stays disabled until every question is answered", async () => {
+test("PR-A: an Other field carries trimmed free text; Send stays not-ready until every question is answered", async () => {
   const hub = await mountHub({ fetchImpl: stdFetch() });
   await openChatSession(hub);
   const QS = [{ question: "Q1?", options: [{ label: "a" }] }, { question: "Q2?", options: [{ label: "b" }] }];
@@ -3998,15 +4031,17 @@ test("PR-A: an Other field carries trimmed free text; send stays disabled until 
   await new Promise((r) => setTimeout(r, 0));
   const card = combinedCard(hub);
   const send = byClass(card, "ask-send")[0];
-  assert.equal(send.disabled, true);
+  assert.equal(send.getAttribute("aria-disabled"), "true");
 
   byClass(card, "ask-opt")[0].onclick();        // answer Q1
-  assert.equal(send.disabled, true, "Q2 still unanswered");
+  assert.equal(send.getAttribute("aria-disabled"), "false", "Q1 answered → Next is live");
+  send.onclick();                               // → Q2
+  assert.equal(send.getAttribute("aria-disabled"), "true", "Q2 still unanswered");
 
-  const others = byClass(card, "ask-other");
-  others[1].value = "  custom two  ";
-  others[1].oninput();                          // answer Q2 via Other
-  assert.equal(send.disabled, false, "both answered → enabled");
+  const other = byClass(card, "ask-other")[0];
+  other.value = "  custom two  ";
+  other.oninput();                              // answer Q2 via Other
+  assert.equal(send.getAttribute("aria-disabled"), "false", "both answered → live");
 
   send.onclick();
   await new Promise((r) => setTimeout(r, 0));
@@ -4022,7 +4057,7 @@ test("PR-A: cancel posts {cancelled:true} and clears the card", async () => {
   FakeEventSource.instances[0]._serverFrame("ask_user", { requestId: "r3", method: "questions", title: "", questions: COMBINED_QS });
   await new Promise((r) => setTimeout(r, 0));
   const card = combinedCard(hub);
-  const cancel = byClass(card, "quiet")[0];
+  const cancel = byClass(card, "quiet").filter((b) => b.textContent === "Cancel")[0];
   assert.ok(cancel, "a cancel control exists");
   cancel.onclick();
   await new Promise((r) => setTimeout(r, 0));
