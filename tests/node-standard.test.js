@@ -52,3 +52,22 @@ test("live code never spawns a hardcoded nvm node", () => {
     assert.ok(!/\.nvm\/versions\/node\/v\d/.test(read(f)), `${f} hardcodes an nvm node path; use process.execPath`);
   }
 });
+
+test("every CI setup-node pins the same exact Node patch", async () => {
+  const { readdirSync } = await import("node:fs");
+  const dir = join(ROOT, ".github", "workflows");
+  const found = [];
+  for (const name of readdirSync(dir).filter((n) => n.endsWith(".yml")).sort()) {
+    const text = readFileSync(join(dir, name), "utf8");
+    for (const m of text.matchAll(/node-version:\s*"?([0-9][^"\s#]*)"?/g)) found.push({ wf: name, v: m[1] });
+  }
+  assert.ok(found.length > 0, "no workflow declares a node-version");
+  for (const { wf, v } of found) {
+    assert.match(v, /^\d+\.\d+\.\d+$/, `${wf} node-version ${v} is not a full MAJOR.MINOR.PATCH`);
+  }
+  const first = found[0].v;
+  for (const { wf, v } of found) {
+    assert.equal(v, first, `${wf} node-version ${v} != ${first}`);
+  }
+  assert.equal(first.split(".")[0], MAJOR, `CI node-version ${first} != engines major ${MAJOR}`);
+});
