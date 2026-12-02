@@ -178,6 +178,24 @@ test("find_replace with match_case:false works when lower-casing changes a chara
   assert.match((await call("ws_docs_read", { path: "S/dotted.docx" })).data.markdown, /İstanbul y chile\./);
 });
 
+test("find_replace refuses text a .docx cannot store as bad_args and writes nothing", async () => {
+  put("ctl.docx", "rich.docx");
+  const before = Buffer.from(bytesOf("S/ctl.docx"));
+  const putsBefore = puts();
+  const said = new Set();
+  for (const bad of ["a\u0001b\uFFFEc", "\u0000", "\u000B", "\uFFFF", "\uD800"]) {
+    for (const args of [{ find: "Tacos", replace: bad }, { find: bad, replace: "x" }, { pairs: [{ find: "Tacos", replace: bad }] }]) {
+      const r = await call("ws_docs_find_replace", { path: "S/ctl.docx", ...args });
+      assert.equal(r.success, false, JSON.stringify(r));
+      assert.equal(r.code, "bad_args");
+      said.add(r.error);
+    }
+  }
+  assert.equal(said.size, 1, "one sentence for every refused text");
+  assert.equal(puts() - putsBefore, 0);
+  assert.equal(Buffer.compare(before, bytesOf("S/ctl.docx")), 0);
+});
+
 test("insert_image embeds a drive image sized from its header", async () => {
   put("img.docx", "rich.docx");
   fake.addFile("S/dot.png", Buffer.from("89504e470d0a1a0a0000000d49484452000000c8000000640806000000", "hex").subarray(0, 24));
@@ -225,7 +243,7 @@ test("no full-document replace tool exists (D7 guardrail)", async () => {
     const tools = (await conn.client.listTools()).tools;
     const docs = tools.filter((t) => t.name.startsWith("ws_docs_")).map((t) => t.name).sort();
     // exactly the §4.3 Docs tools + the §4.4 comment tools — nothing else can replace a whole document
-    assert.deepEqual(docs, ["ws_docs_add_comment", "ws_docs_append", "ws_docs_apply_comment_edit", "ws_docs_create", "ws_docs_find_replace", "ws_docs_format_text", "ws_docs_get_structure", "ws_docs_insert_at_heading", "ws_docs_insert_image", "ws_docs_list_changes", "ws_docs_list_comments", "ws_docs_read", "ws_docs_read_section", "ws_docs_replace_section", "ws_docs_reply_comment", "ws_docs_resolve_comment", "ws_docs_rewrite_passages"]);
+    assert.deepEqual(docs, ["ws_docs_add_comment", "ws_docs_append", "ws_docs_apply_comment_edit", "ws_docs_create", "ws_docs_find_replace", "ws_docs_format_text", "ws_docs_get_structure", "ws_docs_insert_at_heading", "ws_docs_insert_image", "ws_docs_list_changes", "ws_docs_list_comments", "ws_docs_propose_edits", "ws_docs_read", "ws_docs_read_section", "ws_docs_replace_section", "ws_docs_reply_comment", "ws_docs_resolve_comment", "ws_docs_rewrite_passages"]);
     for (const t of tools) {
       assert.doesNotMatch(t.name, /^ws_docs_(replace|write|overwrite|set|update)(_all|_document|_content)?$/, t.name);
       assert.doesNotMatch(t.description, /(replace|overwrite)s? (the )?(whole|entire|full) (document|file|contents?)/i, `${t.name} describes a whole-document replace`);

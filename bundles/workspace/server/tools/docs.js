@@ -12,11 +12,31 @@ import { openDocx, topBlocks } from "../ooxml/docx-model.js";
 import { toMarkdown, structure, sectionRange } from "../ooxml/docx-read.js";
 import { listChanges, countPending } from "../ooxml/docx-revisions.js";
 import { findReplace, rewritePassages, formatText, appendMarkdown, insertAtHeading, replaceSection, insertImage } from "../ooxml/docx-edit.js";
+import { proposeEdits, isoDate, NEW_STRINGS_FOR_REVIEW, isXmlText } from "../ooxml/docx-propose.js";
+import { authorFor } from "../actor.js";
 import { imageSize } from "../ooxml/image-size.js";
 
 const TEMPLATE = (ext) => readFileSync(new URL(`../templates/blank.${ext}`, import.meta.url));
 const MAX_IMAGE = 5 * 1024 * 1024;
 const pairsSchema = z.array(z.object({ find: z.string().min(1).max(2000), replace: z.string().max(20000), match_case: z.boolean().optional() })).min(1).max(200);
+const proposeSchema = z.array(z.object({
+  find: z.string().min(1).max(2000),
+  replace: z.string().max(20000).optional().default(""),
+  kind: z.enum(["replace", "delete", "insert_after"]).optional().default("replace"),
+  match_case: z.boolean().optional().default(true),
+  occurrence: z.number().int().min(1).optional().default(1),
+})).min(1).max(100);
+
+/**
+ * find/replace text a .docx can hold: every find and replace of pairs, and of edits. It runs at the top of the run
+ * functions because an argument error in this bundle answers inside the result envelope (code bad_args); a zod
+ * refinement would fail the whole call before the envelope exists.
+ */
+function requireXmlText(pairs) {
+  for (const [index, pr] of pairs.entries()) {
+    if (!isXmlText(pr.find ?? "") || !isXmlText(pr.replace ?? "")) throw new WsError("bad_args", NEW_STRINGS_FOR_REVIEW.xmlText, { index });
+  }
+}
 
 const DOCX = Object.freeze({ ext: "docx", noun: "a .docx document", open: openDocx });
 export async function loadDocx(cfg, ref) { const { entry, model } = await loadOoxml(cfg, ref, DOCX); return { entry, d: model }; }
@@ -51,12 +71,29 @@ export const docsWriteDefs = [
     run: (args, ctx) => {
       const pairs = args.pairs || (args.find !== undefined && args.replace !== undefined ? [{ find: args.find, replace: args.replace }] : null);
       if (!pairs) throw new WsError("bad_args", "Provide find+replace or pairs");
+      requireXmlText(pairs);
       return docxWrite(ctx, args, (d) => {
         const pending = countPending(d);
         const r = findReplace(d, pairs, args.match_case);
         const data = { results: r.results, total_changes: r.total };
         if (pending > 0) data.tracked_changes_pending = pending;
         return { changed: r.total, summary: `replace ${pairs.map((p) => `"${p.find}"`).join(", ")}`, data };
+      });
+    } },
+  { name: "ws_docs_propose_edits",
+    // The author is the acting identity, so `author` is not an input. An undeclared argument would be dropped
+    // before this tool runs, so the key is declared only in order to refuse it instead of ignoring it.
+    description: "Propose tracked edits (insertions and deletions) in a .docx, signed by the acting Crow identity with the server's date, for a person to accept or reject. Atomic: one save, one version. Covers body, tables, headers and footers; a match never crosses a tab or line break and ignores text that is already deleted.",
+    schema: { ...fileRef, author: z.string().max(200).optional().describe("Not accepted: the author is whoever is calling, so a call that sends this is refused."), edits: proposeSchema, ...writeOpts },
+    run: (args, ctx) => {
+      if (Object.hasOwn(args, "author")) throw new WsError("bad_args", NEW_STRINGS_FOR_REVIEW.authorArgument);
+      requireXmlText(args.edits);
+      const author = authorFor(args.__actor).author;
+      return docxWrite(ctx, args, (d) => {
+        const date = isoDate(ctx.clock.now());
+        const { results } = proposeEdits(d, args.edits, { author, date });
+        const applied = results.length;
+        return { changed: applied, summary: `propose ${applied} tracked edits`, data: { author, date, results } };
       });
     } },
   { name: "ws_docs_append", description: "Append markdown at the end of a .docx (headings, lists, bold/italic, links, tables).",
