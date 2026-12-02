@@ -156,14 +156,27 @@ function optionalNumber(v) {
  *                   gtt_mb:number|null, host_ram_mb:number|null, hip_procs:number|null,
  *                   gtt_used_at_activation_mb:number|null,
  *                   mem_available_at_activation_mb:number|null}}
- *   null when there is no file or the record has expired.
+ *   null when there is no file or the record has expired; the corrupt record
+ *   when the file exists but cannot be examined or read.
  */
 export function readReservation({ now = Date.now(), path = reservationPath() } = {}) {
   let st;
-  try { st = statSync(path); } catch { _cache = null; return null; }
+  // Only a clean ENOENT means "no hold file". Any other stat error (EACCES, EIO,
+  // ENOTDIR …) is UNCERTAIN: the hold may well still be there, so it reads as
+  // the unreadable record — the same thing an unreadable file reads as — and
+  // never as "gone". A transient error must not lapse a live booking.
+  try {
+    st = statSync(path);
+  } catch (err) {
+    _cache = null;
+    if (err && err.code === "ENOENT") return null;
+    return CORRUPT;
+  }
   if (_cache && _cache.path === path && _cache.mtimeMs === st.mtimeMs && now - _cache.at < CACHE_MS && now - _cache.at >= 0) {
     return expireCheck(_cache.value, now);
   }
+  // A read that fails for any reason (ENOENT included, when the file vanished
+  // between the stat and the read) is unreadable, never "gone".
   let raw;
   try { raw = JSON.parse(readFileSync(path, "utf8")); } catch { _cache = null; return CORRUPT; }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) { _cache = null; return CORRUPT; }

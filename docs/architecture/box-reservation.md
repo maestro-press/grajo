@@ -65,7 +65,7 @@ A booking is:
 ```
 {id, owner, kind, mode, start, end, reason, allow[], gtt_mb?, host_ram_mb?, hip_procs?, evict[]?,
  recur?: {daily: "HH:MM-HH:MM"} | {weekly: "Mon,Wed HH:MM-HH:MM"}, until?, occurrences?,
- box?, boxes?[], prod_impact?, prod_note?, ci_pause?, deadman?, gates?[], attended?, keys?[], notes?, requested_by?,
+ active_boot_id?, box?, boxes?[], prod_impact?, prod_note?, ci_pause?, deadman?, gates?[], attended?, keys?[], notes?, requested_by?,
  approval: {state: not_needed|pending|approved|declined, by?, at?},
  status: booked|active|done|cancelled|lapsed, job_id?, created_by, created_at}
 ```
@@ -80,6 +80,7 @@ A booking is:
 - **Optional window fields** (all validated at book time, strings trimmed, control characters refused): `prod_impact` (`none` | `degraded` | `down`; absent on a legacy row means unknown), `prod_note` (at most 200 characters), `ci_pause` (bool), `deadman` `{unit (120), fires_at (ISO), restores (200)}` (required when `prod_impact` is `degraded` or `down`; refused with `deadman_required`), `gates[]` `{text (200), state: pending|met|failed}`, `attended` (bool), `keys[]` (at most 64, each `^[A-Za-z0-9._:-]{1,80}$`), `notes` (at most 4000; newlines allowed here only) and `requested_by` (at most 80).
 - **File format and rollback.** All of the above is additive on `version: 1`: the reader and writer carry every booking row through untouched (unknown fields included) and write only `{version, bookings}`, so an older build reads and rewrites a v2 file without losing a field. What an older build does not understand it ignores: it cannot see a weekly series (no occurrences, so no conflicts from it), it counts another box's booking as occupying `local`, and it could activate one. So no path creates a non-local booking until the box mirror ships, and a rollback with such rows in the file should cancel them first.
 - **Pruning.** Done, cancelled and lapsed bookings are dropped once they ended more than 30 days ago; a series' occurrence entries age out the same way.
+- **A hold that did not survive a reboot.** Activating a booking (or an occurrence) stores the kernel boot id it was activated under as `active_boot_id` (`/proc/sys/kernel/random/boot_id`, or `CROW_BOOT_ID_PATH` for tests). The hold file is on tmpfs and is gone after a reboot, so an `active` booking or occurrence whose `active_boot_id` is another boot's AND whose hold file no longer names it reads as `lapsed` and occupies no time — in `listBookings`, conflict checks, activation and `findGap` alike. Locked write paths persist the lapse; a pure read never writes. A row with no `active_boot_id` (written before this rule), an unreadable current boot id, an unreadable hold file, or a hold file that still names the booking is left as it reads: fail toward "still active".
 - **A legacy hold occupies time.** An unexpired active hold with no `booking_id` (or one naming a booking that is no longer live) is treated as the occupied interval `[started_at, expires_at)` in conflict and gap checks. A hold that names a live booking is represented by that booking and is not counted twice.
 
 ## Modes

@@ -62,6 +62,15 @@
  * approved by waiting. Done, cancelled and lapsed bookings are pruned once
  * they ended more than 30 days ago.
  *
+ * A booking activated under one boot keeps the boot id it was activated under
+ * (`active_boot_id`). The active hold lives on tmpfs and is gone after a
+ * reboot, so an `active` booking (or occurrence) whose `active_boot_id` is
+ * another boot's AND whose hold file no longer names it reads as `lapsed`: a
+ * dead hold must never occupy time. A row with no `active_boot_id` (written
+ * before this rule), an unreadable current boot id, or a hold file that still
+ * names the booking is left exactly as it reads — fail toward "still active".
+ * Locked write paths persist the lapse, since they rewrite the file anyway.
+ *
  * The lock is not re-entrant: every public function is a lock-free
  * `…Locked` core plus a wrapper that takes the lock exactly once, and a
  * composed operation (book + activate) calls the cores directly.
@@ -193,6 +202,106 @@ function lockFileFor(path) {
 function lockOptions(options) {
   if (options && options.lock) return options.lock;
   return { path: lockFileFor(options && options.path) };
+}
+
+// ---------------------------------------------------------------------------
+// The boot a booking was activated under.
+
+const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
+
+/**
+ * This machine's boot id, or null when it cannot be read (never a throw).
+ *
+ * `override` is the test seam: a string, or a function returning one (so one
+ * call can be given a different boot than the next). Without an override the
+ * file `CROW_BOOT_ID_PATH` names — for subprocess tests — or the kernel's own
+ * `/proc/sys/kernel/random/boot_id` is read.
+ */
+function currentBootId(override) {
+  try {
+    // A given override decides on its own: a function that returns nothing is
+    // the test's way of saying "this boot id is unreadable".
+    if (typeof override === "function" || typeof override === "string") {
+      const value = typeof override === "function" ? override() : override;
+      if (typeof value !== "string") return null;
+      const text = value.trim();
+      return text === "" ? null : text;
+    }
+    const text = readFileSync(process.env.CROW_BOOT_ID_PATH || BOOT_ID_PATH, "utf8").trim();
+    return text === "" ? null : text;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * State shared by every read in one call: the clock, the hold file, and the
+ * current boot id (resolved at most once, and only when a booking needs it).
+ */
+function calendarContext({ now = Date.now(), holdPath, bootId } = {}) {
+  let resolved;
+  let read = false;
+  return {
+    now,
+    holdPath,
+    bootId() {
+      if (!read) { resolved = currentBootId(bootId); read = true; }
+      return resolved;
+    },
+  };
+}
+
+/**
+ * True when a booking (or occurrence) says `active` but its hold did not
+ * survive a reboot: it carries another boot's `active_boot_id`, and the hold
+ * file is gone (expired included) or names a different booking. A missing
+ * `active_boot_id` is a row written before this rule and never qualifies; an
+ * unreadable hold file is not evidence the hold is gone.
+ */
+function staleActive(entry, id, ctx) {
+  if (!ctx || !entry || entry.status !== "active") return false;
+  const recorded = typeof entry.active_boot_id === "string" ? entry.active_boot_id.trim() : "";
+  if (recorded === "") return false;
+  const boot = ctx.bootId();
+  if (boot == null || boot === recorded) return false;
+  const hold = readReservation({ path: ctx.holdPath || reservationPath(), now: ctx.now });
+  if (hold && hold.corrupt) return false;
+  if (hold && hold.booking_id === id) return false;
+  return true;
+}
+
+/**
+ * Mark every active booking (or occurrence) whose hold died with a reboot
+ * `lapsed`, in memory. Only a LOCKED WRITE path calls this — the lapse then
+ * lands on disk through the write that path was about to make anyway. A pure
+ * read never writes.
+ */
+function lapseStaleActives(cal, ctx) {
+  let changed = false;
+  for (const booking of cal.bookings) {
+    if (!booking || typeof booking !== "object") continue;
+    if (booking.recur) {
+      const overrides = booking.occurrences && typeof booking.occurrences === "object"
+        ? booking.occurrences
+        : null;
+      if (!overrides) continue;
+      for (const key of Object.keys(overrides)) {
+        const override = overrides[key];
+        if (!override || typeof override !== "object") continue;
+        const id = `${booking.id}@${key}`;
+        if (!staleActive({ status: override.status, active_boot_id: override.active_boot_id }, id, ctx)) continue;
+        overrides[key] = { ...override, status: "lapsed" };
+        console.warn(`[box-schedule] booking ${id} lapsed: its hold did not survive a reboot`);
+        changed = true;
+      }
+      continue;
+    }
+    if (!staleActive(booking, booking.id, ctx)) continue;
+    booking.status = "lapsed";
+    console.warn(`[box-schedule] booking ${booking.id} lapsed: its hold did not survive a reboot`);
+    changed = true;
+  }
+  return changed;
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +442,7 @@ function* localDays(fromKey, toKey) {
  * into the range is found. Read-only; `occurrences` entries only carry
  * overrides (status, activated_at, an extended end).
  */
-function expandSeries(series, fromMs = null, toMs = null) {
+function expandSeries(series, fromMs = null, toMs = null, ctx = null) {
   if (!series || !series.recur) return [];
   const rs = recurSpecOf(series.recur);
   const firstMs = msOf(series.start);
@@ -359,9 +468,13 @@ function expandSeries(series, fromMs = null, toMs = null) {
     // (both ends inside the spring-forward gap) occupies nothing that day.
     if (endMs <= bounds.start) continue;
     seen.add(key);
-    const status = series.status === "cancelled"
+    let status = series.status === "cancelled"
       ? "cancelled"
       : (override && ALL_STATUSES.includes(override.status) ? override.status : "booked");
+    if (ctx && override && status === "active"
+        && staleActive({ status, active_boot_id: override.active_boot_id }, `${series.id}@${key}`, ctx)) {
+      status = "lapsed";
+    }
     out.push({
       key,
       start: bounds.start,
@@ -679,6 +792,16 @@ function bookingForRead(booking, now) {
 }
 
 /**
+ * A booking row as it reads: an `active` booking whose hold died with a reboot
+ * reads as `lapsed` and occupies no time. Read-only (see `lapseStaleActives`
+ * for the write paths).
+ */
+function bookingReadView(booking, now, ctx) {
+  const view = bookingForRead(booking, now);
+  return staleActive(view, view.id, ctx) ? { ...view, status: "lapsed" } : view;
+}
+
+/**
  * True when the booking's approval keeps it off the calendar. Only a DECLINED
  * approval withholds time — stored as declined, or pending past its 12 h TTL,
  * which reads as declined (the private engineering notes §7.10). A pending
@@ -691,35 +814,41 @@ function approvalWithholdsTime(booking, now) {
 }
 
 /**
- * @param {{from?: number|string, to?: number|string, box?: string, path?: string, now?: number}} [options]
+ * @param {{from?: number|string, to?: number|string, box?: string, path?: string, holdPath?: string, now?: number, bootId?: string|Function}} [options]
  *   `box` keeps only the bookings that include that box (default: every box;
- *   a legacy row without `box` is `local`).
+ *   a legacy row without `box` is `local`). `holdPath` and `bootId` are the
+ *   seams the stale-active check reads (defaults: `reservationPath()` and the
+ *   kernel's boot id).
  * @returns {Object[]} bookings overlapping [from, to), sorted by start. A
  *   daily series expands into one entry per occurrence, with
  *   `<series id>@YYYY-MM-DD` ids. A pending approval older than the 12 h TTL
  *   reads as declined by "expired".
  */
-export function listBookings({ from, to, box, path = schedulePath(), now = Date.now() } = {}) {
+export function listBookings({
+  from, to, box, path = schedulePath(), holdPath, now = Date.now(), bootId,
+} = {}) {
   const cal = readCalendar(path);
-  const rows = collectBookings(cal, { from, to, now });
+  const ctx = calendarContext({ now, holdPath, bootId });
+  const rows = collectBookings(cal, { from, to, now, ctx });
   if (box == null || box === "") return rows;
   return rows.filter((row) => bookingBoxes(row).includes(box));
 }
 
 /** The read core. A recurring series expands into occurrences here. */
-function collectBookings(cal, { from, to, now }) {
+function collectBookings(cal, { from, to, now, ctx }) {
   const fromMs = from == null ? null : msOf(from);
   const toMs = to == null ? null : msOf(to);
   const out = [];
   for (const booking of cal.bookings) {
     if (!booking || typeof booking !== "object") continue;
-    const view = bookingForRead(booking, now);
     if (booking.recur) {
+      const view = bookingForRead(booking, now);
       const lower = fromMs == null ? Math.max(msOf(booking.start) ?? now - PRUNE_AFTER_MS, now - PRUNE_AFTER_MS) : fromMs;
       const upper = toMs == null ? now + GAP_HORIZON_MS : toMs;
-      for (const occ of expandSeries(view, lower, upper)) out.push(occurrenceEntry(view, occ));
+      for (const occ of expandSeries(view, lower, upper, ctx)) out.push(occurrenceEntry(view, occ));
       continue;
     }
+    const view = bookingReadView(booking, now, ctx);
     const startMs = msOf(view.start);
     const endMs = msOf(view.end);
     if (startMs == null || endMs == null) continue;
@@ -758,7 +887,7 @@ function resolveTarget(cal, id) {
  * One occurrence of a series, as a flat read-only view. Throws
  * `booking_not_found` for a date the series does not cover.
  */
-function occurrenceView(series, key, now) {
+function occurrenceView(series, key, now, ctx = null) {
   const view = bookingForRead(series, now);
   const rs = recurSpecOf(series.recur);
   const spec = rs && rs.spec;
@@ -776,9 +905,13 @@ function occurrenceView(series, key, now) {
   const override = overrides[key] && typeof overrides[key] === "object" ? overrides[key] : null;
   const storedEndMs = override ? msOf(override.end) : null;
   const endMs = storedEndMs != null && storedEndMs > bounds.end ? storedEndMs : bounds.end;
-  const status = view.status === "cancelled"
+  let status = view.status === "cancelled"
     ? "cancelled"
     : (override && ALL_STATUSES.includes(override.status) ? override.status : "booked");
+  if (ctx && override && status === "active"
+      && staleActive({ status, active_boot_id: override.active_boot_id }, `${series.id}@${key}`, ctx)) {
+    status = "lapsed";
+  }
   return {
     key,
     start: bounds.start,
@@ -793,10 +926,10 @@ function occurrenceView(series, key, now) {
  * A booking or occurrence flattened into the fields activation, renewal and
  * status changes need. `target` is "booking", "series" or "occurrence".
  */
-function targetView(cal, id, now) {
+function targetView(cal, id, now, ctx = null) {
   const target = resolveTarget(cal, id);
   if (target.key != null) {
-    const occ = occurrenceView(target.series, target.key, now);
+    const occ = occurrenceView(target.series, target.key, now, ctx);
     const series = target.series;
     return {
       id: target.id,
@@ -819,7 +952,7 @@ function targetView(cal, id, now) {
       status: occ.status,
     };
   }
-  const view = bookingForRead(target.row, now);
+  const view = bookingReadView(target.row, now, ctx);
   const isSeries = !!target.row.recur;
   return {
     id: target.id,
@@ -844,7 +977,7 @@ function targetView(cal, id, now) {
 }
 
 /** True when the hold's `booking_id` names a booking (or occurrence) that lives. */
-function holdNamesLiveBooking(cal, hold, now) {
+function holdNamesLiveBooking(cal, hold, now, ctx = null) {
   if (!hold || !hold.booking_id) return false;
   let target;
   try {
@@ -854,12 +987,12 @@ function holdNamesLiveBooking(cal, hold, now) {
   }
   if (target.key != null) {
     try {
-      return LIVE_STATUSES.includes(occurrenceView(target.series, target.key, now).status);
+      return LIVE_STATUSES.includes(occurrenceView(target.series, target.key, now, ctx).status);
     } catch {
       return false;
     }
   }
-  return LIVE_STATUSES.includes(bookingForRead(target.row, now).status);
+  return LIVE_STATUSES.includes(bookingReadView(target.row, now, ctx).status);
 }
 
 /**
@@ -875,7 +1008,9 @@ function holdNamesLiveBooking(cal, hold, now) {
  */
 function occupiedIntervals(cal, {
   now = Date.now(), holdPath, from = null, to = null, ignoreId = null, ignoreIds = null,
+  bootId, ctx = null,
 } = {}) {
+  const context = ctx || calendarContext({ now, holdPath, bootId });
   const expandFrom = from == null ? now - PRUNE_AFTER_MS : from;
   const expandTo = to == null ? now + GAP_HORIZON_MS : to;
   const ignored = ignoreIds == null ? null : new Set(ignoreIds);
@@ -885,15 +1020,16 @@ function occupiedIntervals(cal, {
     if (ignoreId != null && booking.id === ignoreId) continue;
     if (ignored && ignored.has(booking.id)) continue;
     if (approvalWithholdsTime(booking, now)) continue;
-    const view = bookingForRead(booking, now);
     if (booking.recur) {
-      for (const occ of expandSeries(view, expandFrom, expandTo)) {
+      const view = bookingForRead(booking, now);
+      for (const occ of expandSeries(view, expandFrom, expandTo, context)) {
         if (!LIVE_STATUSES.includes(occ.status)) continue;
         if (ignored && ignored.has(`${view.id}@${occ.key}`)) continue;
         out.push({ start: occ.start, end: occ.end, boxes: bookingBoxes(view), conflict: occurrenceEntry(view, occ) });
       }
       continue;
     }
+    const view = bookingReadView(booking, now, context);
     if (!LIVE_STATUSES.includes(view.status)) continue;
     const startMs = msOf(view.start);
     const endMs = msOf(view.end);
@@ -905,7 +1041,7 @@ function occupiedIntervals(cal, {
     throw codeError("hold_corrupt", "the box reservation file is unreadable; refusing to guess what it holds");
   }
   if (hold && !hold.corrupt) {
-    if (!holdNamesLiveBooking(cal, hold, now)) {
+    if (!holdNamesLiveBooking(cal, hold, now, context)) {
       const endMs = msOf(hold.expires_at);
       const startedMs = msOf(hold.started_at);
       const startMs = startedMs == null ? now : startedMs;
@@ -945,17 +1081,18 @@ function assertFree(intervals, startMs, endMs, boxes = [LOCAL_BOX]) {
  * same conflict machinery as `book` decides, so a blocker is named the same way
  * and an empty calendar always passes.
  */
-function assertApprovalFree(cal, booking, { now = Date.now(), holdPath } = {}) {
+function assertApprovalFree(cal, booking, { now = Date.now(), holdPath, bootId } = {}) {
+  const ctx = calendarContext({ now, holdPath, bootId });
   const firstMs = msOf(booking.start);
   const lastMs = msOf(booking.end);
   const fromMs = Math.max(firstMs == null ? now - DAY_MS : firstMs, now - DAY_MS);
   const toMs = lastMs == null ? now + GAP_HORIZON_MS : lastMs + DAY_MS;
   const intervals = occupiedIntervals(cal, {
-    now, holdPath, from: fromMs - DAY_MS, to: toMs, ignoreId: booking.id,
+    ctx, now, holdPath, from: fromMs - DAY_MS, to: toMs, ignoreId: booking.id,
   });
   const boxes = bookingBoxes(booking);
   if (booking.recur) {
-    for (const occ of expandSeries(bookingForRead(booking, now), fromMs, toMs)) {
+    for (const occ of expandSeries(bookingForRead(booking, now), fromMs, toMs, ctx)) {
       if (!LIVE_STATUSES.includes(occ.status) || occ.end <= now) continue;
       assertFree(intervals, occ.start, occ.end, boxes);
     }
@@ -990,14 +1127,14 @@ function firstGap(intervals, minutes, afterMs, boxes = [LOCAL_BOX]) {
  *   horizon holds nothing.
  */
 export function findGap({
-  minutes, after = Date.now(), box = LOCAL_BOX, path = schedulePath(), holdPath, now = Date.now(),
+  minutes, after = Date.now(), box = LOCAL_BOX, path = schedulePath(), holdPath, now = Date.now(), bootId,
 } = {}) {
   const mins = positiveMinutes(minutes, "findGap");
   const afterMs = msOf(after);
   if (afterMs == null) throw badBooking("findGap: after must be a time in epoch ms");
   const cal = readCalendar(path);
   const intervals = occupiedIntervals(cal, {
-    now, holdPath, from: afterMs - DAY_MS, to: afterMs + GAP_HORIZON_MS,
+    now, holdPath, bootId, from: afterMs - DAY_MS, to: afterMs + GAP_HORIZON_MS,
   });
   return firstGap(intervals, mins, afterMs, [box || LOCAL_BOX]);
 }
@@ -1046,6 +1183,7 @@ export function bookLocked({
   owner, kind, mode = "exclusive", start, minutes, reason = "", allow = [],
   gtt_mb, host_ram_mb, hip_procs, evict = [], needs_approval = false,
   daily, weekly, until, job_id, created_by, ignoreIds = [], now = Date.now(), path = schedulePath(), holdPath,
+  bootId,
   box, boxes, prod_impact, prod_note, ci_pause, deadman, gates, attended, keys, notes, requested_by,
 } = {}) {
   const who = typeof owner === "string" ? owner.trim() : "";
@@ -1062,6 +1200,8 @@ export function bookLocked({
   }, listBoxes({ path }).map((b) => b.id));
   const bookBoxes = extras.boxes || [extras.box];
   const cal = readCalendar(path);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
   const hasDaily = daily != null && daily !== "";
   const hasWeekly = weekly != null && weekly !== "";
   if (hasDaily && hasWeekly) throw badBooking("book: give daily or weekly, not both");
@@ -1105,7 +1245,7 @@ export function bookLocked({
     endMs = lastBounds == null ? null : lastBounds.end;
     const checkToMs = endMs == null ? now + GAP_HORIZON_MS : endMs;
     const intervals = occupiedIntervals(cal, {
-      now, holdPath, from: startMs - DAY_MS, to: checkToMs + DAY_MS, ignoreIds,
+      now, holdPath, bootId, from: startMs - DAY_MS, to: checkToMs + DAY_MS, ignoreIds,
     });
     const draft = {
       id: "draft", start: iso(startMs), recur, until: untilKey, occurrences: {},
@@ -1115,7 +1255,7 @@ export function bookLocked({
     }
   } else if (start === "now" || start === "asap") {
     const intervals = occupiedIntervals(cal, {
-      now, holdPath, from: now - DAY_MS, to: now + GAP_HORIZON_MS, ignoreIds,
+      now, holdPath, bootId, from: now - DAY_MS, to: now + GAP_HORIZON_MS, ignoreIds,
     });
     if (start === "now") startMs = now;
     else startMs = firstGap(intervals, mins, now, bookBoxes);
@@ -1126,7 +1266,7 @@ export function bookLocked({
     if (startMs == null) throw badBooking("book: start must be epoch ms, \"now\" or \"asap\"");
     endMs = startMs + durationMs;
     const intervals = occupiedIntervals(cal, {
-      now, holdPath, from: startMs - DAY_MS, to: endMs + DAY_MS, ignoreIds,
+      now, holdPath, bootId, from: startMs - DAY_MS, to: endMs + DAY_MS, ignoreIds,
     });
     assertFree(intervals, startMs, endMs, bookBoxes);
   }
@@ -1176,15 +1316,19 @@ export function book(options = {}) {
  * An occurrence id cancels only that day; the series id cancels the series.
  * @returns the cancelled booking (an occurrence entry for an occurrence id).
  */
-export function cancelBookingLocked(id, { owner, force = false, now = Date.now(), path = schedulePath() } = {}) {
+export function cancelBookingLocked(id, {
+  owner, force = false, now = Date.now(), path = schedulePath(), holdPath, bootId,
+} = {}) {
   const cal = readCalendar(path);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
   const target = resolveTarget(cal, id);
   const bookedBy = target.key != null ? target.series.owner : target.row.owner;
   if (!force && String(bookedBy || "") !== String(owner || "")) {
     throw codeError("booking_not_owner", `booking ${id} belongs to ${bookedBy}`);
   }
   if (target.key != null) {
-    const occ = occurrenceView(target.series, target.key, now);
+    const occ = occurrenceView(target.series, target.key, now, ctx);
     const series = target.series;
     if (!series.occurrences || typeof series.occurrences !== "object") series.occurrences = {};
     series.occurrences[target.key] = { ...(series.occurrences[target.key] || {}), status: "cancelled" };
@@ -1210,13 +1354,15 @@ export function cancelBooking(id, options = {}) {
  * it is not.
  */
 function decideApprovalLocked(id, state, {
-  by = "owner", now = Date.now(), path = schedulePath(), holdPath,
+  by = "owner", now = Date.now(), path = schedulePath(), holdPath, bootId,
 } = {}) {
   const cal = readCalendar(path);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
   const target = resolveTarget(cal, id);
   // Approval is per series: an occurrence id resolves to its series row.
   const booking = target.series || target.row;
-  if (target.key != null) occurrenceView(target.series, target.key, now);
+  if (target.key != null) occurrenceView(target.series, target.key, now, ctx);
   if (!booking.approval || booking.approval.state !== "pending") {
     throw codeError("booking_approval_not_pending", `booking ${id} has no pending approval`);
   }
@@ -1226,7 +1372,7 @@ function decideApprovalLocked(id, state, {
   }
   // Clearing the approval is what lets the booking take the box, so the time it
   // names is re-checked under this same lock before anything is written.
-  if (state === "approved") assertApprovalFree(cal, booking, { now, holdPath });
+  if (state === "approved") assertApprovalFree(cal, booking, { now, holdPath, bootId });
   booking.approval = { ...booking.approval, state, by: String(by), at: iso(now) };
   writeCalendar(cal, path, now);
   return booking;
@@ -1260,7 +1406,7 @@ export function declineBooking(id, options = {}) {
  * The start (ms) of the next booked/active booking or occurrence after
  * `view`'s own, or Infinity. This is the wall a renewal may not run into.
  */
-function nextLiveStartAfter(cal, view, now) {
+function nextLiveStartAfter(cal, view, now, ctx = null) {
   const from = view.start;
   if (from == null) return Infinity;
   let next = Infinity;
@@ -1269,15 +1415,15 @@ function nextLiveStartAfter(cal, view, now) {
     if (!booking || typeof booking !== "object") continue;
     if (!sharesBox(bookingBoxes(booking), mine)) continue;
     if (approvalWithholdsTime(booking, now)) continue;
-    const row = bookingForRead(booking, now);
     if (booking.recur) {
-      for (const occ of expandSeries(row, from, from + GAP_HORIZON_MS + DAY_MS)) {
+      for (const occ of expandSeries(bookingForRead(booking, now), from, from + GAP_HORIZON_MS + DAY_MS, ctx)) {
         if (!LIVE_STATUSES.includes(occ.status)) continue;
         if (view.target === "occurrence" && booking.id === view.seriesId && occ.key === view.key) continue;
         if (occ.start >= from && occ.start < next) next = occ.start;
       }
       continue;
     }
+    const row = bookingReadView(booking, now, ctx);
     if (!LIVE_STATUSES.includes(row.status)) continue;
     if (view.target === "booking" && booking.id === view.id) continue;
     const startMs = msOf(row.start);
@@ -1303,10 +1449,12 @@ function nextLiveStartAfter(cal, view, now) {
  * @returns the hold record written.
  */
 export function activateBookingLocked(id, {
-  owner, now = Date.now(), force = false, takeOver = false, path = schedulePath(), holdPath,
+  owner, now = Date.now(), force = false, takeOver = false, path = schedulePath(), holdPath, bootId,
 } = {}) {
   const cal = readCalendar(path);
-  const view = targetView(cal, id, now);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
+  const view = targetView(cal, id, now, ctx);
   if (view.target === "series") {
     throw codeError("booking_needs_occurrence", `booking ${id} is a daily series; name the occurrence (${id}@YYYY-MM-DD)`);
   }
@@ -1355,9 +1503,13 @@ export function activateBookingLocked(id, {
       ...(series.occurrences[view.key] || {}),
       status: "active",
       activated_at: iso(now),
+      active_boot_id: currentBootId(bootId),
     };
   } else {
     view.row.status = "active";
+    // The boot this activation happened under: the hold lives on tmpfs, so a
+    // later boot can tell this row's hold is gone (see `staleActive`).
+    view.row.active_boot_id = currentBootId(bootId);
   }
   writeCalendar(cal, path, now);
   return hold;
@@ -1381,10 +1533,12 @@ export function activateBooking(id, options = {}) {
  * @throws RangeError("renew_past_next_booking") and HoldConflictError props.
  */
 export function renewBookingLocked(id, {
-  owner, minutes, now = Date.now(), force = false, path = schedulePath(), holdPath,
+  owner, minutes, now = Date.now(), force = false, path = schedulePath(), holdPath, bootId,
 } = {}) {
   const cal = readCalendar(path);
-  const view = targetView(cal, id, now);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
+  const view = targetView(cal, id, now, ctx);
   if (view.target === "series") {
     throw codeError("booking_needs_occurrence", `booking ${id} is a daily series; name the occurrence (${id}@YYYY-MM-DD)`);
   }
@@ -1406,7 +1560,7 @@ export function renewBookingLocked(id, {
       });
     }
   }
-  const notAfter = nextLiveStartAfter(cal, view, now);
+  const notAfter = nextLiveStartAfter(cal, view, now, ctx);
   const hold = _renewHoldLocked({
     owner, minutes, now, notAfter, force, path: holdFile,
   });
@@ -1434,21 +1588,31 @@ export function renewBooking(id, options = {}) {
  * this way). Accepts a booking, a series or one occurrence id. Caller holds
  * the lock.
  */
-export function setBookingStatusLocked(id, status, { path = schedulePath(), now = Date.now() } = {}) {
+export function setBookingStatusLocked(id, status, {
+  path = schedulePath(), now = Date.now(), holdPath, bootId,
+} = {}) {
   if (!ALL_STATUSES.includes(status)) {
     throw new TypeError(`status must be one of ${ALL_STATUSES.join(" | ")}`);
   }
   const cal = readCalendar(path);
+  const ctx = calendarContext({ now, holdPath, bootId });
+  lapseStaleActives(cal, ctx);
   const target = resolveTarget(cal, id);
+  // Setting a row `active` is an activation too: record the boot it happened
+  // under, so a hold that does not survive the next reboot can be told apart.
+  const boot = status === "active" ? currentBootId(bootId) : undefined;
   if (target.key != null) {
-    const occ = occurrenceView(target.series, target.key, now);
+    const occ = occurrenceView(target.series, target.key, now, ctx);
     const series = target.series;
     if (!series.occurrences || typeof series.occurrences !== "object") series.occurrences = {};
-    series.occurrences[target.key] = { ...(series.occurrences[target.key] || {}), status };
+    series.occurrences[target.key] = {
+      ...(series.occurrences[target.key] || {}), status, ...(boot === undefined ? {} : { active_boot_id: boot }),
+    };
     writeCalendar(cal, path, now);
     return occurrenceEntry(series, { ...occ, status });
   }
   target.row.status = status;
+  if (boot !== undefined) target.row.active_boot_id = boot;
   writeCalendar(cal, path, now);
   return target.row;
 }

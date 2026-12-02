@@ -230,7 +230,7 @@ function bookingForActivation(id, now) {
 function markHoldBookingDone(hold, now) {
   if (!hold || !hold.booking_id) return;
   try {
-    setBookingStatusLocked(hold.booking_id, "done", { path: schedulePath(), now });
+    setBookingStatusLocked(hold.booking_id, "done", { path: schedulePath(), holdPath: reservationPath(), now });
   } catch { /* the calendar may be unreadable; releasing the hold still stands */ }
 }
 
@@ -547,7 +547,7 @@ function holdCmd(args) {
       }
       if (booking) {
         try {
-          setBookingStatusLocked(booking.id, "cancelled", { path: calPath, now });
+          setBookingStatusLocked(booking.id, "cancelled", { path: calPath, holdPath: reservationPath(), now });
         } catch { /* the calendar is already the thing that failed */ }
       }
       throw err;
@@ -557,7 +557,7 @@ function holdCmd(args) {
     for (const entry of overlapping) {
       const status = entry.owner === owner ? "done" : "lapsed";
       try {
-        setBookingStatusLocked(entry.id, status, { path: calPath, now });
+        setBookingStatusLocked(entry.id, status, { path: calPath, holdPath: reservationPath(), now });
       } catch (markErr) {
         console.error(
           `warning: hold is live but ${entry.id} could not be marked ${status} (${(markErr && markErr.code) || "error"})`,
