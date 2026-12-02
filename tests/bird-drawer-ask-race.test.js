@@ -107,7 +107,7 @@ test("a second card rendered before the first answer returns is NOT collapsed aw
   assert.equal(h.bd.pendingCard.requestId, "req-A", "precondition: card A is the pending card");
 
   // The operator answers card A; the POST is in flight.
-  h.bdAnswerAsk({ value: "yes" }, "yes");
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
   assert.equal(h.calls.length, 1, "the answer went out");
   assert.deepEqual(h.calls[0].payload, { requestId: "req-A", value: "yes" });
   assert.equal(h.calls[0].path, "/interactive/" + SID + "/answer");
@@ -135,7 +135,7 @@ test("a second card rendered before the first answer returns is NOT collapsed aw
 test("the normal case is unchanged: a response for the shown card collapses to 'Answered: <label>'", async () => {
   const h = await mountDrawerAsk();
   h.render(cardA);
-  h.bdAnswerAsk({ value: "yes" }, "yes");
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
   h.calls[0].resolve({ ok: true, status: 200, j: { ok: true } });
   await flush();
 
@@ -149,7 +149,7 @@ test("the normal case is unchanged: a response for the shown card collapses to '
 test("a request_expired response for a card that is no longer shown leaves the NEW card rendered", async () => {
   const h = await mountDrawerAsk();
   h.render(cardA);
-  h.bdAnswerAsk({ value: "yes" }, "yes");
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
   h.render(cardB);
 
   h.calls[0].resolve({ ok: false, status: 409, j: { error: "request_expired" } });
@@ -170,7 +170,7 @@ test("a request_expired response for a card that is no longer shown leaves the N
 test("request_expired while its own card IS shown still re-renders it read-only, as before", async () => {
   const h = await mountDrawerAsk();
   h.render(cardA);
-  h.bdAnswerAsk({ value: "yes" }, "yes");
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
   h.calls[0].resolve({ ok: false, status: 409, j: { error: "request_expired" } });
   await flush();
 
@@ -186,7 +186,7 @@ test("request_expired while its own card IS shown still re-renders it read-only,
 test("an error response still toasts, and never touches the pane", async () => {
   const h = await mountDrawerAsk();
   h.render(cardA);
-  h.bdAnswerAsk({ value: "yes" }, "yes");
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
 
   h.calls[0].resolve({ ok: false, status: 500, j: { error: "boom" } });
   await flush();
@@ -194,4 +194,122 @@ test("an error response still toasts, and never touches the pane", async () => {
   assert.equal(h.toasts.length, 1, "the failure is reported");
   assert.equal(h.toasts[0].msg, "boom", "with the error the route named");
   assert.equal(h.bd.pendingCard.requestId, "req-A", "a failed answer leaves the card answerable");
+});
+
+// ---------------------------------------------------------------------------
+// The drawer's own way to lose an answer: bdReset switched the drawer to
+// another session while this POST was still in flight, so the response landed
+// in a drawer that is no longer the one it was built for. "Answered: X" over
+// the new session's card (or the OLD card re-rendered as expired in the new
+// session) is a lie about what is on screen; the old session's card is also
+// still waiting on that answer. capture bd.sid before the POST and return
+// early, exactly as the Perch chat's answerAsk does.
+// ---------------------------------------------------------------------------
+
+test("an answer that resolves after bdReset switched sessions writes NOTHING into the new drawer", async () => {
+  const h = await mountDrawerAsk();
+  h.render(cardA);
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0].payload.requestId, "req-A");
+
+  // bdReset() blanks the session-scoped bd object and the drawer is reopened on
+  // another session, whose ask pane is still empty (no card raised yet).
+  h.bd.sid = "perchlive-cc33dd44";
+  h.bd.pendingCard = null;
+  h.bd.askShown = null;
+  h.bdAskEl.children.length = 0;
+
+  h.calls[0].resolve({ ok: true, status: 200, j: { ok: true } });
+  await flush();
+
+  const answered = walk(h.bdAskEl, (n) => String(n.className || "").includes("bb-bd-ask-answered"));
+  assert.equal(answered.length, 0, "no 'Answered' line may be drawn in the session we moved to");
+  assert.equal(h.bdAskEl.children.length, 0, "the other session's ask pane stays empty");
+  assert.equal(h.bd.pendingCard, null, "and it gains no pending card from a stale answer");
+  assert.equal(h.bd.askShown, null);
+  assert.equal(h.toasts.length, 0, "a delivered answer raises no toast");
+});
+
+test("a request_expired that resolves after bdReset re-renders nothing and toasts nothing", async () => {
+  const h = await mountDrawerAsk();
+  h.render(cardA);
+  h.bdAnswerAsk({ value: "yes" }, "yes", cardA);
+
+  h.bd.sid = "perchlive-cc33dd44";
+  h.bd.pendingCard = null;
+  h.bd.askShown = null;
+  h.bdAskEl.children.length = 0;
+
+  h.calls[0].resolve({ ok: false, status: 409, j: { error: "request_expired" } });
+  await flush();
+
+  const expired = walk(h.bdAskEl, (n) => String(n.className || "").includes("bb-bd-ask-expired"));
+  assert.equal(expired.length, 0, "the other session's expired card must not be drawn over this one");
+  assert.equal(h.bdAskEl.children.length, 0, "the other session's ask pane stays empty");
+  assert.equal(h.bd.pendingCard, null);
+  assert.equal(h.bd.askShown, null);
+  assert.equal(h.toasts.length, 0, "a toast about a card in the session we left explains nothing here");
+});
+
+// ---------------------------------------------------------------------------
+// The button wiring must answer the card it was RENDERED for, never whatever
+// is pending at click time: a stale button (a queued tap, a click that outlived
+// its card) must not send its option as an answer to a DIFFERENT question.
+// bdRenderAsk therefore passes the card it is drawing into bdAnswerAsk.
+// ---------------------------------------------------------------------------
+
+test("a button rendered for card A answers with A's requestId, even after bd.pendingCard became B", async () => {
+  const h = await mountDrawerAsk();
+  h.render(cardA);
+
+  // The operator's tap is queued on card A's button…
+  const yesA = walk(h.bdAskEl, (n) => n.tag === "button" && n.textContent === "yes")[0];
+  assert.ok(yesA, "card A rendered its 'yes' option button");
+
+  // …and card B's frame lands before it runs.
+  h.render(cardB);
+  assert.equal(h.bd.pendingCard.requestId, "req-B", "precondition: card B is pending now");
+
+  yesA.onclick();
+
+  assert.equal(h.calls.length, 1, "the stale button still answers its own card");
+  assert.deepEqual(h.calls[0].payload, { requestId: "req-A", value: "yes" },
+    "the payload names card A — the card this button was rendered for — not B");
+  assert.equal(h.calls[0].path, "/interactive/" + SID + "/answer");
+
+  // And its response still may not touch card B.
+  h.calls[0].resolve({ ok: true, status: 200, j: { ok: true } });
+  await flush();
+  assert.equal(h.bd.pendingCard.requestId, "req-B", "card B is still the pending card");
+  assert.equal(walk(h.bdAskEl, (n) => String(n.className || "").includes("bb-bd-ask-answered")).length, 0,
+    "and nothing collapses over it");
+  assert.equal(walk(h.bdAskEl, (n) => String(n.className || "").includes("bb-bd-ask-card")).length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Round 2 cleanup: the fallback is gone. Every handler bdRenderAsk wires now
+// passes the card it drew, so `card||bd.pendingCard` could only ever resolve to
+// the fallback for a caller that had no card at all — and there is no such
+// caller: an answer must name the request it belongs to, never borrow whichever
+// card happens to be pending when the click runs.
+//
+// (The direct bdAnswerAsk calls below therefore pass cardA, the same third
+// argument a rendered option button or form carries.)
+// ---------------------------------------------------------------------------
+
+test("bdAnswerAsk with no card argument does nothing — no POST is invented for a card it never saw", async () => {
+  const h = await mountDrawerAsk();
+  h.render(cardA);
+  assert.equal(h.bd.pendingCard.requestId, "req-A", "precondition: a card IS pending");
+
+  h.bdAnswerAsk({ value: "yes" }, "yes");
+
+  assert.equal(h.calls.length, 0, "without a card there is no requestId to answer: nothing is posted");
+  await flush();
+  assert.equal(h.calls.length, 0, "not even a delayed one");
+  assert.equal(h.bd.pendingCard.requestId, "req-A", "and the pending card is left exactly as it was");
+  assert.equal(h.toasts.length, 0, "silently — a call with no card is not an error to report");
+  assert.equal(walk(h.bdAskEl, (n) => String(n.className || "").includes("bb-bd-ask-card")).length, 1,
+    "the card is still drawn");
 });

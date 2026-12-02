@@ -3270,14 +3270,22 @@ export function perchHubJs(lang = "en") {
     var answered=card&&card.requestId;       /* the card THIS answer was for */
     return perchApi('POST','/interactive/'+encodeURIComponent(mySid)+'/answer',
                     answerPayloadFor(card,choice)).then(function(r){
-      if(current.sid!==mySid) return;
+      if(current.sid!==mySid) return false;   /* nothing was retired, so nothing was delivered */
       /* Two approvals back to back: the engine clears its slot synchronously, so
          pi's NEXT ask_user card can reach this pane before this answer's own
          response does. If a DIFFERENT card is on screen now, the pane, askShown
          and the banner are that card's — this answer owns none of them, and
          clearing them left the engine holding a card nothing could answer. */
       var newer=!!(askShown&&answered&&askShown.requestId!==answered);
-      if(!newer){
+      /* Only a DELIVERED answer, or a card the server says is gone (409),
+         retires the card. A network error (status 0 — fetch itself rejected:
+         a dropped socket, a tunnel, a gateway restart) or a 5xx means the
+         answer never reached pi, which is still blocked on this card. Clearing
+         it there left the operator with nothing to tap and the turn waiting on
+         a card no longer on screen — the same hang as the newer-card race
+         above, so the card stays put and can be answered again. */
+      var delivered=!!(r&&(r.ok||r.status===409));
+      if(!newer&&delivered){
         clearEl(el('perch-ask'));
         askShown=null;
         syncAttn();                            /* the banner dies with the card, unless a password card waits */
@@ -3287,6 +3295,12 @@ export function perchHubJs(lang = "en") {
          Only while its card is the one shown: about a card the operator can no
          longer see, it would be a note with nothing on screen to explain. */
       if(r.status===409&&!newer) appendNote(r.j&&r.j.error==='request_expired'?ASK_EXPIRED:ASK_STALE);
+      /* The verdict is also the promise's value: a caller that holds an
+         in-flight lock on its card (the combined card's Send) releases it
+         when the answer did NOT land, so a card #273 keeps on screen is also
+         a card that can still be answered. False here too when the mySid guard
+         returned early — that answer retired nothing. */
+      return delivered;
     });
   }
 
@@ -3399,8 +3413,9 @@ export function perchHubJs(lang = "en") {
      them into the child's blocking dialog queue (the answer dance). Mirrors
      pi-lab's AskCard. Built with createElement/textContent only — never
      innerHTML — and className (not classList) to match the rest of the file.
-     No async continuation lives here: the only POST is answerAsk's, which
-     already carries the mySid identity guard. */
+     No async continuation lives here beyond answerAsk's own: the one POST is
+     answerAsk's (which already carries the mySid identity guard), and its
+     verdict only releases the Send lock below. */
   function renderAskCombined(pane,card){
     var qs=Array.isArray(card.questions)?card.questions:[];
     if(!qs.length&&!card.message){ syncAttn(); return; }
@@ -3479,14 +3494,28 @@ export function perchHubJs(lang = "en") {
     sendBtn.disabled=true;
     /* One submit for every question; "ack" is the paste warning's choice for the whole card. */
     function submitAnswers(ack){
-      sent=true; sendBtn.disabled=true; sendBtn.textContent=ASK_SENDING;
+      sent=true; sendBtn.disabled=true;
+      /* The label this button already had, captured before the swap: a send
+         that never landed puts it back, so the card never invents new wording. */
+      var wasLabel=sendBtn.textContent;
+      sendBtn.textContent=ASK_SENDING;
       var answers=qs.map(function(q,i){
         var oth=(other[i]&&other[i].trim()!=='')?other[i].trim():null;
         return { question:(q.question==null?'':String(q.question)), selected:sel[i].slice(), other:oth };
       });
       var choice={answers:answers};
       if(ack) choice.secretAck=String(ack);
-      answerAsk(card,choice);
+      answerAsk(card,choice).then(function(delivered){
+        /* A delivered answer retires the card, so the lock may stay: there is
+           nothing left to tap. One that never landed leaves the card drawn and
+           pi still blocked on it (#273), so the lock must come off — otherwise
+           the operator is stuck on "Sending…" with a disabled Send and a Cancel
+           that returns early, and the turn waits forever. */
+        if(delivered) return;
+        sent=false;
+        sendBtn.textContent=wasLabel;
+        refresh();
+      });
     }
     sendBtn.onclick=function(){
       if(!ready()||sent) return;

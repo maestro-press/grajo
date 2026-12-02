@@ -722,17 +722,29 @@ export function birdDrawerJs(lang) {
   // are pre-rendered strings matched back by EXACT text — every option is a
   // button carrying that SAME string, both as its label and as the value
   // POST /answer sends. Never parsed, never re-composed.
-  function bdAnswerAsk(value,label){
-    if(!bd.pendingCard||!bd.sid) return;
-    var payload=Object.assign({requestId:bd.pendingCard.requestId},value);
-    var asked=bd.pendingCard;
+  function bdAnswerAsk(value,label,card){
+    // The card this answer belongs to is the one the button (or form) was
+    // RENDERED for, handed in by the handler that drew it — never whatever is
+    // pending at click time. A button that outlived its card (a queued tap, a
+    // stale element) must answer its OWN question, not send its option as the
+    // answer to the question that replaced it; and a call with no card at all
+    // answers nothing — it never borrows the pending one.
+    var asked=card;
+    if(!asked||!bd.sid) return;
+    // bdReset() switches the drawer to another session; a response that lands
+    // after that belongs to a drawer that is no longer on screen — writing
+    // "Answered" or an expired card into the new session's pane would lie
+    // about what is there. Same mySid guard the Perch chat's answerAsk uses.
+    var mySid=bd.sid;
+    var payload=Object.assign({requestId:asked.requestId},value);
     perchApi('POST','/interactive/'+encodeURIComponent(bd.sid)+'/answer',payload).then(function(r){
+      if(bd.sid!==mySid) return;
       // Two approvals back to back: the engine clears its slot synchronously, so
       // the NEXT ask_user card's frame can be rendered BEFORE this answer's own
       // response lands. A newer card on screen is not ours to touch — collapsing
       // or re-rendering it left pi waiting on a card nothing could answer.
       var cur=bd.askShown||bd.pendingCard;
-      var mine=!(cur&&asked&&cur.requestId!==asked.requestId);
+      var mine=!(cur&&cur.requestId!==asked.requestId);
       if(r.ok){ if(mine) bdCollapseAsk(label); }
       else if(r.j&&r.j.error==='request_expired'){
         // 2026-10-20: the question expired before this answer arrived; nothing ran.
@@ -799,7 +811,7 @@ export function birdDrawerJs(lang) {
         var b=document.createElement('button');
         b.type='button'; b.className='bb-btn bb-sec';
         b.textContent=opt;
-        b.onclick=function(){ bdAnswerAsk({value:opt},opt); };
+        b.onclick=function(){ bdAnswerAsk({value:opt},opt,card); };
         opts.appendChild(b);
       });
       wrap.appendChild(opts);
@@ -809,16 +821,16 @@ export function birdDrawerJs(lang) {
       var sendBtn=document.createElement('button'); sendBtn.type='submit'; sendBtn.className='bb-btn';
       sendBtn.textContent='${tJs("botboard.bdSend", lang)}';
       form.appendChild(inp); form.appendChild(sendBtn);
-      form.onsubmit=function(ev){ ev.preventDefault(); bdAnswerAsk({value:inp.value},inp.value); };
+      form.onsubmit=function(ev){ ev.preventDefault(); bdAnswerAsk({value:inp.value},inp.value,card); };
       wrap.appendChild(form);
     } else if(card.method==='confirm'){
       var opts2=document.createElement('div'); opts2.className='bb-bd-ask-opts';
       var yes=document.createElement('button'); yes.type='button'; yes.className='bb-btn';
       yes.textContent='${tJs("botboard.bdConfirmYes", lang)}';
-      yes.onclick=function(){ bdAnswerAsk({confirmed:true},yes.textContent); };
+      yes.onclick=function(){ bdAnswerAsk({confirmed:true},yes.textContent,card); };
       var no=document.createElement('button'); no.type='button'; no.className='bb-btn bb-sec';
       no.textContent='${tJs("botboard.bdConfirmNo", lang)}';
-      no.onclick=function(){ bdAnswerAsk({confirmed:false},no.textContent); };
+      no.onclick=function(){ bdAnswerAsk({confirmed:false},no.textContent,card); };
       opts2.appendChild(yes); opts2.appendChild(no);
       wrap.appendChild(opts2);
     } else if(card.method==='editor'){
@@ -827,13 +839,13 @@ export function birdDrawerJs(lang) {
       var sendBtn2=document.createElement('button'); sendBtn2.type='submit'; sendBtn2.className='bb-btn';
       sendBtn2.textContent='${tJs("botboard.bdSend", lang)}';
       form2.appendChild(ta); form2.appendChild(sendBtn2);
-      form2.onsubmit=function(ev){ ev.preventDefault(); bdAnswerAsk({value:ta.value},ta.value); };
+      form2.onsubmit=function(ev){ ev.preventDefault(); bdAnswerAsk({value:ta.value},ta.value,card); };
       wrap.appendChild(form2);
     }
     var cancelBtn=document.createElement('button');
     cancelBtn.type='button'; cancelBtn.className='bb-btn bb-sec';
     cancelBtn.textContent='${tJs("botboard.bdAskCancel", lang)}';
-    cancelBtn.onclick=function(){ bdAnswerAsk({cancelled:true},cancelBtn.textContent); };
+    cancelBtn.onclick=function(){ bdAnswerAsk({cancelled:true},cancelBtn.textContent,card); };
     wrap.appendChild(cancelBtn);
     bdAskEl.appendChild(wrap);
   }

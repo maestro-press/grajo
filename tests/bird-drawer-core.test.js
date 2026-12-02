@@ -172,7 +172,7 @@ test("ask_user select options render VERBATIM and echo back UNTOUCHED (bots-page
   const selectBranch = renderAsk.slice(renderAsk.indexOf("card.method==='select'"));
   const branchSrc = selectBranch.slice(0, selectBranch.indexOf("} else if(card.method==='input'"));
   assert.match(branchSrc, /b\.textContent\s*=\s*opt\s*;/, "the option renders VERBATIM as the button label");
-  assert.match(branchSrc, /bdAnswerAsk\(\{value:opt\},opt\)/, "the SAME opt string is echoed back, never re-composed");
+  assert.match(branchSrc, /bdAnswerAsk\(\{value:opt\},opt,card\)/, "the SAME opt string is echoed back, never re-composed");
   assert.doesNotThrow(() => new Function(renderAsk + "\nbdRenderAsk;"), "bdRenderAsk parses standalone");
 });
 
@@ -180,7 +180,10 @@ test("bdAnswerAsk sends {requestId, ...value} straight to POST /answer — no re
   const body = emittedBody();
   const answerFn = extractFunction(body, "bdAnswerAsk");
   assert.ok(answerFn, "bdAnswerAsk must be present in the emitted source");
-  assert.match(answerFn, /Object\.assign\(\{requestId:bd\.pendingCard\.requestId\},value\)/,
+  // The requestId comes from the card this button/form was RENDERED for (handed
+  // in by the handler), never from bd.pendingCard at click time — a stale button
+  // must not answer the card that replaced its own.
+  assert.match(answerFn, /Object\.assign\(\{requestId:asked\.requestId\},value\)/,
     "the value object (carrying the verbatim opt string) is spread onto the payload untouched");
   assert.match(answerFn, /\/interactive\/'\+encodeURIComponent\(bd\.sid\)\+'\/answer'/, "posts to the documented answer route");
 });
