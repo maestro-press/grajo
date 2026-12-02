@@ -13,16 +13,30 @@
 //     `projects/<id>/databases` itself — being a symlink to another project's folder is refused too;
 //   - `data_backends` is never read at all — rewriting that table changes nothing, and the block answers
 //     with no database client at all;
+//   - the engine judges the statement at PREPARE, never by stepping it: SQLite's authorizer allows only
+//     the actions a read produces, so a write (INSERT, a DDL statement, ANALYZE, a transaction) and the
+//     PRAGMA family are refused while the statement is compiled, and a statement with no result columns
+//     (VACUUM, REINDEX) is refused without being stepped at all — in both cases with one of the two
+//     sentences the block already maps to `query_refused`;
 //   - the query goes through `runReadOnlyQueryAsync` (a child process with row, byte and wall-clock
 //     caps), so a write attempt, an ATTACH or a second statement is `query_refused`, PRAGMA is refused by
 //     SQLite's own AUTHORIZER — `denyPragma: true`, in whatever spelling (`PRAGMA …`, `EXPLAIN PRAGMA …`,
-//     `"pragma_database_list"()`, `[pragma_…]`, backticks, any case) — and every engine message is mapped
-//     to a code word, never passed on. The check FAILS CLOSED: a statement the checker's engine cannot
-//     even prepare (a syntax error, an unknown table) answers `query_failed` rather than being handed to
-//     the engine without an authorizer, so nothing is ever run unchecked;
+//     `"pragma_database_list"()`, `[pragma_…]`, backticks, any case, and a VIEW over a `pragma_*` table,
+//     which expands at prepare) — and so are ATTACH, DETACH and `load_extension()`, with the same
+//     sentence; every engine message is mapped to a code word, never passed on. The check FAILS CLOSED: a
+//     statement the checker's engine cannot even prepare (a syntax error, an unknown table) answers
+//     `query_failed` rather than being handed to the engine without an authorizer, so nothing is ever run
+//     unchecked.
 //   - the block hands the engine the device+inode of the file it just checked, and the engine's child
 //     re-checks it after opening its read-only connection: a file swapped in between is
 //     `dataset_not_available` with no rows from the swapped-in database;
+//   - what the authorizer JUDGED is what RUNS: one `node:sqlite` connection — its descriptors found by
+//     NUMBER, never by the path they readlink to — prepares and steps the statement (better-sqlite3 is
+//     not opened for a report query at all). So an IN-PLACE rewrite of the file, which keeps the
+//     device+inode and passes every pin, is judged at prepare and refused instead of being run unchecked;
+//     a decoy opened at the path and then RENAMED AWAY is still found (its descriptor's `fstat` is not the
+//     pin) and refused as `dataset_not_available`; and the rows keep the values the old engine answered
+//     (an INTEGER beyond 2^53 as a rounded number, a BLOB as bytes, a REAL, NULL and text);
 //   - at most two of this block's queries hold an engine slot at once (the engine's whole-gateway cap is
 //     four), a third waits in a FIFO for at most 10 s and then answers `query_busy`;
 //   - a result over `MAX_ITEMS` is capped and warned (`dataset_rows_truncated`).
@@ -33,7 +47,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -491,6 +505,42 @@ test("PRAGMA is refused through the REAL engine in every spelling, and pragma in
     { items: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }] });
 });
 
+test("ATTACH, DETACH and load_extension are query_refused, and a VIEW over a pragma is too", async () => {
+  // A dataset whose view selects from `pragma_database_list`: a view expands at PREPARE, so a check that
+  // judged a different file (or that only looked at the statement's text) would never see it.
+  const viewPath = makeDataset(join(PROJECT1, "pragma-view.db"));
+  const open = new Database(viewPath);
+  open.exec("CREATE VIEW v AS SELECT * FROM pragma_database_list");
+  open.close();
+  // The control: read directly, that view really does disclose the host path of the file.
+  const plain = new Database(viewPath, { readonly: true });
+  const leaked = plain.prepare("SELECT * FROM v").all();
+  plain.close();
+  assert.ok(leaked.some((row) => String(row.file).includes(DATA)), "the view would disclose the path if it ran");
+
+  const attempts = [
+    ["a view over a pragma", "pragma-view.db", "SELECT * FROM v"],
+    ["an attach", "writable.db", "ATTACH DATABASE ':memory:' AS m"],
+    ["an attach under EXPLAIN", "writable.db", "EXPLAIN ATTACH DATABASE ':memory:' AS m"],
+    ["a detach", "writable.db", "EXPLAIN DETACH m"],
+    ["load_extension", "writable.db", "SELECT load_extension('x')"],
+    ["load_extension beside a column", "writable.db", "SELECT 1 AS n WHERE load_extension('x') IS NULL"],
+  ];
+  for (const [label, database, sql] of attempts) {
+    const out = await runDataset({ database, sql });
+    assert.deepEqual(out, { sourceError: { message: "query_refused" } }, `${label}: ${sql}`);
+    assert.equal(out.items, undefined, label);
+    // The refusal is a code word: no path, no statement, no engine text comes back with it.
+    assert.equal(JSON.stringify(out).includes(DATA), false, `${label}: a path came back`);
+  }
+
+  // Nothing ran: the table is unchanged, nothing was attached, and the ordinary read still answers.
+  assert.equal(countRows(writablePath), 3, "a refused statement changed nothing");
+  assert.deepEqual(await runDataset({ database: "demo.db", sql: "SELECT name FROM items ORDER BY id" }),
+    { items: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }] });
+  rmSync(viewPath, { force: true });
+});
+
 test("the engine is handed the device+inode of the file the block checked", async () => {
   const seen = [];
   setEngineForTest(async (path, sql, opts) => {
@@ -568,6 +618,115 @@ test("a file swapped between the check and the query is dataset_not_available, w
     assert.equal(countRows(demoPath), 3, "the fixture is restored");
     assert.equal(countRows(secretPath), 1, "project 2's database is untouched");
   }
+});
+
+test("a file rewritten IN PLACE between the block's check and the query is judged, never run unchecked", async () => {
+  // The finding: an in-place rewrite keeps the device+inode, so the pin the block hands the engine still
+  // matches and the pin cannot be what refuses it. What must refuse it is the AUTHORIZER, at prepare, on
+  // the one connection that also runs the statement — a view over `pragma_database_list` expands there.
+  const { runReadOnlyQueryAsync } = await import("../servers/shared/sqlite-datasets.js");
+  const inplace = makeDataset(join(PROJECT1, "inplace.db"));
+  const rewritten = join(root, "inplace-new.db");
+  const first = new Database(inplace);
+  first.exec("CREATE VIEW v AS SELECT 1 AS one");
+  first.close();
+  const second = new Database(rewritten);
+  second.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+  second.exec("CREATE VIEW v AS SELECT * FROM pragma_database_list");
+  const insert = second.prepare("INSERT INTO items (name) VALUES (?)");
+  for (const name of ["alpha", "beta", "gamma"]) insert.run(name);
+  second.close();
+
+  // The control: that rewritten view really does disclose the host path when it runs.
+  const raw = new Database(rewritten, { readonly: true });
+  const wouldDisclose = JSON.stringify(raw.prepare("SELECT * FROM v").all());
+  raw.close();
+  assert.ok(wouldDisclose.includes(realpathSync(rewritten)), "the rewritten view would disclose the path if it ran");
+
+  const checked = statSync(inplace);
+  writeFileSync(inplace, readFileSync(rewritten));
+  assert.equal(statSync(inplace).ino, checked.ino, "the rewrite kept the inode, so the block's pin still matches");
+
+  const out = await runDataset({ database: "inplace.db", sql: "SELECT * FROM v" });
+  assert.deepEqual(out, { sourceError: { message: "query_refused" } }, "the authorizer refuses the rewritten view");
+  assert.equal(JSON.stringify(out).includes(root), false, "no host path came back");
+
+  // And an ordinary statement in the same (rewritten) file still answers.
+  assert.deepEqual(await runDataset({ database: "inplace.db", sql: "SELECT name FROM items ORDER BY id" }),
+    { items: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }] });
+  for (const p of [inplace, rewritten]) rmSync(p, { force: true });
+});
+
+test("a file rewritten in place between the CHECK and the engine's open is refused, and no path comes back", async () => {
+  const { runReadOnlyQueryAsync } = await import("../servers/shared/sqlite-datasets.js");
+  const inplace = makeDataset(join(PROJECT1, "inplace-seam.db"));
+  const rewritten = join(root, "inplace-seam-new.db");
+  const first = new Database(inplace);
+  first.exec("CREATE VIEW v AS SELECT 1 AS one");
+  first.close();
+  const second = new Database(rewritten);
+  second.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+  second.exec("CREATE VIEW v AS SELECT * FROM pragma_database_list");
+  second.close();
+  const checked = statSync(inplace);
+
+  // The seam stands where the block's check ends and the engine starts: same inode, so the pin the block
+  // computed still matches, and the engine gets the real one.
+  setEngineForTest(async (path, sql, opts) => {
+    writeFileSync(path, readFileSync(rewritten));
+    return runReadOnlyQueryAsync(path, sql, opts);
+  });
+  try {
+    const out = await runDataset({ database: "inplace-seam.db", sql: "SELECT * FROM v" });
+    assert.deepEqual(out, { sourceError: { message: "query_refused" } });
+    assert.equal(out.items, undefined, "no row came back from the rewritten view");
+    assert.equal(JSON.stringify(out).includes(DATA), false, "no host path came back");
+    assert.equal(statSync(inplace).ino, checked.ino, "the rewrite kept the inode, so the pin still matched");
+  } finally {
+    setEngineForTest(null);
+    for (const p of [inplace, rewritten]) rmSync(p, { force: true });
+  }
+});
+
+test("the block returns the values the engine reports: a big integer, a REAL, a BLOB, NULL and text", async () => {
+  const p = join(PROJECT1, "values.db");
+  const open = new Database(p);
+  open.exec("CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)");
+  open.prepare("INSERT INTO items (name) VALUES ('x')").run();
+  open.close();
+
+  // The judged engine (`node:sqlite`) is the one that answers a report query now, so its row values must
+  // be the ones better-sqlite3 answered before: an INTEGER beyond 2^53 as a rounded number (not a
+  // BigInt, not a throw), a BLOB as a Buffer, a REAL as a number, NULL as null, text as a string.
+  const out = await runDataset({
+    database: "values.db",
+    sql: `SELECT 9007199254740993 AS big, 9223372036854775807 AS huge, 3.5 AS real_num,
+                 x'00ff10' AS blob, NULL AS empty_value, 'text' AS txt, 7 AS small
+            FROM items`,
+  });
+  assert.equal(out.items.length, 1);
+  const [row] = out.items;
+  assert.equal(Object.getPrototypeOf(row), Object.prototype, "a plain object");
+  assert.equal(row.big, 9007199254740992);
+  assert.equal(row.huge, Number(9223372036854775807n));
+  assert.equal(row.real_num, 3.5);
+  // A BLOB crosses the query child's IPC, which serializes JSON: the bytes arrive as
+  // `{type: "Buffer", data: [...]}` — exactly what better-sqlite3's Buffer became before this change.
+  assert.deepEqual(row.blob, { type: "Buffer", data: [0, 255, 16] });
+  assert.equal(row.empty_value, null);
+  assert.equal(row.txt, "text");
+  assert.equal(row.small, 7);
+
+  // The same statement straight from the engine (no IPC): the BLOB is a Buffer there, and both paths
+  // answer the same rows.
+  const { runReadOnlyQuery } = await import("../servers/shared/sqlite-datasets.js");
+  const sql = `SELECT 9007199254740993 AS big, 9223372036854775807 AS huge, 3.5 AS real_num,
+                      x'00ff10' AS blob, NULL AS empty_value, 'text' AS txt, 7 AS small
+                 FROM items`;
+  const judged = runReadOnlyQuery(p, sql, { denyPragma: true });
+  assert.deepEqual(judged.rows, runReadOnlyQuery(p, sql).rows);
+  assert.ok(Buffer.isBuffer(judged.rows[0].blob), "in-process a BLOB is a Buffer");
+  rmSync(p, { force: true });
 });
 
 test("a checked file that changed under the query is dataset_not_available, not a failed query", () => {
@@ -661,6 +820,36 @@ test("the engine's own failure messages are classified, one code word each", () 
     assert.equal(queryFailureCode(new Error(text)), "query_failed", text);
   }
   assert.equal(queryFailureCode(null), "query_failed");
+});
+
+test("no statement that changes the database, and none without rows, is ever run", async () => {
+  // The engine refuses a non-read while it is PREPARED: the authorizer allows only the actions a read
+  // produces, so a write, a DDL statement and a transaction never reach a step; a statement with no
+  // result columns (`VACUUM`, `REINDEX`) is refused on its column count, also without being stepped.
+  // Either way the block answers its one refusal code word and the fixture is untouched.
+  const before = countRows(writablePath);
+  const tables = tableNames(writablePath);
+  for (const sql of [
+    "VACUUM",
+    "REINDEX",
+    "INSERT INTO items (name) VALUES ('stepped')",
+    "CREATE TABLE stepped (y)",
+    "BEGIN",
+    "SAVEPOINT a",
+    "ANALYZE",
+    "UPDATE items SET name = 'stepped'",
+    "DROP TABLE items",
+    "WITH x AS (SELECT 1) INSERT INTO items (name) SELECT 'stepped'",
+  ]) {
+    const out = await runDataset({ database: "writable.db", sql });
+    assert.deepEqual(out, { sourceError: { message: "query_refused" } }, sql);
+    assert.equal(out.items, undefined, sql);
+  }
+  assert.equal(countRows(writablePath), before, "no statement ran: the rows are the ones it started with");
+  assert.deepEqual(tableNames(writablePath), tables, "no table was created or dropped");
+  // And an ordinary read of the same file still answers.
+  assert.deepEqual(await runDataset({ database: "writable.db", sql: "SELECT name FROM items ORDER BY id" }),
+    { items: [{ name: "alpha" }, { name: "beta" }, { name: "gamma" }] });
 });
 
 /* -------------------------------------------------------------- this block's cap */

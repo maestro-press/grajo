@@ -12,12 +12,21 @@
  *     so a symlink or a hard link to crow.db placed under datasets/ is refused.
  *
  * Read paths open the file read-only (better-sqlite3 `readonly`, plus
- * `PRAGMA query_only`), so SQLite itself guarantees nothing is written —
- * including PRAGMA assignments and `WITH … DELETE`. On top of that:
- * `prepare()` refuses more than one statement, the statement must be
- * read-only by SQLite's own account (`stmt.readonly`) and return rows, and a
+ * `PRAGMA query_only` — the `denyPragma` path does the same on `node:sqlite`),
+ * so SQLite itself guarantees nothing is written — including PRAGMA assignments
+ * and `WITH … DELETE`. On top of that:
+ * `prepare()` refuses more than one statement (on the judged connection:
+ * `assertSingleStatement`, from SQLite's own statement boundary), the statement
+ * must be read-only and return rows, and a
  * first-keyword allowlist stays as defence in depth. The row cap is enforced
- * by stepping the statement, never by editing the SQL text.
+ * by stepping the statement, never by editing the SQL text. Read-only is judged
+ * at PREPARE, never discovered by stepping: better-sqlite3 asks its own
+ * `stmt.readonly`/`stmt.reader` before any step, and the judged connection's
+ * authorizer allows only the actions a read produces (`SQLITE_SELECT`,
+ * `SQLITE_READ`, `SQLITE_FUNCTION`, `SQLITE_RECURSIVE`) and denies every other
+ * one, so a write is refused while it is compiled; a statement with no result
+ * columns is refused without being stepped at all (`VACUUM` and `REINDEX`
+ * report no authorizer action of any kind, so that rule is what catches them).
  *
  * The off-process path can also be PINNED to the file the caller checked:
  * `runReadOnlyQueryAsync(p, sql, { expect: { dev, ino } })` hands that
@@ -34,32 +43,83 @@
  * can still hold the process for its duration. The row cap bounds output,
  * not CPU time.
  *
- * PRAGMA, WHEN A CALLER ASKS: better-sqlite3 has no authorizer, so
- * `runReadOnlyQuery(p, sql, { denyPragma: true })` checks the statement on the
- * engine that does have one — `node:sqlite`'s `DatabaseSync.setAuthorizer` —
- * on its own read-only connection to the same real file, BEFORE
- * better-sqlite3 prepares it. The authorizer denies `SQLITE_PRAGMA` (every
+ * PRAGMA, WHEN A CALLER ASKS: better-sqlite3 has no authorizer, so a
+ * `denyPragma` query does not use better-sqlite3 AT ALL. `runReadOnlyQuery(p,
+ * sql, { denyPragma: true })` opens ONE connection with `node:sqlite`'s
+ * `DatabaseSync` — read-only, `PRAGMA query_only = ON` first, exactly the
+ * settings the better-sqlite3 read path makes on open — installs the
+ * authorizer (`setAuthorizer`) on it, and then prepares and steps the statement
+ * on that same judged connection. The authorizer denies `SQLITE_PRAGMA` (every
  * `PRAGMA …`, `EXPLAIN PRAGMA …` included), a `SQLITE_READ` whose table name
- * starts with `pragma_` (a table-valued pragma, under any spelling: quotes,
- * brackets, backticks, any case — SQLite reports the name as it was written)
- * and a `SQLITE_FUNCTION` whose NAME — which SQLite hands over in the second
- * argument, `arg2`, with `arg1` NULL — starts with `pragma_`. The statement is
- * PREPARED there and never run, and a denial refuses with
- * `DATASET_PRAGMA_REFUSED`. Text matching is gone: the list of spellings a
+ * starts with `pragma_` (a table-valued pragma — or a VIEW over one, which
+ * expands at prepare — under any spelling: quotes, brackets, backticks, any
+ * case, since SQLite reports the name as it was written) and a
+ * `SQLITE_FUNCTION` whose NAME — which SQLite hands over in the second
+ * argument, `arg2`, with `arg1` NULL — starts with `pragma_`. It also denies
+ * `SQLITE_ATTACH`, `SQLITE_DETACH` and a `SQLITE_FUNCTION` named exactly
+ * `load_extension` (arg2, lower-cased): attaching is a second file this check
+ * has no pin for, and `load_extension()` loads native code out of a file's own
+ * folder. Every one of those takes the SAME sentence and code path as a
+ * PRAGMA (`DATASET_PRAGMA_REFUSED`). A denial refuses, and an allowed statement
+ * is the one that runs. Text matching is gone: the list of spellings a
  * `pragma_*` name can wear is SQLite's, not a regex's.
  *
+ * READS ONLY, JUDGED AT PREPARE. The same authorizer allows exactly the actions
+ * a read produces — `SQLITE_SELECT`, `SQLITE_READ`, `SQLITE_FUNCTION` and
+ * `SQLITE_RECURSIVE`, all four measured on SQLite 3.53 — and DENIES every other
+ * one, so a statement that would write (`INSERT`, `UPDATE`, `DELETE`, DDL,
+ * `ANALYZE`, `BEGIN`, `SAVEPOINT`) is refused while it is prepared, before
+ * anything is stepped, and never relies on the read-only connection to refuse
+ * the write at run time. Such a denial takes the read-only sentence
+ * (`That statement would change the database; only read-only queries are
+ * allowed.`) — the one better-sqlite3's `stmt.readonly` check gives — while the
+ * PRAGMA family above keeps the PRAGMA sentence, so the two paths stay word for
+ * word. A statement with NO RESULT COLUMNS is refused without being stepped at
+ * all, with the sentence better-sqlite3's `stmt.reader` check gives (`That
+ * statement returns no rows.`): `VACUUM` and `REINDEX` report no authorizer
+ * action of any kind, so the allow-list cannot be what catches them, and there
+ * is nothing to run to learn the answer.
+ *
+ * ONE ENGINE, NOT TWO. A statement judged by one engine and run by another
+ * leaves a gap: an IN-PLACE rewrite of the dataset file keeps its device+inode,
+ * so every pin passes, and a view could be changed from `SELECT 1` to
+ * `SELECT * FROM pragma_database_list` between the authorizer's prepare (which
+ * judged the old view) and the other engine's prepare (which runs the new one).
+ * The judged connection is therefore the connection that runs the statement:
+ * `prepare` once, then step that statement here, with the same one-statement
+ * rule, read-only rule, row and byte caps and row shaping as the better-sqlite3
+ * path (see `collectRows`, which both paths shape rows through).
+ *
+ * ONE CONNECTION, PINNED BY DESCRIPTOR NUMBER. That connection's descriptors are
+ * found by NUMBER, never by name: `/proc/self/fd` is listed just BEFORE the
+ * connection opens and again just after it (a build that opens the database
+ * lazily is forced to open it by one constant read, then listed again); the
+ * numbers that were not there before are this connection's, and each of them
+ * must `fstat` to the pinned device+inode — whatever path it now readlinks to.
+ * A handle found by NAME can be defeated by renaming: open the connection on a
+ * decoy, rename the decoy to another name and put the checked file back, and a
+ * name-matching check skips the decoy's descriptor because it no longer names
+ * the path. When no new descriptor can be identified, or `/proc/self/fd` cannot
+ * be read, the query is refused with `DATASET_FILE_CHANGED` (fail closed).
+ * Today's rule is kept beside it: the path must still resolve to itself, still
+ * hold the pinned device+inode, and EVERY descriptor this process holds on that
+ * path — matched by the path it readlinks to — must be that inode. A host with no
+ * `/proc/self/fd` at all (current builds run on Linux) therefore cannot answer a
+ * `denyPragma` query: it is refused rather than run unpinned.
+ *
  * A statement that could not be checked is never run. When `denyPragma` is true
- * and the pre-parse on `node:sqlite` throws ANYTHING, the statement is refused
- * here: a denial keeps its own sentence (`DATASET_PRAGMA_REFUSED`), and any
- * other pre-parse failure — a syntax error, an unknown table, a build that
- * cannot parse a statement the other engine would accept — refuses with
- * `DATASET_PRAGMA_UNCHECKED`, "Statement could not be checked.". The two
- * bindings bundle their own SQLite, so their parsers can drift; a statement
- * whose syntax only better-sqlite3 parses would otherwise reach the engine that
- * has no authorizer unchecked. The cost is deliberate: a statement the checking
- * engine cannot prepare is `query_failed` at the block, even if better-sqlite3
- * might have run it. A host with no `node:sqlite` at all fails closed the same
- * way. Callers that do not pass `denyPragma` are untouched by any of it.
+ * and the prepare on `node:sqlite` throws ANYTHING, the statement is refused
+ * here: a denial keeps its own sentence (the PRAGMA family's
+ * `DATASET_PRAGMA_REFUSED`, or the read-only sentence for any other action),
+ * and any
+ * other prepare failure — a syntax error, an unknown table, a text whose
+ * statement boundary cannot be read — refuses with `DATASET_PRAGMA_UNCHECKED`,
+ * "Statement could not be checked.". The statement is never handed to an engine
+ * that has no authorizer. The cost is deliberate: a statement this engine cannot
+ * prepare is `query_failed` at the block, even if better-sqlite3 might have run
+ * it. A host with no `node:sqlite` at all fails closed the same way. Callers
+ * that do not pass `denyPragma` are untouched by any of it and keep the
+ * better-sqlite3 path.
  */
 import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, readdirSync } from "node:fs";
 import { fork } from "node:child_process";
@@ -85,9 +145,10 @@ const READ_KEYWORDS = new Set(["SELECT", "WITH", "EXPLAIN", "PRAGMA", "VALUES"])
 export const DATASET_FILE_CHANGED = "Dataset file changed since it was checked.";
 
 /**
- * The refusal a `denyPragma` query reports when the statement uses a PRAGMA at
- * all — `PRAGMA …`, `EXPLAIN PRAGMA …`, or a `pragma_*` table-valued function,
- * whichever way its name is written. The caller's sentence, verbatim; import
+ * The refusal a `denyPragma` query reports when SQLite's authorizer denies the statement: it uses a
+ * PRAGMA at all — `PRAGMA …`, `EXPLAIN PRAGMA …`, or a `pragma_*` table-valued function, whichever way
+ * its name is written — or it ATTACHes, DETACHes or calls `load_extension()`. One sentence and one code
+ * path for all of them, so every caller maps them the same way. The caller's sentence, verbatim; import
  * it rather than retyping it.
  */
 export const DATASET_PRAGMA_REFUSED = "Statement uses a PRAGMA, which is not allowed here.";
@@ -100,6 +161,121 @@ export const DATASET_PRAGMA_REFUSED = "Statement uses a PRAGMA, which is not all
  * rather than retyping it.
  */
 export const DATASET_PRAGMA_UNCHECKED = "Statement could not be checked.";
+
+/**
+ * The refusal a statement that would change the database reports. ONE wording for both engines, so a
+ * caller cannot tell (and does not have to care) which one ran it.
+ */
+const READ_ONLY_REFUSAL = "That statement would change the database; only read-only queries are allowed.";
+
+/** The refusal a statement that returns no rows reports. One wording for both engines. */
+const NO_ROWS_REFUSAL = "That statement returns no rows.";
+
+/** SQLite's `SQLITE_READONLY`: what `node:sqlite` reports when a statement tries to write. */
+const SQLITE_READONLY_ERRCODE = 8;
+
+/**
+ * The SQLite version(s) each engine build was REVIEWED against, and the tripwire that guards them.
+ *
+ * The authorizer's coverage — which actions SQLite reports, and under which argument — was measured
+ * against these builds. A build can bundle more than one reviewed version (Node moved SQLite within
+ * the same MAJOR.MINOR line), so each build maps to a LIST: a version whose MAJOR.MINOR matches an
+ * entry is judged against that entry — the entry with the same PATCH when the list names it at that
+ * PATCH, else the line's first entry. A new PATCH level can move the coverage without warning, so a
+ * patch difference is reported but does not fail (a routine Node 24 patch release must not turn every
+ * build red); a version matching no reviewed entry does fail, because the coverage really must be
+ * re-measured.
+ *
+ * SQLite 3.54 was reviewed (3.54.0 of 2026-10-09, 3.54.1 of 2026-10-16): no new authorizer action
+ * code, no new or changed PRAGMA, and no ATTACH/load_extension/FTS5/json_each/dbstat/sqlite_dbpage
+ * change; new are an optional `diskused()`, `%J`/`%j` in format() and date modifiers, and the
+ * authorizer now also runs for SQL functions in a CREATE TABLE DEFAULT clause (CREATE is refused
+ * anyway, so more calls, not fewer; 3.54.1 fixes a 32-bit-only heap overflow) — re-measured by CI run
+ * 1231 / job 3087 on Node 24.23.0 (SQLite 3.54.1): every authorizer denial test passed; only the
+ * version pin failed.
+ */
+export const REVIEWED_SQLITE_VERSIONS = Object.freeze({
+  "node:sqlite": Object.freeze(["3.53.4", "3.54.1"]),
+  "better-sqlite3": Object.freeze(["3.53.0"]),
+});
+
+/** A `major.minor[.patch]` version string, or null when it is not one. */
+function sqliteVersionParts(version) {
+  const match = /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(String(version ?? "").trim());
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: match[3] === undefined ? null : Number(match[3]),
+  };
+}
+
+/**
+ * Decide whether the authorizer's review still covers one build, from the version string that build
+ * reports and the version(s) it was reviewed against (`reviewed` may be one version or a build's list):
+ *
+ *   - `"pass"`: the same version, nothing to say (a list naming one MAJOR.MINOR line at more than one
+ *     PATCH passes the build on the entry whose PATCH it reports);
+ *   - `"warn"`: the same MAJOR.MINOR with a different PATCH — a patch release may still change what the
+ *     authorizer sees, so it is said out loud, but it does not fail anything on its own. With no entry
+ *     at that PATCH, the line's first entry is the one it warns against;
+ *   - `"fail"`: no reviewed version in the same MAJOR.MINOR (or a version that cannot be read at all)
+ *     — the authorizer's coverage has to be re-measured before this module's denials can be trusted.
+ *
+ * @param {string} found the version the build reports
+ * @param {string | readonly string[]} reviewed the version it was reviewed against, or every reviewed
+ *   version when the build bundles more than one
+ * @param {string} [build] the build's name, for the message
+ * @returns {{ verdict: "pass" | "warn" | "fail", message: string | null }}
+ */
+export function judgeSqliteVersion(found, reviewed, build = "SQLite") {
+  const reviewedList = Array.isArray(reviewed) ? reviewed : [reviewed];
+  const wants = reviewedList.map((version) => ({ version, parts: sqliteVersionParts(version) }));
+  const have = sqliteVersionParts(found);
+  // A single version reads as itself (unchanged wording); a build's list reads as `a or b`.
+  const reviewedLabel = Array.isArray(reviewed) ? reviewedVersionsText(reviewed) : String(reviewed);
+  if (!have || wants.some((want) => !want.parts)) {
+    return {
+      verdict: "fail",
+      message: `${build} reports SQLite ${JSON.stringify(String(found))}, which cannot be compared; the dataset authorizer`
+        + ` (servers/shared/sqlite-datasets.js) was reviewed against ${reviewedLabel}. Re-check which authorizer actions`
+        + " a table-valued pragma, ATTACH and load_extension produce on this build, then update the reviewed version here.",
+    };
+  }
+  // A build with several reviewed versions is judged against the entry in the SAME MAJOR.MINOR line —
+  // and, when the list names that line at more than one PATCH, against the entry with the SAME PATCH
+  // (the version this build was measured as); failing that, the line's first entry, which warns.
+  const sameLine = wants.filter((want) => want.parts.major === have.major && want.parts.minor === have.minor);
+  const match = sameLine.find((want) => want.parts.patch === have.patch) ?? sameLine[0];
+  if (!match) {
+    const against = Array.isArray(reviewed)
+      ? reviewedVersionsText(reviewed)
+      : `${wants[0].parts.major}.${wants[0].parts.minor}`;
+    return {
+      verdict: "fail",
+      message: `${build} now bundles SQLite ${String(found)}; the dataset authorizer (servers/shared/sqlite-datasets.js)`
+        + ` was reviewed against ${against}. Re-check which authorizer actions a table-valued pragma,`
+        + " ATTACH and load_extension produce on this build, then update the reviewed version here.",
+    };
+  }
+  if (have.patch !== match.parts.patch) {
+    return {
+      verdict: "warn",
+      message: `${build} bundles SQLite ${String(found)}, not the reviewed ${String(match.version)}: the same`
+        + ` ${match.parts.major}.${match.parts.minor} MAJOR.MINOR, a different PATCH.`,
+    };
+  }
+  return { verdict: "pass", message: null };
+}
+
+/**
+ * Every reviewed version of one build, as one readable phrase for a message: `3.53.4 or 3.54.1`.
+ * A single version reads as itself, so the single-version messages stay word for word.
+ */
+function reviewedVersionsText(reviewed) {
+  const list = (Array.isArray(reviewed) ? reviewed : [reviewed]).map((version) => String(version));
+  return list.length ? list.join(" or ") : "no version listed here";
+}
 
 /**
  * The instance data dir (CROW_DATA_DIR, else ~/.crow/data).
@@ -258,16 +434,22 @@ export function normalizeExpect(expect) {
  * The device+inode of every file descriptor this process holds OPEN on `path`,
  * as `/proc/self/fd` reports them; null where that cannot be asked (not Linux,
  * or /proc not readable), and an empty list when no descriptor names the path.
+ *
+ * A handle whose file was unlinked under it reads back as `<path> (deleted)`.
+ * That is still a handle on this path — it is exactly what a swap-and-restore
+ * leaves behind — so it is compared like any other; skipping it would let a
+ * decoy opened for the authorizer be swapped away again before the check runs.
  */
 function openHandleInodes(path) {
   if (process.platform !== "linux") return null;
   let names;
   try { names = readdirSync("/proc/self/fd"); } catch { return null; }
+  const deleted = `${path} (deleted)`;
   const out = [];
   for (const name of names) {
     let target;
     try { target = readlinkSync(`/proc/self/fd/${name}`); } catch { continue; }
-    if (target !== path) continue;
+    if (target !== path && target !== deleted) continue;
     try {
       const st = fstatSync(Number(name));
       out.push({ dev: st.dev, ino: st.ino });
@@ -282,13 +464,16 @@ function openHandleInodes(path) {
  * before any statement is prepared:
  *   1. the path must still resolve to itself (no symlink swapped in),
  *   2. the file at that path must still be the checked device+inode,
- *   3. where /proc can show it, every descriptor this process holds on that path
- *      (SQLite's own main-database handle included) must be that same inode.
- * Step 3 is best effort: with no /proc (or no descriptor naming the path) there
- * is nothing to compare, so it is skipped rather than guessed at. The residual
- * window is a swap-and-restore that completes inside SQLite's open, which needs
- * write access to the datasets folder and yields a read-only connection either
- * way.
+ *   3. where /proc can show it, EVERY descriptor this process holds on that path
+ *      (SQLite's own main-database handle included — and, on the `denyPragma`
+ *      path, the judged connection's own handle, see `assertConnectionFdsPinned`)
+ *      must be that same inode — all of them, never just the first.
+ * Step 3 is best effort here: with no /proc (or no descriptor naming the path)
+ * there is nothing to compare, so it is skipped rather than guessed at. The
+ * `denyPragma` path does NOT skip it: it identifies its connection's descriptors
+ * by number and fails closed where /proc cannot be read. The residual window is
+ * a swap-and-restore that completes inside SQLite's open, which needs write
+ * access to the datasets folder and yields a read-only connection either way.
  */
 function assertUnchangedSinceCheck(path, expect) {
   let now = null;
@@ -299,6 +484,71 @@ function assertUnchangedSinceCheck(path, expect) {
   const held = openHandleInodes(path);
   if (held && held.length && !held.every((h) => h.dev === expect.dev && h.ino === expect.ino)) {
     throw new Error(DATASET_FILE_CHANGED);
+  }
+}
+
+/**
+ * The descriptor NUMBERS this process holds open right now, or `null` when `/proc/self/fd` cannot be
+ * read (not Linux, or no /proc).
+ *
+ * A number whose descriptor no longer answers is left out: reading this listing holds the directory
+ * open, and that descriptor is closed by the time the caller gets the answer, so its number is free
+ * again — a handle opened next may take it, and it is then a NEW descriptor, not one seen here.
+ */
+function openFdNumbers() {
+  let names;
+  try { names = readdirSync("/proc/self/fd"); } catch { return null; }
+  const out = new Set();
+  for (const name of names) {
+    const fd = Number(name);
+    if (!Number.isInteger(fd) || fd < 0) continue;
+    try { fstatSync(fd); } catch { continue; }
+    out.add(fd);
+  }
+  return out;
+}
+
+/**
+ * The descriptor numbers present now that were NOT present in `before`; `null` when either listing
+ * could not be read. Only this process's own descriptors can appear in a synchronous span, so the
+ * difference is exactly what was opened in between.
+ */
+function newFdNumbers(before) {
+  if (!before) return null;
+  const after = openFdNumbers();
+  if (!after) return null;
+  return [...after].filter((fd) => !before.has(fd));
+}
+
+/**
+ * Refuse unless every descriptor the judged connection opened is the pinned file.
+ *
+ * The descriptors are found by NUMBER (`newFdNumbers`), never by the path one readlinks to: a RENAME —
+ * the connection opened on a decoy, the decoy renamed to another name, the checked file put back —
+ * leaves the connection's descriptor naming neither the dataset path nor `<path> (deleted)`, so a
+ * name-matching check skips it and the pin passes while a different file is queried.
+ *
+ * FAIL CLOSED, with `DATASET_FILE_CHANGED`: no descriptor to identify, `/proc/self/fd` unreadable, or
+ * any new descriptor `fstat`ing to another device+inode.
+ *
+ * @param {Set<number>|null} before the descriptors held before the connection opened
+ * @param {{exec: Function}} conn the judged connection
+ * @param {{dev: number, ino: number}} pin the file that was checked
+ */
+function assertConnectionFdsPinned(before, conn, pin) {
+  let fresh = newFdNumbers(before);
+  if (fresh && fresh.length === 0) {
+    // A build that opens the database file LAZILY has not opened it yet: one constant read of the
+    // schema forces it, and the descriptors are looked for again. (This build opens it at
+    // construction, measured, so this is the fallback for a build that does not.)
+    try { conn.exec("SELECT 1 FROM sqlite_master LIMIT 0"); } catch { /* the pin below decides */ }
+    fresh = newFdNumbers(before);
+  }
+  if (!fresh || fresh.length === 0) throw new Error(DATASET_FILE_CHANGED);
+  for (const fd of fresh) {
+    let st;
+    try { st = fstatSync(fd); } catch { throw new Error(DATASET_FILE_CHANGED); }
+    if (st.dev !== pin.dev || st.ino !== pin.ino) throw new Error(DATASET_FILE_CHANGED);
   }
 }
 
@@ -330,18 +580,16 @@ function loweredName(value) {
 }
 
 /**
- * A fault a TEST may inject into the check, before its real pre-parse. `null` in
- * every other context (nothing in this repo sets it but a test).
+ * A fault a TEST may inject into a `denyPragma` statement's prepare. `null` in every other context
+ * (nothing in this repo sets it but a test).
  */
 let preParseFault = null;
 
 /**
- * TEST-ONLY seam: inject a fault into the checker's pre-parse. The injected
- * function runs FIRST and the real `db.prepare` always runs after it, so an
- * injected fault can only make the check REFUSE MORE — never skip the check,
- * never un-deny. It exists so the fail-closed rule can be proven with an
- * injected failure rather than by finding a statement the two bundled SQLite
- * parsers happen to disagree about.
+ * TEST-ONLY seam: inject a fault into the prepare of a `denyPragma` statement. The injected function
+ * runs FIRST and the real `prepare` always runs after it, so an injected fault can only make the query
+ * REFUSE MORE — never skip the judgement, never un-deny. It exists so the fail-closed rule can be
+ * proven with an injected failure rather than by finding a statement the engine happens to fail on.
  *
  * `null` (or anything that is not a function) removes the fault.
  */
@@ -350,97 +598,305 @@ export function _setPreParseFaultForTest(fn) {
 }
 
 /**
- * Refuse a statement that uses a PRAGMA, judged by SQLite itself.
+ * A hook a TEST may install to swap the dataset file at one exact point of a query: `"before-check"`
+ * just before the judged connection opens, `"before-pin"` just before the device+inode pin is checked,
+ * and `"before-run"` just before the caller's statement is prepared on the judged connection — the
+ * point where two engines would have let a file be rewritten between the judgement and the run. (On
+ * the better-sqlite3 path `"before-pin"` is the last point before its statement is prepared.) `null`
+ * in every other context (nothing in this repo sets it but a test); it can only observe the opens,
+ * never change the order in which they happen.
+ */
+let checkSeam = null;
+
+/**
+ * TEST-ONLY seam: install the check seam (`(stage) => void`), or `null` to remove it. TEST USE ONLY.
+ */
+export function _setCheckSeamForTest(fn) {
+  checkSeam = typeof fn === "function" ? fn : null;
+}
+
+/** Run the check seam, if a test installed one. */
+function fireCheckSeam(stage) {
+  if (checkSeam) checkSeam(stage);
+}
+
+/**
+ * Judge a `denyPragma` statement with SQLite's own authorizer, AT PREPARE.
  *
- * `node:sqlite`'s `DatabaseSync` is opened read-only on the SAME real path and
- * given an authorizer that answers SQLITE_DENY for:
+ * `node:sqlite`'s `DatabaseSync` is opened read-only (`PRAGMA query_only = ON` first, exactly the
+ * settings the better-sqlite3 read path makes) and given an authorizer that answers SQLITE_DENY for:
+ *   - every action a read does NOT produce — the allowed ones are `SQLITE_SELECT`, `SQLITE_READ`,
+ *     `SQLITE_FUNCTION` and `SQLITE_RECURSIVE` — so a statement that would write is refused while it
+ *     is compiled, never stepped and never left to the read-only connection to refuse at run time;
  *   - `SQLITE_PRAGMA` — every `PRAGMA …`, `EXPLAIN PRAGMA …` included;
  *   - `SQLITE_READ` of a table whose name starts with `pragma_` — a
  *     table-valued pragma (`pragma_table_info('t')`, `"pragma_database_list"()`,
  *     `[pragma_…]`, `` `pragma_…` ``) arrives as a READ, not a PRAGMA and not a
  *     function, with the name exactly as written (so the compare is
- *     case-insensitive);
+ *     case-insensitive). A VIEW over one expands at prepare, so it is denied here too;
  *   - `SQLITE_FUNCTION` whose function name starts with `pragma_`. SQLite
- *     reports the name in `arg2`; `arg1` is NULL for this action.
- * The statement is PREPARED and never run, and the handle is closed whatever
- * happens.
+ *     reports the name in `arg2`; `arg1` is NULL for this action;
+ *   - `SQLITE_ATTACH` and `SQLITE_DETACH` — a row read needs neither, and an attached
+ *     database is a second file this check has no pin for;
+ *   - `SQLITE_FUNCTION` whose function name (arg2, lower-cased) is exactly
+ *     `load_extension` — that loads native code out of a file's own folder.
  *
- * FAIL CLOSED: a denial throws `DATASET_PRAGMA_REFUSED`, and ANY other
- * pre-parse failure throws `DATASET_PRAGMA_UNCHECKED` — the statement was never
- * checked, so it is refused rather than handed to better-sqlite3, which has no
- * authorizer. (A host with no `node:sqlite` to check with is refused too.)
+ * A denial of the PRAGMA family (every item after the first) takes the PRAGMA sentence
+ * (`DATASET_PRAGMA_REFUSED`, which the report block maps to `query_refused`); a denial of any other
+ * action takes the read-only sentence (`READ_ONLY_REFUSAL`) — the one better-sqlite3's
+ * `stmt.readonly` check gives — so a caller cannot tell which engine answered.
+ *
+ * That judgement is made ON THE CONNECTION THE STATEMENT THEN RUNS ON: the authorizer is installed
+ * before any caller SQL is prepared, and the statement is prepared and stepped on that same
+ * connection (see `runJudgedStatement`), so no engine that did not judge it ever runs it.
+ *
+ * FAIL CLOSED: a denial throws one of those two sentences, and ANY other
+ * prepare failure throws `DATASET_PRAGMA_UNCHECKED` — the statement was never
+ * judged, so it is refused rather than run.
+ */
+function statementGuard(constants) {
+  const readActions = new Set(READ_AUTHORIZER_ACTIONS.map((name) => constants[name]));
+  const state = { denied: false, asPragma: false };
+  const deny = (asPragma) => {
+    state.denied = true;
+    if (asPragma) state.asPragma = true;
+    return constants.SQLITE_DENY;
+  };
+  return {
+    /** Whether SQLite reported anything the authorizer denied. */
+    wasDenied: () => state.denied,
+    /** Whether the denial was one of the PRAGMA family's, which keeps the PRAGMA sentence. */
+    deniedAsPragma: () => state.asPragma,
+    authorizer: (action, arg1, arg2) => {
+      // The PRAGMA family, first, so it keeps its own sentence: a PRAGMA, ATTACH, DETACH,
+      // `load_extension()`, or a table-valued pragma (a READ or a FUNCTION whose name it is).
+      if (action === constants.SQLITE_PRAGMA) return deny(true);
+      if (action === constants.SQLITE_ATTACH || action === constants.SQLITE_DETACH) return deny(true);
+      if (action === constants.SQLITE_FUNCTION && loweredName(arg2) === "load_extension") return deny(true);
+      if (action === constants.SQLITE_FUNCTION && loweredName(arg2).startsWith("pragma_")) return deny(true);
+      if (action === constants.SQLITE_READ && loweredName(arg1).startsWith("pragma_")) return deny(true);
+      // Everything a READ does is allowed; every other action is a write path this check never runs,
+      // denied here at PREPARE rather than left to the read-only connection at run time.
+      if (!readActions.has(action)) return deny(false);
+      return constants.SQLITE_OK;
+    },
+  };
+}
+
+/**
+ * The authorizer actions a READ produces, and so the only ones this module allows. Measured on SQLite
+ * 3.53.4 and 3.54.1 (`node:sqlite`): a plain read reports `SQLITE_SELECT` and `SQLITE_READ`, plus `SQLITE_FUNCTION`
+ * for a function call and `SQLITE_RECURSIVE` for a recursive CTE, and nothing else. A write, a DDL
+ * statement, `BEGIN`/`SAVEPOINT`, `ANALYZE`, an `ATTACH` and every `PRAGMA` report something else.
+ */
+const READ_AUTHORIZER_ACTIONS = Object.freeze(["SQLITE_SELECT", "SQLITE_READ", "SQLITE_FUNCTION", "SQLITE_RECURSIVE"]);
+
+/**
+ * Every authorizer action code a `denyPragma` check relies on. A build whose `node:sqlite` constants
+ * lack one of them cannot make every denial, so it fails closed like a host with no `node:sqlite`.
+ */
+const NEEDED_AUTHORIZER_CONSTANTS = Object.freeze([
+  "SQLITE_OK", "SQLITE_DENY", "SQLITE_PRAGMA", "SQLITE_READ", "SQLITE_FUNCTION", "SQLITE_ATTACH", "SQLITE_DETACH",
+  "SQLITE_SELECT", "SQLITE_RECURSIVE",
+]);
+
+/**
+ * Open the ONE connection a `denyPragma` statement is judged and then run on.
+ *
+ * `node:sqlite`'s `DatabaseSync`, read-only (`readOnly`, which also means the file must exist — what
+ * better-sqlite3's `fileMustExist` says), with `PRAGMA query_only = ON` set FIRST — every setting
+ * `openDatasetReadOnly` makes on open — and only THEN the authorizer, so nothing of any kind can write
+ * and every statement that follows is judged.
  *
  * @param {string} path an already-checked real dataset path
- * @param {string} sql the statement
- * @throws {Error} `DATASET_PRAGMA_REFUSED` on a denial, `DATASET_PRAGMA_UNCHECKED`
- *   on any other failure of the check
+ * @returns {{db: object, guard: {wasDenied: Function, authorizer: Function}}}
+ * @throws {Error} the host sentence when this Node has no usable authorizer, `DATASET_PRAGMA_UNCHECKED`
+ *   when the connection or its settings could not be established (nothing is run then)
  */
-function assertNoPragma(path, sql) {
-  const sqlite = nodeSqlite();
-  const { DatabaseSync, constants } = sqlite ?? {};
-  if (typeof DatabaseSync !== "function" || !constants || typeof constants.SQLITE_DENY !== "number") {
-    // Nothing could be checked, so nothing is run: a read that cannot be proven
-    // PRAGMA-free is refused rather than trusted.
+function openJudgedConnection(path) {
+  const { DatabaseSync, constants } = nodeSqlite() ?? {};
+  if (typeof DatabaseSync !== "function" || !constants
+      || NEEDED_AUTHORIZER_CONSTANTS.some((name) => typeof constants[name] !== "number")) {
+    // No authorizer to judge with, so nothing is run.
     throw new Error("this host cannot check a statement for PRAGMAs, so it was not run");
   }
-  let denied = false;
-  let db = null;
+  let db;
   try {
     db = new DatabaseSync(path, { readOnly: true });
-    db.setAuthorizer((action, arg1, arg2) => {
-      if (action === constants.SQLITE_PRAGMA) {
-        denied = true;
-        return constants.SQLITE_DENY;
-      }
-      if (action === constants.SQLITE_READ && loweredName(arg1).startsWith("pragma_")) {
-        denied = true;
-        return constants.SQLITE_DENY;
-      }
-      if (action === constants.SQLITE_FUNCTION && loweredName(arg2).startsWith("pragma_")) {
-        denied = true;
-        return constants.SQLITE_DENY;
-      }
-      return constants.SQLITE_OK;
-    });
-    // Falls closed on anything the pre-parse throws. A test's injected fault runs
-    // first; the real prepare always runs after it, so the seam cannot skip the check.
-    if (preParseFault) preParseFault(String(sql));
-    db.prepare(String(sql)); // prepared on purpose, never stepped
   } catch {
-    // Fail closed. A denial has a sentence of its own; anything else means the
-    // statement was never checked, so it is refused instead of being passed to
-    // the engine that would run it without an authorizer.
-    throw new Error(denied ? DATASET_PRAGMA_REFUSED : DATASET_PRAGMA_UNCHECKED);
-  } finally {
-    if (db) {
-      try { db.close(); } catch {}
+    // Fail closed: a connection that could not be opened judged nothing.
+    throw new Error(DATASET_PRAGMA_UNCHECKED);
+  }
+  try {
+    db.exec("PRAGMA query_only = ON");
+    const guard = statementGuard(constants);
+    db.setAuthorizer(guard.authorizer);
+    return { db, guard };
+  } catch {
+    // Fail closed: a connection that could not be made read-only and judged is not used.
+    try { db.close(); } catch {}
+    throw new Error(DATASET_PRAGMA_UNCHECKED);
+  }
+}
+
+/**
+ * Refuse a text that holds more than one statement (`Only one statement per query.`).
+ *
+ * `node:sqlite` takes the text's FIRST statement and never looks at a tail, so the rule
+ * better-sqlite3 gets from `sqlite3_prepare`'s tail pointer is applied here — on the boundary SQLite
+ * itself reports in `sourceSQL`, the prepared statement's own text verbatim (leading comments
+ * included). What follows must be nothing but whitespace and comments, exactly the test
+ * better-sqlite3 applies to its tail; anything else is a second statement.
+ *
+ * FAIL CLOSED: a build that reports no usable `sourceSQL` boundary cannot prove the text is one
+ * statement, so it is refused as `DATASET_PRAGMA_UNCHECKED` rather than run.
+ */
+function assertSingleStatement(stmt, sql) {
+  const source = stmt.sourceSQL;
+  if (typeof source !== "string" || !sql.startsWith(source)) throw new Error(DATASET_PRAGMA_UNCHECKED);
+  let tail = sql.slice(source.length);
+  for (;;) {
+    tail = tail.replace(/^\s+/, "");
+    if (tail.startsWith("/*")) {
+      const end = tail.indexOf("*/", 2);
+      if (end < 0) return; // an unterminated block comment runs to the end of the text
+      tail = tail.slice(end + 2);
+      continue;
     }
+    if (tail.startsWith("--")) {
+      const nl = tail.indexOf("\n");
+      if (nl < 0) return;
+      tail = tail.slice(nl + 1);
+      continue;
+    }
+    break;
+  }
+  if (tail) throw new Error("Only one statement per query.");
+}
+
+/** Whether a `node:sqlite` failure is SQLite's SQLITE_READONLY: the statement tried to write. */
+function isReadonlyRefusal(err) {
+  if (!err) return false;
+  if (err.errcode === SQLITE_READONLY_ERRCODE) return true;
+  return /attempt to write a readonly database/i.test(String(err.errstr || err.message || ""));
+}
+
+/**
+ * The refusal a denied statement reports: the PRAGMA sentence for the PRAGMA family (the one a caller
+ * already maps), and the read-only sentence for every other action the allow-list refuses — the same
+ * wording better-sqlite3's `stmt.readonly` check gives.
+ */
+function denialRefusal(guard) {
+  return new Error(guard.deniedAsPragma() ? DATASET_PRAGMA_REFUSED : READ_ONLY_REFUSAL);
+}
+
+/**
+ * Prepare the caller's statement on the judged connection and step it THERE: the statement the
+ * authorizer judged is the statement that runs.
+ *
+ * The read-only rule, the row and byte caps and the row shape are the better-sqlite3 path's, applied
+ * to this engine (`assertSingleStatement`, `collectRows`), so both paths answer the same rows and the
+ * same sentences. Nothing that is not a read is stepped: the authorizer refuses a write while the
+ * statement is prepared (`denialRefusal`), and a statement with no result columns is refused on its
+ * column count alone (`NO_ROWS_REFUSAL`) — `VACUUM` and `REINDEX` report no authorizer action at all,
+ * so that rule, not the allow-list, is what stops them.
+ */
+function runJudgedStatement(conn, sql, { cap, byteCap, started }) {
+  let stmt;
+  try {
+    // A test's injected fault runs FIRST; the real prepare always runs after it, so the seam can only
+    // make this refuse more, never skip the judgement.
+    if (preParseFault) preParseFault(sql);
+    stmt = conn.db.prepare(sql);
+  } catch {
+    // Fail closed. A denial has a sentence of its own (the PRAGMA family's, or the read-only one);
+    // anything else means the statement was never judged, so it is refused instead of being run.
+    throw conn.guard.wasDenied() ? denialRefusal(conn.guard) : new Error(DATASET_PRAGMA_UNCHECKED);
   }
   // A denial always fails the prepare; if some SQLite build did not, nothing is run either.
-  if (denied) throw new Error(DATASET_PRAGMA_REFUSED);
+  if (conn.guard.wasDenied()) throw denialRefusal(conn.guard);
+  assertSingleStatement(stmt, sql);
+  const columns = columnNames(stmt);
+  if (columns.length === 0) {
+    // A statement with no result columns is not a read, and it is refused BEFORE anything is stepped.
+    // A `VACUUM` or a `REINDEX` reports no authorizer action of any kind, so the allow-list cannot be
+    // what catches them; nothing has to run to know the answer. The better-sqlite3 path also refuses
+    // every one of these before its own `stmt.run()` — as a write when SQLite calls it one, with this
+    // sentence when it returns no rows — and both wordings are the shared ones.
+    throw new Error(NO_ROWS_REFUSAL);
+  }
+  try {
+    // The row values better-sqlite3 hands back, from this engine: integers as JS numbers (a value
+    // beyond 2^53 rounds exactly as its own `sqlite3_column_double` conversion does, where
+    // node:sqlite's default number mode THROWS) and rows as value arrays, so ONE shaping function
+    // (`collectRows`) builds both engines' row objects.
+    stmt.setReadBigInts(true);
+    stmt.setReturnArrays(true);
+  } catch {
+    // A build without those knobs cannot be made to answer the same rows, so nothing is run.
+    throw new Error(DATASET_PRAGMA_UNCHECKED);
+  }
+  let collected;
+  try {
+    collected = collectRows(columns, stmt.iterate(), cap, byteCap);
+  } catch (err) {
+    if (isReadonlyRefusal(err)) throw new Error(READ_ONLY_REFUSAL);
+    throw err;
+  }
+  return {
+    columns,
+    rows: collected.rows,
+    rowCount: collected.rows.length,
+    truncated: collected.truncated,
+    executionMs: Date.now() - started,
+  };
+}
+
+/**
+ * TEST-ONLY seam: open the FIRST-KEYWORD allowlist, so a test can hand the judged connection a
+ * statement the public entry point refuses one step earlier (`VACUUM`, `REINDEX`, `BEGIN` …) and
+ * prove what the authorizer and the column rule do with it. It opens that defence-in-depth gate only:
+ * the authorizer, the one-statement rule, the read-only connection, and the row and byte caps still
+ * judge and bound the statement. `false` in every other context (nothing in this repo sets it but a
+ * test). TEST USE ONLY.
+ */
+let firstKeywordGateOpenForTest = false;
+
+/** TEST-ONLY seam: open (`true`) or close the first-keyword allowlist. TEST USE ONLY. */
+export function _setFirstKeywordGateForTest(open) {
+  firstKeywordGateOpenForTest = open === true;
 }
 
 /**
  * Run one read-only statement on a dataset.
  *
  * `expect: { dev, ino }` pins the statement to the file a caller already
- * checked: when the query runs in a child (`runReadOnlyQueryAsync`), the child
- * re-checks that pin after opening its read-only connection (see
- * assertUnchangedSinceCheck) and refuses with `DATASET_FILE_CHANGED` on a
- * mismatch. Without `expect` nothing changes.
+ * checked: the statement is refused with `DATASET_FILE_CHANGED` when the file
+ * actually opened is not that one. On the `denyPragma` path the pin also covers
+ * the judged connection's own descriptors, found by NUMBER (see
+ * `assertConnectionFdsPinned`), and a call with no `expect` pins the file this
+ * function opened by name instead of skipping the check. Callers that pass no
+ * `expect` and no `denyPragma` behave exactly as before.
  *
  * `denyPragma: true` (opt-in, exactly `true`) refuses a statement that uses a
  * PRAGMA at all — `PRAGMA …`, `EXPLAIN PRAGMA …`, or a `pragma_*` table-valued
- * function under any spelling or case — judged by SQLite's own authorizer (see
- * `assertNoPragma`) and reported as `DATASET_PRAGMA_REFUSED`. It fails CLOSED:
- * a statement the checking engine cannot prepare is refused as
- * `DATASET_PRAGMA_UNCHECKED` and never reaches the engine that has no
- * authorizer. Without it nothing changes.
+ * function under any spelling or case, a VIEW over one included — a
+ * statement that ATTACHes, DETACHes or calls `load_extension()`, and any
+ * statement that would change the database (only the actions a read produces
+ * are allowed) or returns no rows. SQLite's own
+ * authorizer judges it ON THE ONE CONNECTION THAT THEN PREPARES AND STEPS IT
+ * (`runJudgedQuery`), so no statement is ever run by an engine that did not
+ * judge it, and an in-place rewrite of the file between the judgement and the
+ * run has nothing to exploit. A PRAGMA-family denial is `DATASET_PRAGMA_REFUSED`
+ * and any other refused action takes the read-only sentence; it fails
+ * CLOSED — a statement that cannot be judged or prepared is
+ * `DATASET_PRAGMA_UNCHECKED` and is never run. Better-sqlite3 is not opened at
+ * all for such a query. Without it nothing changes.
  *
  * @returns {{ columns: string[], rows: object[], rowCount: number, truncated: boolean, executionMs: number }}
  */
 export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes = DEFAULT_MAX_BYTES, expect, denyPragma = false } = {}) {
-  if (!READ_KEYWORDS.has(firstKeyword(sql))) {
+  if (!firstKeywordGateOpenForTest && !READ_KEYWORDS.has(firstKeyword(sql))) {
     throw new Error("Only read-only queries (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) are allowed.");
   }
   const { maxRows: cap, maxBytes: byteCap } = effectiveLimits({ maxRows, maxBytes });
@@ -448,15 +904,16 @@ export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes 
   // query job (the child forwards the job's `expect` this way, since the job is
   // the only thing that crosses the process boundary).
   const pin = normalizeExpect(expect);
+  // `denyPragma` runs on the judge's own connection; there is no second engine.
+  if (denyPragma === true) return runJudgedQuery(p, String(sql), { cap, byteCap, pin });
   const db = openDatasetReadOnly(p);
   const start = Date.now();
   try {
-    // The connection is open; before any statement is prepared, the file it is
-    // open on must still be the file that was checked.
-    if (pin) assertUnchangedSinceCheck(p, pin);
-    // `denyPragma` (opt-in) refuses a statement that uses a PRAGMA at all — judged
-    // by SQLite's authorizer, never by the statement's text — before it is prepared.
-    if (denyPragma === true) assertNoPragma(p, String(sql));
+    // The connection is open on the file that was checked; that file must still be the pinned one.
+    if (pin) {
+      fireCheckSeam("before-pin");
+      assertUnchangedSinceCheck(p, pin);
+    }
     let stmt;
     try {
       stmt = db.prepare(String(sql));
@@ -464,22 +921,110 @@ export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes 
       if (/more than one statement/i.test(err.message)) throw new Error("Only one statement per query.");
       throw err;
     }
-    if (!stmt.readonly) throw new Error("That statement would change the database; only read-only queries are allowed.");
-    if (!stmt.reader) throw new Error("That statement returns no rows.");
-    const columns = stmt.columns().map((c) => c.name);
-    const rows = [];
-    let truncated = false;
-    let bytes = 0;
-    for (const row of stmt.iterate()) {
-      if (rows.length >= cap) { truncated = true; break; }
-      bytes += rowBytes(row);
-      if (bytes > byteCap) { truncated = true; break; }
-      rows.push(row);
-    }
+    if (!stmt.readonly) throw new Error(READ_ONLY_REFUSAL);
+    if (!stmt.reader) throw new Error(NO_ROWS_REFUSAL);
+    const columns = columnNames(stmt);
+    // Raw value arrays: ONE shaping function (collectRows) builds the row objects both paths return.
+    const { rows, truncated } = collectRows(columns, stmt.raw(true).iterate(), cap, byteCap);
     return { columns, rows, rowCount: rows.length, truncated, executionMs: Date.now() - start };
   } finally {
     db.close();
   }
+}
+
+/**
+ * Run one statement on the judged connection: open it, prove the file it opened, then prepare and step
+ * the caller's statement ON IT (`runJudgedStatement`). The connection is closed whatever happens, and
+ * so is the `O_NOFOLLOW` descriptor this path holds while the connection opens — the same hold
+ * `openDatasetReadOnly` takes, so the file cannot be swapped by a symlink underneath either path.
+ */
+function runJudgedQuery(p, sql, { cap, byteCap, pin }) {
+  const path = assertDataset(p);
+  const started = Date.now();
+  let held = null;
+  let conn = null;
+  try {
+    try {
+      held = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+    } catch {
+      throw new Error("dataset file could not be opened safely");
+    }
+    const heldStat = fstatSync(held);
+    if (!heldStat.isFile()) throw new Error("dataset path is not a file");
+    // The file this call is pinned to: the caller's device+inode, else the file this process just
+    // opened by name (which the path rules above have already accepted).
+    const pinned = pin ?? { dev: heldStat.dev, ino: heldStat.ino };
+    // The descriptors this process holds BEFORE the connection opens: whatever is new after it belongs
+    // to this connection, whatever path those numbers readlink to.
+    const before = openFdNumbers();
+    fireCheckSeam("before-check");
+    conn = openJudgedConnection(path);
+    // The judged connection is open; the file it opened must be the file that was checked. Both checks
+    // below are that pin, and neither is skipped.
+    fireCheckSeam("before-pin");
+    // (1) The file THIS connection opened, found by descriptor NUMBER and `fstat`ed against the pin.
+    assertConnectionFdsPinned(before, conn.db, pinned);
+    // (2) Today's rule beside it: the path is still itself, still that inode, and every descriptor this
+    // process holds ON THE PATH is that inode too.
+    assertUnchangedSinceCheck(path, pinned);
+    // Nothing may touch the file between those checks and the prepare, and it would not help if it did:
+    // the statement is judged AND run on this connection, so a view rewritten in place from here on
+    // expands at prepare and is DENIED by the authorizer instead of run unchecked.
+    fireCheckSeam("before-run");
+    return runJudgedStatement(conn, sql, { cap, byteCap, started });
+  } finally {
+    if (held !== null) { try { closeSync(held); } catch {} }
+    if (conn) { try { conn.db.close(); } catch {} }
+  }
+}
+
+/** Column names, in order, for a prepared statement that returns data. */
+function columnNames(stmt) {
+  return stmt.columns().map((c) => c.name);
+}
+
+/**
+ * One column value, shaped as better-sqlite3 shapes it — the row shape BOTH paths share:
+ *   - SQLite INTEGER: a JS number. node:sqlite hands integers back as BigInt under
+ *     `setReadBigInts(true)` (and THROWS past 2^53 in its default number mode), so the conversion is
+ *     `Number(value)` — exactly the double better-sqlite3's own `sqlite3_column_double` gives, a value
+ *     beyond 2^53 rounding rather than failing;
+ *   - SQLite BLOB: a Buffer (node:sqlite hands back a Uint8Array);
+ *   - REAL: a JS number, TEXT: a string, NULL: null — identical on both engines already.
+ */
+function rowValue(value) {
+  if (typeof value === "bigint") return Number(value);
+  if (value instanceof Uint8Array && !Buffer.isBuffer(value)) return Buffer.from(value);
+  return value;
+}
+
+/**
+ * One row object from a row of raw values: plain, keyed by column name in column order, a duplicate
+ * column name keeping the LAST value — as better-sqlite3's own object rows do.
+ */
+function rowObject(columns, values) {
+  const row = {};
+  for (let i = 0; i < columns.length; i += 1) row[columns[i]] = rowValue(values[i]);
+  return row;
+}
+
+/**
+ * Step `values` (an iterable of raw value arrays, one per row) into capped row objects. BOTH paths —
+ * better-sqlite3 (`stmt.raw(true).iterate()`) and the judged `node:sqlite` connection — shape and cap
+ * their rows here, so the two engines cannot drift apart in value type, key order or caps.
+ */
+function collectRows(columns, values, cap, byteCap) {
+  const rows = [];
+  let truncated = false;
+  let bytes = 0;
+  for (const raw of values) {
+    if (rows.length >= cap) { truncated = true; break; }
+    const row = rowObject(columns, raw);
+    bytes += rowBytes(row);
+    if (bytes > byteCap) { truncated = true; break; }
+    rows.push(row);
+  }
+  return { rows, truncated };
 }
 
 /**
