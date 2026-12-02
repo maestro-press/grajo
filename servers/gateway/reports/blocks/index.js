@@ -22,7 +22,8 @@
  *   - `present`: turns items into a document section. It reads nothing, so its settings are free and
  *     a failure is a warning. `ai_commentary` and `annotate` send items to a model, so they are
  *     `sourceBearing: true`, and their own gates (the report's `ai_commentary` column, and the model the
- *     live seal names) are in the block.
+ *     live seal names) are in the block. `choropleth` reads a boundary set out of the report's own project
+ *     folder, so it is `sourceBearing: true` too: what it draws is something the owner approved.
  *   - `custom`: runs the report's own approved step. `sourceBearing: true`.
  *
  * `validate(settings)` answers a list of error tokens (field names, never prose), and `validateRecipe`
@@ -42,6 +43,7 @@ import { customBlock } from "./custom.js";
 import { aiCommentaryBlock, annotateBlock, modelRoleOfBlock } from "./present/ai-commentary.js";
 import { cardsBlock } from "./present/cards.js";
 import { chartBlock } from "./present/chart.js";
+import { choroplethBlock } from "./present/choropleth.js";
 import { mapBlock } from "./present/map.js";
 import { tableBlock } from "./present/table.js";
 import { textBlock } from "./present/text.js";
@@ -111,6 +113,7 @@ const REGISTERED = [
   tableBlock,
   cardsBlock,
   chartBlock,
+  choroplethBlock,
   mapBlock,
   textBlock,
   ...MODEL_BLOCKS,

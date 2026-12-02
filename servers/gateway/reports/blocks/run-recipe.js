@@ -28,7 +28,7 @@
  *
  * `ctx` is what one block gets: `{db, deps, report, run, live, block, blockId, getState, setState,
  * writeStepState,
- * fetch, mail, workspaceDir, log, extraStepClaim, extraStepClaimToken, sources}`.
+ * fetch, mail, workspaceDir, boundaryDir, log, extraStepClaim, extraStepClaimToken, sources}`.
  *   - `run` is the SERVER-SIDE run row the engine was handed (its `trigger` decides cap spending, its
  *     `recipeRev` is the revision the gate judges when it names one, and its `requestedBy` and the
  *     revision rows decide whether a block is gated). No recipe field can supply or override it.
@@ -43,6 +43,12 @@
  *     project has no workspace answers `workspace_not_available`. A test may override it with
  *     `deps.workspaceDirFor(report)`, honoured only under `deps.testSeams`; a `deps.workspaceDir` is
  *     ignored, so one directory can never be handed to every report.
+ *   - `boundaryDir` is the report's PROJECT's own boundary folder (`boundaryDirFor` in
+ *     `servers/shared/boundary-sets.js`: `<data-dir>/projects/<id>/boundaries`, the per-project place a
+ *     contained bot cannot reach), read for THIS run from `project_spaces`, so a project that is gone,
+ *     archived or a learner profile has none. A test may override it with `deps.boundaryDirFor(report)`,
+ *     honoured only under `deps.testSeams`; a `deps.boundaryDir` is ignored, so no caller can hand one
+ *     folder to every report.
  *   - `mail` is the caller's `adapterFor` seam and nothing else: no production default exists yet, so a
  *     build with no seam answers `mail_not_available`. The boot that wires the reports send door's
  *     adapter is a later PR; until then this member is exactly what a caller injected.
@@ -141,6 +147,7 @@ import { assembleDocument, isAiSection } from "../document.js";
 import { getState as readState } from "../store.js";
 import { isSourceApprovedForBot, ownerChainAnswers, approvedSenderAccount, waitingForOkText } from "../source-approvals.js";
 import { ACTIVE_PROJECT_WHERE } from "../../../shared/shell-items.js";
+import { boundaryDirFor } from "../../../shared/boundary-sets.js";
 import { BLOCKS } from "./index.js";
 
 /** How many items one run may carry out of a block. */
@@ -205,6 +212,37 @@ async function projectWorkspaceDir(db, report) {
   } catch {
     return null;
   }
+}
+
+/** Is this project row one this run may read a folder for? */
+async function projectRowExists(db, projectId) {
+  if (!db || !Number.isInteger(projectId) || projectId <= 0) return false;
+  try {
+    const { rows } = await db.execute({
+      sql: `SELECT id FROM project_spaces WHERE id = ? AND ${ACTIVE_PROJECT_WHERE}`,
+      args: [projectId],
+    });
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The boundary folder a `choropleth` block may read: the report's OWN project's `boundaries/` directory,
+ * under the instance data dir (`boundary-sets.js`'s `boundaryDirFor`). A project that is gone, archived,
+ * a learner profile or has no row answers null, which the block reports as `workspace_not_available`
+ * rather than reading somewhere else.
+ *
+ * @param {object} db
+ * @param {object} report the server-side report row (`project_id`)
+ * @returns {Promise<string|null>}
+ */
+async function projectBoundariesDir(db, report) {
+  const projectId = Number(report && report.project_id);
+  if (!Number.isInteger(projectId) || projectId <= 0) return null;
+  if (!(await projectRowExists(db, projectId))) return null;
+  return boundaryDirFor(projectId);
 }
 
 function message(value) {
@@ -345,12 +383,31 @@ async function workspaceDirFor(db, report, seam, testSeams) {
 }
 
 /**
+ * The boundary folder this run's blocks get: a test harness's own answer under `testSeams`, and otherwise
+ * the report's own project's folder. There is no third source.
+ *
+ * @param {object} db
+ * @param {object} report
+ * @param {object} seam the caller's deps
+ * @param {boolean} testSeams
+ * @returns {Promise<string|null>}
+ */
+async function boundariesDirFor(db, report, seam, testSeams) {
+  if (testSeams && typeof seam.boundaryDirFor === "function") {
+    const value = await seam.boundaryDirFor(report);
+    return typeof value === "string" && value ? value : null;
+  }
+  return projectBoundariesDir(db, report);
+}
+
+/**
  * Run one recipe, block by block.
  *
  * @param {object} db the run's libsql-shaped client
  * @param {object} [deps] the executor seam: `mail`, `log`, plus everything a custom step's own deps take
- *   (`runStep`, `ensureEnv`, `now`, `day`, `getSecrets`, ...). `testFetch` and `workspaceDirFor` are read
- *   only under `testSeams: true`; `fetch` and `workspaceDir` are never read.
+ *   (`runStep`, `ensureEnv`, `now`, `day`, `getSecrets`, ...). `testFetch`, `workspaceDirFor` and
+ *   `boundaryDirFor` are read only under `testSeams: true`; `fetch`, `workspaceDir` and `boundaryDir` are
+ *   never read.
  * @param {{report: object, recipe: object, run: object, live?: object|null, state?: object}} input
  * @returns {Promise<{items: object[], sections: object[], warnings: object[],
  *   sourceErrors: object[], stateWrites: {key: string, value: *}[], document: object|null,
@@ -397,6 +454,7 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
     // No production adapter exists yet: a build with no seam answers `mail_not_available`.
     mail: seam.mail ?? null,
     workspaceDir: await workspaceDirFor(db, report, seam, testSeams),
+    boundaryDir: await boundariesDirFor(db, report, seam, testSeams),
     log: typeof seam.log === "function" ? seam.log : () => {},
     // The claim function and the token that says who handed it: neither comes from a recipe.
     extraStepClaim: claimExtraStep,

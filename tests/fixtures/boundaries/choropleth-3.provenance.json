@@ -1,0 +1,11 @@
+{
+  "id": "choropleth-3",
+  "title": "Sample districts",
+  "source": "Example bureau, Districts layer (sample)",
+  "licence": "unverified",
+  "retrieved": "2026-02-07",
+  "joinKey": "region_id",
+  "features": 3,
+  "properties": ["region_id", "name"],
+  "precision": 0.001
+}
