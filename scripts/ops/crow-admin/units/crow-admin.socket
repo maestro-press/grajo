@@ -1,0 +1,32 @@
+# crow-admin.socket: the listening socket of Crow's admin helper (spec #41).
+# TEMPLATE — rendered by render-units.mjs (placeholder @GATEWAY_GROUP@); never
+# install this file as-is.
+#
+# Only root and the gateway's own group can open it. Every accepted connection
+# becomes one crow-admin@<n>.service instance, which checks SO_PEERCRED on that
+# connection before it reads a single byte, so a process outside the gateway's
+# uid is refused even if it somehow reached the socket.
+[Unit]
+Description=Crow admin helper socket
+
+[Socket]
+ListenStream=/run/crow-admin/crow-admin.sock
+SocketMode=0660
+SocketUser=root
+SocketGroup=@GATEWAY_GROUP@
+Accept=yes
+# No systemd trigger limit: hitting one puts the socket into a FAILED state, and a
+# failed socket cannot be connected to at all until it is restarted — which would
+# also block the owner's no-code kill-on. TriggerLimitIntervalSec is a socket-unit
+# key (systemd ignores it under [Unit]); setting it to 0 disables the limit
+# outright (leaving it unset would default to failing the socket too), so brute
+# force is bounded by MaxConnections below and by the helper's own bad-code
+# ledger: five wrong codes lock admin commands for an hour.
+TriggerLimitIntervalSec=0
+MaxConnections=8
+# The socket's own directory is systemd's, mode 0755 root:root.
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

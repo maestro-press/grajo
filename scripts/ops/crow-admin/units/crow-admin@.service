@@ -1,0 +1,33 @@
+# crow-admin@<n>.service: one admin request, handled by one root-owned helper
+# process (spec #41). TEMPLATE — rendered by render-units.mjs (placeholder
+# @GATEWAY_UID@); never install this file as-is.
+#
+# The instance reads exactly one JSON line from the accepted connection (fd 0)
+# and writes exactly one JSON line back on that same connection
+# (StandardOutput=socket). A refusal writes ONE fixed line to the journal
+# (StandardError=journal) and nothing to the connection. The hardening below is
+# the helper's own: it never needs the home directories, a kernel module, a
+# clock change or a personality change, and the command it runs is a separate
+# unit of its own (systemd-run), never a child under these restrictions.
+[Unit]
+Description=Crow admin helper (one request)
+
+[Service]
+Type=exec
+User=root
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+ExecStart=/usr/bin/python3 -I -S /usr/local/libexec/crow-admin --accept --peer-uid @GATEWAY_UID@
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
