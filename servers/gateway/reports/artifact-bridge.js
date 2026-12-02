@@ -50,6 +50,21 @@
  * changes here, and no caller of a run can supply a kit; the renderer's own chart cap (12 specs per
  * document) simply applies to a report version now that the kit reaches it.
  *
+ * THE CHART CAP IS THE DASHBOARD'S OWN: the renderer refuses more than `LIMITS.specsPerVersion` (12)
+ * rendered charts per document, and a version write is that cap's second door. A dashboard's document was
+ * allowed `DASHBOARD_SPECS_PER_VERSION` (40) charts by the run's own check (`document.js`
+ * `documentLimitsFor`), so this write names that same number as the renderer's `specsLimit` for a
+ * dashboard, and names nothing for every other report. The mode is read from the SAME subject the run's
+ * check used (`deliveryModeOf`: the verified live set when there is one, else the row being written), so
+ * the two doors cannot disagree. No caller of a run supplies it: `specsLimit` is set here, which is why an
+ * artifacts MCP tool or a panel route — building `addVersion` without it, through a fixed render-deps
+ * list — cannot widen the cap.
+ *
+ * A DASHBOARD IS NEVER SCHEDULED: a `schedule`-triggered version write for a dashboard is refused with
+ * `dashboard_no_schedule` before the artifact is chosen, so no version and no artifact can come of a
+ * trigger a dashboard does not have. `startRun` refuses the same trigger one step earlier (`run.js`);
+ * this is the same rule at the write's own door.
+ *
  * ONE BAD CHART DOES NOT FAIL THE RUN: a renderer that ANSWERS and refuses a chart (a data-driven Vega
  * error, an SVG over the size cap, an SVG the renderer's own output checks refuse) makes `renderVersion`
  * throw the render code rather than fall back to code (it keeps the fences as code only for
@@ -105,6 +120,7 @@ import { pathToFileURL } from "node:url";
 import { createDbClient, resolveDataDir } from "../../db.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { REPORT_LIVE } from "./approvals.js";
+import { DASHBOARD_SPECS_PER_VERSION, deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
 import { SENDER_SEAL_KEY } from "./sender-seal.js";
 import { getReport, getState, setState, updateReportColumns } from "./store.js";
 
@@ -574,10 +590,12 @@ export function normalizeAllowedLinks(links) {
  *
  * @param {object} db
  * @param {object} deps
- * @param {{report: object, run: object, source: object, allowedLinks?: string[]}} input
+ * @param {{report: object, run: object, source: object, allowedLinks?: string[], live?: object}} input
+ *   `live` is the verified live set when the run has one: it is the subject the chart cap is decided from
  * @returns {Promise<number>} the version number
  * @throws {Error} `artifacts_missing`, `artifacts_outdated`, `artifact_unsealed`, `preview_into_live`,
- *   `storage_nearly_full`, `not_found`, `bad_input`
+ *   `storage_nearly_full`, `dashboard_no_schedule` (a dashboard never runs on a schedule), `not_found`,
+ *   `bad_input`
  */
 export async function writeRunVersion(db, deps, input) {
   return (await writeRunVersionWithNote(db, deps, input)).n;
@@ -589,10 +607,12 @@ export async function writeRunVersion(db, deps, input) {
  *
  * @param {object} db
  * @param {object} deps
- * @param {{report: object, run: object, source: object, allowedLinks?: string[]}} input
+ * @param {{report: object, run: object, source: object, allowedLinks?: string[], live?: object}} input
+ *   `live` names the delivery mode when the run has a verified live set (the draft's own row decides
+ *   otherwise); the preview branch replaces `report` with the fresh row and reads the mode from that
  * @returns {Promise<{n: number, chartFallback: boolean}>}
  */
-async function writeRunVersionWithNote(db, deps, { report, run, source, allowedLinks = [] } = {}) {
+async function writeRunVersionWithNote(db, deps, { report, run, source, allowedLinks = [], live = null } = {}) {
   if (!report || typeof report !== "object" || !report.id) throw fail("bad_input", "report");
   if (!run || typeof run !== "object" || !run.id) throw fail("bad_input", "run");
   const trigger = text(run.trigger);
@@ -618,6 +638,12 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
   // must not stand in for the report. A non-preview run keeps that snapshot for everything else.
   const fresh = await getReport(db, report.id);
   if (!fresh) throw fail("not_found", "report");
+  // A DASHBOARD IS NEVER SCHEDULED: a `schedule`-triggered version write for one is refused before the
+  // artifact is even chosen, so no version and no artifact can come of a trigger a dashboard does not have.
+  // (`startRun` refuses the same trigger one step earlier; this is the same rule at the write's own door.)
+  if (trigger === "schedule" && isDashboardMode(text(fresh.delivery_mode))) {
+    throw fail("dashboard_no_schedule");
+  }
   // The seal that decides where a preview writes is read from the ROW, not from the caller's snapshot
   // (the engine read it at run start, and a report can go live between then and now). A non-preview run
   // keeps its row: its artifact comes from the verified live set, never from a fresh read.
@@ -635,6 +661,12 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
   const previewOnPrimary = trigger === "preview" && !sealed;
   const links = normalizeAllowedLinks(allowedLinks);
   const design = rt.design ?? null;
+  // The chart cap, from the mode the run's own document check was judged by (`documentLimitsFor`,
+  // `blocks/run-recipe.js`): the verified live set's word when there is one, else the row being written.
+  // A dashboard alone names its number to the renderer; every other mode leaves the renderer's twelve.
+  const specsLimit = isDashboardMode(deliveryModeOf(live && typeof live === "object" ? live : target))
+    ? DASHBOARD_SPECS_PER_VERSION
+    : null;
   // The same write, twice at most: the second attempt is the SAME batch and the SAME map row with the
   // Design kit dropped, so every fence stays code (the exact pre-kit render).
   const add = (attemptDesign) => rt.store.addVersion(db, rt.blobs, {
@@ -643,6 +675,7 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
     actor: { kind: "session" },
     untrusted: true,
     changeNote: changeNoteFor(run),
+    specsLimit,
     extraStatements: (n) => {
       const args = [artifactId, n, report.id, run.id, trigger, JSON.stringify(links), clockOf(deps)];
       if (!previewOnPrimary) {
@@ -746,8 +779,11 @@ export function makeWriteVersion(deps = {}) {
     }
     const source = sourceFromResult(report, result);
     const allowedLinks = result == null ? [] : result.allowedLinks;
+    // The live set rides down with the write because the version's chart cap is decided from it
+    // (`writeRunVersion`: `documentLimitsFor`'s own subject). A preview has no approved mode to read, so it
+    // names none and the row it writes for decides.
     const { n, chartFallback } = await writeRunVersionWithNote(db, deps, {
-      report: target, run, source, allowedLinks,
+      report: target, run, source, allowedLinks, live: preview ? null : live,
     });
     // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
     // markdown and the exact `allowed_links_json` text the map row stored. The artifact id is the live

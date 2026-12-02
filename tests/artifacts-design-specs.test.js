@@ -14,7 +14,7 @@ import { initArtifactsTables } from "../bundles/artifacts/server/init-tables.js"
 import { createLocalBlobStore } from "../bundles/artifacts/server/blob-store.js";
 import * as store from "../bundles/artifacts/server/store.js";
 import { renderVersion, KIT_MISSING, RENDERER_DOWN_NOTE, hasExternalRef, checkRenderedSvg } from "../bundles/artifacts/server/render.js";
-import { _overrideLimitsForTest } from "../bundles/artifacts/server/limits.js";
+import { MAX_SPECS_PER_VERSION, _overrideLimitsForTest } from "../bundles/artifacts/server/limits.js";
 import { openKit, kitError } from "../bundles/design-kit/server/kit.js";
 
 const KIT_DIR = new URL("../bundles/design-kit", import.meta.url).pathname;
@@ -175,6 +175,30 @@ test("too many specs, and bad specs refused before any render", async () => {
   assert.equal((await errOf(renderVersion("diagram", { engine: "mermaid", source: "quadrantChart\n title x" }, realDeps))).message, "mermaid: this diagram type is not supported (the design-frontend skill lists the supported types)");
   assert.equal((await errOf(renderVersion("diagram", { engine: "graphviz", source: "x" }, realDeps))).message, "spec: unknown engine (use vega-lite, mermaid or d2)");
   assert.equal(sent, 0);
+});
+
+// The reports bridge names a dashboard's chart count (`specsLimit`, artifact-bridge.js): it is honoured,
+// clamped to MAX_SPECS_PER_VERSION, and ignored when it is not a usable integer. Nobody else names one.
+test("specsLimit: the dashboard's number is honoured and clamped; anything else keeps the twelve", async () => {
+  answer = async () => SVG;
+  const many = (n) => Array.from({ length: n }, (_, i) => `\`\`\`d2\na${i} -> b\n\`\`\``).join("\n\n");
+  const svgs = (r) => r.files.filter((f) => /^__render\/b\d+\.svg$/.test(f.path)).length;
+  for (const unusable of [undefined, null, 500.5, "40", -1, Number.NaN, true]) {
+    assert.equal((await errOf(renderVersion("document", { markdown: many(13) }, { ...deps, specsLimit: unusable }))).code,
+      "too_many_specs", `specsLimit ${String(unusable)} is not honoured`);
+  }
+  const thirteen = await renderVersion("document", { markdown: many(13) }, { ...deps, specsLimit: 40 });
+  assert.equal(svgs(thirteen), 13, "a dashboard's thirteen charts all render");
+  assert.equal(thirteen.design.rendered, 13);
+  assert.equal(svgs(await renderVersion("document", { markdown: many(40) }, { ...deps, specsLimit: 40 })), 40);
+  // MAX_SPECS_PER_VERSION is the ceiling: a caller naming more is clamped, never widened.
+  assert.equal(MAX_SPECS_PER_VERSION, 40);
+  assert.deepEqual(await errOf(renderVersion("document", { markdown: many(41) }, { ...deps, specsLimit: 500 })),
+    { code: "too_many_specs", message: "at most 40 charts and diagrams per document", retryable: undefined });
+  // Without a kit there is nothing to draw, so the option changes nothing at all.
+  const plain = await renderVersion("document", { markdown: many(41) }, { ...noKit, specsLimit: 40 });
+  assert.ok(!plain.files.some((f) => f.path.startsWith("__render/")));
+  assert.equal(plain.design, null);
 });
 
 // Task 8 review: <style> contents, CSS url(), escaped at-rules and character

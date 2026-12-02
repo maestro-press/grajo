@@ -3,7 +3,8 @@
  *
  * The list is the owner's file `<CROW_HOME>/secrets/reports-private-projects.json`
  * (servers/shared/reports-private-scope.js), never crow.db. A report of a private project may be
- * delivered only as `email_link` (the dashboard link, tier `c`) or `crow_only`; it never gets a
+ * delivered only as `email_link` (the dashboard link, tier `c`), `crow_only`, or `dashboard` (opened by
+ * the owner, never mailed, no public link and no recipients); it never gets a
  * public `/r/<token>` link, its public tokens stop resolving at once, and its email carries titles and
  * severity only. A project that BECOMES private while a report is live is caught by the delivery
  * re-check on the next run and by the public door immediately.
@@ -12,8 +13,11 @@
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { entryMatches, reportsPrivateState } from "../../shared/reports-private-scope.js";
 
-/** The delivery modes a private project's report may use. */
-export const PRIVATE_DELIVERY_MODES = Object.freeze(["email_link", "crow_only"]);
+/**
+ * The delivery modes a private project's report may use. `dashboard` is one of them: it is opened inside
+ * Crow, by the owner, and mints no public link and no mail at all (delivery-mode.js).
+ */
+export const PRIVATE_DELIVERY_MODES = Object.freeze(["email_link", "crow_only", "dashboard"]);
 /** The only comment tier a private project's report may use (the dashboard link, no public page). */
 export const PRIVATE_TIER = "c";
 

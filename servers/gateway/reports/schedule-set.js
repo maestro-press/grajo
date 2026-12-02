@@ -52,11 +52,16 @@
  *
  * The answer is the report row after the writes. Nothing here sends mail, and nothing here imports a
  * delivery module.
+ *
+ * A DASHBOARD IS NEVER SCHEDULED: a report whose `delivery_mode` is `dashboard` is refused here with
+ * `dashboard_no_schedule`, before the cron is even read, and nothing is written. This is the one writer of
+ * a report's `schedule_id` besides the clear (`schedule-clear.js`), which is deliberately NOT refused: an
+ * owner who put a schedule on a report and then made it a dashboard clears it with that path.
  */
 import { REPORT_PREFIX, cronNext } from "../../shared/schedule-core.js";
 import { validTimeZone } from "../../shared/relative-dates.js";
 import {
-  REPORT_LIVE, REPORT_PAUSED, SETTINGS_CHANGED_PAUSE_REASON, approvalInternals,
+  REPORT_LIVE, REPORT_PAUSED, SETTINGS_CHANGED_PAUSE_REASON, approvalInternals, isDashboard,
 } from "./approvals.js";
 import { getReport, recordAudit, updateReportColumns } from "./store.js";
 
@@ -137,12 +142,14 @@ async function rowByTask(db, task) {
  *   `resolveDeps`; nothing else here is needed)
  * @param {{reportId: string, cron: string, tz: string, actor: {kind: "owner"}}} input
  * @returns {Promise<object>} the report row after the writes
- * @throws {Error} `owner_only`, `not_found`, `bad_input`
+ * @throws {Error} `owner_only`, `not_found`, `bad_input`, `dashboard_no_schedule`
  */
 export async function setReportSchedule(db, deps, { reportId, cron, tz, actor } = {}) {
   approvalInternals.requireOwner(actor);
   const d = approvalInternals.resolveDeps(deps);
   const report = await approvalInternals.requireReport(db, reportId);
+  // A dashboard is opened by hand: it has no window to run in, so nothing is written at all.
+  if (isDashboard(report)) throw fail("dashboard_no_schedule");
 
   const expression = readExpression(cron);
   const zone = readZone(tz);

@@ -6512,6 +6512,7 @@ export const translations = {
   "projectReports.delivery.email_link": { en: "Email with a link", es: "Correo con un enlace" },
   "projectReports.delivery.both": { en: "Email, the full report and a link", es: "Correo con el informe completo y un enlace" },
   "projectReports.delivery.crow_only": { en: "Inside Crow only", es: "Solo dentro de Crow" },
+  "projectReports.delivery.dashboard": { en: "Dashboard: you open it in Crow, and it's never emailed", es: "Tablero: lo abres en Crow y nunca se envía por correo" },
   "projectReports.tier.default": { en: "The report's default", es: "El valor del informe" },
   "projectReports.tier.a": { en: "Comment through a private link", es: "Comentar con un enlace privado" },
   "projectReports.tier.b": { en: "Reply to the email to comment", es: "Responder al correo para comentar" },

@@ -80,7 +80,7 @@ import { isReservedStateKey } from "./artifact-bridge.js";
 import { isStepStateWrite } from "./step-state.js";
 import { runRecipeBlocks } from "./blocks/run-recipe.js";
 import { canonicalJson } from "./recipe-hash.js";
-import { verifyLive } from "./approvals.js";
+import { verifyLive, isDashboard } from "./approvals.js";
 import { sealRunMail as defaultSealRunMail } from "./mail-seal.js";
 import { gatewayRunId } from "../run-id.js";
 import { redactSecrets } from "../../shared/redact-secrets.js";
@@ -375,12 +375,16 @@ function isUniqueViolation(err) {
  * unique index refuses the duplicate and this answers `{runId: null, duplicate: true}`, so a tick that
  * overlaps another can never make the same window run twice.
  *
+ * A DASHBOARD IS NEVER RUN ON A SCHEDULE: a `schedule` trigger for a report whose `delivery_mode` is
+ * `dashboard` is refused with `dashboard_no_schedule` and writes no run row. `manual` and `preview` are the
+ * two triggers a dashboard has (the owner opens it, or the owner previews a recipe before going live).
+ *
  * @param {object} db
  * @param {object} deps
  * @param {{reportId: string, trigger: "schedule"|"manual"|"preview",
  *   requestedBy: "owner"|"schedule"|string, scheduledFor?: number|null, late?: boolean}} input
  * @returns {Promise<{runId: string|null, duplicate?: boolean}>}
- * @throws {Error} `bad_input` or `not_found`
+ * @throws {Error} `bad_input`, `not_found` or `dashboard_no_schedule`
  */
 export async function startRun(db, deps, { reportId, trigger, requestedBy, scheduledFor = null, late = false } = {}) {
   const d = resolveDeps(deps);
@@ -392,6 +396,9 @@ export async function startRun(db, deps, { reportId, trigger, requestedBy, sched
   }
   const report = await getReport(db, reportId);
   if (!report) throw fail("not_found", "report");
+  // A dashboard has no window to run in: a schedule trigger for one is refused before any row is written,
+  // whether it came from the scheduler hook or from a caller. The artifact bridge refuses it again.
+  if (trigger === "schedule" && isDashboard(report)) throw fail("dashboard_no_schedule");
 
   const id = "rrn-" + randomBytes(8).toString("hex");
   const window = scheduledFor == null ? null : Number(scheduledFor);

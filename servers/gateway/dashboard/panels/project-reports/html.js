@@ -28,8 +28,10 @@ const RESULT_WORDS = new Set(["ok", "empty", "failed", "late", "queued", "runnin
 const STATES = new Set(["proposed", "approved", "refused", "revoked"]);
 
 /** The delivery rules, comment tiers and comment visibilities a report may carry, in the order the
- *  settings form lists them. */
-const DELIVERY_ORDER = ["email_full", "email_link", "both", "crow_only"];
+ *  settings form lists them. A DASHBOARD is one of them (`delivery-mode.js`): a report the owner opens and
+ *  refreshes by hand, never scheduled and never emailed, so this page must know the word — an unknown mode
+ *  falls back to the link-only rule (`deliveryWord`), which would show a dashboard as "Email with a link". */
+const DELIVERY_ORDER = ["email_full", "email_link", "both", "crow_only", "dashboard"];
 const DELIVERY_MODES = new Set(DELIVERY_ORDER);
 const TIER_ORDER = ["a", "b", "c"];
 const TIERS = new Set(TIER_ORDER);

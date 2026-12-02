@@ -154,6 +154,8 @@ const REFUSAL_TEXT = Object.freeze({
   too_large: "That request is too large, so nothing was saved.",
   bad_credential: "That credential request could not be built, so nothing was asked.",
   host_not_approved: "The owner has not approved that host yet, so nothing was asked.",
+  dashboard_no_recipients: "This report is a dashboard, which goes to nobody, so no recipient was added.",
+  dashboard_no_schedule: "This report is a dashboard, which is opened by hand, so it is never scheduled.",
   rate_limited: "That was asked too often, so nothing was done. Try again later.",
   error: "Something went wrong on the Crow side, so nothing was saved.",
 });

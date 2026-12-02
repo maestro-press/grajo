@@ -44,7 +44,9 @@
  * report is about. That account is the VERIFIED live set's sealed sender when the live set verifies, and
  * otherwise the report row's own `sender_account_id` ONLY behind the report's own SENDER SEAL
  * (`senderSealVerifies`, sender-seal.js), which the owner's settings save writes over the account it puts
- * on the row. A live set is read here for a caller that hands none, which is what a PREVIEW does, so the
+ * on the row. A DASHBOARD is the one mode whose live set names no account at all (approvals.js refuses a
+ * go-live that carries one), so a dashboard live set that somehow names an account gets that same
+ * sender-seal rule rather than the live seal's word. A live set is read here for a caller that hands none, which is what a PREVIEW does, so the
  * row fallback is for a report with no live set at all. The unsealed column is never trusted on its own:
  * `updateSettings` is the owner's route, and a direct UPDATE of `sender_account_id` would otherwise point
  * a never-live report's mail block at another mailbox. A report that was never live and whose sender was
@@ -91,6 +93,7 @@
  */
 import { createHash } from "node:crypto";
 import { approvalInternals, verifyLive } from "./approvals.js";
+import { deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
 import { BLOCK_ID_RE, BLOCKS } from "./blocks/index.js";
 import { canonicalJson } from "./recipe-hash.js";
 import { authorKeyOf, ownerAuthorStates, verifyOwnerRevisionRow } from "./revision-author.js";
@@ -356,6 +359,11 @@ function sealedCovers(recipe, settingsHash) {
  * bot's save of a mail block) cannot point a preview at a mailbox the owner never chose. "" when the
  * report names no account, or when nothing proves the account is the owner's choice.
  *
+ * A DASHBOARD names no account: its live set carries an empty sender (approvals.js refuses a go-live over
+ * a row that names one) and its settings save clears any sender the report had. A dashboard live set that
+ * nevertheless names an account is therefore trusted only behind the same sender seal as a row sender, so
+ * a forged column can never become the account a mail block is measured against.
+ *
  * A `live` of null is not "this report has none": a PREVIEW is handed that by `run.js`, and a live
  * report whose head is a newer save (a bot's free change) still has its sealed revision. So null reads
  * the live set through `verifyLive` and uses its sealed sender when it resolves, and only a report with
@@ -379,7 +387,15 @@ export async function approvedSenderAccount(db, deps, live, report) {
       ? await verifyLive(db, deps, report)
       : live;
     const sealedLive = text(resolved?.senderAccountId);
-    if (sealedLive) return sealedLive;
+    if (sealedLive) {
+      // A DASHBOARD CARRIES NO SENDER, so a dashboard live set that names an account is one no go-live
+      // could have sealed (approvals.js refuses it): it is trusted only behind the owner's sender seal,
+      // exactly as a draft's row sender is. Every other mode's live set is the owner's sealed revision,
+      // and the sender is part of that seal, so it is trusted as it stands.
+      if (isDashboardMode(deliveryModeOf(resolved))
+        && !(await senderSealVerifies(db, await seedOrNull(deps), report))) return "";
+      return sealedLive;
+    }
     const rowAccount = text(report?.sender_account_id);
     if (!rowAccount) return "";
     if (!(await senderSealVerifies(db, await seedOrNull(deps), report))) return "";

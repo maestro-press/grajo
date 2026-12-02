@@ -91,7 +91,24 @@
  * `keychain_key_missing`, `preview_missing`, `preview_stale`, `preview_failed`, `no_schedule`,
  * `sender_not_ready`, `model_unresolved`, `go_live_needed`, `bad_seal_field`, `link_unavailable` (an
  * approved recipient has no link kind, so its mail would point nowhere) and `recipient_changed`
- * for a recipient write whose row moved under the decision.
+ * for a recipient write whose row moved under the decision. A DASHBOARD adds four more, below.
+ *
+ * THE DASHBOARD (`delivery_mode: "dashboard"`, delivery-mode.js): a report the owner opens and refreshes
+ * by hand. It is exactly a report otherwise (the same recipe, blocks, source gate, go-live approval and
+ * live seal), and three things about it differ here:
+ *   - it is never scheduled, so `no_schedule` and the schedule column are not required of it: go-live
+ *     skips that check, and `verifiedLive` does not require a schedule to resolve, or a dashboard nobody
+ *     could give a schedule to would never read as live. Setting one is refused by `schedule-set.js`
+ *     (`dashboard_no_schedule`), and a dashboard the owner CLEARS stays clearable (schedule-clear.js);
+ *   - it has no recipients, so adding one is refused (`dashboard_no_recipients`) and switching a report
+ *     with an active recipient into dashboard mode is refused (`dashboard_has_recipients`);
+ *   - it is never mailed and needs no sender, so go-live skips the `senderReady` check for it, and only
+ *     that check: a dashboard row that nevertheless names a `sender_account_id` is refused
+ *     (`sender_not_ready`) rather than sealed, because a dashboard carries NO sender. The settings save
+ *     that makes a report a dashboard clears the sender it had. Its delivery path stops where
+ *     `crow_only`'s stops (delivery.js).
+ * The live seal covers `deliveryMode` like any other live-set column, so switching a live report into or
+ * out of dashboard mode breaks its seal and stops it until it is previewed and taken live again.
  *
  * Recipients live at the bottom of this module: propose (by the owner or a bot), approve, refuse and
  * revoke, plus the list a page reads and the check the send door makes. A recipient is NOT part of the
@@ -108,6 +125,7 @@ import { sealAuthorRevision } from "./revision-author.js";
 import { SENDER_SEAL_KEY, sealSender, senderSealVerifies } from "./sender-seal.js";
 import { getReport, getRevision, recordAudit, saveRecipe, setState, updateReportColumns } from "./store.js";
 import { linkFor, revokeLinkTokens } from "./links.js";
+import { DASHBOARD_DELIVERY_MODE, isDashboardMode } from "./delivery-mode.js";
 import { loadKeychainKey } from "../keychain/key.js";
 import { resolveProviderConfig } from "../ai/resolve-profile.js";
 import { getSecretValues } from "../../shared/secret-values.js";
@@ -127,8 +145,26 @@ export const OWNER_ACTOR = Object.freeze({ kind: "owner" });
 export const REPORT_LIVE = "live";
 export const REPORT_PAUSED = "paused";
 
-/** The delivery rules a report may carry. */
-export const DELIVERY_MODES = Object.freeze(["email_full", "email_link", "both", "crow_only"]);
+/**
+ * The delivery rules a report may carry. `dashboard` is the one that is not a delivery at all: the owner
+ * opens it by hand, nothing is scheduled and nothing is mailed (see THE DASHBOARD in the header).
+ */
+export const DELIVERY_MODES = Object.freeze([
+  "email_full", "email_link", "both", "crow_only", DASHBOARD_DELIVERY_MODE,
+]);
+
+/**
+ * Is this report a dashboard? Read from the row (or from a verified live set, whose field is camelCase),
+ * and only ever the exact word (delivery-mode.js).
+ *
+ * @param {object|null} report a report row or a live set
+ * @returns {boolean}
+ */
+export function isDashboard(report) {
+  if (report == null || typeof report !== "object") return false;
+  const mode = report.delivery_mode !== undefined ? report.delivery_mode : report.deliveryMode;
+  return isDashboardMode(mode);
+}
 
 /** The comment tiers (`a` is the most open) and the two comment visibilities. */
 export const COMMENT_TIERS = Object.freeze(["a", "b", "c"]);
@@ -205,6 +241,38 @@ async function requirePrivateAllowed(db, d, report, recipients = null) {
   }
   const code = privateViolation(report, list.filter((r) => r != null && (r.state === "approved" || r.state === "proposed")));
   if (code) throw fail(privateCodeFor(code));
+}
+
+/**
+ * May this report become a dashboard NOW? A dashboard is never scheduled and has no recipients, so a
+ * report that already has either is refused, and the owner clears them first (`schedule-clear.js`, the
+ * recipient revoke/refuse routes):
+ *   - a `schedule_id` pointer at all (an off row is still a schedule the owner set) or a schedule that
+ *     still resolves is `dashboard_has_schedule`;
+ *   - an APPROVED or PROPOSED recipient is `dashboard_has_recipients` (a refused or revoked row is not
+ *     one: nobody is written to), and an unreadable recipient list counts as having one (fail closed).
+ *
+ * Nothing is written here; `updateSettings` calls it before its own single write.
+ *
+ * @param {object} db
+ * @param {object} d resolved deps
+ * @param {object} report the report row as it stands
+ * @returns {Promise<void>}
+ * @throws {Error} `dashboard_has_schedule` or `dashboard_has_recipients`
+ */
+async function requireSwitchableToDashboard(db, d, report) {
+  const pointer = report.schedule_id == null ? "" : text(report.schedule_id).trim();
+  const schedule = await d.getSchedule(db, report);
+  if (pointer || (schedule && text(schedule.cron))) throw fail("dashboard_has_schedule");
+  let recipients = [];
+  try {
+    recipients = await listRecipients(db, report.id, d);
+  } catch {
+    throw fail("dashboard_has_recipients");
+  }
+  const active = recipients.some((row) => row != null
+    && (row.state === "approved" || row.state === "proposed"));
+  if (active) throw fail("dashboard_has_recipients");
 }
 
 
@@ -764,7 +832,10 @@ async function verifiedLive(db, deps, report) {
     if (!revision) return null;
     const recipe = recipeOf(revision.recipe_json);
     const schedule = await d.getSchedule(db, report);
-    if (!schedule || !text(schedule.cron)) return null;
+    // A DASHBOARD never has a schedule (schedule-set.js refuses to give it one), so it is the one report
+    // whose seal may verify over an empty cron/tz. Every other report still needs a resolvable schedule:
+    // a report anchored to one that stopped resolving is not live.
+    if (!isDashboard(report) && (!schedule || !text(schedule.cron))) return null;
     // The model is resolved now, never read from the row: a bot repointed at another provider, or a
     // provider repointed at another endpoint, must stop the report.
     const modelRef = await freshModelRef(db, d, report, revision);
@@ -961,6 +1032,16 @@ async function requireRecipientLinks(db, d, report, previewRun) {
  * guessed default). Nothing is written until every check has passed, and the write is one UPDATE with
  * the fresh nonce and seal.
  *
+ * A DASHBOARD IS THE ONE MODE THE SCHEDULE AND THE READINESS CHECK DO NOT APPLY TO: it is never scheduled
+ * and never mailed, so `no_schedule` and the `senderReady` check are skipped for it and only for it (see
+ * THE DASHBOARD in the header). Its sender must still be EMPTY: a dashboard row that names a
+ * `sender_account_id` is `sender_not_ready`, because that column lives in a bot-writable database and the
+ * live seal would otherwise carry a mailbox no owner picked. Its seal is made over the empty cron/tz and
+ * sender it has, exactly as before, and its recipients check is satisfied by having none. And it must not
+ * have a schedule or a recipient to begin with: `requireSwitchableToDashboard` is called HERE too, not
+ * only from the settings switch, and answers its own `dashboard_has_schedule`/`dashboard_has_recipients`,
+ * because both columns live in that same bot-writable database.
+ *
  * @param {object} db
  * @param {object} deps
  * @param {{reportId: string, previewRunId: string, actor: {kind: "owner"}}} input
@@ -980,12 +1061,31 @@ export async function approveGoLive(db, deps, { reportId, previewRunId, actor } 
   if (run.status !== "ok" && run.status !== "empty") throw fail("preview_failed");
 
   const schedule = await d.getSchedule(db, report);
-  if (!schedule || !text(schedule.cron)) throw fail("no_schedule");
+  // A dashboard is never scheduled and has no recipients, and BOTH of those live in a bot-writable
+  // database (`delivery_mode` and `schedule_id` are plain columns, and a schedule row can be made beside
+  // them): the settings switch is not the only way a row can become one. So go-live makes the very check
+  // the switch makes (`requireSwitchableToDashboard`), with that function's own codes, and refuses to seal
+  // a dashboard that still has a schedule pointer, or a schedule that resolves, or an approved/proposed
+  // recipient. Nothing is written here: the refusal comes before any of go-live's own writes.
+  if (isDashboard(report)) await requireSwitchableToDashboard(db, d, report);
+  // A dashboard is never scheduled, so `no_schedule` is not a check it can pass (the seal carries the empty
+  // cron/tz a dashboard has). Every other report needs one.
+  if (!isDashboard(report) && (!schedule || !text(schedule.cron))) throw fail("no_schedule");
 
+  // A dashboard is never mailed, so it needs no sender account and no `senderReady` check: `crow_only` does
+  // not need one either in this check, but a dashboard is the mode that cannot have one that could ever
+  // be used, and the owner never picks a mailbox for it. What a dashboard may NOT have is a sender at all:
+  // `sender_account_id` is a plain column in a bot-writable database, the live seal would carry whatever it
+  // names, and `approvedSenderAccount` reads that sealed sender. So a row that names one is
+  // `sender_not_ready` — the same refusal a report with no ready mailbox gets, and no new one.
   const accountId = text(report.sender_account_id);
-  if (!accountId) throw fail("sender_not_ready");
-  if ((await d.senderReady(db, accountId)) !== true) throw fail("sender_not_ready");
-  if (!(await senderSealVerifies(db, await seedOf(d), report))) throw fail("sender_not_ready");
+  if (isDashboard(report)) {
+    if (accountId) throw fail("sender_not_ready");
+  } else {
+    if (!accountId) throw fail("sender_not_ready");
+    if ((await d.senderReady(db, accountId)) !== true) throw fail("sender_not_ready");
+    if (!(await senderSealVerifies(db, await seedOf(d), report))) throw fail("sender_not_ready");
+  }
 
   await requireRecipientLinks(db, d, report, run);
 
@@ -1393,6 +1493,16 @@ async function sealSenderOnSettings(db, d, report) {
  * The same change on a PAUSED report that still carries a seal nulls the seal and nonce as well, and
  * leaves its status and pause reason exactly as they were.
  *
+ * BECOMING A DASHBOARD IS REFUSED WHILE THE REPORT STILL HAS A SCHEDULE OR A RECIPIENT
+ * (`dashboard_has_schedule`, `dashboard_has_recipients`): a dashboard is never scheduled and never mailed,
+ * so the owner clears both first. The check is on the VALUE, so a save that names the mode the row already
+ * holds is refused the same way. THE WRITE THAT SWITCHES A REPORT INTO DASHBOARD MODE ALSO CLEARS THE
+ * SENDER: a dashboard carries none (go-live refuses one, `approveGoLive`), so `sender_account_id` becomes
+ * NULL and the sender seal is removed rather than left on a row of a mode that never mails. A save that
+ * names no delivery mode does neither: the mode on the stored row is a plain column a bot can write, so a
+ * title-only save leaves the sender, its seal and the row exactly as it found them.
+ * Switching the other way is not refused here; it breaks the seal like any other live-set change.
+ *
  * THE SENDER IS SEALED HERE: a save that carries `sender_account_id` (even the value the row already
  * holds) writes the report's sender seal beside the column, in `report_state` under `sender_seal`
  * (sender-seal.js), so the account a draft's `mail_alerts` block is measured against is provably the
@@ -1469,6 +1579,18 @@ export async function updateSettings(db, deps, { reportId, settings, actor } = {
   }
 
   await requirePrivateAllowed(db, d, { ...report, ...patch });
+  // A dashboard has no schedule and no recipients, so a report that has either cannot become one yet —
+  // and A DASHBOARD CARRIES NO SENDER (`approveGoLive` refuses a row that names one). The mode never mails,
+  // so the sender the report had is dropped by the very save that switches it, seal included: leaving it on
+  // the row would put an account no owner picks for this mode behind a live seal. `sender_account_id` is in
+  // the live set, so a live report pauses over this exactly as over any other live-set change.
+  // ONLY A SAVE THAT NAMES THE MODE DOES ANY OF IT: the mode on the stored row is not the owner's word
+  // (a plain column a bot can write), so a save that says nothing about the mode must not clear the sender
+  // or refuse on what that row happens to say — a title-only save would otherwise stop a live report.
+  if (Object.hasOwn(patch, "delivery_mode") && isDashboardMode(patch.delivery_mode)) {
+    await requireSwitchableToDashboard(db, d, report);
+    patch.sender_account_id = null;
+  }
 
   const liveSetChanged = LIVE_SETTING_KEYS.some((key) => {
     if (!Object.hasOwn(patch, key)) return false;
@@ -1651,18 +1773,23 @@ async function recipientByAddress(db, reportId, address) {
  * Proposing never changes the report's status and never approves anything: an owner adds and approves
  * in one action only through the route, which calls this and then `approveRecipient`.
  *
+ * A DASHBOARD HAS NO RECIPIENTS: proposing one for a report whose `delivery_mode` is `dashboard` is
+ * refused with `dashboard_no_recipients`, for the owner and for a bot alike.
+ *
  * @param {object} db
  * @param {object} [deps]
  * @param {{reportId: string, address: string, displayName?: string|null,
  *   commentTier?: "a"|"b"|"c"|null, proposedBy: "owner"|"bot:<id>"}} input
  * @returns {Promise<object>} the recipient row (camelCase, without the seal)
- * @throws {Error} `bad_input` or `not_found`
+ * @throws {Error} `bad_input`, `not_found` or `dashboard_no_recipients`
  */
 export async function proposeRecipient(db, deps, {
   reportId, address, displayName, commentTier, proposedBy,
 } = {}) {
   const d = resolveDeps(deps);
   const report = await requireReport(db, reportId);
+  // A dashboard goes to nobody: no recipient may be added (or proposed) for one, owner or bot.
+  if (isDashboard(report)) throw fail("dashboard_no_recipients");
   const addr = normalizeRecipientAddress(address);
   const name = normalizeRecipientName(displayName);
   const tier = normalizeCommentTier(commentTier);
@@ -1787,7 +1914,8 @@ async function ownerAddOn(db, d, existing, { name, tier }) {
  * @param {object} deps
  * @param {{recipientId: string, actor: {kind: "owner"}}} input
  * @returns {Promise<object>} the recipient row after the write
- * @throws {Error} `owner_only`, `bad_input`, `not_found`, `keychain_key_missing`
+ * @throws {Error} `owner_only`, `bad_input`, `not_found`, `keychain_key_missing` or
+ *   `dashboard_no_recipients` (the row belongs to a dashboard, which goes to nobody)
  */
 export async function approveRecipient(db, deps, { recipientId, actor } = {}) {
   requireOwner(actor);
@@ -1796,6 +1924,8 @@ export async function approveRecipient(db, deps, { recipientId, actor } = {}) {
   const row = await getRecipientRow(db, id);
   if (!row) throw fail("not_found", "recipient");
   const ownReport = await requireReport(db, row.report_id);
+  // A dashboard goes to nobody, so an approval of a row that reached one some other way is refused too.
+  if (isDashboard(ownReport)) throw fail("dashboard_no_recipients");
   await requirePrivateAllowed(db, d, ownReport, [{ ...row, state: "proposed" }]);
   if (row.state === "approved" && (await verifyRecipient(db, d, row))) return mapRecipient(row);
 

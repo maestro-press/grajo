@@ -762,6 +762,70 @@ test("a model-only change pauses with the model sentence", async () => {
   assert.equal(notes.length, 1);
 });
 
+/**
+ * Seal one report live over the live set its own row would seal, and record the approval that makes the
+ * status audit pass. The seal seed is the one `approvalsDeps` injects, so the hook's real guard verifies the
+ * row: this is how a test builds a row a bot could not seal itself but an older install could carry.
+ */
+async function sealLive(db, report, deps, over = {}) {
+  const { approvalSeal, newApprovalNonce } = await import("../servers/gateway/reports/seal.js");
+  const { liveSetFor } = await import("../servers/gateway/reports/approvals.js");
+  await db.execute({
+    sql: "UPDATE reports SET status = 'live', live_rev = ?, live_nonce = ? WHERE id = ?",
+    args: [report.rev, newApprovalNonce(), report.id],
+  });
+  const row = await getReport(db, report.id);
+  const fields = await liveSetFor(db, deps, row, { rev: report.rev, modelRef: "", ...over });
+  await db.execute({ sql: "UPDATE reports SET live_seal = ? WHERE id = ?",
+    args: [approvalSeal("live", fields, SEED), report.id] });
+  await db.execute({
+    sql: `INSERT INTO report_approvals_audit (report_id, kind, subject, actor, decided, at)
+          VALUES (?, 'live', NULL, 'owner', 'approved', ?)`,
+    args: [report.id, NOW],
+  });
+  return getReport(db, report.id);
+}
+
+test("a due row whose report is a dashboard is paused and advanced, never run and never warned about", async () => {
+  const db = await freshDb();
+  // A dashboard can never be given a schedule (`schedule-set.js`), so a row that carries one was moved
+  // outside Crow: `delivery_mode` and `schedule_id` are plain columns in a bot-writable database, and an
+  // install that went live before go-live refused the pair can hold exactly this row. It is sealed with the
+  // harness's own seed here, so the row guard sees a report whose seal still verifies and the due-row path
+  // is the one under test: a dashboard with a window must never reach `startRun`.
+  const report = await seedReport(db, { nextRun: "2026-10-26T07:00:00.000Z" });
+  const deps = approvalsDeps(report);
+  await updateReportColumns(db, report.id, { delivery_mode: "dashboard" });
+  const live = await sealLive(db, report, deps);
+  assert.equal(live.delivery_mode, "dashboard");
+  assert.ok(live.schedule_id, "the row carries the forged schedule pointer");
+
+  const hook = registerReportsHook(db, hookDeps(report, { approvals: deps }));
+  const warnings = [];
+  const original = console.warn;
+  console.warn = (...args) => { warnings.push(args.map(String).join(" ")); };
+  try {
+    await hook.tick(db);
+    await hook.tick(db);
+  } finally {
+    console.warn = original;
+  }
+
+  const paused = await getReport(db, report.id);
+  assert.equal(paused.status, "paused", "a dashboard is never left live for a window to run it");
+  assert.equal(paused.pause_reason, SETTINGS_CHANGED_TEXT, "the hook's own sentence, no new one");
+  assert.equal(notes.length, 1, "the owner hears about it once");
+  assert.equal(notes[0].body, SETTINGS_CHANGED_TEXT);
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 0, "no run row was ever written");
+  assert.equal((await rows(db, "SELECT * FROM schedule_runs")).length, 0, "and no run was recorded");
+  assert.equal((await rows(db, "SELECT * FROM report_sends")).length, 0, "nothing was sent");
+  assert.equal(warnings.filter((line) => /dashboard_no_schedule/.test(line)).length, 0,
+    `no tick warns about a dashboard window (${warnings.join(" | ")})`);
+  const row = await scheduleRow(db, report);
+  assert.ok(Date.parse(row.next_run) > clock, "the window moved past now, so it is not due every tick");
+  assert.equal(notes.length, 1, "and a second tick says nothing more");
+});
+
 test("a role report whose role now resolves another model pauses with the same model sentence", async () => {
   const db = await freshDb();
   const seeded = await seedReport(db, { ai: 1, nextRun: "2026-10-26T07:00:00.000Z" });

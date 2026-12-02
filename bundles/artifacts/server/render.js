@@ -9,7 +9,7 @@
 //   script-free frame: document blocks {id:"b<n>", type, text}; diagram
 //   elements {id, title} plus the SVG aspect ratio for region anchors.
 import { createHash } from "node:crypto";
-import { LIMITS } from "./limits.js";
+import { LIMITS, MAX_SPECS_PER_VERSION } from "./limits.js";
 
 const ASSET_TYPES = {
   page: new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml", "text/css", "text/javascript", "application/json", "font/woff2", "font/woff"]),
@@ -649,9 +649,31 @@ a[data-inert-href]{text-decoration:underline dotted;cursor:help}
 img{max-width:100%}pre{overflow:auto}table{border-collapse:collapse}td,th{border:1px solid #8884;padding:.25rem .5rem}
 @media print{body{max-width:none;padding:0}.blk:target{outline:none}}`;
 
-export async function renderVersion(type, source, { markdownBlocks, design = null, priorRenders = null, houseStyle = null } = {}) {
+/**
+ * The chart/diagram cap one save is held to.
+ *
+ * No caller's word is trusted to be WIDER than the default: `specsLimit` counts only when it is a
+ * non-negative integer, and even then it is clamped to `MAX_SPECS_PER_VERSION` (40). Anything else
+ * answers `LIMITS.specsPerVersion` (12), the cap every save has had.
+ */
+function specsCapFor(specsLimit) {
+  if (!Number.isInteger(specsLimit) || specsLimit < 0) return LIMITS.specsPerVersion;
+  return Math.min(specsLimit, MAX_SPECS_PER_VERSION);
+}
+
+/**
+ * Render one version's files.
+ *
+ * `specsLimit` is the ONE chart cap a caller may name (a dashboard's 40: `servers/gateway/reports/`
+ * writes a dashboard's document against the same number). It is not a knob the bot-facing surface has:
+ * the artifacts store builds these options from a fixed list (`store.js` `renderOptions`), and its own
+ * input is set by the reports bridge alone — so an artifacts MCP tool or an HTTP route cannot reach
+ * this option, however its render deps are built. Absent or unusable, the cap is `LIMITS.specsPerVersion`.
+ */
+export async function renderVersion(type, source, { markdownBlocks, design = null, priorRenders = null, houseStyle = null, specsLimit = null } = {}) {
   if (!source || typeof source !== "object") throw err("bad_source", "source must be an object");
   const kit = design ? await design.kit() : null;
+  const specsCap = specsCapFor(specsLimit);
   if (type === "page") {
     if (typeof source.html !== "string" || !source.html.trim()) throw err("bad_source", 'page needs source.html: the whole HTML document as one string, e.g. {"html": "<!doctype html>…"}');
     const lib = await libsFor("page", source, kit, houseStyle);
@@ -671,7 +693,7 @@ export async function renderVersion(type, source, { markdownBlocks, design = nul
     // fence is code, byte-identical to before the kit existed.
     const specAt = [];
     if (kit) blocks.forEach((b, i) => { if (b.type === "code" && SPEC_ENGINES.has(b.lang)) specAt.push(i); });
-    if (specAt.length > LIMITS.specsPerVersion) throw err("too_many_specs", `at most ${LIMITS.specsPerVersion} charts and diagrams per document`);
+    if (specAt.length > specsCap) throw err("too_many_specs", `at most ${specsCap} charts and diagrams per document`);
     const deadline = Date.now() + LIMITS.saveRenderMs;
     const cache = new Map(priorRenders || []);
     const rendered = new Map();

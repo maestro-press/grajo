@@ -763,3 +763,66 @@ test("code review I3: a document view waits for the one-time plain backfill at m
     assert.ok(ms >= 1500 && ms < 6000, `waited for the pass, but bounded (${ms} ms)`);
   } finally { srv.closeAllConnections?.(); srv.close(); }
 });
+
+/** A document of `count` chart fences, each one a different spec, so a render draws every one. */
+function chartDoc(count) {
+  const fences = Array.from({ length: count }, (_, index) => "```vega-lite\n" + JSON.stringify({
+    description: `chart ${index + 1}`,
+    mark: "bar",
+    data: { values: [{ label: "a", value: index + 1 }] },
+    encoding: { x: { field: "label", type: "nominal" }, y: { field: "value", type: "quantitative" } },
+  }) + "\n```").join("\n\n");
+  return `# Ops dashboard\n\n${fences}`;
+}
+
+/** A Design kit that draws one well-formed SVG per spec. */
+function chartKitStub() {
+  return {
+    themes: new Map(),
+    resolve: () => ({ files: [], refs: [], entries: [] }),
+    render: async () => '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
+  };
+}
+
+test("importing a dashboard document with more than twelve charts is refused by the panel's own write", async () => {
+  const renderDeps = { markdownBlocks, design: { kit: async () => chartKitStub() } };
+  // A dashboard version with more than twelve charts exists: the reports bridge is the one caller that
+  // names the renderer's wider ceiling (`specsLimit`, 40), so this is how such a version is made.
+  const doc = await store.createArtifact(s.db, s.blobs,
+    { title: "Ops dashboard", type: "document", source: { markdown: chartDoc(12) }, actor: { kind: "session" } },
+    renderDeps);
+  await store.addVersion(s.db, s.blobs, {
+    artifactId: doc.id, source: { markdown: chartDoc(13) }, actor: { kind: "session" }, baseVersion: 1, specsLimit: 40,
+  }, renderDeps);
+  const versions = async () => Number((await s.db.execute({
+    sql: "SELECT COUNT(*) AS n FROM artifact_versions WHERE artifact_id=?", args: [doc.id],
+  })).rows[0].n);
+  const before = await versions();
+
+  const app = express();
+  app.use(artifactsRouter((rq, rs, next) => next(), {
+    db: s.db, blobs: s.blobs, runtime, policy, csrf: (rq, rs, next) => next(), renderDeps,
+    engine: { async list() { return []; } },
+  }));
+  const srv = app.listen(0, "127.0.0.1"); await new Promise((r) => srv.once("listening", r));
+  const call = (path, body) => new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const r = http.request({ host: "127.0.0.1", port: srv.address().port, path, method: "POST", headers: { "content-type": "application/json" } }, (res) => {
+      let b = ""; res.on("data", (d) => (b += d)); res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(b || "null") }));
+    });
+    r.on("error", reject); r.write(data); r.end();
+  });
+  try {
+    const refused = await call(`/api/artifacts/${doc.id}/import`, { text: chartDoc(14) });
+    assert.equal(refused.body.error, "too_many_specs", "the renderer's own code, unchanged by the dashboard's 40");
+    assert.equal(refused.body.message, "at most 12 charts and diagrams per document");
+    assert.equal(await versions(), before, "the refusal wrote no version");
+
+    // Twelve still imports, so the chart cap is the only thing that refused.
+    const twelve = await call(`/api/artifacts/${doc.id}/import`, {
+      text: chartDoc(12).replace("# Ops dashboard", "# Ops dashboard, imported"),
+    });
+    assert.equal(twelve.status, 200);
+    assert.equal(await versions(), before + 1, "the twelve-chart import is one new version");
+  } finally { srv.closeAllConnections?.(); srv.close(); }
+});

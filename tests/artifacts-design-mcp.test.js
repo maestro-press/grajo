@@ -226,3 +226,47 @@ test("final review M4: the gateway mount imports design.js on its own, and a fai
   assert.match(src, /let design = null;\s*try \{ design = \(await imp\("design\.js"\)\)\.createDesign\(/);
   assert.match(src, /catch \(e\) \{ console\.warn\(`\[gateway\] artifacts: the Design kit seam could not be loaded/);
 });
+
+/** A document of `count` chart fences, each one a different spec, so a render draws every one. */
+function chartDoc(count) {
+  const fences = Array.from({ length: count }, (_, index) => "```vega-lite\n" + JSON.stringify({
+    description: `chart ${index + 1}`,
+    mark: "bar",
+    data: { values: [{ label: "a", value: index + 1 }] },
+    encoding: { x: { field: "label", type: "nominal" }, y: { field: "value", type: "quantitative" } },
+  }) + "\n```").join("\n\n");
+  return `# Ops dashboard\n\n${fences}`;
+}
+
+test("a dashboard version with more than twelve charts cannot be revised through the bot door", async () => {
+  const c = await client();
+  try {
+    const actor = { kind: "bot", id: "bobby", thread: "perchlive-d1", gateway: "perch" };
+    const deps = { markdownBlocks, design: { kit: async () => s.kit, houseStyleFor: async () => null } };
+    // A dashboard's own version can carry more than twelve charts: the reports bridge is the one caller
+    // that names the renderer's wider ceiling (`specsLimit`, 40), so this is how such a version is made.
+    const made = await store.createArtifact(s.db, s.blobs,
+      { title: "Ops dashboard", type: "document", source: { markdown: chartDoc(12) }, actor }, deps);
+    const many = await store.addVersion(s.db, s.blobs,
+      { artifactId: made.id, source: { markdown: chartDoc(13) }, actor, baseVersion: 1, specsLimit: 40 }, deps);
+    assert.equal(many.state, "current", "the thirteen-chart version is the current one");
+    const versions = async () => Number((await s.db.execute({
+      sql: "SELECT COUNT(*) AS n FROM artifact_versions WHERE artifact_id=?", args: [made.id],
+    })).rows[0].n);
+    const before = await versions();
+
+    // The bot's revise path names no ceiling, so the thirteen-chart source is refused there with the
+    // renderer's own words, exactly as before a dashboard existed.
+    const refused = await call(c, "artifact_update", { artifact_id: made.id, source: { markdown: chartDoc(13) } });
+    assert.equal(refused.err, "[too_many_specs] at most 12 charts and diagrams per document");
+    assert.equal(await versions(), before, "the refusal wrote no version");
+
+    // Twelve still goes through, so the chart cap is the only thing that refused.
+    const twelve = await call(c, "artifact_update", {
+      artifact_id: made.id, source: { markdown: chartDoc(12).replace("# Ops dashboard", "# Ops dashboard, revised") },
+    });
+    assert.equal(twelve.err, null);
+    assert.equal(twelve.data.state, "current");
+    assert.equal(await versions(), before + 1, "the twelve-chart revise is one new version");
+  } finally { await c.close(); }
+});

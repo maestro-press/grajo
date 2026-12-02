@@ -780,6 +780,81 @@ test("restoring an artifact version goes through the store and is owner-only", a
   }
 });
 
+/** A document of `count` chart fences, each one a different spec, so a render draws every one. */
+function chartDoc(count) {
+  const fences = Array.from({ length: count }, (_, index) => "```vega-lite\n" + JSON.stringify({
+    description: `chart ${index + 1}`,
+    mark: "bar",
+    data: { values: [{ label: "a", value: index + 1 }] },
+    encoding: { x: { field: "label", type: "nominal" }, y: { field: "value", type: "quantitative" } },
+  }) + "\n```").join("\n\n");
+  return `# Ops dashboard\n\n${fences}`;
+}
+
+/** A Design kit that draws one well-formed SVG per spec and counts the calls. */
+function chartKitStub() {
+  const kit = {
+    calls: 0,
+    themes: new Map(),
+    resolve: () => ({ files: [], refs: [], entries: [] }),
+    render: async () => {
+      kit.calls += 1;
+      return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>';
+    },
+  };
+  return kit;
+}
+
+test("a dashboard version with more than twelve charts cannot be restored (the 12 cap is fixed here)", async () => {
+  const f = await fixture();
+  try {
+    await initArtifactsTables(f.db);
+    const blobs = await createBlobStore(f.db, f.dir);
+    const { markdownBlocks } = await import("../servers/blog/renderer.js");
+    const kit = chartKitStub();
+    const deps = { markdownBlocks, design: { kit: async () => kit } };
+    const actor = { kind: "session", id: null };
+    const created = await createArtifact(
+      f.db, blobs, { title: "Ops dashboard", type: "document", source: { markdown: chartDoc(12) }, actor }, deps,
+    );
+    assert.equal(kit.calls, 12, "twelve charts render, so the cap is the only thing measured below");
+
+    // A dashboard's own ceiling is 40, named by the reports bridge as `specsLimit`: a thirteen-chart
+    // dashboard version can exist, and this is how one is made here.
+    const many = await addVersion(f.db, blobs, {
+      artifactId: created.id, source: { markdown: chartDoc(13) }, actor, baseVersion: 1, specsLimit: 40,
+    }, deps);
+    assert.equal(kit.calls, 13,
+      "the thirteenth chart was drawn and the twelve unchanged ones came from the version's own render cache");
+
+    // History's restore does NOT name that ceiling: it re-adds the old source through the store's default,
+    // twelve. The refusal is the renderer's own, unchanged, and nothing is written.
+    const seams = { blobs, renderDeps: deps };
+    await assert.rejects(
+      () => restoreVersion(f.db,
+        { itemType: ARTIFACT_ITEM_TYPE, itemId: created.id, versionId: many.n, artifacts: seams }, OWNER),
+      (err) => {
+        assert.equal(err.code, "too_many_specs");
+        assert.equal(err.message, "at most 12 charts and diagrams per document");
+        return true;
+      },
+      "restoring a thirteen-chart version keeps today's twelve-chart cap",
+    );
+    const count = Number((await f.db.execute({
+      sql: "SELECT COUNT(*) AS n FROM artifact_versions WHERE artifact_id = ?",
+      args: [created.id],
+    })).rows[0].n);
+    assert.equal(count, 2, "the refusal wrote no version");
+
+    // The same cap is what refuses, not the restore itself: a twelve-chart version still goes back.
+    const back = await restoreVersion(f.db,
+      { itemType: ARTIFACT_ITEM_TYPE, itemId: created.id, versionId: 1, artifacts: seams }, OWNER);
+    assert.equal(back.newVersionId, 3);
+  } finally {
+    await f.dispose();
+  }
+});
+
 /* ------------------------------------------------------------ Studio songs */
 
 test("a job that touched a Studio song lists it as skipped own_undo with a link", async () => {

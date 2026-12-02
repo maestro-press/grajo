@@ -115,7 +115,7 @@ import {
 import { hasRunsTable, hasTzColumn, instanceZone } from "../../shared/schedule-store.js";
 import { registerSchedulerHook, unregisterSchedulerHook } from "../scheduler-hooks.js";
 import { gatewayRunId } from "../run-id.js";
-import { modelRoleOfRecipe, verifyLive, REPORT_LIVE } from "./approvals.js";
+import { isDashboard, modelRoleOfRecipe, verifyLive, REPORT_LIVE } from "./approvals.js";
 import { releaseLease, takeLease } from "./lease.js";
 import { repairDanglingSchedulePointers } from "./schedule-clear.js";
 import { executeRun, getRun, getScheduledRun, NOT_LIVE_TEXT, RESTARTED_TEXT, startRun, statusAuditOk } from "./run.js";
@@ -595,9 +595,20 @@ export function registerReportsHook(database, deps = {}) {
     const nextText = next === null ? null : iso(next);
     const runs = await hasRunsTable(db);
 
-    // A draft or a paused report only has its window advanced: nothing runs, and the schedule does
-    // not fire in a burst the moment the owner takes the report live.
-    if (report.status !== REPORT_LIVE) {
+    // A DASHBOARD IS NEVER SCHEDULED (`schedule-set.js` refuses to give it a schedule and go-live refuses
+    // a dashboard that still has one), so a due row whose report is a dashboard is a row moved outside Crow:
+    // `delivery_mode` and `schedule_id` are plain columns in a bot-writable database, and an install that
+    // went live before those two checks can carry one. It NEVER reaches `startRun` — that would only fail
+    // `dashboard_no_schedule` again on every window and warn on every tick — and it is paused exactly as a
+    // live report whose seal no longer verifies is, with the same path and the same sentence. Its window is
+    // then advanced below like a paused report's, so the row is not due again on the next tick.
+    if (isDashboard(report) && report.status === REPORT_LIVE) {
+      await pauseWithNotice(db, report, SETTINGS_CHANGED_TEXT);
+    }
+
+    // A draft, a paused report — and the dashboard just paused — only has its window advanced: nothing
+    // runs, and the schedule does not fire in a burst the moment the owner takes the report live.
+    if (report.status !== REPORT_LIVE || isDashboard(report)) {
       await db.execute({
         sql: `UPDATE schedules SET next_run = ?, updated_at = datetime('now')
                WHERE id = ? AND next_run IS ? AND enabled = 1`,

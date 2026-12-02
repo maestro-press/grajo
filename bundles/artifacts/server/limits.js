@@ -45,6 +45,18 @@ export const LIMITS = Object.seal({
   saveRenderMs: 60000,
 });
 
+/**
+ * The most charts one version may EVER carry, whatever a caller names.
+ *
+ * `LIMITS.specsPerVersion` (12) is what a save gets by default. A caller that names a `specsLimit`
+ * (render.js) is clamped to this ceiling, so no caller can widen the cap past it. The one caller in
+ * the product that names a number is the reports bridge, for a dashboard's own limit
+ * (`servers/gateway/reports/document.js`, `DASHBOARD_SPECS_PER_VERSION`); the copy is pinned to it by
+ * tests/reports-dashboard-mode.test.js, the same way the report document's 12 and 256 KB are pinned to
+ * LIMITS.
+ */
+export const MAX_SPECS_PER_VERSION = 40;
+
 const DEFAULTS = Object.freeze({ ...LIMITS });
 /** Test seam: override some limits; returns a restore function. */
 export function _overrideLimitsForTest(o) {

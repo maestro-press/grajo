@@ -19,6 +19,23 @@ const now = () => Date.now();
 
 export function newArtifactId() { return "art_" + randomBytes(9).toString("base64url"); }
 
+/**
+ * The render options a save passes on: a FIXED list, never `...deps`.
+ *
+ * The one chart cap a save may name is `specsLimit` (render.js), and it is NOT read from `deps`: a
+ * mount's render deps (`{ markdownBlocks, design }`, what the artifacts MCP tools and the panel routes
+ * hand in) could otherwise carry it and widen the cap from a surface a bot reaches. Only
+ * `addVersion`'s own input names it, and the reports bridge is its only caller (a dashboard's 40).
+ */
+function renderOptions(deps, extra = null) {
+  return {
+    markdownBlocks: deps.markdownBlocks,
+    design: deps.design ?? null,
+    houseStyle: deps.houseStyle ?? null,
+    ...extra,
+  };
+}
+
 export async function audit(db, { artifactId = null, actor, action, target = null, detail = null }) {
   await db.execute({
     sql: "INSERT INTO artifact_audit (artifact_id, actor_kind, actor_id, action, target, detail_json) VALUES (?,?,?,?,?,?)",
@@ -197,7 +214,7 @@ export async function createArtifact(db, blobs, { title, type, source, actor, ch
   if (!actor || (actor.kind !== "session" && !(actor.kind === "bot" && actor.id))) throw err("forbidden", "an attributed caller is required");
   const t = String(title || "").trim().slice(0, LIMITS.titleChars);
   if (!t) throw err("bad_request", "title required");
-  const rendered = await renderVersion(type, source, deps);
+  const rendered = await renderVersion(type, source, renderOptions(deps));
   const sourceJson = JSON.stringify(source);
   const bot = actor.kind === "bot" ? actor.id : null;
   return withWriteLock(async () => {
@@ -269,13 +286,17 @@ export async function approveVersion(db, { artifactId, n, actor }) {
  * otherwise leave the objects it never referenced: that throw is caught here
  * too, the same `gcKeys` cleanup runs, and the error is rethrown as it came —
  * no version, no caller row, no orphan blob.
+ *
+ * `specsLimit` (optional) is the ONE chart cap a save may name (render.js), clamped by the renderer to
+ * `MAX_SPECS_PER_VERSION`; the reports bridge is the only caller that sets it, and only for a dashboard
+ * run. `deps` cannot carry it: the render options are built from a fixed list (`renderOptions`).
  */
-export async function addVersion(db, blobs, { artifactId, source, actor, baseVersion = null, roundId = null, madeBy = null, changeNote = null, untrusted = false, proposedReason = null, extraStatements = null }, deps = {}) {
+export async function addVersion(db, blobs, { artifactId, source, actor, baseVersion = null, roundId = null, madeBy = null, changeNote = null, untrusted = false, proposedReason = null, extraStatements = null, specsLimit = null }, deps = {}) {
   const art = await requireAccess(db, actor, artifactId);
   if (flagUntrusted(art.received)) throw err("forbidden", "a received artifact cannot be edited");
   // Review M10: an unchanged spec reuses the base version's render.
   const priorRenders = await priorRendersFor(db, blobs, artifactId, baseVersion != null ? Number(baseVersion) : Number(art.current_version));
-  const rendered = await renderVersion(art.type, source, { ...deps, priorRenders });
+  const rendered = await renderVersion(art.type, source, renderOptions(deps, { priorRenders, specsLimit }));
   const sourceJson = JSON.stringify(source);
   const bot = actor.kind === "bot" ? actor.id : null;
   return withWriteLock(async () => {

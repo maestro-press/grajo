@@ -19,8 +19,9 @@
  *      storage-nearly-full failure, whose error text the run engine recorded, reaches the owner even in
  *      `crow_only` mode and even with no recipients at all, and a notification type the owner switched
  *      off cannot swallow it.
- *   3. `crow_only` stops here: no email, and the counts are zero. (`deliverPending` settles the run's
- *      `pending` rows `refused` for the same reason; see below.)
+ *   3. `crow_only` stops here: no email, and the counts are zero. A DASHBOARD stops at the same place, for
+ *      the same reason (`delivery-mode.js`): it is opened by hand and goes to nobody. (`deliverPending`
+ *      settles a run's `pending` rows `refused` for the same reason; see below.)
  *   4. The VERSION to pin is the run's own when it is one a recipient may be shown, else the newest
  *      version that is (`latestRecipientVersion`), and NEVER the artifact's `current_version`: a preview
  *      or an owner edit can sit at current, and a mail link is a promise about one version. The pin may
@@ -131,6 +132,7 @@ import { SENDABLE_RUN_STATUSES } from "./send-log.js";
 import { getRun } from "./run.js";
 import { MAIL_SEAL_REFUSED, verifyRunMail } from "./mail-seal.js";
 import { getReport } from "./store.js";
+import { isDashboardMode } from "./delivery-mode.js";
 import { countsText } from "./send-sweep.js";
 
 /** What one send row's status may be, as this module counts it. */
@@ -686,8 +688,13 @@ export async function deliver(db, deps, payload = {}) {
     });
   }
 
-  // `crow_only`: the report is written and sent to nobody.
-  if (text(report.delivery_mode) === "crow_only") return counts;
+  // `crow_only`: the report is written and sent to nobody. A DASHBOARD is the same and one step further:
+  // it is opened by hand, so it is written, nobody is mailed, and its owner has just been told by the page
+  // itself. The notice above was already written for it (a failed or empty run, or notify-every-run), which
+  // is exactly what `crow_only` does; nothing after this point runs for either mode.
+  if (text(report.delivery_mode) === "crow_only" || isDashboardMode(text(report.delivery_mode))) {
+    return counts;
+  }
 
   const artifactId = text(live == null ? "" : live.artifactId) || text(report.artifact_id);
   const pinned = await pinVersion(db, artifactId, given.artifactVersion);
@@ -854,9 +861,9 @@ async function pendingSendRows(db, reportId, runId) {
  * counts notice rings: a row was claimed and a mail the owner expected did not go. A row settles only
  * from `pending`, so nothing a door or another pass moved is ever rewritten here.
  *
- * A preview run and a run that has not finished send nothing. `crow_only` sends nothing either: that
- * report has no mail, so every `pending` row of its run settles `refused` / `not_live` (nothing will
- * ever claim one) and no notice is written. A failed run's body is the honest line and nothing else,
+ * A preview run and a run that has not finished send nothing. `crow_only` sends nothing either (and so
+ * does a dashboard): that report has no mail, so every `pending` row of its run settles `refused` /
+ * `not_live` (nothing will ever claim one) and no notice is written. A failed run's body is the honest line and nothing else,
  * exactly as in `deliver`.
  *
  * The reports scheduler hook's tick calls this (`reports/schedule-hook.js`), for the pairs the rows
@@ -887,10 +894,11 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
   // A preview is never approved mail, and a run that has not finished has nothing to send to the rest of.
   if (text(run.trigger) === "preview") return counts;
   if (!SENDABLE_RUN_STATUSES.includes(text(run.status))) return counts;
-  if (text(report.delivery_mode) === "crow_only") {
+  if (text(report.delivery_mode) === "crow_only" || isDashboardMode(text(report.delivery_mode))) {
     // A report with no mail has no row that can ever go: each `pending` row of this run settles
     // `refused` / `not_live` (the door's word for a row nothing will ever claim) instead of sitting in
-    // the hook's scan for the life of the log. Nothing is mailed and nothing is rung.
+    // the hook's scan for the life of the log. Nothing is mailed and nothing is rung. A dashboard has no
+    // recipients at all, so in practice it has no such row; this is the same guard, not a second rule.
     const at = Number(d.now());
     for (const row of await pendingSendRows(db, reportId, runId)) {
       await settlePendingRow(db, text(row.id), "refused", "not_live", at);

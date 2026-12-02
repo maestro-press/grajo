@@ -17,8 +17,11 @@
  * `Nothing new this time.` (a recipe may set its own; it is a presentational setting).
  *
  * THE TWO LIMITS are the artifact renderer's own, and both are checked HERE, before the bridge writes a
- * version: markdown over `documentMarkdownBytes` (256 KB) or more than `specsPerVersion` (12) fenced
- * charts. A document over either fails the run with one sentence naming both numbers and what to do.
+ * version: markdown over `documentMarkdownBytes` (256 KB) or more than `specsPerVersion` (12, or
+ * `DASHBOARD_SPECS_PER_VERSION` = 40 for a dashboard) fenced charts. A document over either fails the run
+ * with one sentence naming both numbers and what to do. A DASHBOARD gets a sentence of its own
+ * (`TOO_LARGE_DASHBOARD_TEXT`), because the report one names twelve and the way out differs: the report
+ * sentence is unchanged for every other report.
  * The numbers are copied from bundles/artifacts/server/limits.js rather than imported: a `servers/`
  * module never imports bundle code statically (a bundle is something a person installs), and the copy is
  * pinned to the bundle's LIMITS by tests/reports-document.test.js. The chart count is LEXED from the
@@ -71,6 +74,7 @@
  */
 import { Marked } from "marked";
 import { normalizeAllowedLinks } from "./artifact-bridge.js";
+import { DASHBOARD_SPECS_PER_VERSION, deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
 import { breakUrlText, openFenceCloser } from "./email/neutralize-links.js";
 import { isUntrustedItem } from "./untrusted-items.js";
 
@@ -84,6 +88,14 @@ export const DEFAULT_EMPTY_TEXT = "Nothing new this time.";
 export const TOO_LARGE_TEXT =
   "This report is too large to save (over 256 KB of text or more than 12 charts). Narrow the filters or split it.";
 
+/**
+ * The sentence a DASHBOARD's document over a size limit fails with: the same 256 KB, the dashboard's own
+ * chart count, and the two ways out of it that a dashboard actually has. It travels with the limits
+ * (`documentLimitsFor`), so the sentence is decided by the same subject that decided the cap.
+ */
+export const TOO_LARGE_DASHBOARD_TEXT =
+  "This dashboard is too large to save (over 256 KB of text or more than 40 charts). Remove some charts or split it into two dashboards.";
+
 /** The name a document with no readable bot name gives its AI section. */
 export const UNNAMED_BOT = "bot";
 
@@ -95,6 +107,40 @@ export const DOCUMENT_LIMITS = Object.freeze({
   documentMarkdownBytes: 256 * 1024,
   specsPerVersion: 12,
 });
+
+/**
+ * How many chart/diagram fences a DASHBOARD's document may carry: `DASHBOARD_SPECS_PER_VERSION` (40),
+ * defined in `delivery-mode.js` because the artifact renderer's own cap is applied a SECOND time at the
+ * version write (`artifact-bridge.js` → `bundles/artifacts/server/render.js` `specsLimit`), and the
+ * bridge cannot import this module back (this one imports `normalizeAllowedLinks` from it). Re-exported
+ * here, where every reader has always taken it from.
+ */
+export { DASHBOARD_SPECS_PER_VERSION };
+
+/**
+ * The document limits one REPORT's document is checked against: the artifact renderer's own numbers, with
+ * the chart count a dashboard gets (`DASHBOARD_SPECS_PER_VERSION`). Every other report keeps
+ * `DOCUMENT_LIMITS` exactly.
+ *
+ * The subject may be a report row (`delivery_mode`) or a verified live set (`deliveryMode`): a run checks
+ * the mode the owner approved when there is one, and the head row otherwise (a preview). The mode is read
+ * by `deliveryModeOf` (`delivery-mode.js`), which the version write reads it through too.
+ *
+ * A DASHBOARD'S ANSWER NAMES ITS OWN REFUSAL (`tooLargeText`): the report sentence quotes twelve charts,
+ * so a dashboard carries `TOO_LARGE_DASHBOARD_TEXT` beside the cap it describes. Nothing else does, and
+ * `assembleDocument` falls back to `TOO_LARGE_TEXT`, so the two can never disagree.
+ *
+ * @param {object|null} subject a report row or a live set
+ * @returns {{documentMarkdownBytes: number, specsPerVersion: number, tooLargeText?: string}}
+ */
+export function documentLimitsFor(subject) {
+  if (!isDashboardMode(deliveryModeOf(subject))) return DOCUMENT_LIMITS;
+  return {
+    ...DOCUMENT_LIMITS,
+    specsPerVersion: DASHBOARD_SPECS_PER_VERSION,
+    tooLargeText: TOO_LARGE_DASHBOARD_TEXT,
+  };
+}
 
 /** The section types that are a model's own writing, so they always come last. */
 export const AI_SECTION_TYPES = Object.freeze(["ai_commentary", "annotate"]);
@@ -598,11 +644,12 @@ function expectedTopLevel(parts) {
  * @param {string} markdownText the joined body
  * @param {{text: string, trusted: boolean, tokens: object[]|null}[]} parts
  * @param {Set<string>} allowedSet the run's allowed links
+ * @param {string} [tooLargeText] the sentence the refusal carries (a dashboard names its own)
  * @returns {void}
- * @throws {Error} `too_large` with `TOO_LARGE_TEXT` when the body carries a shape its parts do not, or
- *   loses a top-level block a trusted part carried
+ * @throws {Error} `too_large` with `tooLargeText` (default `TOO_LARGE_TEXT`) when the body carries a shape
+ *   its parts do not, or loses a top-level block a trusted part carried
  */
-function assertJoinClean(markdownText, parts, allowedSet) {
+function assertJoinClean(markdownText, parts, allowedSet, tooLargeText = TOO_LARGE_TEXT) {
   const budget = { links: 0, html: 0, headings: 0 };
   const trustedHrefs = new Set();
   for (const part of parts) {
@@ -623,8 +670,8 @@ function assertJoinClean(markdownText, parts, allowedSet) {
   // A link the joined body shows must be one the run's own data carries or one a trusted part wrote, so
   // a definition an owner's block leaves behind still cannot send a reader anywhere else.
   const foreign = joined.links.some((link) => !allowedSet.has(link.href) && !trustedHrefs.has(link.href));
-  if (beyond || foreign) throw fail("too_large", TOO_LARGE_TEXT);
-  if (topLevelCount(joinedTokens) < expectedTopLevel(parts)) throw fail("too_large", TOO_LARGE_TEXT);
+  if (beyond || foreign) throw fail("too_large", tooLargeText);
+  if (topLevelCount(joinedTokens) < expectedTopLevel(parts)) throw fail("too_large", tooLargeText);
 }
 
 /** A code token's language, spelled the way the artifacts renderer spells it. */
@@ -667,7 +714,8 @@ export function countSpecFences(markdownText) {
  *   allowedLinks?: string[], botName?: string, emptyText?: string, limits?: object}} [input]
  * @returns {{source: {markdown: string, assets?: object[]}, allowedLinks: string[],
  *   summary: {count: number, newCount: number, headline: string}}}
- * @throws {Error} `too_large` with `TOO_LARGE_TEXT` when the markdown or the spec count is over a limit,
+ * @throws {Error} `too_large` with the sentence the limits name (`limits.tooLargeText`, which a dashboard's
+ *   `documentLimitsFor` sets, else `TOO_LARGE_TEXT`) when the markdown or the spec count is over a limit,
  *   when the body carries a spec fence no chart section's output accounts for, or when the joined body
  *   carries a link, an image, raw HTML or a heading its own parts do not account for
  */
@@ -719,14 +767,17 @@ export function assembleDocument({
 
   const markdown = joinParts(parts);
   const specs = countSpecFences(markdown);
+  const tooLargeText = typeof limits?.tooLargeText === "string" && limits.tooLargeText
+    ? limits.tooLargeText
+    : TOO_LARGE_TEXT;
   const limitBytes = Number(limits?.documentMarkdownBytes ?? DOCUMENT_LIMITS.documentMarkdownBytes);
   const limitSpecs = Number(limits?.specsPerVersion ?? DOCUMENT_LIMITS.specsPerVersion);
   if (Number.isFinite(limitBytes) && limitBytes > 0
     && Buffer.byteLength(markdown, "utf8") > limitBytes) {
-    throw fail("too_large", TOO_LARGE_TEXT);
+    throw fail("too_large", tooLargeText);
   }
   if (Number.isFinite(limitSpecs) && limitSpecs >= 0 && specs > limitSpecs) {
-    throw fail("too_large", TOO_LARGE_TEXT);
+    throw fail("too_large", tooLargeText);
   }
   // Only a chart section's own output may contribute a spec fence. The count above is lexed from the
   // joined body, so a fence any other section carried into it is a picture nothing here vouched for: the
@@ -734,8 +785,8 @@ export function assembleDocument({
   const vouchedSpecs = included.reduce((count, section) => (
     SPEC_SECTION_TYPES.includes(section.type) ? count + countSpecFences(sectionBody(section.markdown)) : count
   ), 0);
-  if (specs > vouchedSpecs) throw fail("too_large", TOO_LARGE_TEXT);
-  assertJoinClean(markdown, parts, new Set(links));
+  if (specs > vouchedSpecs) throw fail("too_large", tooLargeText);
+  assertJoinClean(markdown, parts, new Set(links), tooLargeText);
 
   const source = { markdown };
   if (assets.length) source.assets = assets;

@@ -143,7 +143,7 @@ import { isReservedStateKey } from "../artifact-bridge.js";
 import { STEP_STATE_WRITE, stepStateKey } from "../step-state.js";
 import { claimExtraStepRun, dayInTz, getCaps } from "../caps.js";
 import { CLAIMED_BY_EXECUTOR } from "../claim-token.js";
-import { assembleDocument, isAiSection } from "../document.js";
+import { assembleDocument, documentLimitsFor, isAiSection } from "../document.js";
 import { getState as readState } from "../store.js";
 import { isSourceApprovedForBot, ownerChainAnswers, approvedSenderAccount, waitingForOkText } from "../source-approvals.js";
 import { ACTIVE_PROJECT_WHERE } from "../../../shared/shell-items.js";
@@ -603,6 +603,11 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
       sections,
       items,
       allowedLinks: [],
+      // The document's chart limit follows the report's delivery rule: a dashboard may carry
+      // `DASHBOARD_SPECS_PER_VERSION` charts, every other report keeps the renderer's twelve. A run of a
+      // live report is judged by the mode the owner APPROVED (the verified live set), a preview (whose
+      // live set is null) by the head row it runs.
+      limits: documentLimitsFor(live && typeof live === "object" ? live : report),
       // The AI heading names the bot; nothing else in the document needs its row, so it is read only when
       // a model block wrote a section.
       botName: sections.some(isAiSection) ? await botNameFor(db, report) : "",

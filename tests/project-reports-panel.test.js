@@ -825,6 +825,29 @@ test("the sender menu lists the send-ready accounts and keeps the report's own s
   assert.match(none, /<option value="" selected>No sending account chosen yet\.<\/option><option value="ma-0000000000000001">/);
 });
 
+test("the delivery menu knows a dashboard, so a dashboard is not shown as the link-only rule", () => {
+  const menu = (over, lang = "en") => {
+    const form = settingsFormOf(settingsPageOf(over, lang));
+    const at = form.indexOf('data-rp-setting="delivery_mode"');
+    assert.ok(at > 0, "the form has a delivery menu");
+    return form.slice(form.lastIndexOf("<select", at), form.indexOf("</select>", at) + "</select>".length);
+  };
+  for (const lang of ["en", "es"]) {
+    const dashboard = menu({ deliveryMode: "dashboard" }, lang);
+    const own = t("projectReports.delivery.dashboard", lang);
+    assert.ok(dashboard.includes(`>${own}</option>`), `${lang}: the dashboard choice carries its own words`);
+    assert.match(dashboard, /<option value="dashboard" selected>/, `${lang}: and it is the selected one`);
+    assert.ok(!dashboard.includes(`<option value="email_link" selected>${t("projectReports.delivery.email_link", lang)}</option>`),
+      `${lang}: a dashboard is not shown as the link-only rule`);
+    // The four email rules are still offered beside it, in the order the form has always listed them.
+    const values = [...dashboard.matchAll(/<option value="([a-z_]+)"/g)].map((match) => match[1]);
+    assert.deepEqual(values, ["email_full", "email_link", "both", "crow_only", "dashboard"],
+      `${lang}: the five delivery rules, the dashboard last`);
+    // A report on one of the email rules reads exactly as it did before.
+    assert.match(menu({ deliveryMode: "email_link" }, lang), /<option value="email_link" selected>/);
+  }
+});
+
 test("every settings label and choice is the page's own translated words", () => {
   const labels = [
     "projectReports.settings.senderLabel", "projectReports.settings.delivery", "projectReports.settings.tier",
@@ -833,7 +856,7 @@ test("every settings label and choice is the page's own translated words", () =>
   const choices = [
     "projectReports.sender.none",
     "projectReports.settings.on", "projectReports.settings.off",
-    ...["email_full", "email_link", "both", "crow_only"].map((word) => `projectReports.delivery.${word}`),
+    ...["email_full", "email_link", "both", "crow_only", "dashboard"].map((word) => `projectReports.delivery.${word}`),
     ...["a", "b", "c"].map((word) => `projectReports.tier.${word}`),
     ...["own", "all"].map((word) => `projectReports.visibility.${word}`),
   ];
