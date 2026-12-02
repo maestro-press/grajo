@@ -95,6 +95,8 @@ import { wallsOnForHost } from "../../../scripts/addon-sandbox/host-switch.mjs";
 import { pinEntryIfWalled, PinRefused } from "../../../scripts/addon-sandbox/pin.mjs";
 import { sandboxLine } from "../../../scripts/addon-sandbox/words.mjs";
 import { addonWallStatus } from "../dashboard/shared/addon-wall-status.js";
+import { modelOpsFor } from "../dashboard/shared/addon-wall-details.js";
+import { gatewayListenPort } from "../listen-port.js";
 import { inspectKept, describeKept } from "../uninstall-kept.js";
 import { t as i18nT } from "../dashboard/shared/i18n.js";
 import { isStorageEnvConsumer } from "../addon-env.js";
@@ -3157,6 +3159,8 @@ export function addonWallsOnHere(env = process.env, { probe } = {}) {
  * `sandbox_line` is built from the MANIFEST-ONLY profile (no owner values), so a
  * field the owner has not filled in yet reads "the address you enter below". A
  * profile that cannot be built gives null: an install never shows a guess.
+ * The gateway's own port and the owner's model-op grant are passed exactly as
+ * the detail modal passes them, so the two surfaces label an add-on alike.
  * `sandbox_state` is the host summary sentence, and only while walls are not on
  * for this host — on a walled host the line speaks for itself.
  *
@@ -3173,6 +3177,10 @@ export function addonWallConsentFields(bundleId, manifest, env = process.env, { 
         appBundlesDir: APP_BUNDLES,
         installedBundlesDir: BUNDLES_DIR,
         pastDefaultsAll: addonPastDefaults(),
+        // The same two the detail modal derives with (dashboard/shared/addon-wall-details.js):
+        // this gateway's own port, and the owner's model-op grant (addon-walls.json).
+        gatewayPort: gatewayListenPort(),
+        modelOps: modelOpsFor(CROW_HOME, bundleId),
       });
       const opts = {
         walled: wallsOn,

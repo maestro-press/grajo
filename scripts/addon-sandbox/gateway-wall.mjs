@@ -37,6 +37,7 @@ import { composePortsFrom, profileFor } from "./profile.mjs";
 import { AddonWallRefused, wrapAddonSpawn } from "./spawn.mjs";
 import { isBrokerDoorAddon } from "../../servers/shared/addon-broker-doors.js";
 import { OWNER_ONLY_STATE_DIRS } from "../../servers/shared/addon-doors.js";
+import { addonModelOpGrant } from "../../servers/shared/addon-walls-file.js";
 import { labelPhrase } from "./words.mjs";
 
 /** Another Crow home beside this one (`~/.crow`, `~/.crow-r2`, …). */
@@ -68,7 +69,7 @@ const WARMUP_HOSTS_REASON = "add-on refused: a warm-up may reach package registr
 /** The profile refuse entry a changed installed copy produces. */
 const INSTALLED_DIFFERS = "installed manifest differs";
 /** The profile part kinds that describe what an add-on reaches. */
-const NETWORK_LABEL_KINDS = new Set(["internet", "local-host", "network-host"]);
+const NETWORK_LABEL_KINDS = new Set(["internet", "local-host", "model-door", "network-host"]);
 /** A project-service child's own folder: the same rule the plan applies. */
 const SERVICE_SUBDIR_RE = /^services\/[0-9a-f][0-9a-f-]{7,63}$/;
 /** One broker child's folder below the add-on's data folder: `bots/<16 lowercase hex>`. */
@@ -146,6 +147,18 @@ export function checkWriteDirs(dirs) {
     if (uid !== null && st.uid !== uid) throw bad("not owned by this user");
   }
   return [...dirs];
+}
+
+/**
+ * The owner's live model-op grants for one add-on, in the shape `profileFor` labels
+ * from (`{ embeddings: "<provider>/<model>" }`), or null when there is none.
+ * `addon-walls.json` is the only source, read fail-closed: an unreadable file or a
+ * malformed entry is no grant, exactly as the model door itself reads it.
+ */
+function modelOpsFor(crowHome, id) {
+  let grant = null;
+  try { grant = addonModelOpGrant(crowHome, id, "embeddings"); } catch { grant = null; }
+  return typeof grant === "string" && grant ? { embeddings: grant } : null;
 }
 
 function asRefused(err) {
@@ -594,6 +607,10 @@ export function createWallContext({
         installedBundlesDir: join(crowHome, "bundles"),
         pastDefaultsAll: pastDefaults,
         gatewayPort,
+        // The owner's model-op grant (addon-walls.json), so the label names the granted
+        // model for the host that IS this gateway's own model door. A prepare run gets
+        // none: it never opens the model door.
+        modelOps: purpose === "warmup" ? null : modelOpsFor(crowHome, id),
       });
       // A first-party add-on whose installed policy differs from the repo copy:
       // the installed manifest's sandbox block is the one unwalled code could edit.

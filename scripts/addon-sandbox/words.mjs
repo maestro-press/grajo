@@ -121,6 +121,11 @@ export function labelPhrase(part) {
       return ["use the internet", "usar internet"];
     case "local-host":
       return [`reach ${part.label} on this computer`, `acceder a ${part.label} en este equipo`];
+    case "model-door":
+      // The owner's grant (modelOps in addon-walls.json): the add-on reaches this
+      // gateway's own model door as its embeddings host, and the phrase names the
+      // granted model rather than an address the owner never chose.
+      return [`use Crow's ${part.model} model to index text`, `usar el modelo ${part.model} de Crow para indexar texto`];
     case "network-host":
       return [`reach ${part.host}:${part.port} on your network`, `acceder a ${part.host}:${part.port} en tu red`];
     case "door":
@@ -141,7 +146,7 @@ export function labelPhrase(part) {
 }
 
 /** The LAN-shaped part kinds a not-yet-known address sits behind. */
-const NETWORK_KINDS = new Set(["internet", "local-host", "network-host"]);
+const NETWORK_KINDS = new Set(["internet", "local-host", "model-door", "network-host"]);
 
 /**
  * One sentence about what an add-on can reach, from a derived profile.

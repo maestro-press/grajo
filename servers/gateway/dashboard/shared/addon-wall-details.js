@@ -15,7 +15,8 @@ import { join } from "node:path";
 import { profileFor } from "../../../../scripts/addon-sandbox/profile.mjs";
 import { sandboxLine, wallWord } from "../../../../scripts/addon-sandbox/words.mjs";
 import { wallsOnForHost } from "../../../../scripts/addon-sandbox/host-switch.mjs";
-import { wallModeOverride } from "../../../shared/addon-walls-file.js";
+import { addonModelOpGrant, wallModeOverride } from "../../../shared/addon-walls-file.js";
+import { gatewayListenPort } from "../../listen-port.js";
 import { addonWallWord } from "./addon-wall-status.js";
 
 /**
@@ -35,6 +36,18 @@ function readJson(path) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The owner's live model-op grant for one add-on, as `profileFor` labels from it.
+ * The ONE reader of that grant for a label: the detail modal below and the
+ * install modal's line (`routes/bundles.js` `addonWallConsentFields`) both call
+ * it, so the two can never label the same add-on differently.
+ */
+export function modelOpsFor(crowHome, id) {
+  let grant = null;
+  try { grant = addonModelOpGrant(crowHome, id, "embeddings"); } catch { grant = null; }
+  return typeof grant === "string" && grant ? { embeddings: grant } : null;
 }
 
 /** What the decision needs, read once per render: walls on, the home, the add-ons file. */
@@ -126,6 +139,11 @@ export function addonWallDetails({ crowHome, appRoot, entries = [], env = proces
           appBundlesDir: join(appRoot, "bundles"),
           installedBundlesDir: join(crowHome, "bundles"),
           pastDefaultsAll,
+          // The same two the wall itself derives with: its own port, and the owner's
+          // model-op grant (addon-walls.json), so a granted add-on's line names the
+          // model instead of reading Crow's own door as a plain local host.
+          gatewayPort: gatewayListenPort(),
+          modelOps: modelOpsFor(crowHome, entry.id),
         });
       } catch {
         profile = null;

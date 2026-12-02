@@ -370,6 +370,24 @@ export function loadPolicySource({ id, appBundlesDir, installedBundlesDir }) {
 /** The env field names that could name a host (the same rule deriveProfile applies). */
 export const HOST_FIELD_NAME_RE = /(_URL|_HOST|_BASE_URL)$/;
 
+/** A model id a grant's `{model}` may name: one printable token, no spaces or slashes. */
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@+-]{0,199}$/;
+
+/**
+ * The `{model}` a model-door label names, from an owner's model-op grant
+ * (`{ embeddings: "<provider>/<model>" }`): the part after the provider, or the
+ * whole value when the grant carries no `/`. Anything else is no grant.
+ */
+export function modelDoorModelOf(modelOps) {
+  const value = modelOps && typeof modelOps === "object" ? modelOps.embeddings : null;
+  if (typeof value !== "string") return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  const at = raw.indexOf("/");
+  const model = at > 0 ? raw.slice(at + 1) : raw;
+  return MODEL_ID_RE.test(model) ? model : null;
+}
+
 /** One part's phrases, from the one words module every surface reads. */
 function labelPhrases(part) {
   return labelPhrase(part);
@@ -391,7 +409,8 @@ function defaultsFingerprint(manifest) {
  *
  * @param {object} manifest  the policy-source manifest
  * @param {object} entry     the mcp-addons.json entry (may be `{}`)
- * @param {object} opts      { composePorts, pastDefaults, crowDbScan, installedManifest, source, gatewayPort }
+ * @param {object} opts      { composePorts, pastDefaults, crowDbScan, installedManifest, source, gatewayPort,
+ *                            modelOps }
  */
 export function deriveProfile(manifest, entry = {}, opts = {}) {
   const {
@@ -401,6 +420,10 @@ export function deriveProfile(manifest, entry = {}, opts = {}) {
     installedManifest = null,
     source = "repo",
     gatewayPort = null,
+    // The owner's live model-op grant for THIS add-on (`{ embeddings: "<provider>/<model>" }`,
+    // as addon-walls.json holds it), when the caller has one to hand. It only ever changes
+    // the LABEL: the grant itself is enforced by the relay and the model door.
+    modelOps = null,
   } = opts || {};
   const id = typeof manifest?.id === "string" ? manifest.id : "";
   const sandbox = manifest?.sandbox && typeof manifest.sandbox === "object" ? manifest.sandbox : null;
@@ -565,11 +588,20 @@ export function deriveProfile(manifest, entry = {}, opts = {}) {
 
   // --- labels ---
   const labelParts = [];
+  // The gateway's own model door, when the owner granted this add-on a model op: the
+  // host it reaches is Crow's door (the gateway port the grant lands on), not a service
+  // the owner picked, so the label names the granted model instead of the address.
+  const modelDoorModel = modelDoorModelOf(modelOps);
+  const gatewayPortNumber = Number.isInteger(Number(gatewayPort)) && Number(gatewayPort) > 0 ? Number(gatewayPort) : null;
   if (internet) labelParts.push({ kind: "internet" });
   for (const h of uniqueHosts) {
     // Both default sources ("default-own-service", "default-installed-compose") label alike: the
     // label says what the add-on reaches, and the relay's own-service check is what gates it.
     if (isLoopbackHost(h.host)) {
+      if (modelDoorModel && gatewayPortNumber !== null && Number(h.port) === gatewayPortNumber) {
+        labelParts.push({ kind: "model-door", model: modelDoorModel });
+        continue;
+      }
       const label = manifest?.webUI?.port === h.port && typeof manifest?.webUI?.label === "string"
         ? manifest.webUI.label
         : `${h.host}:${h.port}`;
@@ -659,9 +691,9 @@ const ADDON_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
  * A manifest whose own `id` is different from the one asked for is refused too —
  * policy is keyed by id, so a file claiming another add-on's id must not supply it.
  *
- * @param {object} opts { id, entry, appBundlesDir, installedBundlesDir, pastDefaultsAll, gatewayPort }
+ * @param {object} opts { id, entry, appBundlesDir, installedBundlesDir, pastDefaultsAll, gatewayPort, modelOps }
  */
-export function profileFor({ id, entry = {}, appBundlesDir, installedBundlesDir, pastDefaultsAll = {}, gatewayPort = null }) {
+export function profileFor({ id, entry = {}, appBundlesDir, installedBundlesDir, pastDefaultsAll = {}, gatewayPort = null, modelOps = null }) {
   if (typeof id !== "string" || !ADDON_ID_RE.test(id)) throw new Error("invalid add-on id");
   const src = loadPolicySource({ id, appBundlesDir, installedBundlesDir });
   if (src?.manifest?.id !== id) throw new Error("manifest id does not match");
@@ -674,6 +706,9 @@ export function profileFor({ id, entry = {}, appBundlesDir, installedBundlesDir,
     // Optional: the wall passes the gateway's own port so a manifest default can never
     // name it. The registry build passes none, so the generated profiles are unchanged.
     gatewayPort,
+    // Optional, and per instance: only the caller that read addon-walls.json has it, so
+    // the generated registry profiles never carry a model-door part.
+    modelOps,
   });
 }
 
