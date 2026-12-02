@@ -116,8 +116,13 @@ test("Just made and the card number show only when true", async () => {
 test("workspace tiles open in a new tab, artifact tiles do not", async () => {
   seam({ items: [item(), item({ kind: "workspace_file", ref: "77", title: "Menu", type: "spreadsheet", filter: "documents" })], ...OK });
   const r = await get("/dashboard/make");
-  assert.match(r.body, /href="\/dashboard\/make\/open\/workspace_file\/77" target="_blank" rel="noopener"/);
+  assert.match(r.body, /href="\/dashboard\/make\/open\/workspace_file\/77" target="_blank" rel="noopener" data-turbo="false"/);
   assert.doesNotMatch(r.body, /open\/artifact\/art_aaaaaa" target/);
+  // Every link to the open route opts out of Turbo Drive: that GET marks the tile
+  // seen and only answers a real document navigation (a Turbo visit is a fetch,
+  // its hover prefetch a speculative load — same-origin.js isDocumentNavigation).
+  assert.match(r.body, /href="\/dashboard\/make\/open\/artifact\/art_aaaaaa" data-turbo="false"/);
+  assert.equal((r.body.match(/\/dashboard\/make\/open\/[^"' ]+"[^>]*data-turbo="false"/g) || []).length, 2, "both tiles opt out");
 });
 
 test("titles are escaped", async () => {

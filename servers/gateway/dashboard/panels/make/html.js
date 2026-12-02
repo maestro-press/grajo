@@ -3,6 +3,12 @@
  * Filter chips are plain links (?filter=), so they work with Turbo and without JS. Every tile is a
  * link to the open route, which decides where it really goes; a Workspace tile opens in a new tab
  * so Make stays where it was.
+ *
+ * Every link to the open route carries `data-turbo="false"` (tiles, and the preview sheet's Open
+ * button): that route is a side-effecting GET (it marks the item seen) and only answers a real
+ * top-level document navigation, while a Turbo Drive visit is a `fetch()` (`Sec-Fetch-Mode: cors`)
+ * and its hover prefetch is a speculative GET (`X-Sec-Purpose: prefetch`). Opting out of Turbo is
+ * what makes the click an ordinary navigation (same-origin.js `isDocumentNavigation`).
  */
 import { escapeHtml } from "../../shared/components.js";
 import { t, fill } from "../../shared/i18n.js";
@@ -113,7 +119,7 @@ function tile(item, lang) {
   const ws = item.kind === "workspace_file";
   const type = TYPES.includes(item.type) ? item.type : "other";
   const typeLabel = type === "other" ? "" : t(`shell.makeType.${type}`, lang);
-  return `<li class="mk-cell" data-mk-kind="${esc(item.kind)}" data-mk-ref="${esc(item.ref)}" data-mk-title="${esc(item.title)}" data-mk-version="${esc(item.version ?? "")}" data-mk-project="${esc(item.projectId == null ? "unassigned" : item.projectId)}" data-mk-href="${esc(href)}"><a class="mk-tile${item.justMade ? " mk-just" : ""}" href="${esc(href)}"${ws ? ' target="_blank" rel="noopener"' : ""}>
+  return `<li class="mk-cell" data-mk-kind="${esc(item.kind)}" data-mk-ref="${esc(item.ref)}" data-mk-title="${esc(item.title)}" data-mk-version="${esc(item.version ?? "")}" data-mk-project="${esc(item.projectId == null ? "unassigned" : item.projectId)}" data-mk-href="${esc(href)}"><a class="mk-tile${item.justMade ? " mk-just" : ""}" href="${esc(href)}"${ws ? ' target="_blank" rel="noopener"' : ""} data-turbo="false">
     ${previewBox(item, type, typeLabel, lang)}
     <span class="mk-title">${esc(item.title)}</span>
     <span class="mk-meta">${item.justMade ? `<span class="mk-badge">${esc(t("shell.justMade", lang))}</span>` : ""}${item.cardId ? `<span class="mk-card">#${esc(item.cardId)}</span>` : ""}${when(item.updatedAt, lang)}</span>
@@ -171,7 +177,7 @@ export function renderPreviewSheet({ projects, lang }) {
       <div class="mk-sheet-head"><h2 class="mk-sheet-title" data-mk-pv-title></h2><button type="button" class="mk-sheet-close" data-mk-pv-close aria-label="${esc(t("common.close", lang))}">&times;</button></div>
       <button type="button" class="mk-vline" data-mk-vline hidden></button>
       <ul class="mk-versions" data-mk-versions hidden></ul>
-      <a class="btn btn-primary mk-start-act" data-mk-pv-open href="#">${esc(t("shell.open", lang))}</a>
+      <a class="btn btn-primary mk-start-act" data-mk-pv-open data-turbo="false" href="#">${esc(t("shell.open", lang))}</a>
       <label class="mk-field">${esc(t("shell.moveToProject", lang))}<select data-mk-pv-project>${opts}</select></label>
       <button type="button" class="btn btn-secondary mk-start-act" data-mk-pv-move>${esc(t("shell.moveToProject", lang))}</button>
       <p class="mk-status" data-mk-pv-status role="status"></p>

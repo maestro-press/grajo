@@ -260,5 +260,6 @@ test("the card drawer has a Documents list, filled from GET /card/:id as text", 
   assert.match(fn, /a\.textContent=/, "titles go in as text");
   assert.doesNotMatch(fn, /innerHTML/);
   assert.match(fn, /indexOf\('\/dashboard\/make\/open\/'\)!==0\) return;/, "only the Make open route is linked");
+  assert.match(fn, /setAttribute\('data-turbo','false'\)/, "the link opts out of Turbo: make/open only answers a real navigation");
   assert.match(body, /renderDocuments\(r\.j\.documents\|\|\[\]\)/, "hydration fills it");
 });

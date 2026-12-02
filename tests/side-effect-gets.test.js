@@ -8,7 +8,10 @@
  * embed either URL as `![x](/dashboard/make/open/…)` or a `<link>`, and the
  * browser then reports a same-origin, same-site request — so the server must also
  * require a top-level document navigation (Sec-Fetch-Mode: navigate,
- * Sec-Fetch-Dest: document), which an image/link/fetch load never claims.
+ * Sec-Fetch-Dest: document — the browser's own page load; `empty` is what a
+ * service worker's re-fetch and an <iframe> report, and is refused), which an
+ * image/link/fetch load never claims, and refuses a SPECULATIVE load (a
+ * prefetch/prerender purpose header), which fires ahead of any click.
  *
  * The real dashboard router is mounted over a scratch CROW_DATA_DIR, with the
  * network gate satisfied by the Serve peer fixture (as in make-panel.test.js).
@@ -106,7 +109,12 @@ test("make/open: an <img> embed of the URL is refused (same-origin is not enough
 });
 
 test("make/open: a link/script/iframe load is refused too", async () => {
-  for (const dest of ["style", "script", "iframe", "empty"]) {
+  // `empty` is in this list, with `mode: navigate`: a service worker that
+  // re-fetches a navigation sends it (which is why Crow's own worker never
+  // does — public/sw.js), and so does an <iframe> navigation in some browsers.
+  // Neither is a top-level page load, so neither may fire this GET.
+  // tests/same-origin-navigation-dest.test.js pins the whole table.
+  for (const dest of ["empty", "style", "script", "iframe", "frame", "embed", "object"]) {
     const r = await get("/dashboard/make/open/artifact/art_f5f5f5f", { ...IMAGE, "sec-fetch-dest": dest, "sec-fetch-mode": "navigate" });
     assert.equal(r.status, 403, `${dest} must not fire the route`);
   }
@@ -128,6 +136,24 @@ test("make/open: another site's page is still refused (the origin rule stays)", 
     ...NAVIGATE, "sec-fetch-site": "cross-site", origin: "https://evil.example",
   });
   assert.equal(r.status, 403);
+});
+
+test("a speculative (prefetch/prerender) load is refused on both side-effecting GETs", async () => {
+  // Turbo's hover prefetch sends X-Sec-Purpose: prefetch and a phone tap
+  // synthesises the mouseenter that starts it, so this shape must never fire.
+  // The dest is `document` (a real page load): the REFUSAL is the purpose
+  // header, not the dest.
+  const prefetch = { ...NAVIGATE, "x-sec-purpose": "prefetch" };
+  for (const path of ["/dashboard/make/open/artifact/art_nope1234", "/dashboard/sso/launch?target=peer1"]) {
+    const r = await get(path, prefetch);
+    assert.equal(r.status, 403, `${path} must not fire on a hover prefetch`);
+    assert.ok(!r.location, `${path}: no redirect`);
+  }
+  // Chrome Speculation Rules and the legacy spelling are the same refusal.
+  for (const h of [{ "sec-purpose": "prefetch;prerender" }, { purpose: "prefetch" }]) {
+    assert.equal((await get("/dashboard/make/open/artifact/art_nope1234", { ...NAVIGATE, ...h })).status, 403,
+      JSON.stringify(h));
+  }
 });
 
 // ---- /dashboard/sso/launch ------------------------------------------------

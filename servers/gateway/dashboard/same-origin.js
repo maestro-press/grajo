@@ -229,24 +229,82 @@ export function originIsOwn(req, raw, { env = process.env } = {}) {
   return ownRequestOrigins(req).has(origin) || configuredOwnOrigins(env).has(origin);
 }
 
+/** Header names whose presence makes a request SPECULATIVE (a prefetch / prerender): the
+ * modern `Sec-Purpose`, the older `X-Sec-Purpose` Turbo sends, and the legacy `Purpose`. */
+const PURPOSE_HEADERS = ["sec-purpose", "x-sec-purpose", "purpose"];
+
+/** Values that name a speculative load, matched as tokens in any list form (`prefetch`,
+ * `prefetch;prerender`, `prefetch, prerender`). */
+const SPECULATIVE_VALUES = ["prefetch", "prerender"];
+
+/** Every value of a header, looked up case-insensitively (Express lower-cases the names;
+ * a header object built elsewhere may not), in any comma/array/list form. */
+function headerValuesAnyCase(headers, name) {
+  const out = [];
+  for (const key of Object.keys(headers || {})) {
+    if (key.toLowerCase() === name) out.push(...headerList(headers[key]));
+  }
+  return out;
+}
+
+/**
+ * Is this a speculative load — a hover prefetch, a Chrome Speculation Rule, a legacy
+ * `<link rel=prefetch>`? Such a GET is fired by the BROWSER on the page's behalf, ahead of
+ * any click, and it is not a navigation: it must never trigger a side effect.
+ *
+ * Turbo Drive 8 sends `X-Sec-Purpose: prefetch` on its hover prefetch (which a phone tap
+ * triggers too, synthesising mouseenter); Chrome sends `Sec-Purpose: prefetch` (or
+ * `prefetch;prerender`) for Speculation Rules; the legacy spelling is `Purpose: prefetch`.
+ */
+function isSpeculativeLoad(headers) {
+  for (const name of PURPOSE_HEADERS) {
+    for (const value of headerValuesAnyCase(headers, name)) {
+      for (const token of String(value).toLowerCase().split(/[,;]/)) {
+        const t = token.trim();
+        if (SPECULATIVE_VALUES.some((v) => t.includes(v))) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Did a BROWSER send this as a top-level document navigation (a page load, a
  * link click, a typed URL)? Sec-Fetch-Mode/Sec-Fetch-Dest are written by the
- * network stack, so page script cannot forge them — an `<img src>` embed of the
- * same URL is `mode: no-cors`, `dest: image`, and a `<link>`/`<script>`/`fetch()`
- * load is its own dest too.
+ * network stack, so page script cannot forge them.
  *
- * Absent headers keep today's behaviour (a non-browser client — curl, a CLI, an
- * older browser — sends neither), so this only ever REMOVES trust.
+ * The rule, header by header:
+ *   - `Sec-Fetch-Mode`, when present, must be `navigate`. ONLY a navigation gets that mode —
+ *     never an `<img>`/`<link>`/`<script>` load (no-cors) and never `fetch()` (cors), which is
+ *     what Turbo Drive uses for a link visit. So the mode alone rules out every subresource.
+ *   - `Sec-Fetch-Dest`, when present, must be `document`: the shape of a top-level page load the
+ *     browser started itself. Every other dest — `iframe`, `frame`, `embed`, `object`, `image`,
+ *     `style`, `script`, `worker`, … — is a subresource embed and is refused, and so is `empty`.
+ *     `empty` is NOT a navigation's dest: Chrome writes it on a request a SERVICE WORKER
+ *     re-fetches, and it writes it for an iframe navigation too, so accepting it would hand this
+ *     side effect to an `<iframe src="/dashboard/make/open/…">` injected into any page. Crow's
+ *     worker must therefore never re-fetch a dashboard navigation — it returns instead of calling
+ *     respondWith (servers/gateway/public/sw.js, the `/dashboard/` branch) — which is what keeps
+ *     a real click, `location.href` and `Page.navigate` arriving here as `document`.
+ *   - A SPECULATIVE load (a `Sec-Purpose`/`X-Sec-Purpose`/`Purpose` value naming `prefetch` or
+ *     `prerender`) is refused even when it looks like a navigation: the browser fires it ahead
+ *     of any click, so following it would mark a tile seen or mint a ticket nobody asked for.
+ *
+ * Header names are matched case-insensitively (Express lower-cases them; a hand-built object may
+ * not) and values may arrive in any comma/semicolon list form.
+ *
+ * Absent headers keep today's behaviour (a non-browser client — curl, a CLI, an older browser
+ * — sends none), so this only ever REMOVES trust.
  *
  * @param {object} req Express request
  * @returns {boolean}
  */
 export function isDocumentNavigation(req) {
   const headers = req?.headers || {};
-  const mode = headerOne(headers["sec-fetch-mode"]).toLowerCase();
+  if (isSpeculativeLoad(headers)) return false;
+  const mode = String(headerValuesAnyCase(headers, "sec-fetch-mode")[0] ?? "").toLowerCase();
   if (mode && mode !== "navigate") return false;
-  const dest = headerOne(headers["sec-fetch-dest"]).toLowerCase();
+  const dest = String(headerValuesAnyCase(headers, "sec-fetch-dest")[0] ?? "").toLowerCase();
   if (dest && dest !== "document") return false;
   return true;
 }

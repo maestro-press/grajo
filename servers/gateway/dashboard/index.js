@@ -948,11 +948,17 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   //
   // A GET with a side effect (queue item #51 PR-1): it marks the tile seen. A
   // browser may only reach it as a PAGE of this origin — a navigation of our own
-  // (Sec-Fetch-Site same-origin | none, Origin absent or our own) and a top-level
-  // document (Sec-Fetch-Mode: navigate / Sec-Fetch-Dest: document, review F5), so
-  // an `<img src="…/make/open/…">` in a bot's markdown cannot mark anything. Any
-  // other shape gets a 403 and nothing is marked. Kept as a GET because it is a
-  // navigation target the Make panel and notifications link to.
+  // (Sec-Fetch-Site same-origin | none, Origin absent or our own) sent as a
+  // top-level document (Sec-Fetch-Mode: navigate / Sec-Fetch-Dest: document,
+  // review F5), so an `<img src="…/make/open/…">` in a bot's markdown
+  // cannot mark anything and neither can a Turbo Drive visit (a fetch) or its
+  // hover prefetch (a speculative GET: Sec-Purpose/X-Sec-Purpose: prefetch). Any
+  // other shape — an `<iframe src>`, a `dest: empty` request a service worker
+  // re-fetched — gets a 403 and nothing is marked. Kept as a GET because it is a
+  // navigation target the Make panel and notifications link to — those links
+  // carry data-turbo="false" so the click is a real navigation, and Crow's own
+  // service worker leaves every dashboard navigation to the browser (public/sw.js).
+  // See tests/same-origin-navigation-dest.test.js for the whole table.
   router.get("/dashboard/make/open/:kind/:ref", async (req, res) => {
     if (!isSameOriginNavigation(req)) return res.status(403).type("text/plain").send("Refused: this request came from another site.");
     const db = createDbClient();
@@ -1196,10 +1202,13 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   //
   // A GET that mints a credential (queue item #51 PR-1): only a PAGE of this
   // origin — a top-level document navigation, Sec-Fetch-Mode: navigate /
-  // Sec-Fetch-Dest: document included (review F5) — may reach it. Anything else
-  // gets a 403 and no ticket (`<img src>`/`<link>` from a page of ours or a
-  // foreign one, a cross-site top-level navigation, or a same-site sibling host on
-  // the tailnet).
+  // Sec-Fetch-Dest: document (review F5) — may reach it, and never as a
+  // speculative load (a prefetch/prerender purpose header). Anything else gets a
+  // 403 and no ticket (`<img src>`/`<link>` from a page of ours or a foreign one,
+  // a cross-site top-level navigation, a same-site sibling host on the tailnet, a
+  // Turbo Drive visit or its hover prefetch). The Nest tiles that link here carry
+  // data-turbo="false", so the click is an ordinary navigation Crow's service
+  // worker never re-fetches (public/sw.js leaves dashboard navigations alone).
   router.get("/dashboard/sso/launch", async (req, res) => {
     if (!isSameOriginNavigation(req)) return res.status(403).type("text/plain").send("Refused: this request came from another site.");
     const db = createDbClient();

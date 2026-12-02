@@ -5,8 +5,13 @@
  * Handles push events and notification clicks.
  */
 
-// v3: drops a v2 cache that may hold the nest rendered inside the new shell.
-const CACHE_NAME = "crow-v3";
+// v4: this worker never answers a dashboard navigation (see the /dashboard/
+// branch). The browser re-fetches sw.js itself on every dashboard load (the
+// gateway serves it Cache-Control: no-cache), so the new worker installs, and
+// skipWaiting + clients.claim make it take over the open tabs. The bump also
+// drops every older cache (v2 held the nest rendered inside the new shell, v3
+// was written by the worker that re-fetched navigations).
+const CACHE_NAME = "crow-v4";
 const SHELL_ASSETS = ["/dashboard/nest"];
 
 // The offline copy of the nest is kept only when the nest itself answered.
@@ -82,7 +87,21 @@ self.addEventListener("fetch", (e) => {
   // Under Turbo Drive, a cache fallback would return stale HTML to the
   // body-swap machinery, potentially corrupting the UI. Let the browser's
   // native offline UI handle failed fetches.
+  //
+  // NEVER respond to a navigation here. A request this worker re-fetches is a
+  // worker fetch, not the browser's own navigation, so Chrome writes
+  // `Sec-Fetch-Dest: empty` on it instead of `document`. The dashboard's two
+  // side-effecting GETs (/dashboard/make/open/…, /dashboard/sso/launch) are
+  // gated on a top-level document navigation (dashboard/same-origin.js,
+  // isDocumentNavigation) precisely because a same-origin iframe or a
+  // fetch() also claims mode `navigate`: answering one here would let an
+  // injected `<iframe src="/dashboard/make/open/…">` mark a tile seen or mint
+  // an SSO ticket. Returning without respondWith lets the browser perform
+  // every dashboard navigation itself, exactly as if no worker were installed
+  // — while subresource requests (Turbo's fetch visits, panel XHR, scripts)
+  // keep the network-only path below.
   if (url.includes("/dashboard/")) {
+    if (e.request.mode === "navigate") return;
     e.respondWith(fetch(e.request));
     return;
   }

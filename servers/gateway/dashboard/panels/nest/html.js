@@ -317,11 +317,15 @@ export function buildNestHTML(data, lang) {
       // paired; otherwise the legacy direct cross-origin link (prompts for the
       // peer's password). SSO navigates same-tab so the destination session
       // cookie lands in this (PWA/WebView) cookie jar.
+      //
+      // The SSO link opts out of Turbo Drive: /dashboard/sso/launch is a
+      // side-effecting GET (it mints a ticket) that only answers a real document
+      // navigation, and a Turbo visit is a fetch() it refuses with 403.
       const useSso = ssoEnabled && Number(inst.trusted) === 1 && inst.paired && inst.gateway_url;
       const href = useSso
         ? `/dashboard/sso/launch?target=${encodeURIComponent(inst.id)}&to=${encodeURIComponent("/dashboard/nest")}`
         : (inst.gateway_url ? `${inst.gateway_url}/dashboard/nest` : "#");
-      const targetAttr = useSso ? "" : (inst.gateway_url ? ` target="_blank"` : "");
+      const targetAttr = useSso ? ' data-turbo="false"' : (inst.gateway_url ? ` target="_blank"` : "");
       const delay = tileIndex++ * 40;
       return `<a href="${escapeHtml(href)}" class="nest-app nest-app--instance" style="animation-delay:${delay}ms"${targetAttr}>
         <div class="nest-app-icon">${statusDot}${instanceIcon}</div>
@@ -418,7 +422,10 @@ export function buildNestHTML(data, lang) {
         let href, attrs;
         if (peerSsoOk && !tile.port && isSafeDestPath(tile.pathname)) {
           href = `/dashboard/sso/launch?target=${encodeURIComponent(ti.id)}&to=${encodeURIComponent(tile.pathname)}`;
-          attrs = ""; // same-tab so the SSO session cookie lands in this jar
+          // Same-tab so the SSO session cookie lands in this jar, and no Turbo:
+          // sso/launch is a side-effecting GET that only answers a real document
+          // navigation (same-origin.js isDocumentNavigation).
+          attrs = ' data-turbo="false"';
         } else {
           href = buildPeerTileHref(peerGatewayUrl, peerHostname, tile.pathname, tile.port);
           if (!href) return "";

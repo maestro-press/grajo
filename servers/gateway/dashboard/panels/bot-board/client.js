@@ -285,6 +285,9 @@ export function clientJs(botId, trackerType, projectId, trackerSlug, contextFiel
   // P6: the card's documents (GET /card/:id's additive 'documents' key), each
   // opened through the Make tab's open route so opening it marks it seen. Titles
   // are data: textContent only; a link that isn't that route is never drawn.
+  // data-turbo="false": that route only answers a real document navigation, and
+  // a Turbo visit (a fetch) or its hover prefetch would be refused — see
+  // same-origin.js isDocumentNavigation.
   function renderDocuments(docs){
     var wrap=$('bb-d-docs-wrap'), list=$('bb-d-docs'); if(!wrap||!list) return;
     clearEl(list);
@@ -293,6 +296,7 @@ export function clientJs(botId, trackerType, projectId, trackerSlug, contextFiel
       if(!d||typeof d.openUrl!=='string'||d.openUrl.indexOf('/dashboard/make/open/')!==0) return;
       var li=document.createElement('li'), a=document.createElement('a');
       a.href=d.openUrl; a.textContent=String(d.title==null?'':d.title);
+      a.setAttribute('data-turbo','false');
       li.appendChild(a); list.appendChild(li); shown++;
     });
     wrap.hidden=!shown;

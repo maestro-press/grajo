@@ -778,6 +778,10 @@ function boardBackHref(botId) {
  * The card's documents (make/card-docs.js), each opened through the Make tab's
  * open route so opening it marks it seen. "" when the card has none, or when
  * there is no crow.db client to read them from. Titles are data: escaped.
+ *
+ * The link carries `data-turbo="false"`: the open route is a side-effecting GET
+ * that only answers a real document navigation (same-origin.js), and a Turbo
+ * visit is a fetch() the route refuses with 403.
  */
 export async function cardDocumentsHtml(db, cardId, lang) {
   if (!db) return "";
@@ -789,7 +793,7 @@ export async function cardDocumentsHtml(db, cardId, lang) {
   if (!docs.length) return "";
   return `<h4 style="margin-top:1rem">${escapeHtml(t("shell.makeDocs", lang))}</h4>` +
     `<ul class="bb-docs">` +
-    docs.map((d) => `<li><a href="${escapeHtml(d.openUrl)}">${escapeHtml(d.title)}</a></li>`).join("") +
+    docs.map((d) => `<li><a href="${escapeHtml(d.openUrl)}" data-turbo="false">${escapeHtml(d.title)}</a></li>`).join("") +
     `</ul>`;
 }
 
