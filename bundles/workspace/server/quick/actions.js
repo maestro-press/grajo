@@ -34,9 +34,11 @@ function asToolOp(form, value) {
   if (form.kind === "xlsx") return ["ws_sheets_write", { path, range: String(form.target), values: [[value]] }];
   return ["ws_slides_edit_text", { path, object_id: String(form.target), new_text: value }];
 }
-/** force_close = the user's explicit "apply now" (never queued); otherwise queue after the 10 s wait. */
+/** force_close = the user's explicit "apply now" (never queued); otherwise queue after the 10 s wait.
+ *  `owner: true`: this path runs in the gateway behind the dashboard session + CSRF, as nobody but the owner — the
+ *  explicit owner actor (queue stopgap) alongside the gateway's actor-less owner child, which queues the same way. */
 const writeOpts = (form, clock, [tool, args], queueGuard = null) => {
-  const queue = forced(form) ? null : queueDescriptor(tool, args, { requestedBy: "quick_edit" });
+  const queue = forced(form) ? null : queueDescriptor(tool, args, { requestedBy: "quick_edit", owner: true });
   return { label: "Quick edit", waitS: WAIT_S, clock, ifOpen: forced(form) ? "force_close" : "queue", queue: queue && queueGuard ? guardedQueue(queue, queueGuard) : queue };
 };
 

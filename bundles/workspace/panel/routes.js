@@ -35,6 +35,19 @@ const realClock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => set
  */
 export async function startBackgroundWorkers({ clock = realClock, load = bundleImport } = {}) {
   const [{ openWorkspaceDb }, { getConfig }, { startQueueWorker }] = await Promise.all([load("server/db.js"), load("server/config.js"), load("server/queue/worker.js")]);
+  // The queue's seal key and its two records (K5 stopgap): <CROW_HOME>/secrets/workspace-queue.key,
+  // …/workspace-queue-terminal.json and …/workspace-queue-generations.json, created HERE and only here, once, with
+  // O_EXCL — an existing file is never overwritten, so rows sealed earlier keep verifying, a record of ended rows is
+  // never reset, and the per-row generation counter never rewinds. Before getConfig(), so they are there as soon as the
+  // gateway runs, not only once Workspace is set up. Its own try: a failure only logs (the queue worker still starts)
+  // and queueing then REFUSES (queue/provider.js) instead of ever writing an unsealed row, and a missing or unreadable
+  // terminal or generation record refuses every claim and apply (queue/terminal.js, queue/generations.js).
+  try {
+    const { ensureQueueKey } = await load("server/queue/seal.js");
+    ensureQueueKey();
+  } catch (e) {
+    console.warn(`[workspace-queue] could not create its key and records: ${/^[A-Z]+$/.test(String(e?.code)) ? e.code : "error"}`);
+  }
   getConfig();
   const db = await openWorkspaceDb();
   startQueueWorker({ db, getConfig, clock }); // recovers rows stranded in applying_close first

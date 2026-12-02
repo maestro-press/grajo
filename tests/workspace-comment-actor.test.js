@@ -18,7 +18,7 @@ before(async () => {
   for (const k of ACTOR_ENV) delete process.env[k];
   fake = await startFakeNextcloud(); fake.addFolder("S", { owner: "admin" });
   let home;
-  ({ call, close, client, home } = await connectWorkspace(fake));
+  ({ call, close, client, home } = await connectWorkspace(fake, { actor: null }));
   const dbPath = join(home, "data", "crow.db");
   execFileSync(process.execPath, [join(ROOT, "scripts", "init-db.js")], { cwd: ROOT, env: { ...process.env, CROW_HOME: home, CROW_DATA_DIR: join(home, "data"), CROW_DB_PATH: dbPath, CROW_DISABLE_NOSTR: "1", CROW_DISABLE_INSTANCE_SYNC: "1" }, stdio: "pipe" });
   db = await (await import("../bundles/workspace/server/db.js")).openWorkspaceDb(dbPath);
@@ -104,18 +104,29 @@ test("args cannot spoof: an enumerable __actor in the tool arguments is ignored"
   assert.deepEqual(seen, HANK);
 });
 
-test("queued comment keeps the bot: actor_json on the row, re-attached at close-time apply", async () => {
+test("queue stopgap: a bot's comment on an open doc is REFUSED (open_in_editor) and no row is written", async () => {
   put("b9.docx", "oo-rich.docx");
   const key = fake.openInEditor("S/b9.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
   const r = await callAs("ws_docs_add_comment", { path: "S/b9.docx", content: "en cola", quoted_text: "Marinar la carne" }, HANK);
+  assert.equal(r.success, false, JSON.stringify(r));
+  assert.equal(r.code, "open_in_editor", JSON.stringify(r));
+  assert.equal((await db.execute("SELECT COUNT(*) AS n FROM workspace_pending_changes")).rows[0].n, 0, "nothing was queued");
+  fake.node("S/b9.docx").lock = null; fake.state.sessions.delete(key);
+});
+
+test("a queued OWNER comment keeps the owner's name at close-time apply (the row's actor is re-attached)", async () => {
+  put("b10.docx", "oo-rich.docx");
+  const key = fake.openInEditor("S/b10.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
+  const r = await withEnv({ CROW_ACTOR_KIND: "owner", CROW_OWNER_NAME: "Alex" },
+    () => call("ws_docs_add_comment", { path: "S/b10.docx", content: "en cola", quoted_text: "Marinar la carne" }));
   assert.equal(r.data.queued, true, JSON.stringify(r));
   const row = (await db.execute({ sql: "SELECT actor_json FROM workspace_pending_changes WHERE id=?", args: [r.data.change_id] })).rows[0];
-  assert.match(String(row.actor_json), /"hank"/);
-  fake.node("S/b9.docx").lock = null; fake.state.sessions.delete(key);
+  assert.match(String(row.actor_json), /"owner"/);
+  fake.node("S/b10.docx").lock = null; fake.state.sessions.delete(key);
   await W.makeTick({ db, getConfig, clock: { now: () => Date.now(), sleep: async () => {} } })(); // no env, no _meta in this process
   assert.equal((await call("ws_change_status", { change_id: r.data.change_id })).data.state, "applied_close");
-  const c = (await comments("S/b9.docx")).find((x) => x.content === "en cola");
-  assert.equal(c.author, "hank (bot)");
+  const c = (await comments("S/b10.docx")).find((x) => x.content === "en cola");
+  assert.equal(c.author, "Alex");
 });
 
 test("alter race: initWorkspaceTables on an old-shape table succeeds twice, even from two clients at once", async () => {
@@ -168,14 +179,14 @@ test("peer comment author: 'Crow (via <instance>)', for add, reply and apply-edi
   assert.equal((await comments("S/p1.docx")).find((x) => x.id === a.data.comment_id).replies.at(-1).author, "Crow (via wren)");
 });
 
-test("queued peer comment keeps 'Crow (via <instance>)' at close-time apply", async () => {
+test("queue stopgap: a PEER's comment on an open doc is refused too, and no row is written", async () => {
   put("p2.docx", "oo-rich.docx");
   const key = fake.openInEditor("S/p2.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
   const r = await callAs("ws_docs_add_comment", { path: "S/p2.docx", content: "en cola peer", quoted_text: "Marinar la carne" }, PEER);
-  assert.equal(r.data.queued, true, JSON.stringify(r));
+  assert.equal(r.success, false, JSON.stringify(r));
+  assert.equal(r.code, "open_in_editor", JSON.stringify(r));
+  assert.equal((await db.execute({ sql: "SELECT COUNT(*) AS n FROM workspace_pending_changes WHERE path='S/p2.docx'", args: [] })).rows[0].n, 0);
   fake.node("S/p2.docx").lock = null; fake.state.sessions.delete(key);
-  await W.makeTick({ db, getConfig, clock: { now: () => Date.now(), sleep: async () => {} } })();
-  assert.equal((await comments("S/p2.docx")).find((x) => x.content === "en cola peer").author, "Crow (via wren)");
 });
 
 test("resolveActor/authorFor for a peer: sanitized name, no name -> 'Crow', never a bot; an env bot still wins", async () => {
@@ -264,12 +275,12 @@ test("WS-R2..R6: remote bot resolveActor/authorFor", async () => {
   assert.deepEqual(authorFor(HANK), { author: "hank (bot)", initials: "HAB" });
 });
 
-test("queued remote-bot comment keeps 'Hank (bot from alpha)' at close-time apply", async () => {
+test("queue stopgap: a remote bot's comment on an open doc is refused, and no row is written", async () => {
   put("r2.docx", "oo-rich.docx");
   const key = fake.openInEditor("S/r2.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
   const r = await callAs("ws_docs_add_comment", { path: "S/r2.docx", content: "en cola rbot", quoted_text: "Marinar la carne" }, RBOT);
-  assert.equal(r.data.queued, true, JSON.stringify(r));
+  assert.equal(r.success, false, JSON.stringify(r));
+  assert.equal(r.code, "open_in_editor", JSON.stringify(r));
+  assert.equal((await db.execute({ sql: "SELECT COUNT(*) AS n FROM workspace_pending_changes WHERE path='S/r2.docx'", args: [] })).rows[0].n, 0);
   fake.node("S/r2.docx").lock = null; fake.state.sessions.delete(key);
-  await W.makeTick({ db, getConfig, clock: { now: () => Date.now(), sleep: async () => {} } })();
-  assert.equal((await comments("S/r2.docx")).find((x) => x.content === "en cola rbot").author, "Hank (bot from alpha)");
 });

@@ -62,6 +62,23 @@ export function resolveActor(env = {}, extra) {
 
 const botInitials = (name) => `${Array.from(name).slice(0, 2).join("").toUpperCase()}B`;
 
+/**
+ * May this caller's write WAIT IN THE QUEUE (K5 stopgap)? The real gate is the KEY, not the actor: a queued row only
+ * replays when this process can verify its seal, and the seal key (`<CROW_HOME>/secrets/workspace-queue.key`) lives in
+ * a `secrets` directory a contained bot's sandbox is never bound — so a bot cannot seal a row, and `actor_json` is
+ * evidence, never authority. That is why an actor-less caller qualifies: in production the owner reaches the Workspace
+ * tools through the GATEWAY's own add-on child, which carries no actor env, so `resolveActor` gives `null` — refusing
+ * it refused the owner himself. So `null` (the gateway's own child) and `{kind:"owner"}` (the explicit owner actor,
+ * also the gateway's Quick edit path) may queue; a bot (env, `_meta`, local or a paired instance's), a peer and an
+ * unknown kind may not — they get the refusal their own write path already uses. `null` is stored as `actor_json` null,
+ * exactly as before, so such a change still authors as "Crow"; the seal covers it.
+ */
+export const mayQueue = (actor) => {
+  if (actor === null || actor === undefined) return true;
+  if (typeof actor !== "object" || Array.isArray(actor)) return false;
+  return actor.kind === "owner";
+};
+
 /** The comment author and initials for an actor (null, or a peer with no name → "Crow"). A paired instance's bot
  *  with no usable `from` reads "Crow (via peer [<8 hex of sha256(instance)>])", never "<name> (bot)". */
 export function authorFor(actor) {

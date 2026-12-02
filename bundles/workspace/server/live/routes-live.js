@@ -51,6 +51,8 @@ import { windowLimiter } from "./limits.js";
 import { userCanWrite } from "./permissions.js";
 import { deriveInverse } from "./derive-inverse.js";
 import { get, cas, nextApplicable, argsOf, preOf, resultOf } from "../queue/store.js";
+import { verifyRow } from "../queue/seal.js";
+import { terminalGate } from "../queue/terminal.js";
 import { liveEligible } from "../queue/conditions.js";
 import { docSession } from "../nc/onlyoffice.js";
 import { notifyChange } from "../queue/notify.js";
@@ -244,14 +246,21 @@ export function liveRouter({ Router, json, db, getConfig, clock, limits = LIMITS
 
   router.get("/pending", wrap(async (req, res) => {
     const r = await nextApplicable(db, req.live.fileId, ["pending"]); // spec §5.6 order: only the next change, if it is pending
-    res.json(r && Number(r.claim_count) < 1 && liveEligible(r.tool, argsOf(r), preOf(r)) ? [offered(r)] : []);
+    // STOPGAP: only rows `verifyRow` accepts are handed out (queue/seal.js: the enqueue seal, the state seal or an
+    // untouched-enqueue row, the sealed age) — an unsealed row is never offered, and the seal, not the actor's kind, is
+    // what makes a row replayable. ROUND 3/4: a row the terminal record says already ended is never offered again
+    // (queue/terminal.js) — nor anything at all while that record is unreadable.
+    res.json(r && verifyRow(r).ok && terminalGate(r.id).ok && Number(r.claim_count) < 1 && liveEligible(r.tool, argsOf(r), preOf(r)) ? [offered(r)] : []);
   }));
 
   router.post("/claim", wrap(async (req, res) => {
     const { editor, fileId } = req.live;
     const r = await get(db, String(req.body?.change_id || ""));
     const next = await nextApplicable(db, fileId, ["pending"]); // review K5-I6: only the next change in seq order
-    if (!r || Number(r.file_id) !== fileId || !next || next.id !== r.id || Number(r.claim_count) >= 1 || !liveEligible(r.tool, argsOf(r), preOf(r))) return res.status(409).json({ error: "not claimable" });
+    // STOPGAP: the same checks as /pending — an unsealed row is never claimed for live apply, a row that does not verify
+    // (a rewritten claim_count, lease, result or state column included) is refused, and an id in the terminal record (or an
+    // unreadable record) is not claimable at all.
+    if (!r || Number(r.file_id) !== fileId || !verifyRow(r).ok || !terminalGate(r.id).ok || !next || next.id !== r.id || Number(r.claim_count) >= 1 || !liveEligible(r.tool, argsOf(r), preOf(r))) return res.status(409).json({ error: "not claimable" });
     const lease = clock.now() + LEASE_MS;
     if (!(await cas(db, r.id, "pending", "claimed_live", { lease_until: lease, lease_owner: editor.userId.slice(0, 200), claim_count: Number(r.claim_count) + 1 }))) return res.status(409).json({ error: "not claimable" });
     res.json({ lease_until: lease, apply_token: mintApplyToken(r.id, editor.key, lease) });

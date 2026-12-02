@@ -20,6 +20,8 @@ before(async () => {
   home = mkdtempSync(join(tmpdir(), "ws-quick-")); mkdirSync(join(home, "bundles", "workspace"), { recursive: true }); mkdirSync(join(home, "data"), { recursive: true });
   writeFileSync(join(home, "bundles", "workspace", ".env"), "WORKSPACE_BOOTSTRAP_DONE=1\nWORKSPACE_PUBLIC_HOST=crow.test\nWORKSPACE_BOT_APP_PASSWORD=pw-secret-123\nWORKSPACE_ONLYOFFICE_JWT_SECRET=jwt\n");
   Object.assign(process.env, { CROW_HOME: home, CROW_DATA_DIR: join(home, "data"), WORKSPACE_NC_INTERNAL_URL: fake.ncUrl, WORKSPACE_OO_INTERNAL_URL: fake.ooUrl });
+  // What the gateway does before its queue worker starts: create the queue's seal key (this suite's home is its own).
+  await (await import("../bundles/workspace/server/queue/seal.js")).ensureQueueKey();
   // F1: an explicit db path inside the scratch home, with the real schema (notifications…) from scripts/init-db.js
   const dbPath = join(home, "data", "crow.db");
   execFileSync(process.execPath, [join(ROOT, "scripts", "init-db.js")], { cwd: ROOT, env: { ...process.env, CROW_DB_PATH: dbPath, CROW_DISABLE_NOSTR: "1", CROW_DISABLE_INSTANCE_SYNC: "1" }, stdio: "pipe" });

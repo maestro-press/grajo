@@ -17,6 +17,8 @@ const REASONS = {
   changed_since: "the file changed after that edit, so it was not undone",
   ambiguous: "Crow could not tell whether it was already applied in the editor, so it did not apply it again",
   not_saved: "it was applied in the editor but is not in the saved file (removed, undone, or not saved before closing)",
+  // owner-approved 2026-11-30, EN and ES. ES (approved): "Crow no pudo confirmar que este cambio venía de ti, así que no lo aplicó." The bell is English-only today, so the ES is kept here for when it is localized.
+  unsealed: "Crow could not confirm this change came from you, so it did not apply it",
 };
 export async function notifyChange(db, r, event, extra = {}) {
   try {

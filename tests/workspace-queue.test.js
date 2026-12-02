@@ -10,6 +10,8 @@ import { connectWorkspace } from "./helpers/workspace-client.js";
 
 const FIX = join(import.meta.dirname, "fixtures", "workspace");
 const ROOT = join(import.meta.dirname, "..");
+/** The owner this suite's MCP calls act as (the harness sets CROW_ACTOR_KIND=owner); a row is only queueable by it. */
+const OWNER = { kind: "owner", name: "Alex" };
 let fake, call, close, client, Q, W, C, db, getConfig;
 before(async () => {
   fake = await startFakeNextcloud(); fake.addFolder("S", { owner: "admin" });
@@ -274,7 +276,7 @@ test("spec §5.6 snapshots: the append header row and the replace_section text h
 });
 
 test("seq order: an earlier non-terminal change blocks later ones; recoverStranded turns applying_close into unknown_after_claim", async () => {
-  const mk = (tool) => Q.enqueue(db, { fileId: 990001, path: "S/none.docx", tool, args: {}, precondition: null });
+  const mk = (tool) => Q.enqueue(db, { fileId: 990001, path: "S/none.docx", tool, args: {}, precondition: null, actor: OWNER });
   const r1 = await mk("ws_docs_append"), r2 = await mk("ws_docs_append");
   assert.equal(Number(r2.seq), Number(r1.seq) + 1);
   assert.equal((await Q.nextApplicable(db, 990001)).id, r1.id);
@@ -308,8 +310,9 @@ test("Quick edit rows keep the Quick edit: label at close time", async () => {
   const { appendMarkdown } = await import("../bundles/workspace/server/ooxml/docx-edit.js");
   put("q15.docx"); const key = fake.openInEditor("S/q15.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
   const args = { path: "S/q15.docx", markdown: "Desde el teléfono." };
+  // quick/actions.js's writeOpts passes owner:true (the gateway's dashboard path, no in-process __actor)
   const r = await withFileWrite(getConfig(), { path: args.path }, async (b) => { const d = openDocx(b); appendMarkdown(d, args.markdown); return { bytes: d.pkg.save(), changed: 1, summary: "x" }; },
-    { label: "Quick edit", queue: queueDescriptor("ws_docs_append", args, { requestedBy: "quick_edit" }) });
+    { label: "Quick edit", queue: queueDescriptor("ws_docs_append", args, { requestedBy: "quick_edit", owner: true }) });
   assert.equal(r.queued, true);
   closeSession("S/q15.docx", key);
   await tick();
@@ -393,10 +396,18 @@ test("M5: a cancelled undo can be asked for again (re-queued, not already_undone
 
 // ---- fix round 1 ------------------------------------------------------------------------------------
 
-const ownRow = async (id, owner, leaseUntil) => db.execute({ sql: "UPDATE workspace_pending_changes SET state='applying_close', lease_owner=?, lease_until=? WHERE id=?", args: [owner, leaseUntil, id] });
+/**
+ * A SECOND applier's claim on a row, written the way the store writes it (`cas`: verified first, then re-sealed), so the
+ * simulated applier leaves a row that verifies. A raw UPDATE of `state`/`lease_*` is a bot's hand on bot-writable
+ * crow.db, which the queue correctly refuses — it cannot stand in for another applier.
+ */
+const ownRow = async (id, owner, leaseUntil) => {
+  const row = await Q.get(db, id);
+  assert.equal(await Q.cas(db, id, row.state, "applying_close", { lease_owner: owner, lease_until: leaseUntil }), true, `the second applier's claim on ${id}`);
+};
 
 test("I1: recoverStranded takes only applying_close rows whose applier lease ran out (another live applier keeps its row)", async () => {
-  const mk = () => Q.enqueue(db, { fileId: 990003, path: "S/none3.docx", tool: "ws_docs_append", args: {}, precondition: null });
+  const mk = () => Q.enqueue(db, { fileId: 990003, path: "S/none3.docx", tool: "ws_docs_append", args: {}, precondition: null, actor: OWNER });
   const a = await mk(), b = await mk(), c = await mk();
   const t = Date.now();
   await ownRow(a.id, "applier-B", t + 60000); // B is mid-apply
@@ -418,7 +429,7 @@ test("I1: two appliers — a tick never touches the other applier's leased row; 
   const puts = fake.calls.filter((c) => c.method === "PUT").length;
   await tick();
   assert.equal((await Q.get(db, id)).state, "applying_close", "B's leased row is left alone");
-  await db.execute({ sql: "UPDATE workspace_pending_changes SET lease_until=? WHERE id=?", args: [Date.now() - 1, id] }); // B died
+  await tickAt(60001); // B died: its 60 s lease has run out by the time the next tick looks
   await tick();
   const s = await status(id);
   assert.equal(s.state, "applied_live"); assert.equal(s.detected, true);
@@ -430,8 +441,8 @@ test("I1: an applier whose final CAS loses (its row was taken over) reports skip
   put("q21.docx"); const key = fake.openInEditor("S/q21.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
   const id = (await call("ws_docs_find_replace", { path: "S/q21.docx", find: "Tortillas", replace: "Totopos" })).data.change_id;
   closeSession("S/q21.docx", key);
-  fake.extraRoutes = async (req) => { // while this applier PUTs, another applier takes the row over
-    if (req.method === "PUT" && decodeURIComponent(req.url).includes("q21.docx")) await db.execute({ sql: "UPDATE workspace_pending_changes SET lease_owner='applier-B' WHERE id=?", args: [id] });
+  fake.extraRoutes = async (req) => { // while this applier PUTs, another applier takes the row over (a SEALED claim)
+    if (req.method === "PUT" && decodeURIComponent(req.url).includes("q21.docx")) await Q.cas(db, id, "applying_close", "applying_close", { lease_owner: "applier-B" });
     return false;
   };
   const n0 = (await notifs()).length;
@@ -469,7 +480,7 @@ test("M3: rewrite_passages postcondition is count-based — a pre-existing copy 
 test("M4: an unexpected (non-WsError) throw after the claim → failed: error + notification, never stranded in applying_close", async () => {
   put("q22.docx");
   const n = fake.node("S/q22.docx");
-  const row = await Q.enqueue(db, { fileId: n.fileId, path: "S/q22.docx", tool: "ws_docs_rewrite_passages", args: { path: "S/q22.docx", passages: null }, precondition: null });
+  const row = await Q.enqueue(db, { fileId: n.fileId, path: "S/q22.docx", tool: "ws_docs_rewrite_passages", args: { path: "S/q22.docx", passages: null }, precondition: null, actor: OWNER });
   await tick();
   const s = await status(row.id);
   assert.equal(s.state, "failed"); assert.equal(s.reason, "error");

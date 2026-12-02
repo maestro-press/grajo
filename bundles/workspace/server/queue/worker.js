@@ -67,6 +67,7 @@ export async function processFile(ctx, db, f) {
     for (const r of lives) {
       const out = await verifyLive(db, r, bytes); // reads only: the bytes stay current for every row
       if (out.state === "failed") await notifyChange(db, await get(db, r.id), "failed", out);
+      else if (out.state === "expired") await notifyChange(db, await get(db, r.id), "expired"); // over-age, not unconfirmed
     }
   }
   for (let row = await nextApplicable(db, f.file_id); row; row = await nextApplicable(db, f.file_id)) {

@@ -59,6 +59,14 @@ async function waitUnlocked(cfg, segs, waitS, clock) {
 export class QueueSignal { constructor(entry, lock) { this.entry = entry; this.lock = lock; } }
 
 /**
+ * The ONE refusal for a write that meets an open document and is NOT queued — exactly the code, sentence and data the
+ * classified lock carries (open_in_editor + `"alex" has "x.docx" open in the editor.`, locked_by_person, …).
+ * Reused verbatim by the queue's stopgap (queue/provider.js) for a caller that may not queue at all, so that refusal
+ * needs no new wording.
+ */
+export const lockRefusal = (c) => new WsError(c.code, c.message, c.data);
+
+/**
  * Wait up to waitS for the lock to clear; then queue (if_open "queue" + a provider), refuse, or — only for
  * if_open "force_close" on a live editor session and only when allowDrop — drop the editor once (spec §5.10:
  * a second drop is never sent without asking again). Returns the unlocked entry and whether a drop was sent.
@@ -68,7 +76,7 @@ async function settleLock(cfg, segs, { waitS, ifOpen, clock, queue = null, allow
   if (!e.lock) return { e, dropped: false };
   const c = await classifyLock(cfg, e);
   if (ifOpen === "queue" && queue) throw new QueueSignal(e, c); // default: smooth, nobody is kicked out
-  if (ifOpen !== "force_close" || !c.data.can_proceed) throw new WsError(c.code, c.message, c.data);
+  if (ifOpen !== "force_close" || !c.data.can_proceed) throw lockRefusal(c);
   if (!allowDrop) throw new WsError(c.code, `${c.message} It was already closed once for this change; ask the user again before closing it a second time.`, c.data);
   await dropUsers(cfg, c.key, c.users);
   e = await waitUnlocked(cfg, segs, 30, clock);

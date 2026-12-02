@@ -7,7 +7,9 @@ import { getFile } from "../nc/dav.js";
 import { splitPath } from "../nc/paths.js";
 import { MAX_EDIT_BYTES } from "../write-protocol.js";
 import { checkPre, checkPost } from "./conditions.js";
-import { cas, argsOf, preOf, actorOf, resultOf, markVerified, APPLIER_ID, APPLY_LEASE_MS } from "./store.js";
+import { cas, get, argsOf, preOf, actorOf, resultOf, markVerified, expireRow, APPLIER_ID, APPLY_LEASE_MS } from "./store.js";
+import { sealOk, verifyRow } from "./seal.js";
+import { terminalGate } from "./terminal.js";
 import { ALL_DEFS } from "../tools/all.js";
 
 /** Version labels of close-time applies: "Crow (queued): …"; Quick edit keeps "Quick edit: …" (both match CROW_LABEL_RE). */
@@ -34,8 +36,57 @@ async function fail(db, row, from, reason, extra = {}) {
   return ok ? { state: "failed", reason, ...extra } : SKIPPED;
 }
 
+/**
+ * STOPGAP: a row is applied ONLY when its seal proves the queue KEY sealed exactly these columns (queue/seal.js) — the
+ * key is the gate, never the actor's kind, because no bot can read it. A forged row, a row rewritten after queueing, a
+ * seal copied from another row, a row queued before seals existed, an `actor_json` naming a bot or a peer, or a key this
+ * process cannot read all land here: the row is never applied, it is failed through the queue's normal failure path with
+ * the reason code `unsealed`, and one line says which row (never what it contains).
+ * ROUND 3/4 add the rest, all with that same reason: a row `verifyRow` does not pass (a value planted in the state /
+ * claim / undo / result / lease columns, a state seal a bot NULLed off an applied row, an untouched-enqueue rule broken),
+ * an id in the gateway-held terminal record (a row that already ended — replaying an older, validly sealed state changes
+ * nothing), and a terminal record this process cannot read. ROUND 5: a row whose seals verify but whose sealed
+ * `created_at` is past retention is NOT one of these — it is expired through `expired` below, with the queue's own
+ * 7-day notice, because Crow can confirm exactly what that row is.
+ */
+async function unsealed(db, row, from, why = "") {
+  console.warn(`[workspace-queue] refused an unsealed queued change ${row.id}${why ? ` (${why})` : ""}`);
+  const out = await fail(db, row, from, "unsealed");
+  if (out.state !== "skipped") return out;
+  // the state transition was refused by the queue itself (the row never verified, so store.js refused it to `failed`):
+  // the outcome of this gate is still "failed: unsealed", and the worker's caller must not read it as a lost race.
+  const now = await get(db, row.id);
+  return now && now.state === "failed" ? { state: "failed", reason: "unsealed" } : out;
+}
+
+/**
+ * The round-3/4 gates every claim/apply passes: `verifyRow` (the ONE judgement of a stored row, queue/seal.js — the
+ * enqueue seal, the state seal or an untouched-enqueue row, and the row's sealed age) and the terminal record.
+ * ROUND 5: `aged` marks a row whose seals VERIFY and whose sealed age is past retention — the owner's own change that
+ * waited too long. Such a row takes the queue's ordinary EXPIRED end state (below), never the `unsealed` wording.
+ */
+function untrusted(row) {
+  const verdict = verifyRow(row);
+  if (!verdict.ok) return { why: verdict.aged ? "it waited past the queue's retention" : "its stored state does not verify", aged: verdict.aged };
+  const gate = terminalGate(row.id);
+  if (gate.ok) return null;
+  return { why: gate.reason === "record" ? "the terminal record cannot be read" : "it is recorded as already ended", aged: false };
+}
+
+/** ROUND 5: an over-age row whose seals verify takes the ordinary EXPIRED end state — never applied, never "unconfirmed". */
+async function expired(db, row) {
+  return (await expireRow(db, row)) ? { state: "expired" } : SKIPPED;
+}
+
 /** Run the claimed change (state applying_close, owned by this applier). `pre` already passed. */
 async function runClaimed(ctx, db, row) {
+  // ROUND 6: read the row as the CLAIM left it. Every key-holder write bumps the row's generation (queue/generations.js)
+  // and seals it, so the snapshot taken BEFORE the claim is now an older state of the row and no longer verifies —
+  // judging that snapshot would refuse every ordinary close-time apply.
+  row = (await get(db, row.id)) ?? row;
+  if (!sealOk(row)) return unsealed(db, row, "applying_close"); // never runs a row it cannot verify
+  const gate = untrusted(row);
+  if (gate) return gate.aged ? expired(db, row) : unsealed(db, row, "applying_close", gate.why); // ROUND 3: state seal + terminal record, before ANY write
   const args = argsOf(row); const def = ALL_DEFS.get(row.tool);
   if (!def) return fail(db, row, "applying_close", "unsupported");
   const callArgs = Object.defineProperties({ ...args, if_open: "wait", wait_s: 0 }, { __tool: { value: null }, __label: { value: labelFor(row) }, __actor: { value: actorOf(row) } });
@@ -76,6 +127,11 @@ async function validateAndRun(ctx, db, row, saved, preFailReason) {
  * apply; else failed: ambiguous. Never applied twice.
  */
 export async function applyQueued(ctx, db, row) {
+  if (!sealOk(row)) return unsealed(db, row, row.state); // stopgap, before ANY state transition or read
+  // ROUND 3: the state seal (when one exists) and the gateway-held terminal record, before ANY state transition or read
+  // either — a row a bot rolled back to `pending` is refused here even when its older seal still verifies.
+  const gate = untrusted(row);
+  if (gate) return gate.aged ? expired(db, row) : unsealed(db, row, row.state, gate.why);
   if (row.state === "unknown_after_claim") {
     const saved = await readSaved(ctx, row);
     let post; try { post = checkPost(row.tool, argsOf(row), saved.bytes, preOf(row)); } catch { post = null; } // cannot tell
@@ -97,6 +153,10 @@ export async function applyQueued(ctx, db, row) {
  * application, and re-applying could double it or override the person). Undecidable → left unverified.
  */
 export async function verifyLive(db, row, bytes) {
+  if (!sealOk(row)) return unsealed(db, row, "applied_live"); // an unverified-forged row is not even "detected"
+  const verdict = verifyRow(row);
+  // round 3/4: a tampered row is never marked verified; ROUND 5: an over-age one is expired, not called unconfirmed
+  if (!verdict.ok) return verdict.aged ? expired(db, row) : unsealed(db, row, "applied_live", "its stored state does not verify");
   const post = checkPost(row.tool, argsOf(row), bytes, preOf(row));
   if (post === true) { await markVerified(db, row.id); return { state: "applied_live", verified: true }; }
   if (post === null) return { state: "applied_live", verified: false };

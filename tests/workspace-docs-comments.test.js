@@ -19,7 +19,7 @@ function fixtureCommentAuthor(src) {
 
 let fake, call, close;
 const put = (name, src) => fake.addFile(`S/${name}`, readFileSync(join(FIX, src)), { owner: "admin" });
-before(async () => { fake = await startFakeNextcloud(); fake.addFolder("S", { owner: "admin" }); ({ call, close } = await connectWorkspace(fake)); });
+before(async () => { fake = await startFakeNextcloud(); fake.addFolder("S", { owner: "admin" }); ({ call, close } = await connectWorkspace(fake, { actor: null })); });
 after(async () => { await close(); fake.close(); });
 
 for (const src of ["rich.docx", "oo-rich.docx"]) {
