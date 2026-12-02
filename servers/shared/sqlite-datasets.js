@@ -19,12 +19,49 @@
  * first-keyword allowlist stays as defence in depth. The row cap is enforced
  * by stepping the statement, never by editing the SQL text.
  *
+ * The off-process path can also be PINNED to the file the caller checked:
+ * `runReadOnlyQueryAsync(p, sql, { expect: { dev, ino } })` hands that
+ * device+inode to the child, and the child re-checks it AFTER its read-only
+ * connection is open and BEFORE any statement is prepared (the real path must
+ * still be itself, its stat must still be that inode, and — where /proc can
+ * show it — the open handle's own inode must be that one too). A mismatch
+ * throws `DATASET_FILE_CHANGED`, so a file swapped between the caller's check
+ * and the query is refused instead of read. Callers that pass no `expect`
+ * behave exactly as before.
+ *
  * Limit: better-sqlite3 runs a statement synchronously and cannot be
  * interrupted, so a pathological query (a huge cross join with an aggregate)
  * can still hold the process for its duration. The row cap bounds output,
  * not CPU time.
+ *
+ * PRAGMA, WHEN A CALLER ASKS: better-sqlite3 has no authorizer, so
+ * `runReadOnlyQuery(p, sql, { denyPragma: true })` checks the statement on the
+ * engine that does have one — `node:sqlite`'s `DatabaseSync.setAuthorizer` —
+ * on its own read-only connection to the same real file, BEFORE
+ * better-sqlite3 prepares it. The authorizer denies `SQLITE_PRAGMA` (every
+ * `PRAGMA …`, `EXPLAIN PRAGMA …` included), a `SQLITE_READ` whose table name
+ * starts with `pragma_` (a table-valued pragma, under any spelling: quotes,
+ * brackets, backticks, any case — SQLite reports the name as it was written)
+ * and a `SQLITE_FUNCTION` whose NAME — which SQLite hands over in the second
+ * argument, `arg2`, with `arg1` NULL — starts with `pragma_`. The statement is
+ * PREPARED there and never run, and a denial refuses with
+ * `DATASET_PRAGMA_REFUSED`. Text matching is gone: the list of spellings a
+ * `pragma_*` name can wear is SQLite's, not a regex's.
+ *
+ * A statement that could not be checked is never run. When `denyPragma` is true
+ * and the pre-parse on `node:sqlite` throws ANYTHING, the statement is refused
+ * here: a denial keeps its own sentence (`DATASET_PRAGMA_REFUSED`), and any
+ * other pre-parse failure — a syntax error, an unknown table, a build that
+ * cannot parse a statement the other engine would accept — refuses with
+ * `DATASET_PRAGMA_UNCHECKED`, "Statement could not be checked.". The two
+ * bindings bundle their own SQLite, so their parsers can drift; a statement
+ * whose syntax only better-sqlite3 parses would otherwise reach the engine that
+ * has no authorizer unchecked. The cost is deliberate: a statement the checking
+ * engine cannot prepare is `query_failed` at the block, even if better-sqlite3
+ * might have run it. A host with no `node:sqlite` at all fails closed the same
+ * way. Callers that do not pass `denyPragma` are untouched by any of it.
  */
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, realpathSync, statSync, readdirSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readlinkSync, realpathSync, statSync, readdirSync } from "node:fs";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -40,7 +77,33 @@ export const DEFAULT_TIMEOUT_MS = 10_000;
 export const MAX_QUERY_WORKERS = 4;
 const READ_KEYWORDS = new Set(["SELECT", "WITH", "EXPLAIN", "PRAGMA", "VALUES"]);
 
-/** The instance data dir (CROW_DATA_DIR, else ~/.crow/data). */
+/**
+ * The refusal a pinned query reports when the file at the checked path is no
+ * longer the file that was checked (a swap between the check and the query).
+ * The caller's sentence, verbatim; import it rather than retyping it.
+ */
+export const DATASET_FILE_CHANGED = "Dataset file changed since it was checked.";
+
+/**
+ * The refusal a `denyPragma` query reports when the statement uses a PRAGMA at
+ * all — `PRAGMA …`, `EXPLAIN PRAGMA …`, or a `pragma_*` table-valued function,
+ * whichever way its name is written. The caller's sentence, verbatim; import
+ * it rather than retyping it.
+ */
+export const DATASET_PRAGMA_REFUSED = "Statement uses a PRAGMA, which is not allowed here.";
+
+/**
+ * The refusal a `denyPragma` query reports when the statement could not be
+ * CHECKED at all: the pre-parse on the engine with an authorizer failed for a
+ * reason that is not a PRAGMA denial, so the statement is not passed on to the
+ * engine that has no authorizer. The caller's sentence, verbatim; import it
+ * rather than retyping it.
+ */
+export const DATASET_PRAGMA_UNCHECKED = "Statement could not be checked.";
+
+/**
+ * The instance data dir (CROW_DATA_DIR, else ~/.crow/data).
+ */
 export function dataDir() {
   return resolveDataDir();
 }
@@ -180,17 +243,220 @@ function firstKeyword(sql) {
 }
 
 /**
+ * An `expect: {dev, ino}` pin, or null when the caller gave none (or gave
+ * something that is not device+inode numbers, which pins nothing).
+ */
+export function normalizeExpect(expect) {
+  if (!expect || typeof expect !== "object") return null;
+  const { dev, ino } = expect;
+  if (!Number.isSafeInteger(dev) || dev < 0) return null;
+  if (!Number.isSafeInteger(ino) || ino < 0) return null;
+  return { dev, ino };
+}
+
+/**
+ * The device+inode of every file descriptor this process holds OPEN on `path`,
+ * as `/proc/self/fd` reports them; null where that cannot be asked (not Linux,
+ * or /proc not readable), and an empty list when no descriptor names the path.
+ */
+function openHandleInodes(path) {
+  if (process.platform !== "linux") return null;
+  let names;
+  try { names = readdirSync("/proc/self/fd"); } catch { return null; }
+  const out = [];
+  for (const name of names) {
+    let target;
+    try { target = readlinkSync(`/proc/self/fd/${name}`); } catch { continue; }
+    if (target !== path) continue;
+    try {
+      const st = fstatSync(Number(name));
+      out.push({ dev: st.dev, ino: st.ino });
+    } catch {}
+  }
+  return out;
+}
+
+/**
+ * Refuse when the file the caller checked is no longer the file this process
+ * would read. Called in the CHILD, after the read-only connection is open and
+ * before any statement is prepared:
+ *   1. the path must still resolve to itself (no symlink swapped in),
+ *   2. the file at that path must still be the checked device+inode,
+ *   3. where /proc can show it, every descriptor this process holds on that path
+ *      (SQLite's own main-database handle included) must be that same inode.
+ * Step 3 is best effort: with no /proc (or no descriptor naming the path) there
+ * is nothing to compare, so it is skipped rather than guessed at. The residual
+ * window is a swap-and-restore that completes inside SQLite's open, which needs
+ * write access to the datasets folder and yields a read-only connection either
+ * way.
+ */
+function assertUnchangedSinceCheck(path, expect) {
+  let now = null;
+  try { now = { real: realpathSync(path), st: statSync(path) }; } catch { now = null; }
+  if (!now || now.real !== path || !now.st.isFile() || now.st.dev !== expect.dev || now.st.ino !== expect.ino) {
+    throw new Error(DATASET_FILE_CHANGED);
+  }
+  const held = openHandleInodes(path);
+  if (held && held.length && !held.every((h) => h.dev === expect.dev && h.ino === expect.ino)) {
+    throw new Error(DATASET_FILE_CHANGED);
+  }
+}
+
+/**
+ * `node:sqlite`, loaded on FIRST USE: only a `denyPragma` query needs it, and
+ * loading it in every process that imports this module would buy nothing. Its
+ * `DatabaseSync` is the one engine here with an authorizer. `null` when this
+ * Node has no such module, which a `denyPragma` query treats as fail-closed.
+ */
+let sqliteModule = null;
+let sqliteModuleLoaded = false;
+function nodeSqlite() {
+  if (!sqliteModuleLoaded) {
+    sqliteModuleLoaded = true;
+    try {
+      sqliteModule = typeof process.getBuiltinModule === "function"
+        ? process.getBuiltinModule("node:sqlite") ?? null
+        : null;
+    } catch {
+      sqliteModule = null;
+    }
+  }
+  return sqliteModule;
+}
+
+/** A callback argument as a lower-cased string, empty when it is not a string. */
+function loweredName(value) {
+  return typeof value === "string" ? value.toLowerCase() : "";
+}
+
+/**
+ * A fault a TEST may inject into the check, before its real pre-parse. `null` in
+ * every other context (nothing in this repo sets it but a test).
+ */
+let preParseFault = null;
+
+/**
+ * TEST-ONLY seam: inject a fault into the checker's pre-parse. The injected
+ * function runs FIRST and the real `db.prepare` always runs after it, so an
+ * injected fault can only make the check REFUSE MORE — never skip the check,
+ * never un-deny. It exists so the fail-closed rule can be proven with an
+ * injected failure rather than by finding a statement the two bundled SQLite
+ * parsers happen to disagree about.
+ *
+ * `null` (or anything that is not a function) removes the fault.
+ */
+export function _setPreParseFaultForTest(fn) {
+  preParseFault = typeof fn === "function" ? fn : null;
+}
+
+/**
+ * Refuse a statement that uses a PRAGMA, judged by SQLite itself.
+ *
+ * `node:sqlite`'s `DatabaseSync` is opened read-only on the SAME real path and
+ * given an authorizer that answers SQLITE_DENY for:
+ *   - `SQLITE_PRAGMA` — every `PRAGMA …`, `EXPLAIN PRAGMA …` included;
+ *   - `SQLITE_READ` of a table whose name starts with `pragma_` — a
+ *     table-valued pragma (`pragma_table_info('t')`, `"pragma_database_list"()`,
+ *     `[pragma_…]`, `` `pragma_…` ``) arrives as a READ, not a PRAGMA and not a
+ *     function, with the name exactly as written (so the compare is
+ *     case-insensitive);
+ *   - `SQLITE_FUNCTION` whose function name starts with `pragma_`. SQLite
+ *     reports the name in `arg2`; `arg1` is NULL for this action.
+ * The statement is PREPARED and never run, and the handle is closed whatever
+ * happens.
+ *
+ * FAIL CLOSED: a denial throws `DATASET_PRAGMA_REFUSED`, and ANY other
+ * pre-parse failure throws `DATASET_PRAGMA_UNCHECKED` — the statement was never
+ * checked, so it is refused rather than handed to better-sqlite3, which has no
+ * authorizer. (A host with no `node:sqlite` to check with is refused too.)
+ *
+ * @param {string} path an already-checked real dataset path
+ * @param {string} sql the statement
+ * @throws {Error} `DATASET_PRAGMA_REFUSED` on a denial, `DATASET_PRAGMA_UNCHECKED`
+ *   on any other failure of the check
+ */
+function assertNoPragma(path, sql) {
+  const sqlite = nodeSqlite();
+  const { DatabaseSync, constants } = sqlite ?? {};
+  if (typeof DatabaseSync !== "function" || !constants || typeof constants.SQLITE_DENY !== "number") {
+    // Nothing could be checked, so nothing is run: a read that cannot be proven
+    // PRAGMA-free is refused rather than trusted.
+    throw new Error("this host cannot check a statement for PRAGMAs, so it was not run");
+  }
+  let denied = false;
+  let db = null;
+  try {
+    db = new DatabaseSync(path, { readOnly: true });
+    db.setAuthorizer((action, arg1, arg2) => {
+      if (action === constants.SQLITE_PRAGMA) {
+        denied = true;
+        return constants.SQLITE_DENY;
+      }
+      if (action === constants.SQLITE_READ && loweredName(arg1).startsWith("pragma_")) {
+        denied = true;
+        return constants.SQLITE_DENY;
+      }
+      if (action === constants.SQLITE_FUNCTION && loweredName(arg2).startsWith("pragma_")) {
+        denied = true;
+        return constants.SQLITE_DENY;
+      }
+      return constants.SQLITE_OK;
+    });
+    // Falls closed on anything the pre-parse throws. A test's injected fault runs
+    // first; the real prepare always runs after it, so the seam cannot skip the check.
+    if (preParseFault) preParseFault(String(sql));
+    db.prepare(String(sql)); // prepared on purpose, never stepped
+  } catch {
+    // Fail closed. A denial has a sentence of its own; anything else means the
+    // statement was never checked, so it is refused instead of being passed to
+    // the engine that would run it without an authorizer.
+    throw new Error(denied ? DATASET_PRAGMA_REFUSED : DATASET_PRAGMA_UNCHECKED);
+  } finally {
+    if (db) {
+      try { db.close(); } catch {}
+    }
+  }
+  // A denial always fails the prepare; if some SQLite build did not, nothing is run either.
+  if (denied) throw new Error(DATASET_PRAGMA_REFUSED);
+}
+
+/**
  * Run one read-only statement on a dataset.
+ *
+ * `expect: { dev, ino }` pins the statement to the file a caller already
+ * checked: when the query runs in a child (`runReadOnlyQueryAsync`), the child
+ * re-checks that pin after opening its read-only connection (see
+ * assertUnchangedSinceCheck) and refuses with `DATASET_FILE_CHANGED` on a
+ * mismatch. Without `expect` nothing changes.
+ *
+ * `denyPragma: true` (opt-in, exactly `true`) refuses a statement that uses a
+ * PRAGMA at all — `PRAGMA …`, `EXPLAIN PRAGMA …`, or a `pragma_*` table-valued
+ * function under any spelling or case — judged by SQLite's own authorizer (see
+ * `assertNoPragma`) and reported as `DATASET_PRAGMA_REFUSED`. It fails CLOSED:
+ * a statement the checking engine cannot prepare is refused as
+ * `DATASET_PRAGMA_UNCHECKED` and never reaches the engine that has no
+ * authorizer. Without it nothing changes.
+ *
  * @returns {{ columns: string[], rows: object[], rowCount: number, truncated: boolean, executionMs: number }}
  */
-export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes = DEFAULT_MAX_BYTES } = {}) {
+export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes = DEFAULT_MAX_BYTES, expect, denyPragma = false } = {}) {
   if (!READ_KEYWORDS.has(firstKeyword(sql))) {
     throw new Error("Only read-only queries (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) are allowed.");
   }
   const { maxRows: cap, maxBytes: byteCap } = effectiveLimits({ maxRows, maxBytes });
+  // The pin a caller passed wins; otherwise the one this process received as a
+  // query job (the child forwards the job's `expect` this way, since the job is
+  // the only thing that crosses the process boundary).
+  const pin = normalizeExpect(expect);
   const db = openDatasetReadOnly(p);
   const start = Date.now();
   try {
+    // The connection is open; before any statement is prepared, the file it is
+    // open on must still be the file that was checked.
+    if (pin) assertUnchangedSinceCheck(p, pin);
+    // `denyPragma` (opt-in) refuses a statement that uses a PRAGMA at all — judged
+    // by SQLite's authorizer, never by the statement's text — before it is prepared.
+    if (denyPragma === true) assertNoPragma(p, String(sql));
     let stmt;
     try {
       stmt = db.prepare(String(sql));
@@ -294,6 +560,14 @@ export function effectiveLimits({ maxRows, maxBytes, timeoutMs } = {}) {
  * value fails inside the child (which may abort) instead of growing it.
  */
 export const CHILD_DATA_LIMIT_BYTES = 1024 * 1024 * 1024;
+/**
+ * The flags the query process is started with: a V8 heap cap, and
+ * `--disable-warning=ExperimentalWarning` because a `denyPragma` query loads
+ * `node:sqlite` (its authorizer), whose ExperimentalWarning on older Node 24
+ * patch levels is noise from this child's stderr and nothing more. Only that
+ * warning class is silenced.
+ */
+export const CHILD_EXEC_ARGV = Object.freeze(["--max-old-space-size=256", "--disable-warning=ExperimentalWarning"]);
 const PRLIMIT = ["/usr/bin/prlimit", "/bin/prlimit"].find((p) => { try { return statSync(p).isFile() && statSync(p).uid === 0; } catch { return false; } }) || null;
 /** Whether the query process runs under the data-segment cap on this host. */
 export const CHILD_MEMORY_CAPPED = process.platform === "linux" && !!PRLIMIT;
@@ -322,7 +596,7 @@ function runInChild(job, timeoutMs) {
     const finish = (fn, v) => { if (!settled) { settled = true; if (timer) clearTimeout(timer); fn(v); } };
     const env = { CROW_DATA_DIR: dataDir(), PATH: process.env.PATH || "" };
     if (process.env.CROW_DB_PATH) env.CROW_DB_PATH = process.env.CROW_DB_PATH;
-    const nodeArgs = ["--max-old-space-size=256"];
+    const nodeArgs = [...CHILD_EXEC_ARGV];
     // prlimit execs node with the IPC channel fd and env intact.
     const forkOpts = CHILD_MEMORY_CAPPED
       ? { execPath: PRLIMIT, execArgv: [`--data=${CHILD_DATA_LIMIT_BYTES}`, "--", process.execPath, ...nodeArgs] }
@@ -355,10 +629,24 @@ function runInChild(job, timeoutMs) {
   });
 }
 
-/** runReadOnlyQuery off-process; see runInChild. */
+/**
+ * runReadOnlyQuery off-process; see runInChild.
+ *
+ * `expect: { dev, ino }` (optional) is the device+inode of the file the CALLER
+ * checked. It travels with the job and the child refuses with
+ * `DATASET_FILE_CHANGED` when the file it opened is not that one.
+ *
+ * `denyPragma: true` (optional) travels with the job the same way (only when it
+ * is exactly `true`), and makes the child refuse a statement that uses a
+ * PRAGMA. Callers that do not set it behave exactly as before.
+ */
 export function runReadOnlyQueryAsync(p, sql, opts = {}) {
   const { maxRows, maxBytes, timeoutMs } = effectiveLimits(opts);
-  return runInChild({ op: "query", path: p, sql: String(sql), maxRows, maxBytes }, timeoutMs);
+  const job = { op: "query", path: p, sql: String(sql), maxRows, maxBytes };
+  const pin = normalizeExpect(opts.expect);
+  if (pin) job.expect = pin;
+  if (opts.denyPragma === true) job.denyPragma = true;
+  return runInChild(job, timeoutMs);
 }
 
 /** readDatasetSchema off-process (COUNT(*) on a large table can be slow). */

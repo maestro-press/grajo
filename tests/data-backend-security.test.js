@@ -22,7 +22,7 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, existsSync, symlinkSync, linkSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, existsSync, renameSync, statSync, symlinkSync, linkSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
@@ -234,6 +234,140 @@ test("finding 5: blog-embed-api uses the shared dataset helper, no private valid
 });
 
 
+// ============================== review round 3: the PRAGMA authorizer
+
+test("denyPragma: the engine refuses a pragma_* function through SQLite's authorizer, not by its text", async () => {
+  const { runReadOnlyQuery, runReadOnlyQueryAsync, DATASET_PRAGMA_REFUSED, DATASET_PRAGMA_UNCHECKED } = await import("../servers/shared/sqlite-datasets.js");
+  assert.equal(DATASET_PRAGMA_REFUSED, "Statement uses a PRAGMA, which is not allowed here.");
+  const p = makeDataset(join(DATA, "datasets", "pragma-door.db"), 2);
+
+  // The finding: `mentionsPragma` stripped quoted identifiers before looking, so a quoted/bracketed/
+  // backticked table-valued pragma walked past it and `pragma_database_list` disclosed the HOST PATH of the
+  // file. Each spelling is refused with the one sentence when `denyPragma` is set — in this process (the
+  // synchronous path) and in the query child (the asynchronous one).
+  const refused = [
+    `SELECT * FROM "pragma_database_list"()`,
+    "SELECT * FROM pragma_database_list",
+    "SELECT * FROM [pragma_database_list]",
+    "SELECT * FROM `pragma_database_list`",
+    "select * from PRAGMA_DATABASE_LIST",
+    "SELECT * FROM pragma_table_info('t')",
+    "PRAGMA database_list",
+    "EXPLAIN PRAGMA database_list",
+  ];
+  for (const sql of refused) {
+    assert.throws(() => runReadOnlyQuery(p, sql, { denyPragma: true }), (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_REFUSED, sql);
+      return true;
+    }, sql);
+    await assert.rejects(runReadOnlyQueryAsync(p, sql, { denyPragma: true }), (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_REFUSED, sql);
+      return true;
+    }, sql);
+  }
+
+  // Without `denyPragma`, today's behaviour is unchanged: the same statement runs and answers its rows
+  // (the pragma-named table is visible to SQLite as an ordinary table-valued function), and the refusal
+  // above is the opt-in only.
+  const listed = runReadOnlyQuery(p, `SELECT * FROM "pragma_database_list"()`, {});
+  assert.ok(listed.rows.length >= 1, "without denyPragma the table-valued pragma still runs");
+  assert.deepEqual(Object.keys(listed.rows[0]), ["seq", "name", "file"], "today's rows are unchanged");
+  assert.equal((await runReadOnlyQueryAsync(p, `SELECT * FROM "pragma_database_list"()`)).rows.length, listed.rows.length);
+
+  // And an ordinary read is untouched on both paths with `denyPragma` set.
+  assert.equal(runReadOnlyQuery(p, "SELECT COUNT(*) AS n FROM t", { denyPragma: true }).rows[0].n, 2);
+  assert.equal((await runReadOnlyQueryAsync(p, "SELECT COUNT(*) AS n FROM t", { denyPragma: true })).rows[0].n, 2);
+  // PRAGMA text inside a literal or an identifier is data, not a PRAGMA.
+  assert.deepEqual(runReadOnlyQuery(p, "SELECT 'pragma' AS w", { denyPragma: true }).rows, [{ w: "pragma" }]);
+  assert.deepEqual(runReadOnlyQuery(p, `SELECT 1 AS "pragma"`, { denyPragma: true }).rows, [{ pragma: 1 }]);
+  // Only exactly `true` opts in: any other value is the caller that never asked.
+  for (const denyPragma of [false, 1, "true", null, undefined]) {
+    assert.ok(runReadOnlyQuery(p, `SELECT * FROM "pragma_database_list"()`, { denyPragma }).rows.length >= 1, String(denyPragma));
+  }
+  // A statement that is neither a pragma nor valid is `DATASET_PRAGMA_UNCHECKED`, never a PRAGMA refusal:
+  // the checker could not check it, so it is refused rather than passed to the engine that has no
+  // authorizer (see the fail-closed test below).
+  assert.throws(() => runReadOnlyQuery(p, "SELECT 1 +", { denyPragma: true }), (err) => {
+    assert.notEqual(err.message, DATASET_PRAGMA_REFUSED);
+    assert.equal(err.message, DATASET_PRAGMA_UNCHECKED);
+    return true;
+  });
+});
+
+test("denyPragma fails closed: a pre-parse that fails for any other reason refuses the statement", async () => {
+  const { runReadOnlyQuery, DATASET_PRAGMA_REFUSED, DATASET_PRAGMA_UNCHECKED, _setPreParseFaultForTest } =
+    await import("../servers/shared/sqlite-datasets.js");
+  assert.equal(DATASET_PRAGMA_UNCHECKED, "Statement could not be checked.");
+  assert.notEqual(DATASET_PRAGMA_UNCHECKED, DATASET_PRAGMA_REFUSED);
+  const p = makeDataset(join(DATA, "datasets", "pragma-closed.db"), 2);
+
+  // The finding: a pre-parse failure that is NOT a denial used to be left to better-sqlite3, which then ran
+  // the statement WITHOUT any authorizer check. The two bindings bundle their own SQLite, so if their
+  // parsers ever drift (better-sqlite3 parses a statement node:sqlite does not), that path would run a
+  // `pragma_*` statement unchecked. An injected pre-parse that throws a non-denial error stands in for
+  // exactly that drift: the answer is "could not be checked" — never the engine's own words, never a run.
+  assert.equal(typeof _setPreParseFaultForTest, "function", "the module exports a test-only pre-parse seam");
+  _setPreParseFaultForTest(() => { throw new Error('near "STRICT": syntax error'); });
+  try {
+    let result = null;
+    assert.throws(() => { result = runReadOnlyQuery(p, "SELECT 1 AS n", { denyPragma: true }); }, (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_UNCHECKED);
+      return true;
+    });
+    assert.equal(result, null, "no rows came back from a statement that was never checked");
+
+    // The seam is only the `denyPragma` check's: a caller that did not ask for it never touches the checker,
+    // so the statement still runs.
+    assert.equal(runReadOnlyQuery(p, "SELECT COUNT(*) AS n FROM t").rows[0].n, 2);
+
+    // And it cannot weaken the check: a fault that returns instead of throwing leaves the real pre-parse in
+    // place, so a PRAGMA is still denied.
+    _setPreParseFaultForTest(() => {});
+    assert.throws(() => runReadOnlyQuery(p, "PRAGMA database_list", { denyPragma: true }), (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_REFUSED);
+      return true;
+    });
+  } finally {
+    _setPreParseFaultForTest(null);
+  }
+
+  // A statement the checker cannot PREPARE is refused the same way now: it was never checked, so it is not
+  // handed to better-sqlite3 (the block maps the sentence to `query_failed`).
+  for (const sql of ["SELECT 1 +", "SELECT * FROM no_such_table", "SELECT 1 FROM"]) {
+    assert.throws(() => runReadOnlyQuery(p, sql, { denyPragma: true }), (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_UNCHECKED, sql);
+      return true;
+    }, sql);
+  }
+  // `SELEC 1` never reaches the check: `SELEC` is not a read keyword, so the read-only allowlist refuses it
+  // one step earlier — a refusal all the same, and the reason the block's `SELEC 1` test expects
+  // `query_refused` rather than `query_failed`.
+  assert.throws(() => runReadOnlyQuery(p, "SELEC 1", { denyPragma: true }), (err) => {
+    assert.equal(err.message, "Only read-only queries (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) are allowed.");
+    return true;
+  });
+
+  // A denial keeps its own sentence: the two refusals are told apart, never merged.
+  for (const sql of ["PRAGMA database_list", `SELECT * FROM "pragma_database_list"()`]) {
+    assert.throws(() => runReadOnlyQuery(p, sql, { denyPragma: true }), (err) => {
+      assert.equal(err.message, DATASET_PRAGMA_REFUSED, sql);
+      return true;
+    }, sql);
+  }
+
+  // Multi-statement input stays `Only one statement per query.`: node:sqlite's prepare takes the FIRST
+  // statement and never looks at the tail, so the pre-parse neither denies nor fails, and better-sqlite3's
+  // own multi-statement refusal is what answers. Nothing runs either way — the block's test proves the
+  // table is unchanged.
+  assert.throws(() => runReadOnlyQuery(p, "SELECT 1; DELETE FROM t", { denyPragma: true }), (err) => {
+    assert.equal(err.message, "Only one statement per query.");
+    return true;
+  });
+
+  // An ordinary statement is untouched, and the checker runs again after the seam was restored.
+  assert.equal(runReadOnlyQuery(p, "SELECT COUNT(*) AS n FROM t", { denyPragma: true }).rows[0].n, 2);
+});
+
 // ------------------------------------------------- owner approval, dashboard
 
 async function panelPost(body) {
@@ -302,6 +436,43 @@ test("the GIS geocoder still writes to a database the dashboard created", async 
   const cols = d2.prepare(`PRAGMA table_info("a""b")`).all().map((c) => c.name);
   d2.close();
   assert.deepEqual(cols, ["addr", "lat", "lon"]);
+});
+
+test("a query can be pinned to the dataset file that was checked (dev/ino)", async () => {
+  const { runReadOnlyQueryAsync, DATASET_FILE_CHANGED } = await import("../servers/shared/sqlite-datasets.js");
+  assert.equal(DATASET_FILE_CHANGED, "Dataset file changed since it was checked.");
+  const a = makeDataset(join(DATA, "datasets", "pin-a.db"), 3);
+  const b = makeDataset(join(DATA, "datasets", "pin-b.db"), 7);
+  const pinA = statSync(a);
+  const pinB = statSync(b);
+  assert.notEqual(pinA.ino, pinB.ino, "the two fixtures are different files");
+
+  // The pin of the file that WAS checked answers its rows.
+  const ok = await runReadOnlyQueryAsync(a, "SELECT COUNT(*) AS n FROM t", { expect: { dev: pinA.dev, ino: pinA.ino } });
+  assert.equal(ok.rows[0].n, 3);
+
+  // Another file's dev/ino is refused with that one sentence, and no rows come back with it.
+  let refused = null;
+  await assert.rejects(
+    runReadOnlyQueryAsync(a, "SELECT COUNT(*) AS n FROM t", { expect: { dev: pinB.dev, ino: pinB.ino } }),
+    (err) => { refused = err; assert.equal(err.message, DATASET_FILE_CHANGED); return true; },
+  );
+  assert.equal(refused.rows, undefined);
+
+  // A file REPLACED at the same path after the check is refused as well: the path now holds another inode.
+  const swappedPath = makeDataset(join(DATA, "datasets", "pin-swap.db"), 5);
+  const beforeSwap = statSync(swappedPath);
+  const other = makeDataset(join(DATA, "datasets", "pin-other.db"), 9);
+  renameSync(other, swappedPath);
+  assert.notEqual(statSync(swappedPath).ino, beforeSwap.ino, "the swap moved a new inode into place");
+  await assert.rejects(
+    runReadOnlyQueryAsync(swappedPath, "SELECT COUNT(*) AS n FROM t", { expect: { dev: beforeSwap.dev, ino: beforeSwap.ino } }),
+    /Dataset file changed since it was checked\./,
+  );
+
+  // A caller that passes no pin behaves exactly as before — the swapped file's nine rows included.
+  assert.equal((await runReadOnlyQueryAsync(a, "SELECT COUNT(*) AS n FROM t")).rows[0].n, 3);
+  assert.equal((await runReadOnlyQueryAsync(swappedPath, "SELECT COUNT(*) AS n FROM t")).rows[0].n, 9);
 });
 
 test("a dataset under datasets/ is not writable by the geocoder (managed folder only)", async () => {

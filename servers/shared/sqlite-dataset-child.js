@@ -9,6 +9,11 @@
  * On Linux the parent starts this process under a data-segment limit
  * (prlimit), so one huge value fails here (possibly aborting this process)
  * instead of growing it.
+ *
+ * A `denyPragma` job makes `runReadOnlyQuery` load `node:sqlite` (the one engine
+ * with an authorizer) to refuse a statement that uses a PRAGMA; the parent also
+ * starts this process with `--disable-warning=ExperimentalWarning` so that
+ * import's ExperimentalWarning never reaches a log. Nothing else is silenced.
  */
 import { runReadOnlyQuery, readDatasetSchema } from "./sqlite-datasets.js";
 
@@ -17,7 +22,12 @@ process.once("message", (job) => {
   try {
     const result = job && job.op === "schema"
       ? readDatasetSchema(job.path)
-      : runReadOnlyQuery(job.path, job.sql, { maxRows: job.maxRows, maxBytes: job.maxBytes });
+      : runReadOnlyQuery(job.path, job.sql, {
+        maxRows: job.maxRows,
+        maxBytes: job.maxBytes,
+        expect: job.expect,
+        denyPragma: job.denyPragma,
+      });
     reply = { ok: true, result };
   } catch (err) {
     reply = { ok: false, error: err && err.message ? err.message : String(err) };

@@ -45,6 +45,7 @@ import { chartBlock } from "./present/chart.js";
 import { mapBlock } from "./present/map.js";
 import { tableBlock } from "./present/table.js";
 import { textBlock } from "./present/text.js";
+import { datasetBlock } from "./sources/dataset.js";
 import { httpCsvBlock } from "./sources/http-csv.js";
 import { httpJsonBlock } from "./sources/http-json.js";
 import { mailAlertsBlock } from "./sources/mail-alerts.js";
@@ -97,6 +98,7 @@ const REGISTERED = [
   rssBlock,
   mailAlertsBlock,
   workspaceFileBlock,
+  datasetBlock,
   // Shape blocks: they only select or arrange items a source already produced.
   filterBlock,
   sortBlock,
