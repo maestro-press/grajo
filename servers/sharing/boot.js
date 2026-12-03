@@ -34,7 +34,7 @@ import { PROFILE_SUBTYPE, handleProfileMessage, applyPeerProfile, readLocalProfi
 import { installBirdAvatarHooks } from "./profile-avatar.js";
 import { TRUSTED_PEER_SQL } from "../shared/peer-trust.js";
 import { wireContactBinding } from "./contact-binding.js";
-import { crowIdMatchesKey } from "./identity.js";
+import { crowIdMatchesKey, verify, inviteAcceptedCanonical } from "./identity.js";
 import { isPeerLineOverCap } from "./peer-manager.js";
 import { importedShareSource } from "../shared/summary-source.js";
 import { handleC2cFrame } from "./c2c/receive.js";
@@ -344,6 +344,15 @@ async function ackHandshake(nostrManager, senderPubkey, event, db) {
  * (I4 self-heal: a lost first ack re-heals when the inviter restarts and
  * re-sees the retried event). NOT on "expired" and NOT on the auth-fail bail.
  * `event` is optional (legacy callers) — no event means no ack, guarded.
+ *
+ * A payload carrying a `sigv` or a `sig` key is a signed acceptance and is
+ * signature-checked before anything is stored (its ed25519 key, the inviteId
+ * and this instance as the addressed inviter): it must carry exactly `sigv: 1`
+ * and a signature that verifies. Any other version marker — a newer Crow's
+ * `sigv: 2`, or a `sig` with no version — is refused, so an unknown shape is
+ * never read as an unsigned (older Crow) acceptance. A refused payload is
+ * silent exactly like the refusals above. Only a payload carrying neither key
+ * proceeds as before.
  */
 export async function handleInviteAccepted(db, managers, payload, senderPubkey, event) {
   try {
@@ -352,6 +361,33 @@ export async function handleInviteAccepted(db, managers, payload, senderPubkey, 
     // secp key must equal the event's cryptographically-bound pubkey, else a
     // stranger could forge an invite_accepted to promote/hijack a gated contact.
     if (normalizePubkey(payload.secp256k1Pub) !== normalizePubkey(senderPubkey)) return;
+
+    // A signed acceptance is checked before anything is stored. Either marker
+    // makes the payload signed, so an unknown version (a newer `sigv`, or a
+    // `sig` with no `sigv`) is refused rather than read as an unsigned payload:
+    // the version must be exactly 1 and the signature must verify over the
+    // canonical form addressed to THIS instance. That makes the keys, the
+    // inviteId and the addressed inviter verifiable rather than self-asserted.
+    // Only a payload with neither marker (an older Crow) proceeds as before.
+    const hasSigMarker = Object.prototype.hasOwnProperty.call(payload, "sigv")
+      || Object.prototype.hasOwnProperty.call(payload, "sig");
+    if (hasSigMarker) {
+      if (payload.sigv !== 1) return;
+      const ownCrowId = managers?.identity?.crowId;
+      if (typeof ownCrowId !== "string" || !ownCrowId) return;
+      if (!crowIdMatchesKey(payload.crowId, payload.ed25519Pub)) return;
+      let sigValid = false;
+      try {
+        sigValid = verify(
+          inviteAcceptedCanonical({ ...payload, to: ownCrowId }),
+          payload.sig,
+          payload.ed25519Pub,
+        );
+      } catch {
+        sigValid = false;
+      }
+      if (!sigValid) return;
+    }
 
     // F-BLOCK-1 D4d: silence toward a blocked contact. Resolve BEFORE the
     // replay-hygiene and short-code branches below — BOTH of those ack, and
@@ -718,7 +754,8 @@ export async function deliverPendingShares({ db, peerManager, contact, identityC
 export async function wireNostrReceive(managers) {
   // The handler ladder references ALL of these free names (review round 1
   // critical): handleInviteAccepted uses syncManager/peerManager (boot.js:385),
-  // routeBotRelay + handleInboundRoomEnvelope use identity
+  // and `identity` for a signed acceptance (`sigv`); routeBotRelay +
+  // handleInboundRoomEnvelope use identity
   // (boot.js:477,497), handleIncomingRequest takes the whole `managers`
   // (boot.js:505). Destructuring too few silently breaks invite promotion —
   // the ReferenceError is swallowed by subscribeToIncoming's handled=true
@@ -752,7 +789,7 @@ export async function wireNostrReceive(managers) {
   // Broad incoming subscription (invites, social envelopes, message requests).
   // Ordered after the per-contact loop so relay connections are reused.
   await nostrManager.subscribeToIncoming(async (payload, senderPubkey, event) => {
-    await handleInviteAccepted(db, { syncManager, peerManager, nostrManager }, payload, senderPubkey, event);
+    await handleInviteAccepted(db, { syncManager, peerManager, nostrManager, identity }, payload, senderPubkey, event);
   }, async (subtype, payload, senderPubkey, eventCreatedAt) => {
     console.log(`[sharing] Received crow_social message: ${subtype}`);
     if (subtype === "room_invite" || subtype === "voice_memo" || subtype === "reaction") {

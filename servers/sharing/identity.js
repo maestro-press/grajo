@@ -10,11 +10,12 @@
  * - Safety number computation for contact verification
  */
 
-import { randomBytes, createHash, createHmac, createCipheriv, createDecipheriv, scryptSync } from "node:crypto";
+import { randomBytes, createHash, createCipheriv, createDecipheriv, scryptSync } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, chmodSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDefaultCrowHome, resolveInstanceDataDir } from "../shared/crow-home.js";
+import { LEGACY_UNSIGNED_INVITES_REFUSED_AFTER, legacyUnsignedInviteAllowed } from "./invite-legacy.js";
 import * as ed from "@noble/ed25519";
 import { sha512 } from "@noble/hashes/sha512";
 import { hkdf } from "@noble/hashes/hkdf";
@@ -387,8 +388,14 @@ export function parseBotInviteCode(code) {
 
 /**
  * Generate a single-use invite code with 24h expiry.
- * Format: <crowId>.<payload>.<hmac>
- * Payload: base64url({ ed25519Pub, secp256k1Pub, expires[, inviteId] })
+ * Format: <crowId>.<payload>.<ed25519 signature>
+ * Payload: base64url({ ed25519Pub, secp256k1Pub, crowId, expires[, inviteId], sv: 1 })
+ *
+ * The payload is signed with the sender's ed25519 private key, so a recipient
+ * can verify every key in it: the embedded ed25519 pubkey is bound to the
+ * crowId, and the signature also covers the secp256k1 pubkey and the expiry.
+ * The three-part shape is unchanged, so an older Crow — whose parser ignores
+ * the third part — still reads the code.
  *
  * opts.inviteId (string, optional) — additive; when present, echoes through
  * parseInviteCode for short-code single-use ledger tracking (P2/C2).
@@ -408,13 +415,13 @@ export function generateInviteCode(identity, opts = {}) {
     expires,
   };
   if (typeof opts.inviteId === "string" && opts.inviteId) payloadObj.inviteId = String(opts.inviteId);
+  // Marker for the signed payload shape: its presence is what makes a parser
+  // require a valid signature instead of falling back to the unsigned path.
+  payloadObj.sv = 1;
   const payload = Buffer.from(JSON.stringify(payloadObj)).toString("base64url");
+  const signature = sign(payload, identity.ed25519Priv);
 
-  const hmac = createHmac("sha256", identity.ed25519Priv)
-    .update(payload)
-    .digest("base64url");
-
-  return `${identity.crowId}.${payload}.${hmac}`;
+  return `${identity.crowId}.${payload}.${signature}`;
 }
 
 /**
@@ -428,30 +435,87 @@ export function crowIdMatchesKey(crowId, ed25519Hex) {
   return computeCrowId(Buffer.from(ed25519Hex, "hex")) === crowId;
 }
 
+/** The one refusal for an invite whose signature is absent or does not verify. */
+const INVITE_SIGNATURE_INVALID = "Invite code signature is missing or invalid";
+
+/**
+ * The canonical string an `invite_accepted` acceptance signs. The key order is
+ * fixed so the sender and the recipient build exactly the same bytes; `to` is
+ * the inviter's Crow ID, which binds the acceptance to the instance it was
+ * addressed to.
+ */
+export function inviteAcceptedCanonical({ crowId, ed25519Pub, secp256k1Pub, inviteId, to } = {}) {
+  return JSON.stringify({
+    v: 1,
+    type: "invite_accepted",
+    crowId,
+    ed25519Pub,
+    secp256k1Pub,
+    inviteId: inviteId ?? null,
+    to,
+  });
+}
+
 /**
  * Parse and validate an invite code.
  * Returns the sender's public keys or throws on invalid/expired.
+ *
+ * A payload carrying `sv: 1` is signature-checked: the third part must be a
+ * 128-hex ed25519 signature over the payload text, verified against the
+ * payload's own ed25519 pubkey. A code that carries `sv` but does not verify is
+ * refused — it is never treated as an unsigned (legacy) code. The version
+ * marker is strict: any `sv` value other than the number 1 (a newer Crow's
+ * `sv: 2`, a string `"1"`) is refused with the same message, so a shape this
+ * parser does not know can never be read as an unsigned invite. Only a payload
+ * with NO `sv` key is a legacy unsigned invite: accepted while the
+ * compatibility window is open (`./invite-legacy.js`), refused once it has
+ * closed.
+ *
+ * `options.now` and `options.refusedAfter` override the clock and the window
+ * cutoff for tests; each defaults to the module's own value.
  */
-export function parseInviteCode(code) {
+export function parseInviteCode(code, options = {}) {
+  const now = Number.isFinite(options?.now) ? options.now : Date.now();
+  const refusedAfter = options && "refusedAfter" in options
+    ? options.refusedAfter
+    : LEGACY_UNSIGNED_INVITES_REFUSED_AFTER;
+
   const parts = code.split(".");
   if (parts.length !== 3) throw new Error("Invalid invite code format");
 
-  const [crowIdPart, payload] = parts;
+  const [crowIdPart, payload, signature] = parts;
   const data = JSON.parse(Buffer.from(payload, "base64url").toString());
 
   if (data.crowId !== `${crowIdPart}`) {
     throw new Error("Invite code Crow ID mismatch");
   }
 
-  if (Date.now() > data.expires) {
+  if (now > data.expires) {
     throw new Error("Invite code has expired");
   }
 
-  // Verify HMAC using the sender's public key
-  // (We can't verify HMAC without private key — the HMAC provides tamper protection
-  // for the sender's own code. Recipients validate by checking the crowId matches the pubkey.)
+  // The embedded ed25519 pubkey must still derive the Crow ID; this runs for
+  // both payload shapes, before the signature is checked.
   if (!crowIdMatchesKey(data.crowId, data.ed25519Pub)) {
     throw new Error("Invite code public key does not match Crow ID");
+  }
+
+  const carriesVersion = Object.prototype.hasOwnProperty.call(data, "sv");
+  if (carriesVersion && data.sv !== 1) throw new Error(INVITE_SIGNATURE_INVALID);
+  const signed = carriesVersion;
+  if (signed) {
+    if (typeof signature !== "string" || !/^[0-9a-fA-F]{128}$/.test(signature)) {
+      throw new Error(INVITE_SIGNATURE_INVALID);
+    }
+    let valid = false;
+    try {
+      valid = verify(payload, signature, data.ed25519Pub);
+    } catch {
+      valid = false;
+    }
+    if (!valid) throw new Error(INVITE_SIGNATURE_INVALID);
+  } else if (!legacyUnsignedInviteAllowed(now, refusedAfter)) {
+    throw new Error(INVITE_SIGNATURE_INVALID);
   }
 
   return {
@@ -459,6 +523,7 @@ export function parseInviteCode(code) {
     ed25519Pubkey: data.ed25519Pub,
     secp256k1Pubkey: data.secp256k1Pub,
     inviteId: data.inviteId,
+    signed,
   };
 }
 

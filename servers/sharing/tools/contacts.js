@@ -8,7 +8,7 @@
 import { z } from "zod";
 import { randomUUID } from "crypto";
 import { isKioskActive, kioskBlockedResponse } from "../../shared/kiosk-guard.js";
-import { generateInviteCode, parseInviteCode, computeSafetyNumber } from "../identity.js";
+import { generateInviteCode, parseInviteCode, computeSafetyNumber, sign, inviteAcceptedCanonical } from "../identity.js";
 import { upsertFullContact } from "../contact-promote.js";
 import { acceptBotInvite } from "../accept-bot-invite.js";
 import { readLocalProfile } from "../peer-profile.js";
@@ -24,11 +24,12 @@ import { recordShortInvite } from "../shortcode-ledger.js";
  * Core of "accept an invite and pair with the peer it names." VERBATIM
  * extraction of the former crow_accept_invite handler body (from `const peer =
  * parseInviteCode…` through the success return) — see the P2/C2 plan's Task 3
- * Interfaces. The ONLY two deltas from that inherited body: (a) the
- * acceptancePayload gains `...(peer.inviteId ? { inviteId: peer.inviteId } :
- * {})` so the short-code single-use ledger can consume the token; (b) nothing
- * else — same `{ content: [...] }` shapes, same control flow, same error
- * surface. Module-level (not a closure over registerContactsTools) so both
+ * Interfaces. The deltas from that inherited body: (a) the acceptancePayload
+ * gains `...(peer.inviteId ? { inviteId: peer.inviteId } : {})` so the
+ * short-code single-use ledger can consume the token; (b) the payload also
+ * carries `sigv`/`sig` — an ed25519 signature over the canonical acceptance, so
+ * the inviter can verify every field in it; (c) nothing else — same
+ * `{ content: [...] }` shapes, same control flow, same error surface. Module-level (not a closure over registerContactsTools) so both
  * crow_accept_invite and crow_accept_short_invite can share it; the
  * previously-in-closure collaborators are passed explicitly instead.
  */
@@ -71,6 +72,19 @@ async function acceptInviteCore({ invite_code, display_name }, { db, identity, s
     // is user-level; per-instance overrides of profile_* keys are intentionally inert.
     // 2026-09-08 §4.2: the picture rides beside the name, validated, omitted when unset.
     const self = await readLocalProfile(db);
+    // Signed acceptance: the canonical form (fixed key order) covers our keys,
+    // the invite we are answering, and the inviter it is addressed to, so the
+    // inviter can verify every field instead of trusting it.
+    const acceptanceSig = sign(
+      inviteAcceptedCanonical({
+        crowId: identity.crowId,
+        ed25519Pub: identity.ed25519Pubkey,
+        secp256k1Pub: identity.secp256k1Pubkey,
+        inviteId: peer.inviteId ?? null,
+        to: peer.crowId,
+      }),
+      identity.ed25519Priv,
+    );
     const acceptancePayload = JSON.stringify({
       type: "invite_accepted",
       crowId: identity.crowId,
@@ -79,6 +93,8 @@ async function acceptInviteCore({ invite_code, display_name }, { db, identity, s
       ...(peer.inviteId ? { inviteId: peer.inviteId } : {}),
       ...(self.displayName ? { displayName: self.displayName } : {}),
       ...(self.avatar ? { avatar: self.avatar } : {}),
+      sigv: 1,
+      sig: acceptanceSig,
     });
     await nostrManager.sendInviteAccepted(
       { id: contactId, secp256k1_pubkey: peer.secp256k1Pubkey },
