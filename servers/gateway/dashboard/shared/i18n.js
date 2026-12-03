@@ -4519,6 +4519,7 @@ export const translations = {
   "perch.attachFile": { en: "Attach image", es: "Adjuntar imagen" },
   "perch.fileQueued": { en: "Image attached to the next message.", es: "Imagen adjunta al siguiente mensaje." },
   "perch.fileFailed": { en: "The image did not upload.", es: "La imagen no se subió." },
+  "perch.photoTooLarge": { en: "That photo was too large to send to {bot}. Try a smaller copy.", es: "Esa foto era demasiado grande para enviarla a {bot}. Prueba con una copia más pequeña." },
   "perch.newSession": { en: "New session", es: "Nueva sesión" },
   "perch.newSessionBot": { en: "Bot", es: "Bot" },
   "perch.newSessionModel": { en: "Model", es: "Modelo" },

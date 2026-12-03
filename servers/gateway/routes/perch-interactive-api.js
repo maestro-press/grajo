@@ -381,26 +381,36 @@ function parseCardId(body) {
   return Number.isInteger(n) ? n : null;
 }
 
-/** POST /interactive/:sid/message + /bots/:id/dispatch's turn-1 note both
- * carry an optional `images` array — normalizes `{mime, data_b64}` wire
- * objects into pi's own ImageContent shape (`{type:"image", data, mimeType}`
- * — see scripts/pi-bots/gateways/base.mjs downloadImages()) and drops (never
- * throws on) anything malformed or over cap, same best-effort discipline
- * downloadImages itself uses for a bad attachment. */
-function normalizeMessageImages(raw) {
-  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+/** POST /interactive/:sid/message carries an optional `images` array —
+ * normalizes `{mime, data_b64}` wire objects into pi's own ImageContent shape
+ * (`{type:"image", data, mimeType}` — see scripts/pi-bots/gateways/base.mjs
+ * downloadImages()) and drops (never throws on) anything malformed or over
+ * cap, same best-effort discipline downloadImages itself uses for a bad
+ * attachment.
+ *
+ * It also COUNTS what it dropped. The caps stay exactly as they were, but a
+ * silent drop is how a 2.65 MB phone photo reached the bot as text only with
+ * no notice to the owner: the routes put the count on their response as
+ * `images_dropped`, and the clients say so. Every entry that did not become an
+ * image is one drop — malformed, past the count cap, or over the byte cap.
+ *
+ * @returns {{images: object[]|undefined, dropped: number}}
+ */
+export function normalizeMessageImages(raw) {
+  if (!Array.isArray(raw) || raw.length === 0) return { images: undefined, dropped: 0 };
   const out = [];
+  let dropped = Math.max(0, raw.length - IMAGE_MESSAGE_CAP);
   for (const item of raw.slice(0, IMAGE_MESSAGE_CAP)) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object") { dropped++; continue; }
     const mime = typeof item.mime === "string" ? item.mime : "";
     const b64 = typeof item.data_b64 === "string" ? item.data_b64 : "";
-    if (!mime || !b64) continue;
+    if (!mime || !b64) { dropped++; continue; }
     let buf;
-    try { buf = Buffer.from(b64, "base64"); } catch { continue; }
-    if (!buf.length || buf.length > IMAGE_MESSAGE_BYTES_CAP) continue;
+    try { buf = Buffer.from(b64, "base64"); } catch { dropped++; continue; }
+    if (!buf.length || buf.length > IMAGE_MESSAGE_BYTES_CAP) { dropped++; continue; }
     out.push({ type: "image", data: buf.toString("base64"), mimeType: mime });
   }
-  return out.length ? out : undefined;
+  return { images: out.length ? out : undefined, dropped };
 }
 
 // loadBotRow and loadGiveTarget ("Give to…" target check) live in board/offer-service.js, which
@@ -725,7 +735,7 @@ export default function perchInteractiveApiRouter(dashboardAuth, { engine = getI
     // Track 3 Task 9: images the drawer attached via POST .../files, sent on
     // the NEXT message (see normalizeMessageImages' doc — pi's own
     // ImageContent shape, threaded verbatim to promptTurn).
-    const images = normalizeMessageImages(body.images);
+    const { images, dropped: imagesDropped } = normalizeMessageImages(body.images);
     // Card offers (redesign P5): the bot learns of a card made from its offer from ONE fixed
     // gateway line ahead of its next turn's prompt, never bot-chosen text. Each offer's line is
     // claimed (note_delivered_at) before it is prefixed, so it goes out once; a turn that never
@@ -761,7 +771,14 @@ export default function perchInteractiveApiRouter(dashboardAuth, { engine = getI
       const lines = [...secretLines.map((l) => "[Crow] " + l), ...notes.lines, ...stagedLines.map((l) => "[Crow] " + l)];
       const text = lines.length ? lines.join("\n") + "\n\n" + incoming.text : incoming.text;
       const result = await eng.message(sid, text, images, { principal });
-      res.status(202).json({ turnId: result.turnId, removed: incoming.removed });
+      // The count rides ONLY when something was left out: a clean send keeps
+      // the exact response shape it always had, and the clients show the
+      // "too large" sentence only when this key is present and non-zero.
+      res.status(202).json({
+        turnId: result.turnId,
+        removed: incoming.removed,
+        ...(imagesDropped > 0 ? { images_dropped: imagesDropped } : {}),
+      });
     } catch (err) {
       returnSecretNotes(sid, secretLines);
       returnStagedNotes(sid, stagedLines);

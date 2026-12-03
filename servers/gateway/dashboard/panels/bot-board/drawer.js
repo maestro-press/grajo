@@ -131,6 +131,128 @@ export function birdDrawerJs(lang) {
   };
   var BD_ON_DEMAND='${tJs("botboard.bdModelOnDemand", lang)}';
   var BD_UNAVAILABLE='${tJs("botboard.bdModelUnavailable", lang)}';
+  // Photo attachments (photo-size brief): the message route caps an inline
+  // image at 2 MiB post-decode and used to drop the rest silently. The same
+  // browser-side shrink client.js does: long edge 2048 @ 0.85, one retry at
+  // 1600 @ 0.8, HEIC/HEIF always re-encoded, an image still over the cap never
+  // queued.
+  var BD_PHOTO_TOO_LARGE='${tJs("perch.photoTooLarge", lang)}';
+  var BD_PHOTO_LIMIT=2*1024*1024;
+  var BD_PHOTO_EDGE=2048, BD_PHOTO_QUALITY=0.85;
+  var BD_PHOTO_RETRY_EDGE=1600, BD_PHOTO_RETRY_QUALITY=0.8;
+
+  function bdPhotoTooLargeNote(){
+    return BD_PHOTO_TOO_LARGE.split('{bot}').join(String(bd.botName||bd.botId||''));
+  }
+  function bdPhotoIsHeic(file){
+    var mime=String((file&&file.type)||'').toLowerCase();
+    var name=String((file&&file.name)||'').toLowerCase();
+    if(mime==='image/heic'||mime==='image/heif') return true;
+    if(mime) return false;              // a stated mime decides on its own
+    return /\\.heic$/.test(name)||/\\.heif$/.test(name);
+  }
+  // A Blob/File as bare base64 — the payload the routes take.
+  function bdPhotoRead(blob){
+    return new Promise(function(resolve){
+      var reader=new FileReader();
+      reader.onload=function(){ resolve(String(reader.result||'').split(',')[1]||''); };
+      reader.onerror=function(){ resolve(''); };
+      reader.readAsDataURL(blob);
+    });
+  }
+  function bdPhotoDecodeByImage(file){
+    return new Promise(function(resolve,reject){
+      var url=(typeof URL!=='undefined'&&URL.createObjectURL)?URL.createObjectURL(file):null;
+      if(!url){ reject(new Error('no decoder')); return; }
+      var img=new Image();
+      img.onload=function(){ try{ URL.revokeObjectURL(url); }catch(e){} resolve(img); };
+      img.onerror=function(){ try{ URL.revokeObjectURL(url); }catch(e){} reject(new Error('undecodable')); };
+      img.src=url;
+    });
+  }
+  // createImageBitmap first (it takes the File directly), the object URL
+  // second. The EXIF orientation is asked for EXPLICITLY: a decoder that only
+  // applies the tag when told to would hand back a sideways bitmap and the
+  // re-encode below would bake that rotation in. A browser that does not know
+  // the option throws or rejects, which is what the fallback here is for.
+  function bdPhotoDecode(file){
+    if(typeof createImageBitmap!=='function') return bdPhotoDecodeByImage(file);
+    return Promise.resolve().then(function(){ return createImageBitmap(file,{imageOrientation:'from-image'}); })
+      .catch(function(){ return bdPhotoDecodeByImage(file); });
+  }
+  // Draw at edge px across the LONG side (never upscaling), re-encode as JPEG.
+  function bdPhotoEncode(img,edge,quality){
+    return new Promise(function(resolve){
+      var w=img.width||img.naturalWidth||0, h=img.height||img.naturalHeight||0;
+      if(!w||!h){ resolve(null); return; }
+      var scale=Math.min(1,edge/Math.max(w,h));
+      var canvas=document.createElement('canvas');
+      canvas.width=Math.max(1,Math.round(w*scale));
+      canvas.height=Math.max(1,Math.round(h*scale));
+      var ctx=canvas.getContext?canvas.getContext('2d'):null;
+      if(!ctx||typeof canvas.toBlob!=='function'){ resolve(null); return; }
+      // JPEG has no alpha: white first, so a transparent PNG is not black.
+      ctx.fillStyle='#ffffff';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      canvas.toBlob(function(blob){
+        if(!blob){ resolve(null); return; }
+        bdPhotoRead(blob).then(function(b64){
+          // reencoded: a JPEG this canvas drew, not the file as it arrived —
+          // bdPhotoUploadName names the upload accordingly.
+          resolve(b64?{mime:'image/jpeg',data_b64:b64,size:blob.size,image:true,reencoded:true}:null);
+        });
+      },'image/jpeg',quality);
+    });
+  }
+  // What the upload AND the queued inline image both use (see client.js's
+  // prepareUpload): {mime,data_b64,size,image}, or {tooLarge:true} /
+  // {undecodable:true} when nothing may be queued.
+  function bdPrepareUpload(file){
+    var heic=bdPhotoIsHeic(file);
+    var isImage=/^image\\//.test(String((file&&file.type)||''))||heic;
+    if(!isImage){
+      return bdPhotoRead(file).then(function(b64){
+        return {mime:file.type||'',data_b64:b64,size:file.size||0,image:false};
+      });
+    }
+    // Already inside the cap and not a HEIC: nothing to shrink, so nothing is
+    // decoded — a small PNG screenshot stays a PNG. HEIC/HEIF is always
+    // decoded and re-encoded (a model will not take it).
+    if(!heic&&(file.size||0)<=BD_PHOTO_LIMIT){
+      return bdPhotoRead(file).then(function(b64){
+        return {mime:file.type||'',data_b64:b64,size:file.size||0,image:true};
+      });
+    }
+    return bdPhotoDecode(file).then(function(img){
+      return bdPhotoEncode(img,BD_PHOTO_EDGE,BD_PHOTO_QUALITY).then(function(first){
+        if(first&&first.size<=BD_PHOTO_LIMIT) return first;
+        return bdPhotoEncode(img,BD_PHOTO_RETRY_EDGE,BD_PHOTO_RETRY_QUALITY).then(function(second){
+          return (second&&second.size<=BD_PHOTO_LIMIT)?second:{tooLarge:true};
+        });
+      });
+    }).catch(function(){
+      if(bdPhotoIsHeic(file)) return {undecodable:true};
+      if((file.size||0)<=BD_PHOTO_LIMIT){
+        return bdPhotoRead(file).then(function(b64){
+          return {mime:file.type||'',data_b64:b64,size:file.size||0,image:true};
+        });
+      }
+      return {tooLarge:true};
+    });
+  }
+  // The name a prepared upload goes up under: the bytes of a re-encoded photo
+  // ARE a JPEG now, so IMG_1.heic must not land on disk wearing a .heic it no
+  // longer is — original base name, extension replaced by ".jpg" (no
+  // extension: one appended). Anything not re-encoded (an image that already
+  // fit, a non-image) keeps exactly the name it arrived with.
+  function bdPhotoUploadName(file,prep){
+    var name=String((file&&file.name)||'');
+    if(!prep||!prep.reencoded) return name;
+    var dot=name.lastIndexOf('.');
+    var base=(dot>0)?name.slice(0,dot):name;
+    return base+'.jpg';
+  }
 
   function bdBlank(){
     return {sid:null,botId:null,botName:null,threadId:null,cardId:null,
@@ -394,24 +516,32 @@ export function birdDrawerJs(lang) {
     var file=bdFileInputEl.files&&bdFileInputEl.files[0];
     bdFileInputEl.value='';
     if(!file||!bd.sid) return;
+    bdAttachFile(file);
+  };
+  // The attach itself, named to its own function so its failure path can be
+  // exercised on its own (the handler above is a closure over the DOM input).
+  function bdAttachFile(file){
     var mySid=bd.sid;
-    var reader=new FileReader();
-    reader.onload=function(){
+    bdPrepareUpload(file).then(function(prep){
       if(bd.sid!==mySid) return;
-      var result=String(reader.result||'');
-      var comma=result.indexOf(',');
-      var b64=comma>=0?result.slice(comma+1):result;
-      perchApi('POST','/interactive/'+encodeURIComponent(bd.sid)+'/files',{name:file.name,data_b64:b64}).then(function(r){
+      if(!prep||prep.undecodable){ crowToast('${tJs("botboard.bdUploadFailed", lang)}',{type:'error'}); return; }
+      if(prep.tooLarge){ crowToast(bdPhotoTooLargeNote(),{type:'error'}); return; }
+      perchApi('POST','/interactive/'+encodeURIComponent(bd.sid)+'/files',{name:bdPhotoUploadName(file,prep),data_b64:prep.data_b64}).then(function(r){
         if(bd.sid!==mySid) return;
         if(r.ok){
-          if(/^image\\//.test(file.type)) bd.uploads.push({mime:file.type,data_b64:b64,name:file.name});
+          if(prep.image) bd.uploads.push({mime:prep.mime,data_b64:prep.data_b64,name:file.name});
           bdAppendNote('','${tJs("botboard.bdFileUploaded", lang)}'+' '+file.name);
           bdRenderFilesQueue();
         } else { crowToast((r.j&&r.j.error)||'${tJs("botboard.bdUploadFailed", lang)}',{type:'error'}); }
       }).catch(function(){ if(bd.sid===mySid) crowToast('${tJs("botboard.bdUploadFailed", lang)}',{type:'error'}); });
-    };
-    reader.readAsDataURL(file);
-  };
+    }).catch(function(){
+      // Nothing here may fail quietly: an unexpected throw anywhere on the
+      // chain (a FileReader that cannot even be constructed, a request that
+      // rejects instead of answering) says so in the line a failed upload has
+      // always used — still only for the session that asked.
+      if(bd.sid===mySid) crowToast('${tJs("botboard.bdUploadFailed", lang)}',{type:'error'});
+    });
+  }
 
   // ---- outputs/<sid>/<rel> links + inline images in bot text/reply (ported
   // from the workspace confinement contract routes/perch-interactive-api.js
@@ -971,6 +1101,9 @@ export function birdDrawerJs(lang) {
     bd.uploads=[];
     bdRenderFilesQueue();
     perchApi('POST','/interactive/'+encodeURIComponent(bd.sid)+'/message',body).then(function(r){
+      // Photo-size brief: the route says how many attached images it had to
+      // leave out, so an over-limit photo is never lost without a word.
+      if(r.ok&&r.j&&r.j.images_dropped>0) bdAppendNote('warn',bdPhotoTooLargeNote());
       if(!r.ok){
         bdSetTurnInFlight(false);
         // Strand 2: a tool-budget refusal carries the engine's sentence (the

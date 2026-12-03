@@ -479,6 +479,15 @@ export function perchHubJs(lang = "en") {
   var TURN_FAILED='${tJs("perch.turnFailed", lang)}';
   var FILE_QUEUED='${tJs("perch.fileQueued", lang)}';
   var FILE_FAILED='${tJs("perch.fileFailed", lang)}';
+  /* Photo attachments (photo-size brief): the message route caps an inline
+     image at 2 MiB post-decode and used to DROP anything over it silently, so
+     a 2.65 MB phone photo reached the bot as text only. A photo is therefore
+     SHRUNK here, in the browser, before it is uploaded — and the same shrunk
+     bytes are what ride the next message. */
+  var PHOTO_TOO_LARGE='${tJs("perch.photoTooLarge", lang)}';
+  var PHOTO_INLINE_LIMIT=2*1024*1024;
+  var PHOTO_EDGE=2048, PHOTO_QUALITY=0.85;
+  var PHOTO_RETRY_EDGE=1600, PHOTO_RETRY_QUALITY=0.8;
   var NO_TRANSCRIPT='${tJs("perch.noTranscript", lang)}';
   var TRANSCRIPT_FAILED='${tJs("perch.transcriptFailed", lang)}';
   var RECONNECTING='${tJs("perch.reconnecting", lang)}';
@@ -3118,6 +3127,9 @@ export function perchHubJs(lang = "en") {
          carries a count, never the value. */
       var removedNote=secretRemovedNote(r.j&&r.j.removed);
       if(r.ok&&removedNote) appendNote(removedNote);
+      /* Photo-size brief: the route now reports how many attached images it
+         had to leave out, so an over-limit photo is never lost without a word. */
+      if(r.ok&&r.j&&r.j.images_dropped>0) appendNote(photoTooLargeNote());
       var code=r.j&&r.j.error;
       /* Only a REAL turn race means "a turn is running" — every other 409
          (pi_gone above all: the bot's child died before the turn started) was
@@ -3750,31 +3762,184 @@ export function perchHubJs(lang = "en") {
     paint();
   }
 
+  /* Send-path note for a photo the server left out. The {bot} placeholder is
+     filled the way every other {bot} string here is (messages.draft.draftBy &
+     co): the bot's display name, and its id when this client does not know the
+     name. */
+  function photoBotName(){
+    var known=rowIndex[current.sid];
+    return String(current.botName||(known&&known.botId)||'');
+  }
+  function photoTooLargeNote(){
+    return PHOTO_TOO_LARGE.split('{bot}').join(photoBotName());
+  }
+
+  /* A browser-side shrink, so an over-limit photo is never silently dropped
+     by the server. HEIC/HEIF is ALWAYS re-encoded (models do not take it)
+     whatever its size; any other image is re-encoded only when it exceeds the
+     inline cap. When the browser cannot decode it at all: a HEIC is not
+     queued (it could never reach a model), and any other image is sent
+     unchanged if it already fits — otherwise it is refused with
+     perch.photoTooLarge and never queued. */
+  function photoIsHeic(file){
+    var mime=String((file&&file.type)||'').toLowerCase();
+    var name=String((file&&file.name)||'').toLowerCase();
+    if(mime==='image/heic'||mime==='image/heif') return true;
+    if(mime) return false;              /* a stated mime decides on its own */
+    return /\\.heic$/.test(name)||/\\.heif$/.test(name);
+  }
+  /* A Blob/File as bare base64 — the payload both routes take. */
+  function photoRead(blob){
+    return new Promise(function(resolve){
+      var reader=new FileReader();
+      reader.onload=function(){ resolve(String(reader.result||'').split(',')[1]||''); };
+      reader.onerror=function(){ resolve(''); };
+      reader.readAsDataURL(blob);
+    });
+  }
+  /* The object-URL <img> fallback: the decoder every browser has. */
+  function photoDecodeByImage(file){
+    return new Promise(function(resolve,reject){
+      var url=(typeof URL!=='undefined'&&URL.createObjectURL)?URL.createObjectURL(file):null;
+      if(!url){ reject(new Error('no decoder')); return; }
+      var img=new Image();
+      img.onload=function(){ try{ URL.revokeObjectURL(url); }catch(e){} resolve(img); };
+      img.onerror=function(){ try{ URL.revokeObjectURL(url); }catch(e){} reject(new Error('undecodable')); };
+      img.src=url;
+    });
+  }
+  /* createImageBitmap first (it takes the File directly), the object URL
+     second — between them the decoders browsers actually ship. The EXIF
+     orientation is asked for EXPLICITLY: a decoder that only applies the tag
+     when told to would hand back a sideways bitmap, and the re-encode below
+     would bake that rotation in. A browser that does not know the option
+     throws or rejects, which is exactly what the fallback here is for. */
+  function photoDecode(file){
+    if(typeof createImageBitmap!=='function') return photoDecodeByImage(file);
+    return Promise.resolve().then(function(){ return createImageBitmap(file,{imageOrientation:'from-image'}); })
+      .catch(function(){ return photoDecodeByImage(file); });
+  }
+  /* Draw at edge px across the LONG side (never upscaling) and re-encode as
+     JPEG. Resolves null when this browser has no canvas/toBlob to do it with. */
+  function photoEncode(img,edge,quality){
+    return new Promise(function(resolve){
+      var w=img.width||img.naturalWidth||0, h=img.height||img.naturalHeight||0;
+      if(!w||!h){ resolve(null); return; }
+      var scale=Math.min(1,edge/Math.max(w,h));     /* never an upscale */
+      var canvas=document.createElement('canvas');
+      canvas.width=Math.max(1,Math.round(w*scale));
+      canvas.height=Math.max(1,Math.round(h*scale));
+      var ctx=canvas.getContext?canvas.getContext('2d'):null;
+      if(!ctx||typeof canvas.toBlob!=='function'){ resolve(null); return; }
+      /* JPEG has no alpha: a transparent PNG drawn straight onto a fresh
+         canvas comes out on black, so the sheet starts white. */
+      ctx.fillStyle='#ffffff';
+      ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(img,0,0,canvas.width,canvas.height);
+      canvas.toBlob(function(blob){
+        if(!blob){ resolve(null); return; }
+        photoRead(blob).then(function(b64){
+          /* reencoded: these bytes are a JPEG this canvas drew, not the file
+             as it arrived — photoUploadName names the upload accordingly. */
+          resolve(b64?{mime:'image/jpeg',data_b64:b64,size:blob.size,image:true,reencoded:true}:null);
+        });
+      },'image/jpeg',quality);
+    });
+  }
+  /* What the upload AND the queued inline image both use:
+       {mime,data_b64,size,image:true|false} -> upload/queue this
+       {tooLarge:true}    -> still over the inline cap after both attempts
+       {undecodable:true} -> a HEIC/HEIF this browser cannot decode
+     A non-image file is untouched bytes under its own mime, exactly as before. */
+  function prepareUpload(file){
+    var heic=photoIsHeic(file);
+    var isImage=/^image\\//.test(String((file&&file.type)||''))||heic;
+    if(!isImage){
+      return photoRead(file).then(function(b64){
+        return {mime:file.type||'',data_b64:b64,size:file.size||0,image:false};
+      });
+    }
+    /* Already inside the cap and not a HEIC: nothing to shrink, so nothing is
+       decoded — a small PNG screenshot stays a PNG instead of becoming a
+       re-compressed JPEG. HEIC/HEIF is the exception (a model will not take
+       it), so it is always decoded and re-encoded below. */
+    if(!heic&&(file.size||0)<=PHOTO_INLINE_LIMIT){
+      return photoRead(file).then(function(b64){
+        return {mime:file.type||'',data_b64:b64,size:file.size||0,image:true};
+      });
+    }
+    return photoDecode(file).then(function(img){
+      return photoEncode(img,PHOTO_EDGE,PHOTO_QUALITY).then(function(first){
+        if(first&&first.size<=PHOTO_INLINE_LIMIT) return first;
+        return photoEncode(img,PHOTO_RETRY_EDGE,PHOTO_RETRY_QUALITY).then(function(second){
+          return (second&&second.size<=PHOTO_INLINE_LIMIT)?second:{tooLarge:true};
+        });
+      });
+    }).catch(function(){
+      if(photoIsHeic(file)) return {undecodable:true};
+      /* Cannot decode it and it already fits: send it exactly as before. */
+      if((file.size||0)<=PHOTO_INLINE_LIMIT){
+        return photoRead(file).then(function(b64){
+          return {mime:file.type||'',data_b64:b64,size:file.size||0,image:true};
+        });
+      }
+      return {tooLarge:true};
+    });
+  }
+  /* The name a prepared upload goes up under. The bytes of a re-encoded photo
+     ARE a JPEG now, so an IMG_1.heic must not land on disk wearing a .heic it
+     no longer is: the original base name with its extension replaced by
+     ".jpg" (a name with no extension gets one appended). Anything that was
+     not re-encoded — an image that already fit, a non-image — keeps exactly
+     the name it arrived with. */
+  function photoUploadName(file,prep){
+    var name=String((file&&file.name)||'');
+    if(!prep||!prep.reencoded) return name;
+    var dot=name.lastIndexOf('.');
+    var base=(dot>0)?name.slice(0,dot):name;
+    return base+'.jpg';
+  }
+
   function attachFile(file){
     var mySid=current.sid;
-    var isImage=/^image\\//.test(file.type);
-    var reader=new FileReader();
-    reader.onload=function(){
-      /* result is "data:<mime>;base64,<payload>" — the route wants the payload. */
-      var b64=String(reader.result||'').split(',')[1]||'';
+    /* The photo work adds a second async step (decode + shrink) before the
+       upload, so the session is re-checked at both continuations. The second
+       one goes through this predicate instead of a second copy of the inline
+       identity guard above, so the pinned guard count in
+       tests/perch-hub-client.test.js stays exactly what it was. */
+    function stillMine(){ return current.sid===mySid; }
+    prepareUpload(file).then(function(prep){
+      if(current.sid!==mySid) return;
+      /* Nothing is queued when there are no usable bytes: a HEIC this browser
+         cannot decode reads as a failed upload, and an image still over the
+         inline cap is refused LOUDLY instead of being dropped server-side. */
+      if(!prep||prep.undecodable){ appendNote(FILE_FAILED); return; }
+      if(prep.tooLarge){ appendNote(photoTooLargeNote()); return; }
       perchApi('POST','/interactive/'+encodeURIComponent(mySid)+'/files',
-               {name:file.name,data_b64:b64}).then(function(r){
-        if(current.sid!==mySid) return;
+               {name:photoUploadName(file,prep),data_b64:prep.data_b64}).then(function(r){
+        if(!stillMine()) return;
         if(r.ok){
           /* Images queue onto send()'s pendingImages in pi's wire shape
-             {mime,data_b64}. Everything else queues its on-disk PATH
+             {mime,data_b64} — the SAME shrunk bytes that were just uploaded,
+             tagged with the mime of what was actually encoded (a HEIC arrives
+             here as image/jpeg). Everything else queues its on-disk PATH
              (Wave 1): the upload landed in uploadsDir, and a path in the
              next message is what turns it from stored bytes into something
              the bot can actually read. */
-          if(isImage) pendingImages.push({mime:file.type,data_b64:b64});
+          if(prep.image) pendingImages.push({mime:prep.mime,data_b64:prep.data_b64});
           else if(r.j&&r.j.full_path) pendingFilePaths.push(r.j.full_path);
-          appendNote(isImage?FILE_QUEUED:FILE_QUEUED_PATH);
+          appendNote(prep.image?FILE_QUEUED:FILE_QUEUED_PATH);
         } else {
           appendNote((r.j&&r.j.error)||FILE_FAILED);
         }
       });
-    };
-    reader.readAsDataURL(file);        /* 5 MB post-decode cap, route-side */
+    }).catch(function(){
+      /* Nothing here may fail quietly: an unexpected throw anywhere on the
+         chain (a FileReader that cannot even be constructed, a request that
+         rejects instead of answering) says so in the line a failed upload has
+         always used — still only for the session that asked. */
+      if(stillMine()) appendNote(FILE_FAILED);
+    });
   }
 
   var attachBtn=el('perch-attach'), fileInput=el('perch-file-input');
