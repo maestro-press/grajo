@@ -283,7 +283,9 @@ ${listHead('<h2 class="ph-h">' + escapeHtml(t("perch.sessionsHeading", lang)) + 
     <div class="perch-head"><button type="button" id="perch-list-reveal" class="quiet perch-sessions-toggle" aria-controls="perch-list" aria-expanded="true" aria-label="${escapeHtml(t("perch.showSessions", lang))}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18l6-6-6-6"/></svg>${escapeHtml(t("perch.sessionsHeading", lang))}</button>${sheet ? backIconButton(lang) : `<button type="button" id="perch-back" class="quiet">${escapeHtml(t("perch.back", lang))}</button>`}<div class="perch-ident">${sheet ? identButton(lang) : `<div class="title" id="perch-bot-name"></div>`}
       <div class="session-name" id="perch-session-name" hidden></div>
       <div class="browser-status" id="perch-browser-status" role="status" hidden></div>
-      <div class="meta" id="perch-session-meta"${sheet ? " hidden" : ""}></div></div>${sheet ? appsButton(lang) : ""}</div>${sheet ? appsSheet(lang) : ""}
+      <div class="meta" id="perch-session-meta"${sheet ? " hidden" : ""}></div></div>${sheet ? appsButton(lang) : ""}</div>${sheet ? appsSheet(lang) : ""}${sheet ? `<!-- Build #102 §2 item 6: the open chat's OWN project, as a plain line under the head, when it
+         is not the project being browsed. The browsing scope (the chip) never follows a chat. Shown
+         and filled by the client (showIdent) with textContent only. --><div class="chat-project" id="perch-chat-project" hidden></div>` : ""}
     <!-- Phase D1: the tab strip. FOUR buttons, inline SVG glyphs ported from
          the original pi-lab hub's icon set (~/pi-lab/extensions/web/public/
          app.html, the I set) recoloured via currentColor so crow's teal owns

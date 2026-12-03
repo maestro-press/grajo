@@ -214,7 +214,7 @@ Consequences worth knowing:
 
 ## The reader
 
-With `CROW_MAIL=1` the owner opens **Mail** from the shell's drawer ("More of Crow") at
+With `CROW_MAIL=1` the owner opens **Mail** from the Apps page's "More of Crow" list (`/dashboard/apps`) at
 `/dashboard/mail`, on a phone or a desktop. It is one hidden dashboard panel —
 `servers/gateway/dashboard/panels/mail.js` plus `panels/mail/{html,css,client,settings-html}.js` —
 server-rendered like For You, with every view chosen by the query string. It reads this module's
@@ -238,7 +238,7 @@ response's own English `message` is never put on screen.
 ### Decisions behind the shape
 
 1. **A panel, not a gateway route set.** Pages follow `panels/for-you.js`: flag gate, owner gate, hidden
-   panel, reached from the drawer. They are server-rendered with plain links (Turbo Drive navigates);
+   panel, reached from the Apps page. They are server-rendered with plain links (Turbo Drive navigates);
    the client script fills the gaps a link cannot.
 2. **A frame route, not `srcdoc`.** The page's CSP (`img-src 'self' data: blob:`) cannot be loosened for
    one message, and a separate response can carry its own header. The frame response sets

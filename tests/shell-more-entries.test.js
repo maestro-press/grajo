@@ -1,7 +1,8 @@
-// "More of Crow" follows the owner's nav settings: the drawer's grid is built
-// from resolveNavGroups (the same groups the classic sidebar shows), so every
-// panel the classic nav shows keeps a way in from the new shell — unless it
-// moved somewhere else on purpose, or is an app in the launcher.
+// "More of Crow" follows the owner's nav settings: the list is built from resolveNavGroups (the same
+// groups the classic sidebar shows), so every panel the classic nav shows keeps a way in from the new
+// shell — unless it moved somewhere else on purpose, or is an app in the launcher. Build #102 moved
+// it from the project drop-down to the Apps page, shown open under the app grid; the assertions here
+// are about the entries, so they read that page's list.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,9 +16,9 @@ const dir = mkdtempSync(join(tmpdir(), "shell-more-entries-"));
 process.env.CROW_HOME = dir; // no installed.json: no federated bundle
 const DASH = new URL("../servers/gateway/dashboard/", import.meta.url).pathname;
 
-let shellDrawer, registry, corePanels, defaults;
+let appsPageHtml, registry, corePanels, defaults;
 before(async () => {
-  ({ shellDrawer } = await import("../servers/gateway/dashboard/shell/chrome.js"));
+  ({ appsPageHtml } = await import("../servers/gateway/dashboard/shell/chrome.js"));
   registry = await import("../servers/gateway/dashboard/panel-registry.js");
   // The same built-in panels dashboard/index.js registers, read from its own source.
   const src = readFileSync(DASH + "index.js", "utf8");
@@ -87,10 +88,10 @@ async function navGroupsFrom({ groups, assignments } = {}) {
   }
 }
 
-/** Resolve a nav config (default unless given) and render the drawer's More grid. */
+/** Resolve a nav config (default unless given) and render the Apps page's More list. */
 async function drawer({ groups, assignments, navGroups, getPanel, lang = "en", forYouOwner } = {}) {
   const resolved = navGroups || await navGroupsFrom({ groups, assignments });
-  return shellDrawer({ scope: { all: true }, projects: [], lang, getPanel, forYouOwner, navGroups: resolved });
+  return appsPageHtml({ apps: null, lang, getPanel, forYouOwner, navGroups: resolved });
 }
 
 /** The panel → group map that reproduces a resolved config exactly. */
@@ -252,7 +253,7 @@ const MOVED_ON_PURPOSE = {
  * fell out of navGroups (a bundle's panel is an app in the launcher instead).
  */
 function missingFromMore(navGroups, getPanel = registry.getPanel) {
-  const html = shellDrawer({ scope: { all: true }, projects: [], lang: "en", getPanel, navGroups });
+  const html = appsPageHtml({ apps: null, lang: "en", getPanel, navGroups });
   const inMore = new Set(moreHrefs(html).map((h) => h.replace(/\?.*$/, "")));
   return registry.getVisiblePanels()
     .filter((p) => !p.bundleId && !MOVED_ON_PURPOSE[p.id] && !inMore.has(p.route || `/dashboard/${p.id}`))
@@ -279,7 +280,7 @@ test("the moved-on-purpose list stays honest", () => {
 
 test("an empty nav config still lists the registry's visible panels", () => {
   const getPanel = (id) => ({ id, name: id });
-  const html = shellDrawer({ scope: { all: true }, projects: [], lang: "en", getPanel, navGroups: [] });
+  const html = appsPageHtml({ apps: null, lang: "en", getPanel, navGroups: [] });
   assert.ok(moreHrefs(html).length > 0, "an empty navGroups still renders a grid");
   assert.deepEqual(moreHeadings(html), [], "no group headings without nav groups");
   assert.deepEqual(missingFromMore([], getPanel), [], "the registry fallback covers every visible panel More should list");

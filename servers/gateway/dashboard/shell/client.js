@@ -274,19 +274,19 @@ export function shellClientJs() {
 
     // ─── For You: the drag reveal (For You v1; drag reveal 2026-10-30; the chain, widgets phase 2;
     // the tab strip) ───
-    // One continuous strip on phones: Widgets <- For You <- Chat -> Board -> Make, where Chat is the
-    // Chat list or a project's home. The page and the panel beside it follow the finger 1:1, like the
-    // Pixel's Discover feed, so the same drag that brings For You in over the Chat list brings Widgets
-    // in over For You, Board in over the Chat list and Board in over Make, and the reverse drag (right
-    // to left) walks one step the other way: Make over Board, Board over the Chat list. A finger moving
-    // right pulls the page on the left in (dir 1); a finger moving left pushes this page out to the
-    // left (dir -1). At the ends of the strip there is no gesture at all: nothing right of Widgets,
-    // nothing left of Make, nothing right of an open chat. On release it lands on the next page in
-    // (past COMMIT of the width, or a flick) or springs back.
+    // One continuous strip on phones: Widgets <- For You <- Chat -> Board -> Make -> Apps, where Chat
+    // is the Chat list or a project's home. The page and the panel beside it follow the finger 1:1,
+    // like the Pixel's Discover feed, so the same drag that brings For You in over the Chat list brings
+    // Widgets in over For You, Board in over the Chat list and Board in over Make, and the reverse drag
+    // (right to left) walks one step the other way: Apps over Make, Make over Board, Board over the
+    // Chat list. A finger moving right pulls the page on the left in (dir 1); a finger moving left
+    // pushes this page out to the left (dir -1). At the ends of the strip there is no gesture at all:
+    // nothing right of Widgets, nothing left of Apps, nothing right of an open chat. On release it
+    // lands on the next page in (past COMMIT of the width, or a flick) or springs back.
     // A step onto a tab is a plain Turbo visit to that tab's own href, read from the real tab bar
-    // (a.shell-tab[data-shell-tab="chat|board|make"] inside .shell-tabs): no sessionStorage marker,
-    // no history.back(). A page is Board or Make only when its pathname is that tab's own, so a
-    // sub-page that merely lights the tab does not swipe.
+    // (a.shell-tab[data-shell-tab="chat|board|make|apps"] inside .shell-tabs): no sessionStorage
+    // marker, no history.back(). A page is Board, Make or Apps only when its pathname is that tab's
+    // own, so a sub-page that merely lights the tab does not swipe.
     // For You keeps its own way back. On For You the mirror drag pushes it back out: Back after a
     // forward drag landed here (a one-time sessionStorage marker) or when the page before was a Crow
     // page and the document came from this origin, else the Chat list. On Widgets the mirror drag goes
@@ -356,21 +356,23 @@ export function shellClientJs() {
       function entry() { return document.querySelector('a[data-for-you-entry]'); }
       function widgetsEntry() { return document.querySelector('a[data-widgets-entry]'); }
       // The real tab bar's links (chrome.js: a.shell-tab[data-shell-tab=...] inside .shell-tabs). A tab
-      // step is offered only where its link is and its href is a same-origin /dashboard/ path.
+      // step is offered only where its link is and its href is a same-origin /dashboard/ path. The four
+      // tabs are Chat, Board, Make and Apps after the widgets phase 2; Apps is the last step of the strip.
       function tabLink(id) { return document.querySelector('.shell-tabs a[data-shell-tab="' + id + '"]'); }
       function tabHref(id) { return hrefOf(tabLink(id)); }
       function pathOf(href) { return String(href || '').split('?')[0].split('#')[0]; }
-      // Board or Make only when this page IS that tab's page: a sub-page that merely lights the tab
-      // does not swipe, and the tab link's scope query is not part of the pathname.
+      // Board, Make or Apps only when this page IS that tab's page: a sub-page that merely lights the
+      // tab does not swipe, and the tab link's scope query is not part of the pathname.
       function tabPage() {
         var p = location.pathname;
         if (p === pathOf(tabHref('board'))) return 'board';
         if (p === pathOf(tabHref('make'))) return 'make';
+        if (p === pathOf(tabHref('apps'))) return 'apps';
         return '';
       }
       function tabStep(id) {
         var link = tabLink(id), href = hrefOf(link);
-        return href ? { href: href, tab: true, link: link } : null;
+        return href ? { href: href, tab: true, id: id, link: link } : null;
       }
       // A page that names its own way in through a link on itself (entry(), widgetsEntry()).
       function linkStep(link) {
@@ -388,12 +390,42 @@ export function shellClientJs() {
           if (surface()) return linkStep(entry());
           if (t === 'board') return tabStep('chat');
           if (t === 'make') return tabStep('board');
+          if (t === 'apps') return tabStep('make');
           return null;
         }
         if (onForYou() || onWidgets()) return { back: true };
         if (surface()) return tabStep('board');
         if (t === 'board') return tabStep('make');
+        if (t === 'make') return tabStep('apps');
         return null;
+      }
+      // ── Where a drag is going: the strip and the tab bar say so (§2c) ──
+      // The position strip's own id for a step: a tab step carries its tab id, and the two pages
+      // without a tab are recognised by their paths.
+      function stripIdOf(s) {
+        if (!s) return null;
+        if (s.tab) return s.id || null;
+        var p = pathOf(s.href);
+        if (p === FY) return 'for-you';
+        if (p === WIDGETS) return 'widgets';
+        return null;
+      }
+      // The destination's mark: a DASHED marker on the strip and on the tab bar, while the current
+      // page keeps its solid one. Springing back clears both (clearNext).
+      function markNext(s, on) {
+        var id = stripIdOf(s);
+        if (!id) return;
+        var els = [document.querySelector('.shell-tabs a[data-shell-tab="' + id + '"]'),
+          document.querySelector('.shell-strip a[data-shell-strip="' + id + '"]')];
+        for (var i = 0; i < els.length; i++) {
+          if (!els[i]) continue;
+          if (on) els[i].setAttribute('data-strip-next', '');
+          else els[i].removeAttribute('data-strip-next');
+        }
+      }
+      function clearNext() {
+        var els = document.querySelectorAll('[data-strip-next]');
+        for (var i = 0; i < els.length; i++) els[i].removeAttribute('data-strip-next');
       }
       // The link's href, only as a same-origin /dashboard/ path (else null).
       function hrefOf(link) {
@@ -406,6 +438,19 @@ export function shellClientJs() {
         var text = link ? String(link.textContent || '').replace(/\\s+/g, ' ').trim() : '';
         if (text) return text;
         return link ? String(link.getAttribute('aria-label') || '').trim() : '';
+      }
+      // The DESTINATION page's name (§2c), as the position strip already names it: its mark's
+      // aria-label is "Page i of n: Name" in the owner's language (so "Board", never "Board · 4").
+      // Without a mark for it (a page this viewer's strip does not hold) the link's own name stands in.
+      function pageNameOf(s) {
+        var id = stripIdOf(s);
+        var mark = id ? document.querySelector('.shell-strip a[data-shell-strip="' + id + '"]') : null;
+        if (mark && mark.getAttribute) {
+          var label = String(mark.getAttribute('aria-label') || '');
+          var at = label.lastIndexOf(': ');
+          if (at > 0) return label.slice(at + 2);
+        }
+        return nameOf(s ? s.link : null);
       }
       // Whether this page is anywhere on the strip: a step either way is what it takes.
       function swipePage() { return !!(step(1) || step(-1)); }
@@ -570,6 +615,16 @@ export function shellClientJs() {
           var copy = s && s.href ? previews[s.href] : null;
           var src = copy ? copy.cloneNode(true) : skeleton(s ? s.link : null);
           while (src.firstChild) p.appendChild(src.firstChild);
+          // §2c: the incoming page names itself at the edge it comes in from — dir 1 pulls it in
+          // from the LEFT (its right edge leads), dir -1 from the RIGHT (its left edge leads).
+          var name = pageNameOf(s);
+          if (name) {
+            var tag = document.createElement('div');
+            tag.className = 'fy-reveal-name' + (dir < 0 ? ' fy-reveal-name--left' : '');
+            tag.setAttribute('aria-hidden', 'true');
+            tag.textContent = name;
+            p.appendChild(tag);
+          }
         }
         if (fade) p.style.opacity = '0'; else p.style.transform = shift(-dir * w);
         p.style.willChange = fade ? 'opacity' : 'transform';
@@ -589,6 +644,12 @@ export function shellClientJs() {
         for (var i = 0; i < old.length; i++) if (old[i].parentNode) old[i].parentNode.removeChild(old[i]);
         var moved = root.querySelectorAll('[data-fy-moved]');
         for (var j = 0; j < moved.length; j++) { unstyle(moved[j]); moved[j].removeAttribute('data-fy-moved'); }
+        // A snapshot taken mid-drag carries the dashed marks and the landing flash: neither belongs
+        // to the page it restores.
+        var marked = root.querySelectorAll('[data-strip-next]');
+        for (var k = 0; k < marked.length; k++) marked[k].removeAttribute('data-strip-next');
+        var flashed = root.querySelectorAll('[data-shell-flash]');
+        for (var f = 0; f < flashed.length; f++) if (flashed[f].parentNode) flashed[f].parentNode.removeChild(flashed[f]);
         document.documentElement.style.overflowX = '';
       }
       // Late guards, checked when the drag would start to show.
@@ -602,6 +663,7 @@ export function shellClientJs() {
         if (s.back) return onForYou() || onWidgets();
         start.href = s.href;
         start.tab = !!s.tab;
+        start.id = s.id || null;
         start.link = s.link || null;
         return !!start.href;
       }
@@ -623,7 +685,10 @@ export function shellClientJs() {
           }
           document.documentElement.style.overflowX = 'clip';
         }
-        drag = { dir: start.dir, href: start.href, tab: start.tab, w: w, x: 0, x0: t.clientX, fade: fade, movers: movers, panel: makePanel(start.dir, w, fade, start), samples: [] };
+        drag = { dir: start.dir, href: start.href, tab: start.tab, id: start.id, link: start.link, w: w, x: 0, x0: t.clientX, fade: fade, movers: movers, panel: makePanel(start.dir, w, fade, start), samples: [] };
+        // §2c: the strip and the tab bar now show where this drag would land.
+        clearNext();
+        markNext(start, true);
         return true;
       }
       function place(d, x) {
@@ -640,6 +705,8 @@ export function shellClientJs() {
         clearTimeout(d.timer);
         if (d.panel.parentNode) d.panel.parentNode.removeChild(d.panel);
         for (var i = 0; i < d.movers.length; i++) { unstyle(d.movers[i]); d.movers[i].removeAttribute('data-fy-moved'); }
+        // Springing back clears the destination's dashed marks; the current page keeps its solid one.
+        clearNext();
         document.documentElement.style.overflowX = '';
       }
       // Back only to a Crow page: the page before was one (a /dashboard/ page
@@ -677,9 +744,51 @@ export function shellClientJs() {
         return !!(prev && prev.indexOf('/dashboard/') === 0 && prev.indexOf(FY) !== 0 &&
           fromThisSite() && window.history && window.history.length > 1);
       }
+      // ── The landing flash (§2c): the page you swiped to shows its icon and name for 700 ms ──
+      // Written at commit, read once by the new page's own render: a Turbo visit swaps the body and
+      // this script runs again, so the marker (never a DOM node) is what crosses the boundary. A
+      // TAP on the tab bar goes through neither, so only a committed swipe flashes. aria-hidden and
+      // no live region: the page title has already changed. With reduced motion it still shows for
+      // its 700 ms, without moving (css.js drops the fade).
+      var FLASH = 'crow.swipe.landed';
+      function readFlash() {
+        try { var m = JSON.parse(window.sessionStorage.getItem(FLASH) || 'null'); return m && typeof m === 'object' ? m : null; } catch (e) { return null; }
+      }
+      function writeFlash(m) {
+        try { if (m) window.sessionStorage.setItem(FLASH, JSON.stringify(m)); else window.sessionStorage.removeItem(FLASH); } catch (e) {}
+      }
+      function showFlash(name, tabId) {
+        if (!name || !document.body || !document.body.appendChild) return;
+        var box = document.createElement('div');
+        box.className = 'shell-flash shell-flash--in';
+        box.setAttribute('data-shell-flash', '');
+        box.setAttribute('aria-hidden', 'true');
+        var tab = tabId ? tabLink(tabId) : null;
+        var icon = tab && tab.querySelector ? tab.querySelector('svg') : null;
+        if (icon) box.appendChild(icon.cloneNode(true));
+        var span = document.createElement('span');
+        span.textContent = String(name);
+        box.appendChild(span);
+        document.body.appendChild(box);
+        setTimeout(function () { box.className = 'shell-flash shell-flash--out'; }, 700);
+        setTimeout(function () { if (box.parentNode) box.parentNode.removeChild(box); }, 900);
+      }
+      // The page this visit landed on, if a committed swipe named it just now.
+      function flashOnLanding() {
+        var m = readFlash();
+        if (!m) return;
+        writeFlash(null);
+        if (m.to !== location.pathname || Date.now() - Number(m.at || 0) > GIVE_UP_MS) return;
+        if (!media('(max-width: 1023px)')) return; // a computer: no strip and no flash (§2c.5)
+        showFlash(m.name, m.tab);
+      }
       // Arrived: navigate, and keep the page where it is until the new one
       // renders. If it never does, put the page back.
       function land(d) {
+        // A committed swipe is what a flash belongs to (never a tab tap, which never gets here).
+        if (d.href && pathOf(d.href).indexOf('/dashboard/') === 0) {
+          writeFlash({ to: pathOf(d.href), name: pageNameOf(d), tab: d.tab ? d.id : null, at: Date.now() });
+        }
         // A step onto a tab is a plain visit: no marker, no Back. The page then stays where the
         // animation left it until Turbo renders it (the usual give-up timer).
         if (d.tab) {
@@ -810,6 +919,7 @@ export function shellClientJs() {
         var at = location.pathname + (location.search || '');
         if (at !== here) { prev = here; here = at; }
         noteLanding(at);
+        flashOnLanding();
         var main = document.querySelector('.main-content');
         if (main && !main.__crowFyMove && swipePage()) {
           main.__crowFyMove = true;
@@ -838,7 +948,7 @@ export function shellClientJs() {
       visit();
     })();
 
-    // ─── The apps launcher (R1.2 PR 5): the drawer's Apps grid ───
+    // ─── The apps launcher: the Apps page's grid (build #102; it was the drawer's) ───
     // window.CrowApps is shared with the Perch session's apps sheet
     // (perch-hub/client.js): one tile renderer, one open rule.
     (function () {
@@ -929,9 +1039,10 @@ export function shellClientJs() {
       var direct = document.querySelectorAll('a.shell-app[data-direct-port]');
       for (var d = 0; d < direct.length; d++) fixDirect(direct[d]);
 
-      // The drawer's switch: This project is server-rendered; All loads on the
-      // first switch to it, and a failure can be retried by switching again.
-      var section = typeof document.querySelector === 'function' ? document.querySelector('#shell-drawer .shell-apps') : null;
+      // The Apps page's switch (build #102: the grid moved here from the project drop-down).
+      // This project is server-rendered; All loads on the first switch to it, and a failure can be
+      // retried by switching again.
+      var section = typeof document.querySelector === 'function' ? document.querySelector('.shell-apps-page .shell-apps') : null;
       function show(view) {
         if (!section) return;
         var chips = section.querySelectorAll('[data-apps-view]');
@@ -971,7 +1082,7 @@ export function shellClientJs() {
         });
       }
 
-      // Opening a desktop app (drawer or a session's apps sheet), once per document.
+      // Opening a desktop app (the Apps page or a session's apps sheet), once per document.
       if (!window.__crowAppsOpenBound) {
         window.__crowAppsOpenBound = true;
         document.addEventListener('click', function (e) {

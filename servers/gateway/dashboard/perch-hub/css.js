@@ -1214,6 +1214,10 @@ border-top:1px solid var(--line);flex-shrink:0}
 #perch-hub-root .perch-ident-sub:empty{display:none}
 #perch-hub-root .perch-card-line{display:block;max-width:100%;min-height:44px;line-height:44px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px;color:var(--dim);text-decoration:none}
 #perch-hub-root .perch-card-line[hidden]{display:none}
+/* Build #102 §2 item 6: the open chat's own project, a plain line under the head. Shown only when
+   the chat is filed elsewhere than the browsing scope; the pill above keeps saying where you are. */
+#perch-hub-root .chat-project{font-size:13px;color:var(--dim);padding:2px 0 0;overflow-wrap:anywhere}
+#perch-hub-root .chat-project[hidden]{display:none}
 #perch-hub-root .perch-ident-btn svg{width:16px;height:16px;flex-shrink:0;color:var(--dim)}
 /* One height whatever the tab holds: a sheet sized by its content moved its
    tab strip on every switch and again when the Files fetch landed (~90 px at

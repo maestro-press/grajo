@@ -60,15 +60,23 @@ test("Everything and Unassigned stay scope buttons", () => {
   assert.match(html, /name="scope" value="unassigned"/);
 });
 
-test("More of Crow is a details row holding the grid", () => {
+test("the drawer is the project list only: no Apps grid, no More of Crow (build #102)", () => {
   const html = shellDrawer(base);
-  const m = html.match(/<details class="shell-more-row">(.*?)<\/details>/s);
-  assert.ok(m);
-  assert.match(m[1], /<summary/);
+  assert.doesNotMatch(html, /shell-apps/, "the Apps grid moved to /dashboard/apps");
+  assert.doesNotMatch(html, /shell-more/, "More of Crow moved to /dashboard/apps");
+  assert.doesNotMatch(html, /More of Crow/);
+  assert.match(html, /<h3 class="shell-heading" id="shell-drawer-title">Projects<\/h3>/);
+});
+
+test("More of Crow is an open list on the Apps page, with the For You entry still marked", async () => {
+  const { appsPageHtml } = await import("../servers/gateway/dashboard/shell/chrome.js");
+  const html = appsPageHtml({ apps: null, lang: "en", getPanel, navGroups });
+  assert.doesNotMatch(html, /<details/, "open, never a collapsed row");
+  const m = html.match(/<section class="shell-more-section"[^>]*>(.*?)<\/section>/s);
+  assert.ok(m, "a More of Crow section");
   assert.match(m[1], /More of Crow/);
   assert.match(m[1], /class="shell-more"/);
   assert.match(m[1], /href="\/dashboard\/messages"/);
-  assert.match(m[1], /, [^<]*, [^<]*, [^<]*…</);
 });
 
 test("project scope points Chat at the home and Board/Make carry ?project=", () => {

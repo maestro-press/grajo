@@ -28,7 +28,11 @@ function bundle(id, manifest) {
 }
 
 let db, server, base, P_OWNED, P_VISITED, P_VIEWER, P_EMPTY;
-let shellDrawer, launcherFor, registerLauncherTile, launcherTiles, _resetLauncherTiles, canManageProject, _resetCatalogCache;
+let launcherFor, registerLauncherTile, launcherTiles, _resetLauncherTiles, canManageProject, _resetCatalogCache;
+// Build #102: the launcher's block moved from the project drop-down to the Apps page. These tests are
+// about the launcher's data and markup, so they read that page's section (same markup, same ids).
+let appsSectionHtml;
+const shellDrawer = (opts) => appsSectionHtml(opts);
 
 before(async () => {
   execFileSync(process.execPath, ["scripts/init-db.js"], { env: { ...process.env, CROW_DATA_DIR: dir }, stdio: "pipe", cwd: REPO });
@@ -49,7 +53,7 @@ before(async () => {
     .run(JSON.stringify({ tools: { crow_mcp: ["browser/browser_navigate"] } }), P_OWNED);
   c.close();
 
-  ({ shellDrawer } = await import("../servers/gateway/dashboard/shell/chrome.js"));
+  ({ appsSectionHtml } = await import("../servers/gateway/dashboard/shell/chrome.js"));
   ({ launcherFor } = await import("../servers/gateway/apps/launcher.js"));
   ({ registerLauncherTile, launcherTiles, _resetLauncherTiles, canManageProject } = await import("../servers/gateway/apps/extra-tiles.js"));
   ({ _resetCatalogCache } = await import("../servers/gateway/apps/catalog.js"));
@@ -251,7 +255,7 @@ test("no tile registered: launcherFor never asks for canManage", async () => {
   assert.equal(calls, 0);
 });
 
-test("the drawer still renders when listApps throws", async () => {
+test("the Apps page still renders its grid when listApps throws", async () => {
   const { listApps } = await import("../servers/gateway/apps/catalog.js");
   const broken = join(dir, "broken-home");
   mkdirSync(broken, { recursive: true });
@@ -263,9 +267,8 @@ test("the drawer still renders when listApps throws", async () => {
   try { apps = await launcherFor(db, { all: true }, { crowHome: broken }); } finally { console.warn = warn; }
   assert.deepEqual(apps.apps, []);
   const html = shellDrawer({ scope: { all: true }, projects: projects(), lang: "en", apps, getPanel });
-  assert.match(html, /<dialog id="shell-drawer"/);
+  assert.match(html, /<h3 class="shell-heading" id="shell-apps-title">Apps<\/h3>/);
   assert.match(section(html), /<p class="shell-apps-empty">No apps installed yet/);
-  assert.match(html, /href="\/dashboard\/project\/owned"/, "the projects still render");
 });
 
 test("a tile whose when() or href() throws is skipped", () => {

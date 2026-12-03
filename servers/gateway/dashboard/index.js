@@ -119,6 +119,7 @@ import projectReportsPanel from "./panels/project-reports.js";
 import forYouPanel from "./panels/for-you.js";
 import mailPanel from "./panels/mail.js";
 import widgetsPanel from "./panels/widgets.js";
+import appsPanel from "./panels/apps.js";
 import { servicesUiEnabled } from "../services/ui-flag.js";
 import "../services/launcher-tile.js"; // registers the "Add a service" launcher tile
 import { serveArtifactPreview, serveWorkspacePreview, enablePreviews } from "../make/previews.js";
@@ -208,6 +209,8 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   registerPanel(mailPanel); // 404s unless CROW_MAIL=1 (the panel checks per request)
   // The generic widget page (widgets phase 2, Task 3): the same gate and flag as For You, one swipe in.
   registerPanel(widgetsPanel);
+  // The Apps page (build #102): the last step of the swipe strip, after Make.
+  registerPanel(appsPanel);
 
   // Load third-party panels (async, non-blocking)
   loadExternalPanels().catch((err) => {
@@ -1454,6 +1457,10 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
       if (forYouEnabled() || mailEnabled()) {
         try { forYouOwner = await isLocalPasswordSessionOn(db, req); } catch (err) { forYouOwner = false; console.warn("[for-you] owner check failed:", err && err.message); }
       }
+      // The Apps page (build #102) rebuilds the project drop-down's old "More of Crow" list, so it
+      // needs the same two inputs the drawer had: the owner's nav groups and the owner flag.
+      req.crowShellForYouOwner = forYouOwner;
+      req.crowShellNavGroups = navGroups;
 
       const result = await panel.handler(req, res, {
         db,

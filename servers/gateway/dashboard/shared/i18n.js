@@ -5212,6 +5212,14 @@ export const translations = {
   "shell.waitingChip": { en: "Waiting", es: "En espera" },
   "shell.cantCount": { en: "Can't count here", es: "No se puede contar aquí" },
   "shell.tabMake": { en: "Make", es: "Crear" },
+  // Build #102: the fourth tab (the Apps page, last in the swipe strip).
+  "shell.tabApps": { en: "Apps", es: "Apps" },
+  // Build #102: the current row of the project drop-down (tick + word), and a chat's own
+  // project under its header (the browsing scope never follows a chat).
+  "shell.current": { en: "Current", es: "Actual" },
+  "shell.chatProject": { en: "Project: {name}", es: "Proyecto: {name}" },
+  // Build #102 §2c: the position strip's accessible name (each mark says where it is).
+  "shell.stripPosition": { en: "Page {i} of {n}: {name}", es: "Página {i} de {n}: {name}" },
   "shell.everything": { en: "Everything", es: "Todo" },
   "shell.unassigned": { en: "Unassigned", es: "Sin asignar" },
   "shell.projects": { en: "Projects", es: "Proyectos" },

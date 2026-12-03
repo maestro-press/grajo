@@ -315,9 +315,10 @@ test("new mode: an explicit request still opens the nest", async () => {
   }
 });
 
-test("new mode: More of Crow carries the Crow's Nest as an explicit ?open=1 link, and it renders the nest", async () => {
+test("new mode: the Apps page's More of Crow carries the Crow's Nest as an explicit ?open=1 link, and it renders the nest", async () => {
   const jar = { ...NEW, [MODE]: "new" };
-  const page = await get("/dashboard/perch", jar);
+  // Build #102: More of Crow moved off the Chat page (it was the drawer's) onto the Apps page.
+  const page = await get("/dashboard/apps", jar);
   assert.equal(page.status, 200);
   const more = (page.body.match(/<div class="shell-more">[\s\S]*?<\/div>/) || [])[0] || "";
   assert.match(more, /<a href="\/dashboard\/nest\?open=1" class="shell-more-item">Crow&#39;s Nest<\/a>|<a href="\/dashboard\/nest\?open=1" class="shell-more-item">Crow(&#x27;|')s Nest<\/a>/);

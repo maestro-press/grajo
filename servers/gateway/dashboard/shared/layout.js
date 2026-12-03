@@ -18,7 +18,7 @@ import { textSizeCss, textSizeHeadScript } from "./text-size.js";
 import { appIconSvg } from "./app-icons.js";
 import { shellCss } from "../shell/css.js";
 import { shellClientJs } from "../shell/client.js";
-import { shellHeaderChip, shellAvatarButton, shellTabsNav, shellDrawer, shellAvatarSheet } from "../shell/chrome.js";
+import { shellHeaderChip, shellAvatarButton, shellTabsNav, shellDrawer, shellAvatarSheet, shellStrip } from "../shell/chrome.js";
 
 // Font delivery: one manifest, one mechanism (spec §3.2, review finding 20).
 // Preconnect x2 + a single stylesheet <link> — Inter (400/500/600/700) +
@@ -157,9 +157,10 @@ function csrfTokenString(value) {
  *   three-tab shell (shell/chrome.js) around the same .main-content chain, with
  *   no sidebar. Both carry <meta name="crow-mode" data-turbo-track="reload">,
  *   so Turbo does a full load whenever the mode changes between pages.
- * @param {object|null} [opts.shell] - Shell-only: { scope, projects, tab, getPanel? }.
+ * @param {object|null} [opts.shell] - Shell-only: { scope, projects, tab, strip, getPanel? }.
  *   scope from parseScope (or { slug }), projects [{ id, slug, name }] sorted by
- *   name, tab "chat"|"board"|"make"|null (null on a drawer page). getPanel
+ *   name, tab "chat"|"board"|"make"|"apps"|null (null on a page with no tab), strip
+ *   this page's id in the swipe strip (or null: no strip). getPanel
  *   defaults to the panel registry's (a test seam).
  * @param {string} [opts.tryNewCard] - Classic-only HTML shown above the content.
  * @param {string} [opts.csrf] - The viewer's CSRF token (req.csrfToken), used by
@@ -356,6 +357,9 @@ ${layoutTailJs()}
  * after </main>, and the drawer and avatar dialogs. No sidebar, no sidebar
  * scripts; the voice, CSRF, auth-boundary, service-worker and toast code is
  * the classic layout's own.
+ * @param {object} sh - The shell's per-request context. `tab` is the lit tab; `strip` is the
+ *   page's own id in the swipe strip ("widgets" | "for-you" | a tab id), drawn as the position
+ *   strip under the header (build #102 §2c); null/absent off the strip.
  */
 function renderShellDocument({ docHead, title, content, scripts, afterContent, headerIcons, lang, bodyClass, instanceTabsStrip, navGroups, csrf, shell }) {
   const sh = shell || {};
@@ -365,7 +369,10 @@ function renderShellDocument({ docHead, title, content, scripts, afterContent, h
   if (Array.isArray(navGroups)) ctx.navGroups = navGroups;
   if (typeof sh.getPanel === "function") ctx.getPanel = sh.getPanel;
   if (sh.apps && typeof sh.apps === "object") ctx.apps = sh.apps;
-  const tab = sh.tab === "chat" || sh.tab === "board" || sh.tab === "make" ? sh.tab : null;
+  const tab = sh.tab === "chat" || sh.tab === "board" || sh.tab === "make" || sh.tab === "apps" ? sh.tab : null;
+  // The position strip (build #102 §2c): every page of the swipe strip carries it under the
+  // header, phone width only (CSS). It is not a tab, so the page title stays as it is.
+  const strip = typeof sh.strip === "string" && sh.strip !== "" ? shellStrip({ ...ctx, strip: sh.strip }) : "";
   // The mascot's tray (dashboard/index.js): when present the mascot opens the
   // one "Notifications and settings" sheet and there is no avatar button.
   const tray = typeof sh.tray === "string" && sh.tray !== "" ? sh.tray : null;
@@ -380,6 +387,7 @@ function renderShellDocument({ docHead, title, content, scripts, afterContent, h
         ${headerIcons ? `<div class="header-icons">${headerIcons}</div>` : ""}
         ${tray ? "" : shellAvatarButton(ctx)}
       </header>
+      ${strip}
       ${instanceTabsStrip}
       <div class="content-body">
         ${content}

@@ -1,8 +1,7 @@
-// The apps launcher, LIVE (R1.2 PR 5, Task 2): the real new shell (renderLayout
-// variant "shell") with the drawer's Apps section, and the real Perch page with
-// a session filed to a project, in a private headless Chrome
-// (tests/fixtures/headless-chrome.mjs), against a scripted apps API. The static
-// half is tests/shell-apps-launcher.test.js. Skips cleanly without Chrome.
+// The apps launcher, LIVE (R1.2 PR 5, Task 2; build #102 moved it): the real new shell (renderLayout
+// variant "shell") with the Apps page's grid, and the real Perch page with a session filed to a
+// project, in a private headless Chrome (tests/fixtures/headless-chrome.mjs), against a scripted apps
+// API. The static half is tests/shell-apps-launcher.test.js. Skips cleanly without Chrome.
 //
 // Every wait is a poll on a page condition, never a fixed sleep before an assertion.
 import { test, before, after } from "node:test";
@@ -82,6 +81,7 @@ before(async () => {
   if (!available) return;
   CDP = chrome.cdp; HOST = chrome.pageHost; BIND_HOST = chrome.bindHost;
   ({ clientApp, clientTile } = await import("../servers/gateway/apps/launcher.js"));
+  const { appsPageHtml } = await import("../servers/gateway/dashboard/shell/chrome.js");
   const { default: perchHubPanel } = await import("../servers/gateway/dashboard/panels/perch-hub.js");
   const { renderLayout } = await import("../servers/gateway/dashboard/shared/layout.js");
   const turbo = readFileSync(join(REPO, "servers/gateway/public/vendor/turbo-8.0.5.umd.js"));
@@ -97,6 +97,17 @@ before(async () => {
     if (req.url.startsWith("/vendor/turbo")) {
       res.writeHead(200, { "content-type": "application/javascript" });
       return res.end(turbo);
+    }
+    // A shell page with no Perch session on it: the Apps page (build #102), whose body is the
+    // launcher grid plus More of Crow.
+    if (req.url.startsWith("/dashboard/apps")) {
+      const empty = /[?&]empty=1\b/.test(req.url);
+      const apps = { scope: "project", projectSlug: PROJECT.slug, apps: empty ? [] : projectApps(), tiles: extra() };
+      const html = renderLayout({ title: "Apps", content: appsPageHtml({ apps, lang: "en", getPanel: () => null }),
+        activePanel: "apps", panels: [], lang: "en", variant: "shell",
+        shell: { ...shellFor(empty), tab: "apps", strip: "apps", apps } });
+      res.writeHead(200, { "content-type": "text/html" });
+      return res.end(html);
     }
     // A shell page with no Perch session on it.
     if (req.url.startsWith("/dashboard/home")) {
@@ -187,7 +198,7 @@ async function tab(width, height, path, ready) {
 }
 
 const PERCH_READY = "document.body.getAttribute('data-view')==='chat'&&!!document.getElementById('perch-ident-sub').textContent";
-const HOME_READY = "!!document.querySelector('#shell-drawer .shell-apps')";
+const HOME_READY = "!!document.querySelector('.shell-apps-page .shell-apps')";
 const ids = (scope) => `JSON.stringify(Array.prototype.map.call(document.querySelectorAll(${JSON.stringify(scope)}),function(a){return a.getAttribute('data-app-id')||a.getAttribute('data-launcher-tile');}))`;
 
 /** Every tile and control in `root`: its box, plus the page's sideways overflow. */
@@ -302,40 +313,37 @@ test("an ask arriving while the apps sheet is open closes it", async (t) => {
 test("no session opens the page", async (t) => {
   if (!available) return t.skip("no headless Chrome");
   apiCalls.length = 0;
-  const s = await tab(390, 844, "/dashboard/home", HOME_READY);
+  // Build #102: the launcher grid lives on the Apps page now, not in the project drop-down.
+  const s = await tab(390, 844, "/dashboard/apps", HOME_READY);
   try {
-    await s.click(".shell-scope");
-    await s.waitFor("document.getElementById('shell-drawer').open", "the drawer");
-    assert.deepEqual(JSON.parse(await s.evalIn(ids('#shell-drawer [data-apps-grid="project"] .shell-app'))), ["browser", "wiki", "stub-add"]);
+    assert.deepEqual(JSON.parse(await s.evalIn(ids('.shell-apps-page [data-apps-grid="project"] .shell-app'))), ["browser", "wiki", "stub-add"]);
     // All apps: fetched on the switch, a direct app pointed at this host's port.
-    await s.click('#shell-drawer [data-apps-view="all"]');
-    await s.waitFor(`document.querySelectorAll('#shell-drawer [data-apps-grid="all"] .shell-app').length===3`, "All to load");
+    await s.click('.shell-apps-page [data-apps-view="all"]');
+    await s.waitFor(`document.querySelectorAll('.shell-apps-page [data-apps-grid="all"] .shell-app').length===3`, "All to load");
     assert.deepEqual(apiCalls, ["all"]);
-    const all = await s.json(`(function(){ var g=document.querySelector('#shell-drawer [data-apps-grid="all"]');
-      var p=document.querySelector('#shell-drawer [data-apps-grid="project"]');
+    const all = await s.json(`(function(){ var g=document.querySelector('.shell-apps-page [data-apps-grid="all"]');
+      var p=document.querySelector('.shell-apps-page [data-apps-grid="project"]');
       return JSON.stringify({pHidden:p.hidden,aHidden:g.hidden,
-        pressed:Array.prototype.map.call(document.querySelectorAll('#shell-drawer [data-apps-view]'),function(b){return b.getAttribute('aria-pressed');}),
+        pressed:Array.prototype.map.call(document.querySelectorAll('.shell-apps-page [data-apps-view]'),function(b){return b.getAttribute('aria-pressed');}),
         ntfy:g.querySelector('[data-app-id="ntfy"]').getAttribute('href')}); })()`);
     assert.deepEqual([all.pHidden, all.aHidden, all.pressed], [true, false, ["false", "true"]]);
     assert.equal(all.ntfy, `https://${HOST}:2586/`);
-    await s.click('#shell-drawer [data-apps-view="project"]');
-    await s.waitFor(`!document.querySelector('#shell-drawer [data-apps-grid="project"]').hidden`, "back to This project");
+    await s.click('.shell-apps-page [data-apps-view="project"]');
+    await s.waitFor(`!document.querySelector('.shell-apps-page [data-apps-grid="project"]').hidden`, "back to This project");
     assert.deepEqual(apiCalls, ["all"], "switching back costs no request");
 
     // Nothing handles crow:open-app-tile here: the desktop app's link navigates.
-    await s.click('#shell-drawer [data-apps-grid="project"] a[data-app-id="browser"]');
+    await s.click('.shell-apps-page [data-apps-grid="project"] a[data-app-id="browser"]');
     await s.waitFor("location.pathname==='/proxy/browser/vnc.html'", "the app's page");
   } finally { await s.close(); }
 
   // The empty This project offers All apps, and it switches.
-  const e = await tab(390, 844, "/dashboard/home?empty=1", HOME_READY);
+  const e = await tab(390, 844, "/dashboard/apps?empty=1", HOME_READY);
   try {
-    await e.click(".shell-scope");
-    await e.waitFor("document.getElementById('shell-drawer').open", "the drawer");
-    const text = await e.evalIn(`document.querySelector('#shell-drawer .shell-apps-empty').textContent`);
+    const text = await e.evalIn(`document.querySelector('.shell-apps-page .shell-apps-empty').textContent`);
     assert.equal(text, "No apps for this project's bots yet · All apps");
-    await e.click("#shell-drawer [data-apps-goto]");
-    await e.waitFor(`document.querySelectorAll('#shell-drawer [data-apps-grid="all"] .shell-app').length===3`, "All to load");
+    await e.click(".shell-apps-page [data-apps-goto]");
+    await e.waitFor(`document.querySelectorAll('.shell-apps-page [data-apps-grid="all"] .shell-app').length===3`, "All to load");
     assert.equal(await e.evalIn("document.activeElement.getAttribute('data-apps-view')"), "all", "focus moves to the All chip");
   } finally { await e.close(); }
 });
@@ -352,14 +360,12 @@ test("390 px: grid fits, targets ≥44 px, no sideways scroll", async (t) => {
     assert.ok(m.grid.r <= m.vw + 0.5, `${where}: the grid fits`);
     assert.ok(m.sw <= m.vw && m.bodySw <= m.vw, `${where}: no sideways scroll (${m.sw}/${m.bodySw} > ${m.vw})`);
   };
-  const s = await tab(390, 844, "/dashboard/home", HOME_READY);
+  const s = await tab(390, 844, "/dashboard/apps", HOME_READY);
   try {
-    await s.click(".shell-scope");
-    await s.waitFor("document.getElementById('shell-drawer').open", "the drawer");
-    check(await s.json(SIZES("#shell-drawer")), "drawer, This project");
-    await s.click('#shell-drawer [data-apps-view="all"]');
-    await s.waitFor(`document.querySelectorAll('#shell-drawer [data-apps-grid="all"] .shell-app').length===3`, "All");
-    check(await s.json(SIZES("#shell-drawer")), "drawer, All apps");
+    check(await s.json(SIZES(".shell-apps-page")), "Apps page, This project");
+    await s.click('.shell-apps-page [data-apps-view="all"]');
+    await s.waitFor(`document.querySelectorAll('.shell-apps-page [data-apps-grid="all"] .shell-app').length===3`, "All");
+    check(await s.json(SIZES(".shell-apps-page")), "Apps page, All apps");
   } finally { await s.close(); }
   const p = await tab(390, 844, `/dashboard/perch#${SID}`, PERCH_READY);
   try {

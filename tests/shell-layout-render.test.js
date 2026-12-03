@@ -136,14 +136,16 @@ function tabAnchors(html) {
   return [...nav[0].matchAll(/<a\b[^>]*>/g)].map((m) => m[0]).filter((a) => /class="shell-tab"/.test(a));
 }
 
-test("three tabs with the active one marked", () => {
+test("four tabs with the active one marked, Apps last (build #102)", () => {
   const anchors = tabAnchors(renderLayout(shellOpts()));
-  assert.equal(anchors.length, 3);
+  assert.equal(anchors.length, 4);
   const current = anchors.filter((a) => a.includes('aria-current="page"'));
   assert.equal(current.length, 1);
   assert.ok(current[0].includes('href="/dashboard/board"'));
   assert.ok(anchors.some((a) => a.includes('href="/dashboard/perch"')));
   assert.ok(anchors.some((a) => a.includes('href="/dashboard/make"')));
+  assert.ok(anchors[3].includes('href="/dashboard/apps"'), "Apps is the fourth tab, after Make");
+  assert.ok(anchors[3].includes('data-shell-tab="apps"'));
 });
 
 test("a drawer page marks no tab", () => {
@@ -263,18 +265,22 @@ test("the drawer lists the projects in one scope form", () => {
   }
 });
 
-test("the drawer lists only registered panels", () => {
+test("More of Crow (on the Apps page) lists only registered panels", async () => {
+  const { appsPageHtml } = await import("../servers/gateway/dashboard/shell/chrome.js");
+  const moreOf = (getPanel) => appsPageHtml({ apps: null, lang: "en", getPanel,
+    navGroups: [{ id: "workspace", name: "Workspace", collapsed: false,
+      panels: [...ALL_PANELS].map((id) => ({ id, name: id, route: `/dashboard/${id}` })) }] });
   const without = new Set(ALL_PANELS);
   without.delete("schedule");
-  const a = renderLayout(shellOpts({ shell: { getPanel: stubPanels(without) } }));
+  const a = moreOf(stubPanels(without));
   assert.ok(!a.includes('href="/dashboard/schedule"'));
-  const b = renderLayout(shellOpts());
+  const b = moreOf(stubPanels(ALL_PANELS));
   assert.ok(b.includes('href="/dashboard/schedule"'));
   for (const href of ["/dashboard/messages", "/dashboard/bot-builder", "/dashboard/memory", "/dashboard/media",
     "/dashboard/ramble", "/dashboard/extensions", "/dashboard/model-catalog"]) {
     assert.ok(b.includes(`href="${href}"`), `${href} in the grid`);
   }
-  const none = renderLayout(shellOpts({ shell: { getPanel: stubPanels(new Set()) } }));
+  const none = moreOf(stubPanels(new Set()));
   assert.ok(!none.includes('href="/dashboard/messages"'));
 });
 

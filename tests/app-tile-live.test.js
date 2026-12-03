@@ -245,14 +245,15 @@ test("opening a desktop app from the launcher shows a watch-only tile", async (t
     await s.waitFor("!document.querySelector('#perch-transcript .ph-atile')", "the tile to close");
   } finally { await s.close(); }
 
-  // Unconfirmed lease: watch-only with no Take over; from the drawer this time.
+  // Unconfirmed lease: watch-only with no Take over; from the session's apps sheet this time (the
+  // drawer lists projects only since build #102, and the Apps page grid navigates instead of tiling).
   offered = false;
   const d = await tab(390, 844, `/dashboard/perch#${SID}`, PERCH_READY);
   try {
-    await d.click(".shell-scope");
-    await d.waitFor("document.getElementById('shell-drawer').open&&!!document.querySelector('#shell-drawer a[data-app-id=\"studio\"]')", "the drawer");
-    await d.click('#shell-drawer a[data-app-id="studio"]');
-    await d.waitFor("!document.getElementById('shell-drawer').open", "the drawer to close");
+    await d.click("#perch-apps-btn");
+    await d.waitFor("document.getElementById('perch-apps-sheet').open&&!!document.querySelector('#perch-apps-grid a[data-app-id=\"studio\"]')", "the apps sheet");
+    await d.click('#perch-apps-grid a[data-app-id="studio"]');
+    await d.waitFor("!document.getElementById('perch-apps-sheet').open", "the apps sheet to close");
     await d.waitFor("!!document.querySelector('#perch-transcript .ph-atile iframe.at-vnc')", "the tile's viewer");
     await sleep(200);
     const m = await d.json(TILE);

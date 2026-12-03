@@ -135,15 +135,104 @@ export function shellCss() {
     gap: 2px;
     min-width: 44px;
     min-height: 44px;
+    /* The current tab's mark (build #102): a 3 px bar ABOVE the tab, plus a bold label and
+       aria-current. Shape + weight + the bar, so it is never colour alone. */
+    border-top: 3px solid transparent;
     color: var(--crow-text-secondary);
     font-size: 0.75rem;
     font-weight: 500;
     text-decoration: none;
   }
   body.shell .shell-tab:hover { color: var(--crow-text-primary); }
-  body.shell .shell-tab[aria-current="page"] { color: var(--crow-accent); font-weight: 600; }
+  body.shell .shell-tab[aria-current="page"] {
+    border-top-color: var(--crow-text-primary);
+    color: var(--crow-text-primary);
+    font-weight: 700;
+  }
+  /* The page a drag is pulling in (build #102 §2c): a DASHED bar, beside the solid one on the page
+     you are on. Cleared when the drag springs back (shell/client.js). */
+  body.shell .shell-tab[data-strip-next] { border-top-style: dashed; border-top-color: var(--crow-text-primary); color: var(--crow-text-primary); }
   body.shell .shell-rail-mark,
   body.shell .shell-rail-projects { display: none; }
+
+  /* ─── The position strip (build #102 §2c): every page of the swipe strip, in order ───
+     Phone width only (the desktop block hides it). A hollow square per page, the page you are on
+     a dark filled pill carrying its NAME; each mark is a link with a 44 px hit area. */
+  body.shell .shell-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0 2px;
+    padding: 0 12px;
+    background: var(--crow-bg-surface);
+    border-bottom: 1px solid var(--crow-border);
+  }
+  body.shell .shell-strip-mark {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 4px;
+    text-decoration: none;
+    color: var(--crow-text-primary);
+  }
+  body.shell .shell-strip-dot {
+    display: block;
+    width: 9px;
+    height: 9px;
+    border: 1.5px solid var(--crow-text-secondary);
+    border-radius: 2px;
+    background: transparent;
+  }
+  body.shell .shell-strip-mark.is-current {
+    background: var(--crow-text-primary);
+    color: var(--crow-bg-surface);
+    border-radius: var(--crow-radius-pill);
+    min-width: 0;
+    margin: 0 2px;
+    padding: 0 12px;
+  }
+  body.shell .shell-strip-name { font-size: 0.85rem; font-weight: 700; white-space: nowrap; }
+  /* The destination while dragging: a wider DASHED mark, in the same place, so the next stop is
+     known before release. */
+  body.shell .shell-strip-mark[data-strip-next] .shell-strip-dot {
+    width: 26px;
+    height: 10px;
+    border-color: var(--crow-text-primary);
+    border-style: dashed;
+    border-radius: 5px;
+  }
+  body.shell .shell-strip-mark:focus-visible { outline: 2px solid var(--crow-accent); outline-offset: 2px; }
+
+  /* ─── The landing flash (build #102 §2c): the new page's icon + name, centred for 700 ms after a
+     committed swipe (never after a tab tap), aria-hidden. Reduced motion shows it without moving. */
+  body.shell .shell-flash {
+    position: fixed;
+    left: 50%;
+    top: 42%;
+    z-index: 960;
+    transform: translate(-50%, -50%);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: 70vw;
+    padding: 10px 20px;
+    border-radius: var(--crow-radius-card, 12px);
+    background: var(--crow-text-primary);
+    color: var(--crow-bg-surface);
+    font-size: 1.1rem;
+    font-weight: 700;
+    pointer-events: none;
+  }
+  body.shell .shell-flash svg { width: 22px; height: 22px; flex: none; }
+  body.shell .shell-flash--in { transform: translate(-50%, -50%) scale(1); }
+  body.shell .shell-flash--out { opacity: 0; transition: opacity 200ms ease-out; }
+  @media (prefers-reduced-motion: reduce) {
+    body.shell .shell-flash--in { animation: none; }
+    body.shell .shell-flash--out { transition: none; }
+  }
 
   /* ─── Drawer + avatar sheet ─── */
   body.shell .shell-sheet {
@@ -411,15 +500,12 @@ export function shellCss() {
   body.shell .shell-sr { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
   body.shell .shell-project-sub { font-size: 0.75rem; font-weight: 400; color: var(--crow-text-secondary); }
   body.shell .shell-project--edge .shell-project-name { color: var(--crow-text-secondary); }
-  body.shell .shell-more-row summary { list-style: none; }
-  body.shell .shell-more-row summary::-webkit-details-marker { display: none; }
-  body.shell .shell-more-row[open] .shell-more { margin: 4px 0 8px; }
-  body.shell .shell-mode-form { margin: 0; }
-  body.shell .shell-more {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
+  /* The current row (build #102): a tick and the word "Current" under its name. */
+  body.shell .shell-project-current { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
+  body.shell .shell-project-tick { display: inline-flex; }
+  body.shell .shell-more-section { display: flex; flex-direction: column; gap: 8px; margin: 4px 0 8px; }
+  body.shell .shell-apps-page { display: flex; flex-direction: column; gap: 8px; }
+  body.shell .shell-more { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   body.shell .shell-more-item {
     display: flex;
     align-items: center;
@@ -455,7 +541,7 @@ export function shellCss() {
     font: inherit;
     cursor: pointer;
   }
-  body.shell .shell-apps-chip[aria-pressed="true"] { background: var(--crow-accent-muted); border-color: var(--crow-accent); color: var(--crow-accent); font-weight: 600; }
+  body.shell .shell-apps-chip[aria-pressed="true"] { background: var(--crow-accent-muted); border-color: var(--crow-accent); border-width: 2px; padding: 0 13px; color: var(--crow-accent); font-weight: 600; }
   body.shell .shell-apps-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
   body.shell .shell-apps-grid[hidden] { display: none; }
   body.shell .shell-app {
@@ -522,6 +608,16 @@ export function shellCss() {
   }
   body.shell .fy-reveal .content-body { overflow: hidden; }
   body.shell .fy-reveal-title { margin: 0 0 16px; font-size: 1.5rem; font-weight: 700; line-height: 1.2; color: var(--crow-text-primary); }
+  /* The page being pulled in names itself at its incoming edge (build #102 §2c): "Board ›", in the
+     page's own name, so the destination is known before the finger lifts. */
+  body.shell .fy-reveal-name {
+    position: absolute; top: 50%; transform: translateY(-50%);
+    right: 0; max-width: 80%; padding: 10px 14px;
+    font-size: 1.4rem; font-weight: 700; line-height: 1.2; color: var(--crow-text-primary);
+    background: var(--crow-bg-surface); border-left: 1px solid var(--crow-border);
+    text-align: right; overflow-wrap: anywhere;
+  }
+  body.shell .fy-reveal-name--left { right: auto; left: 0; border-left: 0; border-right: 1px solid var(--crow-border); text-align: left; }
   body.shell .fy-reveal-card {
     height: 120px; margin-bottom: 16px;
     border: 1px solid var(--crow-border); border-radius: var(--crow-radius-card, 16px);
@@ -590,7 +686,14 @@ export function shellCss() {
       border-radius: var(--crow-radius-control);
       font-size: 0.95rem;
     }
-    body.shell .shell-tab[aria-current="page"] { background: var(--crow-accent-muted); }
+    /* The current tab's mark on a computer (build #102): a 3 px bar on its LEADING edge instead of
+       the phone bar above it (the rail's tabs read left to right), still with the bold label. */
+    body.shell .shell-tab { border-top: 0; box-shadow: inset 3px 0 0 transparent; }
+    body.shell .shell-tab[aria-current="page"] { box-shadow: inset 3px 0 0 var(--crow-text-primary); background: var(--crow-accent-muted); font-weight: 700; }
+    body.shell .shell-tab[data-strip-next] { box-shadow: inset 3px 0 0 var(--crow-text-primary); }
+    /* No position strip and no landing flash on a computer (§2c.5): the tabs in the rail lead. */
+    body.shell .shell-strip { display: none; }
+    body.shell .shell-flash { display: none; }
     body.shell .shell-rail-projects { display: block; }
     body.shell .shell-sheet { margin: auto; border-radius: var(--crow-radius-card); }
   }

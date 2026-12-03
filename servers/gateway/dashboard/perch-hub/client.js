@@ -823,7 +823,7 @@ export function perchHubJs(lang = "en") {
     var here=!!p&&SCOPE!=null&&/^[1-9][0-9]*$/.test(String(SCOPE))&&Number(SCOPE)===Number(r.projectId);
     return sessionCardModel({sessionId:r.sessionId,label:r.label,firstMessage:r.firstMessage,botName:r.botName||r.botId,state:r.state,
       pendingUi:r.pendingUi,lastAt:r.lastActivityAt},
-      {projectName:(p&&!here)?p.name:null,projectSlug:sessionHref(r,PROJECTS,SCOPE)?p.slug:null});
+      {projectName:(p&&!here)?p.name:null,projectSlug:null});
   }
   /* The menu's name for a card: what the card itself reads as. */
   function cardName(m){ return [m.title||SC_UNTITLED,m.botName].filter(Boolean).join(' \u00b7 '); }
@@ -851,8 +851,8 @@ export function perchHubJs(lang = "en") {
         var day=identDay(r,now,IDENT_LANG);
         var li=scCardEl(m,day?day.charAt(0).toUpperCase()+day.slice(1):'');
         var a=li.firstChild;
-        /* Opened the way a row's Open did (openRow: in place, or through the
-           project's scope); a modified click keeps the link's own behaviour. */
+        /* Opened the way a row's Open did (openRow: in place); a modified
+           click keeps the link's own behaviour. */
         a.onclick=function(ev){
           if(!plainClick(ev)) return;
           if(ev.preventDefault) ev.preventDefault();
@@ -2088,6 +2088,8 @@ export function perchHubJs(lang = "en") {
   var IDENT_LANG='${lang === "es" ? "es" : "en"}';
   var SHEET_TITLE_BOT='${tJs("perch.sheetTitleBot", lang)}';
   var BACK_PROJECT='${tJs("perch.backProject", lang)}', BACK_LIST='${tJs("perch.backList", lang)}';
+  /* Build #102: the chat's own project, a plain line under the head (shell.chatProject). */
+  var CHAT_PROJECT='${tJs("shell.chatProject", lang)}';
   var APPS_EMPTY='${tJs("shell.appsEmptyProject", lang)}', APPS_LOADING='${tJs("shell.appsLoading", lang)}', APPS_FAILED='${tJs("shell.appsLoadFailed", lang)}';
   /* Classic keeps the 120px ceiling; the new-mode pill is capped by its CSS
      (five lines), so the script only has to follow the content. */
@@ -2135,23 +2137,22 @@ export function perchHubJs(lang = "en") {
     if(!p) return day;
     return p.name+(day?' \\u00b7 '+day:'');
   }
-  /* Where a session row opens. A session filed in a project other than the
-     view's scope opens through /dashboard/perch?project=<slug>, so the server
-     renders that project's chip and scope (a real scope, never a relabel);
-     anything else opens in place. New mode only: classic has no PROJECTS. */
-  function sessionHref(row,projects,scope){
-    var p=projectOfRow(row,projects); if(!p||!row||!row.sessionId) return null;
-    if(scope!=null&&/^[1-9][0-9]*$/.test(String(scope))&&Number(scope)===Number(row.projectId)) return null;
-    return '/dashboard/perch?project='+encodeURIComponent(p.slug)+'#'+encodeURIComponent(row.sessionId);
-  }
+  /* Where a session row opens (build #102, the scope rule): IN PLACE, always. The browsing scope
+     travels with the visit, so opening a chat never changes where you are: from Everything the pill
+     stays on Everything, and the chat's own project is named under its header
+     (html.js's #perch-chat-project, shell.chatProject). A hash, never a ?project= hop, so no scope
+     cookie is rewritten by a chat and no server render moves the chip. */
   function openRow(r){
-    var to=sessionHref(r,PROJECTS,SCOPE);
-    if(to) location.href=to; else location.hash=r.sessionId;
+    location.hash=r.sessionId;
   }
-  /* Where Back goes: the session's project home, or null (the list). */
-  function backTarget(row,projects){
-    var p=projectOfRow(row,projects);
-    return p?'/dashboard/project/'+encodeURIComponent(p.slug):null;
+  /* Where Back goes: the list you were browsing, or — when the browsing scope IS this session's
+     project — that project's home. A chat opened from Everything goes back to the Everything list,
+     never to the chat's own project's home (build #102 §2 item 6). */
+  function backTarget(row,projects,scope){
+    var p=projectOfRow(row,projects); if(!p) return null;
+    var s=(typeof scope==='undefined')?((typeof SCOPE!=='undefined')?SCOPE:null):scope;
+    var same=s!=null&&/^[1-9][0-9]*$/.test(String(s))&&Number(s)===Number(row&&row.projectId);
+    return same?'/dashboard/project/'+encodeURIComponent(p.slug):null;
   }
   /* Head pieces that depend on the row; no-ops in classic Perch (no sheet). */
   function showIdent(botName){
@@ -2185,11 +2186,21 @@ export function perchHubJs(lang = "en") {
        the way back. */
     /* R1.2 PR 5: the apps button shows for a filed session only (it lists
        the session's project's apps). */
+    /* The chat's own project, as a plain line under the head (build #102): shown when the session
+       is filed in a project other than the one being browsed, so the words say whose chat this is
+       while the pill keeps saying where you are. Hidden for an unfiled session, and when the scope
+       already is that project (the chip names it). */
+    var cp=el('perch-chat-project');
+    if(cp){
+      var sameProject=SCOPE!=null&&/^[1-9][0-9]*$/.test(String(SCOPE))&&Number(SCOPE)===Number(row&&row.projectId);
+      if(pr&&!sameProject){ cp.textContent=CHAT_PROJECT.split('{name}').join(String(pr.name)); cp.hidden=false; }
+      else { cp.textContent=''; cp.hidden=true; }
+    }
     var appsBtn=el('perch-apps-btn');
     if(appsBtn) appsBtn.hidden=!projectOfRow(row,PROJECTS);
     var back=el('perch-back');
     if(back){
-      var home=!!backTarget(row,PROJECTS);
+      var home=!!backTarget(row,PROJECTS,SCOPE);
       var nm=home?BACK_PROJECT:BACK_LIST;
       back.setAttribute('aria-label',nm); back.setAttribute('title',nm);
       if(home) back.setAttribute('data-home',''); else if(back.removeAttribute) back.removeAttribute('data-home');
@@ -4051,7 +4062,7 @@ export function perchHubJs(lang = "en") {
   /* New mode with a filed session: Back goes to its project's home instead.
      Unfiled (and classic, which has no sheet) keeps the hash route above. */
   if(el('perch-session-sheet')) el('perch-back').onclick=function(){
-    var to=backTarget(rowIndex[current.sid],PROJECTS);
+    var to=backTarget(rowIndex[current.sid],PROJECTS,SCOPE);
     if(to) location.href=to; else location.hash='';
   };
   function abortTurn(){

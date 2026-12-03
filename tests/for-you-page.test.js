@@ -164,25 +164,29 @@ test("flag on: the owner's local password session gets the page; a plain or a pa
   });
 });
 
-test("flag on: the drawer's More of Crow and the mascot sheet link For You", async () => {
+test("flag on: the Apps page's More of Crow and the mascot sheet link For You", async () => {
   await withFlag(async () => {
+    // Build #102: the drawer's More of Crow moved to the Apps page, where the entry keeps its
+    // data-for-you-entry attribute (the reveal's way in follows it from there too).
+    const apps = await get("/dashboard/apps");
+    assert.equal(apps.status, 200);
+    const links = apps.body.match(/<a href="\/dashboard\/for-you"[^>]*data-for-you-entry[^>]*>/g) || [];
+    assert.ok(links.length >= 1, `the Apps page's More list: ${links.length}`);
+    assert.match(apps.body, /class="shell-more-item" data-for-you-entry>For You</);
     const home = await get("/dashboard/project/garden");
-    const links = home.body.match(/<a href="\/dashboard\/for-you"[^>]*data-for-you-entry[^>]*>/g) || [];
-    assert.ok(links.length >= 2, `drawer (and rail) plus the mascot sheet: ${links.length}`);
-    assert.match(home.body, /class="shell-sheet-link" data-for-you-entry>For You</);
-    assert.match(home.body, /class="shell-more-item" data-for-you-entry>For You</);
+    assert.match(home.body, /class="shell-sheet-link" data-for-you-entry>For You</, "the mascot sheet still carries it");
   });
 });
 
 test("flag on: the For You entry points belong to the owner's own session alone", async () => {
   await withFlag(async () => {
-    // The owner's local password session: the drawer's card, the rail's and the mascot sheet's link.
-    const owner = await get("/dashboard/project/garden");
+    // The owner's local password session: the Apps page's More of Crow and the mascot sheet's link.
+    const owner = await get("/dashboard/apps");
     assert.equal(owner.status, 200);
     assert.match(owner.body, /<a [^>]*data-for-you-entry/, "the owner's chrome carries it");
     // Every other session gets a page like any other, with no link to a page that 404s for it.
     for (const sess of ["plain-sess", "sso-sess"]) {
-      const r = await get("/dashboard/project/garden", sess);
+      const r = await get("/dashboard/apps", sess);
       assert.equal(r.status, 200, sess);
       assert.doesNotMatch(r.body, /<a [^>]*data-for-you-entry/, sess);
       assert.doesNotMatch(r.body, /href="\/dashboard\/for-you"/, sess);
@@ -771,7 +775,7 @@ test("a tab step lands with a plain visit: no marker, no Back, and its panel car
   r.wait(1000);
   assert.deepEqual(r.visits, ["/dashboard/make"]);
   assert.deepEqual(r.backs, [], "a tab step never calls history.back()");
-  assert.equal(r.store.size, 0, "and leaves no sessionStorage marker");
+  assert.equal(r.store.has("crow.forYou.dragFrom"), false, "and leaves no For You drag marker (only the landing flash's)");
   assert.equal(r.panel().style.transform, "translate3d(0px,0,0)", "Make fills the screen");
 
   const fetched = await revealRig({
@@ -787,7 +791,7 @@ test("a tab step lands with a plain visit: no marker, no Back, and its panel car
   assert.equal(short.drag(330, 290, { pause: 200 }), 0, "40 px, then a stop: springs back");
   assert.ok(!short.panel());
   assert.equal(short.main.style.transform, "");
-  assert.equal(short.store.size, 0);
+  assert.equal(short.store.size, 0, "the spring-back leaves no marker and nothing else in the tab's storage");
 });
 
 test("a tab step's preview needs the shell's frame: a .main-content and its .shell-tabs", async () => {

@@ -14,7 +14,7 @@
  */
 
 import { escapeHtml } from "../shared/components.js";
-import { t } from "../shared/i18n.js";
+import { t, fill } from "../shared/i18n.js";
 import { crowMarkSvg } from "../shared/crow-mark.js";
 import { getPanel as registryGetPanel, getVisiblePanels } from "../panel-registry.js";
 import { needsYouLabel } from "../panels/board/needs-you-label.js";
@@ -51,8 +51,12 @@ const TAB_ICONS = {
   chat: `<svg ${ICON_ATTRS}><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>`,
   board: `<svg ${ICON_ATTRS}><rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/></svg>`,
   make: `<svg ${ICON_ATTRS}><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/></svg>`,
+  // Build #102: the fourth tab. Four rounded squares, the same stroke family as the rest.
+  apps: `<svg ${ICON_ATTRS}><rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/></svg>`,
 };
 const AVATAR_ICON = `<svg ${ICON_ATTRS}><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>`;
+/** The current-item tick (build #102): shape, never colour alone — the word beside it says it too. */
+const TICK_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>`;
 const CLOSE_ICON = `<svg ${ICON_ATTRS}><path d="M18 6L6 18M6 6l12 12"/></svg>`;
 const CHEVRON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true" focusable="false"><polyline points="6 9 12 15 18 9"/></svg>';
 
@@ -131,9 +135,10 @@ function currentValue(scope, projects) {
 }
 
 /**
- * Board and Make fall back to today's panels until P3/P4 register theirs.
+ * Board, Make and Apps fall back to today's panels until P3/P4 register theirs.
  * Artifacts is a bundle, so with neither make nor artifacts installed the
- * Make tab points at the Extensions page, filtered to it.
+ * Make tab points at the Extensions page, filtered to it. Apps is this shell's
+ * own page (panels/apps.js, build #102), so its href is always its own route.
  */
 export function tabTargets(getPanel = registryGetPanel, projectSlug = null) {
   const q = projectSlug ? `?project=${encodeURIComponent(projectSlug)}` : "";
@@ -141,7 +146,64 @@ export function tabTargets(getPanel = registryGetPanel, projectSlug = null) {
     { id: "chat", href: projectSlug ? `/dashboard/project/${encodeURIComponent(projectSlug)}` : "/dashboard/perch", key: "shell.tabChat" },
     { id: "board", href: getPanel("board") ? `/dashboard/board${q}` : "/dashboard/bot-board", key: "shell.tabBoard" },
     { id: "make", href: getPanel("make") ? `/dashboard/make${q}` : getPanel("artifacts") ? "/dashboard/artifacts" : "/dashboard/extensions?q=artifacts", key: "shell.tabMake" },
+    { id: "apps", href: `/dashboard/apps${q}`, key: "shell.tabApps" },
   ];
+}
+
+/**
+ * The swipe strip's pages, in order (build #102):
+ *   Widgets ← For You ← Chat (or a project home) → Board → Make → Apps.
+ * "chat", "board", "make" and "apps" are the four tabs, in the tab bar's order; Widgets and
+ * For You are pages reached by their own links (they have no tab).
+ */
+export const STRIP_ORDER = Object.freeze(["widgets", "for-you", "chat", "board", "make", "apps"]);
+
+/** A strip page's name: the tab's own name where it is a tab, else the page's own title. */
+function stripPageName(id, lang) {
+  if (id === "widgets") return label("widgets.page.title", "Widgets", lang);
+  if (id === "for-you") return label("nav.for-you", "For You", lang);
+  return t(`shell.tab${id.charAt(0).toUpperCase()}${id.slice(1)}`, lang);
+}
+
+/**
+ * The pages this viewer's strip holds, with their hrefs. Widgets and For You are the owner's
+ * alone (both pages 404 for every other session), so they join the strip only for the owner with
+ * CROW_FOR_YOU=1 and the panel registered — exactly the rule their drawer entry used.
+ */
+function stripPages({ scope, projects, lang, forYouOwner, getPanel = registryGetPanel }) {
+  const sp = scopedProject(scope, projects);
+  const tabs = tabTargets(getPanel, sp ? projectValue(sp) : null);
+  const byId = new Map(tabs.map((tt) => [tt.id, tt.href]));
+  const owner = forYouEnabled() && ownerFor(forYouOwner);
+  const pages = [];
+  if (owner && getPanel("widgets")) pages.push({ id: "widgets", href: "/dashboard/widgets" });
+  if (owner && getPanel("for-you")) pages.push({ id: "for-you", href: "/dashboard/for-you" });
+  for (const id of ["chat", "board", "make", "apps"]) pages.push({ id, href: byId.get(id) });
+  return pages.map((p, i) => ({ ...p, i: i + 1, n: pages.length, name: stripPageName(p.id, lang) }));
+}
+
+/**
+ * The position strip (build #102 §2c): under the header, phone width only, on every page of the
+ * strip. Each page is a hollow square in strip order and a link to its page (a 44 px hit area); the
+ * page you are on is a filled pill carrying its NAME. Shape, word and place — never colour alone.
+ * The nav's aria-label is shell.stripPosition for the current page.
+ *
+ * `strip` is this page's own id (shell.strip, set by shell/request.js), null/undefined off the strip.
+ */
+export function shellStrip({ strip, scope, projects, lang, forYouOwner, getPanel = registryGetPanel } = {}) {
+  if (!strip) return "";
+  const pages = stripPages({ scope, projects, lang, forYouOwner, getPanel });
+  const at = pages.findIndex((p) => p.id === strip);
+  // A page's own id that this viewer's strip does not hold (an owner-only page opened by someone
+  // else) draws nothing rather than a strip with no current mark.
+  if (at < 0) return "";
+  const cur = pages[at];
+  const labelFor = (p) => fill(t("shell.stripPosition", lang), { i: p.i, n: p.n, name: p.name });
+  const marks = pages.map((p) => {
+    const current = p.i === cur.i;
+    return `<a href="${escapeHtml(p.href)}" class="shell-strip-mark${current ? " is-current" : ""}" data-shell-strip="${p.id}" aria-label="${escapeHtml(labelFor(p))}"${current ? ' aria-current="page"' : ""}>${current ? `<span class="shell-strip-name">${escapeHtml(p.name)}</span>` : '<span class="shell-strip-dot" aria-hidden="true"></span>'}</a>`;
+  }).join("");
+  return `<nav class="shell-strip" aria-label="${escapeHtml(labelFor(cur))}">${marks}</nav>`;
 }
 
 /**
@@ -171,17 +233,26 @@ export function shellAvatarButton({ lang }) {
 }
 
 /**
+ * The current row's mark (build #102): a tick and the word "Current" — shape and word, so the state
+ * never rests on colour or weight alone. It sits under the row's name, like the count line.
+ */
+function currentMark(lang) {
+  return `<span class="shell-project-sub shell-project-current"><span class="shell-project-tick" aria-hidden="true">${TICK_ICON}</span>${escapeHtml(t("shell.current", lang))}</span>`;
+}
+
+/**
  * The project rows, one form POSTing /dashboard/scope for the Everything and
  * Unassigned buttons; each project is a link to its home. `return` is filled
  * by the client with the current path so a scope change lands back here.
  * The hidden _csrf is filled with the server-bound token (window.crowCsrf — the
  * page's meta tag / GET /dashboard/csrf) at submit time for the Turbo-off case
  * (with Turbo on, the layout's submit hook sends the header).
+ * The current row (whichever it is) carries a tick and the word "Current".
  */
 function projectForm({ scope, projects, lang, counts, homeSlug, extraClass = "" }) {
   const cur = currentValue(scope, projects);
   const btn = (value, text, sub = "") =>
-    `<button type="submit" class="shell-project${value === cur ? " is-current" : ""}" name="scope" value="${escapeHtml(value)}"${value === cur ? ' aria-current="true"' : ""}><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(text)}</span>${sub ? `<span class="shell-project-sub">${escapeHtml(sub)}</span>` : ""}</span></button>`;
+    `<button type="submit" class="shell-project${value === cur ? " is-current" : ""}" name="scope" value="${escapeHtml(value)}"${value === cur ? ' aria-current="true"' : ""}><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(text)}</span>${sub ? `<span class="shell-project-sub">${escapeHtml(sub)}</span>` : ""}${value === cur ? currentMark(lang) : ""}</span></button>`;
   // Projects that share a display name (case-insensitive, trimmed) show their
   // slug as a muted second line so the rows can be told apart.
   const nameKey = (p) => String(p.name ?? "").trim().toLowerCase();
@@ -197,7 +268,7 @@ function projectForm({ scope, projects, lang, counts, homeSlug, extraClass = "" 
     const scoped = !open && homeSlug == null && cur === slug;
     const lbl = counts instanceof Map && counts.has(Number(p.id)) ? needsYouLabel(counts.get(Number(p.id)), lang) : null;
     const mark = open ? ' aria-current="page"' : scoped ? ' aria-current="true"' : "";
-    return `<a href="/dashboard/project/${encodeURIComponent(slug)}" class="shell-project${open || scoped ? " is-current" : ""}"${mark}><span class="shell-project-dot" style="background:${projectColor(slug)}" aria-hidden="true"></span><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(p.name)}</span>${slugLine}${lbl ? `<span class="shell-project-sub">${lbl === "?" ? `<span aria-hidden="true">?</span><span class="shell-sr">${escapeHtml(t("shell.cantCount", lang))}</span>` : escapeHtml(lbl)}</span>` : ""}</span></a>`;
+    return `<a href="/dashboard/project/${encodeURIComponent(slug)}" class="shell-project${open || scoped ? " is-current" : ""}"${mark}><span class="shell-project-dot" style="background:${projectColor(slug)}" aria-hidden="true"></span><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(p.name)}</span>${slugLine}${lbl ? `<span class="shell-project-sub">${lbl === "?" ? `<span aria-hidden="true">?</span><span class="shell-sr">${escapeHtml(t("shell.cantCount", lang))}</span>` : escapeHtml(lbl)}</span>` : ""}${open || scoped ? currentMark(lang) : ""}</span></a>`;
   };
   const edge = (href, text) => `<a href="${href}" class="shell-project shell-project--edge"><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(text)}</span></span></a>`;
   const rows = [
@@ -235,8 +306,13 @@ function moreHeading(group, lang) {
   return `<h4 class="shell-more-heading">${escapeHtml(translated === key ? group.name : translated)}</h4>`;
 }
 
-/** The "More of Crow" row: a details whose summary names the first four entries. */
-function moreDetails({ lang, getPanel, forYouOwner, navGroups }) {
+/**
+ * "More of Crow" on the Apps page (build #102): the same entries the project drop-down used to hold
+ * in a collapsed details row, now always open under the app grid. A group left with nothing to show
+ * emits no heading. The For You entry keeps its data-for-you-entry attribute: it is still the way in
+ * that shell/client.js's reveal (and its swipe to For You) follows.
+ */
+export function moreList({ lang, getPanel = registryGetPanel, forYouOwner, navGroups }) {
   const owner = ownerFor(forYouOwner);
   const link = (x) => `<a href="${x.href}" class="shell-more-item"${x.id === "for-you" ? " data-for-you-entry" : ""}>${escapeHtml(x.text)}</a>`;
   // The shell's own pages first, heading-less; a panel they already took is
@@ -253,8 +329,8 @@ function moreDetails({ lang, getPanel, forYouOwner, navGroups }) {
         .map((p) => moreItem(p.id, getPanel(p.id) || p, lang));
       // A collapsed group still lists its panels: collapsing is a side-menu
       // affordance (the classic sidebar's group header), not a statement about
-      // what this drawer offers. A group left with nothing to show (every
-      // panel moved elsewhere on purpose) emits no heading at all.
+      // what this page offers. A group left with nothing to show (every panel
+      // moved elsewhere on purpose) emits no heading at all.
       if (items.length) blocks.push({ heading: moreHeading(group, lang), items });
     }
   } else {
@@ -267,9 +343,11 @@ function moreDetails({ lang, getPanel, forYouOwner, navGroups }) {
 
   const entries = [...lead, ...blocks.flatMap((b) => b.items)];
   if (!entries.length) return "";
-  const sub = entries.slice(0, 4).map((x) => x.text).join(", ") + "…";
   const grid = lead.map(link).join("") + blocks.map((b) => b.heading + b.items.map(link).join("")).join("");
-  return `<details class="shell-more-row"><summary class="shell-project"><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(t("shell.more", lang))}</span><span class="shell-project-sub">${escapeHtml(sub)}</span></span></summary><div class="shell-more">${grid}</div></details>`;
+  return `<section class="shell-more-section" aria-labelledby="shell-more-title">
+        <h3 class="shell-heading" id="shell-more-title">${escapeHtml(t("shell.more", lang))}</h3>
+        <div class="shell-more">${grid}</div>
+      </section>`;
 }
 
 /** The archived-projects link, the last row. */
@@ -277,8 +355,11 @@ function archivedLink(lang) {
   return `<a href="/dashboard/projects?status=archived" class="shell-project shell-project--edge"><span class="shell-project-text"><span class="shell-project-name">${escapeHtml(t("shell.archivedProjects", lang))}</span></span></a>`;
 }
 
-/** The Chat / Board / Make nav, rendered right after </main>. */
-export function shellTabsNav({ tab, scope, projects, lang, counts, homeSlug, forYouOwner, navGroups, getPanel = registryGetPanel }) {
+/**
+ * The Chat / Board / Make / Apps nav, rendered right after </main>. On desktop the rail lists the
+ * projects only (build #102: the Apps grid and "More of Crow" live on the Apps page now).
+ */
+export function shellTabsNav({ tab, scope, projects, lang, counts, homeSlug, getPanel = registryGetPanel }) {
   const sp = scopedProject(scope, projects);
   // "Board · N" counts the scoped project's cards needing you, so it matches
   // the Board; "Chat · N" its chats waiting on you (the counts Map's `.parts`).
@@ -299,7 +380,6 @@ export function shellTabsNav({ tab, scope, projects, lang, counts, homeSlug, for
       <div class="shell-rail-projects">
         <h3 class="shell-heading">${escapeHtml(t("shell.projects", lang))}</h3>
         ${projectForm({ scope, projects, lang, counts, homeSlug, extraClass: " shell-projects--rail" })}
-        ${moreDetails({ lang, getPanel, forYouOwner, navGroups })}
         ${archivedLink(lang)}
       </div>
     </nav>`;
@@ -336,12 +416,12 @@ export function launcherGridHtml({ apps, tiles, view, lang }) {
 }
 
 /**
- * The drawer's Apps section (new mode): a This project / All apps switch
- * (This project only when the scope is one project) over a 4-column grid,
- * rendered for the current scope (apps/launcher.js launcherFor). All, under a
+ * The launcher's own block (build #102: the Apps page, moved out of the project drop-down): a
+ * This project / All apps switch (This project only when the scope is one project) over a
+ * 4-column grid, rendered for the current scope (apps/launcher.js launcherFor). All, under a
  * project scope, is fetched on the first switch (GET /dashboard/shell-api/apps).
  */
-function appsSection({ apps, lang }) {
+export function appsSectionHtml({ apps, lang }) {
   if (!apps || typeof apps !== "object") return "";
   const isProject = apps.scope === "project" && apps.projectSlug;
   const view = isProject ? "project" : "all";
@@ -358,15 +438,22 @@ function appsSection({ apps, lang }) {
       </section>`;
 }
 
-/** The drawer: projects, the Apps launcher (new mode), then the "More of Crow" grid. */
-export function shellDrawer({ scope, projects, lang, counts, homeSlug, apps, forYouOwner, navGroups, getPanel = registryGetPanel }) {
+/**
+ * The Apps page's body (build #102): the app grid (This project / All apps) first, then
+ * "More of Crow" shown open. Both used to live in the project drop-down, which now lists projects
+ * only. panels/apps.js renders this through layout(), so the strip and the tab bar are the shell's.
+ */
+export function appsPageHtml({ apps, lang, forYouOwner, navGroups, getPanel = registryGetPanel }) {
+  return `<div class="shell-apps-page">${appsSectionHtml({ apps, lang })}${moreList({ lang, getPanel, forYouOwner, navGroups })}</div>`;
+}
+
+/** The drawer: the projects (and the archived link), nothing else. */
+export function shellDrawer({ scope, projects, lang, counts, homeSlug }) {
   return `<dialog id="shell-drawer" class="shell-sheet shell-drawer" aria-labelledby="shell-drawer-title">
     <div class="shell-sheet-inner">
       ${closeButton(lang)}
       <h3 class="shell-heading" id="shell-drawer-title">${escapeHtml(t("shell.projects", lang))}</h3>
       ${projectForm({ scope, projects, lang, counts, homeSlug })}
-      ${appsSection({ apps, lang })}
-      ${moreDetails({ lang, getPanel, forYouOwner, navGroups })}
       ${archivedLink(lang)}
     </div>
   </dialog>`;

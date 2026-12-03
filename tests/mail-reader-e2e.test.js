@@ -474,9 +474,9 @@ test("a mailbox end to end through the reader: connect, sync, open, frame, image
 
     /* ------------------------------------------------------------ the flag off */
 
-    const navOn = await get("/dashboard/project/garden");
+    const navOn = await get("/dashboard/apps?project=garden");
     assert.equal(navOn.status, 200);
-    assert.match(navOn.text, /href="\/dashboard\/mail"/, "the drawer links the reader while the flag is on");
+    assert.match(navOn.text, /href="\/dashboard\/mail"/, "the Apps page links the reader while the flag is on");
 
     // The row whose message really carries an attachment: the reset re-stored it under a new id, so
     // the flag-off download below is checked against a row that answers 200 while the flag is on.
@@ -506,9 +506,9 @@ test("a mailbox end to end through the reader: connect, sync, open, frame, image
         assert.equal(r.status, 404, path);
         assert.deepEqual(r.json, { error: "not_found", message: "Not found." }, path);
       }
-      const navOff = await get("/dashboard/project/garden");
+      const navOff = await get("/dashboard/apps?project=garden");
       assert.equal(navOff.status, 200);
-      assert.equal(navOff.text.includes('href="/dashboard/mail"'), false, "no drawer link with the flag off");
+      assert.equal(navOff.text.includes('href="/dashboard/mail"'), false, "no Apps page link with the flag off");
     } finally {
       process.env.CROW_MAIL = "1";
     }

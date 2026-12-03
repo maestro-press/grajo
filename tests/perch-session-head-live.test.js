@@ -2,9 +2,10 @@
 // page in the real new shell, in a private headless Chrome, against a
 // scripted perch-api with a session filed to a project. Phone 390 px (en and
 // es): Back is a 44 px "←" icon with an accessible name, and the bot name and
-// project line (the project name, then the day if it fits) are not clipped. Desktop 1280 px: Back shows for a
-// filed session (it goes to the project home) and the subtitle is not
-// clipped by the ident button's -8px pull. Skips cleanly without Chrome.
+// project line (the project name, then the day if it fits) are not clipped.
+// Build #102 (§2 item 6): this page browses EVERYTHING, so Back names the sessions list
+// and goes there — a chat never moves the browsing scope — and on desktop it is hidden,
+// because the Sessions column on screen is the way back. Skips cleanly without Chrome.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -159,7 +160,7 @@ for (const lang of ["en", "es"]) {
       const m = await s.json(HEAD);
       assert.equal(m.backShown, true);
       assert.equal(m.backText, "←");
-      assert.equal(m.backName, lang === "es" ? "Volver al inicio del proyecto" : "Back to the project home");
+      assert.equal(m.backName, lang === "es" ? "Volver a las sesiones" : "Back to the sessions", "browsing Everything: back to the list");
       assert.ok(m.back.w >= 44 && m.back.h >= 44 && m.back.w <= 48, `Back is a 44 px icon (${m.back.w}x${m.back.h})`);
       // Phone review 2026-10-29: the project's name, then the day if it fits.
       assert.ok(m.sub === PROJECT.name || m.sub === PROJECT.name + " · " + (lang === "es" ? "hoy" : "today"), m.sub);
@@ -172,15 +173,15 @@ for (const lang of ["en", "es"]) {
   });
 }
 
-test("1280 px: a filed session shows Back to the project home, and the project line is not clipped", async (t) => {
+test("1280 px: a filed session browsed from Everything has no project-home Back; the project line is not clipped", async (t) => {
   if (!available) return t.skip("no headless Chrome");
   filed = true;
   const s = await tab(1280, 900);
   try {
     const m = await s.json(HEAD);
-    assert.equal(m.backShown, true, "Back exists on desktop for a filed session");
-    assert.equal(m.backName, "Back to the project home");
-    assert.ok(m.back.w >= 44 && m.back.h >= 44);
+    // Build #102 §2 item 6: the browsing scope is Everything, so Back would go to the list — which
+    // on desktop is already on screen, so the icon stays hidden (the unfiled rule).
+    assert.equal(m.backShown, false, "no project-home Back when the scope is Everything");
     assert.equal(m.subClipped, false, `the project line is not clipped (${m.subW}px)`);
     assert.equal(m.subInBtn, true, "the subtitle ends inside its button");
     assert.equal(m.nameClipped, false);

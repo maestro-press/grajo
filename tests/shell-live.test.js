@@ -272,7 +272,7 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
               assert.equal(await p.ev("document.documentElement.getAttribute('data-text-size')"), textSize || "default");
               assert.equal(await p.ev(NO_H_SCROLL), true, `no horizontal page scroll (${tag})`);
               await assertTargets(p, [
-                [".shell-tab", 3, "tabs"],
+                [".shell-tab", 4, "tabs"],
                 [".shell-scope", 1, "scope chip"],
                 ["#crow-bird-btn", 1, "bird"],
                 // The rail (Garden, Kitchen) only exists on the desktop layout.
@@ -306,10 +306,10 @@ for (const [width, height] of [[390, 844], [1280, 800]]) {
               await p.ev(TWO_FRAMES);
               await assertTargets(p, [
                 ["#shell-drawer .shell-project", 2, "drawer projects"],
-                ["#shell-drawer .shell-more-item", 3, "drawer More items"],
                 ["#shell-drawer .shell-sheet-close", 1, "drawer close"],
               ], tag);
-              assert.ok(await p.ev("document.querySelectorAll('#shell-drawer .shell-more-item').length") >= 3, "More of Crow lists panels");
+              // Build #102: the drawer is projects only; the grid and More of Crow are on the Apps page.
+              assert.equal(await p.ev("document.querySelectorAll('#shell-drawer .shell-apps, #shell-drawer .shell-more-item').length"), 0, "no Apps grid and no More of Crow in the drawer");
               const d = await p.ev("(function(){ var r=document.getElementById('shell-drawer').getBoundingClientRect(); return {l:r.left,r:r.right,t:r.top,b:r.bottom}; })()");
               assert.ok(d.l >= 0 && d.r <= width && d.t >= 0 && d.b <= height + 0.5, `drawer on screen ${JSON.stringify(d)} (${tag})`);
               assert.equal(await p.ev(NO_H_SCROLL), true);
@@ -562,20 +562,17 @@ test("a reopen before the close event lands keeps the drawer's and the avatar sh
   } finally { await p.close(); }
 });
 
-test("Back after following a drawer link shows no open sheet", async (ctx) => {
+test("Back after following a link from the Apps page shows no open sheet", async (ctx) => {
   if (!chrome) return ctx.skip("no headless Chrome");
-  const p = await open("/dashboard/perch");
+  const p = await open("/dashboard/apps");
   try {
     await p.ev("window.__mark = 1; true");
-    await p.click(".shell-scope");
-    await p.until(OPEN_SHEET("shell-drawer"), "the drawer");
-    await p.click("#shell-drawer .shell-more-row summary");
-    await p.click("#shell-drawer .shell-more-item[href='/dashboard/memory']");
+    await p.click(".shell-more-item[href='/dashboard/memory']");
     await p.until("location.pathname === '/dashboard/memory'", "Memory");
     await p.settled();
     assert.equal(await p.ev("document.querySelectorAll('dialog[open]').length"), 0);
     await p.ev("history.back(); true");
-    await p.until("location.pathname === '/dashboard/perch' && !!document.getElementById('perch-hub-root')", "Back to Chat");
+    await p.until("location.pathname === '/dashboard/apps' && !!document.querySelector('.shell-apps-page') && !!document.querySelector('.shell-more-item')", "Back to Apps");
     await p.settled();
     await p.until("document.documentElement.scrollWidth <= innerWidth && document.querySelectorAll('dialog[open]').length === 0", "the restored page to settle");
     assert.equal(await p.ev("window.__mark"), 1, "Turbo visits throughout");

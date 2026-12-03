@@ -201,22 +201,23 @@ test("the page is the owner's own local password session alone, GET only", async
 
 test("the More grid and nothing else shows a Mail link, only while the flag is on and the session is the owner's", async () => {
   await withFlag(async () => {
-    const owner = await get("/dashboard/project/garden");
+    // Build #102: the More grid lives on the Apps page now (it was the project drop-down's).
+    const owner = await get("/dashboard/apps");
     assert.equal(owner.status, 200);
     const tags = owner.body.match(/<a [^>]*href="\/dashboard\/mail"[^>]*>/g) || [];
-    assert.ok(tags.length >= 1, `the drawer's More grid carries it: ${tags.length}`);
+    assert.ok(tags.length >= 1, `the Apps page's More grid carries it: ${tags.length}`);
     for (const tag of tags) {
       assert.match(tag, /class="shell-more-item"/, tag);
       assert.doesNotMatch(tag, /nav-item/, tag);
     }
     assert.match(owner.body, /class="shell-more-item">Mail</);
     for (const sess of ["plain-sess", "sso-sess"]) {
-      const r = await get("/dashboard/project/garden", sess);
+      const r = await get("/dashboard/apps", sess);
       assert.equal(r.status, 200, sess);
       assert.doesNotMatch(r.body, /href="\/dashboard\/mail"/, sess);
     }
   });
-  const off = await get("/dashboard/project/garden");
+  const off = await get("/dashboard/apps");
   assert.equal(off.status, 200);
   assert.doesNotMatch(off.body, /href="\/dashboard\/mail"/);
 });

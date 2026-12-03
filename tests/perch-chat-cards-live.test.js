@@ -270,8 +270,10 @@ for (const lang of ["en", "es"]) {
       assert.equal(m.cards[1].meta.split(" · ")[2], tr("shell.today", lang), "a relative day");
       assert.equal(m.cards[2].meta.split(" · ")[1], tr("shell.yesterday", lang), "an unfiled session: bot · day");
       assert.equal(m.cards[0].meta.split(" · ")[1], "Sunvox");
-      // Links: a filed session opens through its project; an unfiled one in place.
-      assert.equal(m.cards[1].href, "/dashboard/perch?project=backyard-garden#" + SIDS.planned);
+      // Links (build #102 §2 item 6): EVERY card opens in place. Opening a chat never rewrites the
+      // browsing scope, so a filed session no longer carries ?project= — its project is named under
+      // the chat's head instead.
+      assert.equal(m.cards[1].href, "#" + SIDS.planned, "a filed session opens in place too");
       assert.equal(m.cards[2].href, "#" + SIDS.untitled);
       // 44 px targets, nothing sideways.
       for (const x of m.targets) assert.ok(x.w >= 44 && x.h >= 44, at("44 px target: " + x.t));
@@ -281,7 +283,7 @@ for (const lang of ["en", "es"]) {
   });
 }
 
-test("390x844: a card opens its session in place; a filed one through its project", async (t) => {
+test("390x844: a card opens its session in place, filed or not (the browsing scope stays)", async (t) => {
   if (!available) return t.skip("no headless Chrome");
   const s = await tab();
   try {
@@ -292,8 +294,13 @@ test("390x844: a card opens its session in place; a filed one through its projec
   const f = await tab();
   try {
     await f.evalIn(`document.querySelector('a.ph-row[href*="${SIDS.planned}"]').click(), 1`);
-    await f.waitFor(`location.search==='?project=backyard-garden'&&location.hash==='#${SIDS.planned}'`, "the filed session through its project");
-    await f.waitFor("document.body.getAttribute('data-view')==='chat'", "the chat view");
+    // Build #102 §2 item 6: no ?project= hop, so the pill keeps the scope the list was in,
+    // and the chat's own project is a plain line under its head instead.
+    await f.waitFor(`location.hash==='#${SIDS.planned}'&&document.body.getAttribute('data-view')==='chat'`, "the filed session open in place");
+    assert.equal(await f.evalIn("location.pathname+location.search"), "/dashboard/perch", "the scope was not rewritten");
+    const projectLine = await f.evalIn("(function(){ var n=document.getElementById('perch-chat-project'); return n?{hidden:n.hidden,text:n.textContent}:null; })()");
+    assert.equal(projectLine.hidden, false, "browsing Everything: the chat's own project is named under its head");
+    assert.equal(projectLine.text, "Project: Backyard garden");
   } finally { await f.close(); }
 });
 

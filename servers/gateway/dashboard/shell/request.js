@@ -30,6 +30,26 @@ export const TAB_OF = Object.freeze({
   perch: "chat",
   board: "board",
   make: "make",
+  apps: "apps",
+  "bot-board": "board",
+  artifacts: "make",
+  "project-home": "chat",
+  "project-services": "chat",
+  "project-reports": "chat",
+});
+
+/**
+ * The page's own id in the swipe strip (build #102 §2c): Widgets ← For You ← Chat → Board → Make
+ * → Apps. The tab pages take their tab id; Widgets and For You are the two pages without a tab.
+ * Anything else (a drawer page, a bundle's panel) is off the strip and draws no position strip.
+ */
+export const STRIP_OF = Object.freeze({
+  widgets: "widgets",
+  "for-you": "for-you",
+  perch: "chat",
+  board: "board",
+  make: "make",
+  apps: "apps",
   "bot-board": "board",
   artifacts: "make",
   "project-home": "chat",
@@ -225,5 +245,7 @@ export async function resolveShellPage(req, res, db, panelId, lang = "en") {
   // project, one pi_bot_defs query (apps/launcher.js). All is fetched on switch.
   let apps = null;
   try { apps = await launcherFor(db, scope, { lang }); } catch (err) { console.warn("[shell] apps launcher failed:", err.message); }
-  return { variant: "shell", shell: { scope, projects, counts, homeSlug, apps, tab: TAB_OF[panelId] ?? null } };
+  // The Apps page (build #102) renders this same launcher read rather than doing its own.
+  req.crowShellApps = apps;
+  return { variant: "shell", shell: { scope, projects, counts, homeSlug, apps, tab: TAB_OF[panelId] ?? null, strip: STRIP_OF[panelId] ?? null } };
 }

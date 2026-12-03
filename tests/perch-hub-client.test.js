@@ -5598,10 +5598,14 @@ test("identSubtitle: today / yesterday / weekday / date / no project", async () 
   void at;
 });
 
-test("back with a project goes to its home", async () => {
+test("back with a project you are browsing goes to its home", async () => {
   const { backTarget } = await headFns();
-  assert.equal(backTarget({ projectId: 3 }, PROJ), "/dashboard/project/hw-club");
-  assert.equal(backTarget({ projectId: 4 }, PROJ), "/dashboard/project/a%20b");
+  assert.equal(backTarget({ projectId: 3 }, PROJ, "3"), "/dashboard/project/hw-club");
+  assert.equal(backTarget({ projectId: 4 }, PROJ, "4"), "/dashboard/project/a%20b");
+  // Build #102: browsing Everything, Back is the Everything list — never the chat's own project home.
+  assert.equal(backTarget({ projectId: 3 }, PROJ, "all"), null);
+  assert.equal(backTarget({ projectId: 3 }, PROJ, "4"), null, "another project's session, from this project's scope");
+  assert.equal(backTarget({ projectId: 3 }, PROJ, "unassigned"), null);
 });
 
 test("back without a project goes to the list", async () => {
@@ -6100,14 +6104,16 @@ test("makeTabHref: a card gives the card scope with no project (no cookie-writin
   assert.equal(makeTabHref("/dashboard/extensions?q=artifacts", 12), "/dashboard/extensions?q=artifacts", "no Make panel: left alone");
 });
 
-test("sessionHref: a filed session outside the view's scope opens with ?project=<slug>; inside it, or unfiled, it opens in place", async () => {
-  const projectOfRow = await extract("projectOfRow");
-  const sessionHref = await extract("sessionHref", "var projectOfRow=" + projectOfRow.toString() + ";");
-  const P = [{ id: 3, slug: "hw-club", name: "Homework Club" }, { id: 4, slug: "a b", name: "Spaced" }];
-  assert.equal(sessionHref({ sessionId: "s1", projectId: 3 }, P, "all"), "/dashboard/perch?project=hw-club#s1");
-  assert.equal(sessionHref({ sessionId: "s 2", projectId: 4 }, P, "unassigned"), "/dashboard/perch?project=a%20b#s%202");
-  assert.equal(sessionHref({ sessionId: "s1", projectId: 4 }, P, "3"), "/dashboard/perch?project=a%20b#s1", "another project's session");
-  assert.equal(sessionHref({ sessionId: "s1", projectId: 3 }, P, "3"), null, "already in its project: in place");
-  assert.equal(sessionHref({ sessionId: "s1", projectId: null }, P, "all"), null, "unfiled: in place");
-  assert.equal(sessionHref({ sessionId: "s1", projectId: 3 }, [], null), null, "classic (no projects): in place");
+test("a chat opens IN PLACE (build #102: the browsing scope never follows a chat)", async () => {
+  const { perchHubJs } = await import("../servers/gateway/dashboard/perch-hub/client.js");
+  const src = perchHubJs("en");
+  // Never a ?project= hop: that would rewrite the scope cookie and move the pill onto the chat's
+  // own project. Every row the list shows is already in the view's scope, so in place is always right.
+  assert.equal(src.includes("sessionHref"), false, "no redirect helper exists to take a hop with");
+  const at = src.indexOf("function openRow(");
+  assert.ok(at > -1, "openRow is in the emitted script");
+  const body = src.slice(at, braceMatchEnd(src, at) + 1);
+  assert.match(body, /location\.hash=r\.sessionId;/, "the row opens on its own hash");
+  assert.doesNotMatch(body, /location\.href/, "and never navigates");
+  assert.doesNotMatch(body, /\?project=/, "no scope-writing href");
 });
