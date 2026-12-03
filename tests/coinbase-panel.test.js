@@ -1602,7 +1602,7 @@ test("test_create_bot_defaults_to_practice_rebalance", async () => {
     assert.deepEqual(body.params, { target_base_pct: 50 });
     assert.equal(String(body.capital_base), "0");
     assert.equal(Object.hasOwn(body, "mode"), false, "the panel never names a book");
-    assert.match(String(body.id), /^bot-[0-9a-f]{6}$/);
+    assert.match(String(body.id), /^bot[0-9a-f]{6}$/);
 
     const panel = await h.get("/api/coinbase/panel");
     assert.equal(panel.json.bots.length, 1);
@@ -2371,7 +2371,7 @@ test("test_create_bot_ignores_client_id", async () => {
     assert.ok(created.status === 200 || created.status === 201, created.text);
 
     const body = createdBotBody(h.fake);
-    assert.match(String(body.id), /^bot-[0-9a-f]{6}$/);
+    assert.match(String(body.id), /^bot[0-9a-f]{6}$/);
     assert.notEqual(body.id, "evil-id", "the id a browser sent was ignored");
   } finally {
     await h.close();

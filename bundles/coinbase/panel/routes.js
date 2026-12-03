@@ -333,9 +333,12 @@ function wholeNumber(value) {
   return Number.isFinite(number) ? Math.trunc(number) : null;
 }
 
-/** A fresh Practice bot id: "bot-" and six hex characters. */
+/**
+ * A fresh Practice bot id: "bot" and six hex characters, nine characters in all, which the
+ * engine's id rule (1-16 lowercase letters or digits) accepts.
+ */
 function newBotId() {
-  return `bot-${randomBytes(3).toString("hex")}`;
+  return `bot${randomBytes(3).toString("hex")}`;
 }
 
 /** The lease holder id for one Crow home, in the shape server/loops.js uses. */
