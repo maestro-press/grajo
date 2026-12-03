@@ -1068,6 +1068,7 @@ export const translations = {
   "contacts.addPeer": { en: "Add a Crow peer", es: "Añadir un par de Crow" },
   "contacts.addPeerDesc": { en: "Invite someone with a link or accept theirs", es: "Invita a alguien con un enlace o acepta el suyo" },
   "contacts.peerAddedFlash": { en: "Peer connected ✓", es: "Contacto conectado ✓" },
+  "contacts.inviteSignatureInvalid": { en: "Invite code signature is missing or invalid", es: "La firma del código de invitación falta o no es válida" },
 
   // ─── Blog Panel ───
   "blog.pageTitle": { en: "Blog", es: "Blog" },

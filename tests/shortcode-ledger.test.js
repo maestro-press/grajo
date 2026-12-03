@@ -114,7 +114,7 @@ test("generateInviteCode: additive inviteId + expiresInMs round-trip", async () 
   const id = loadOrCreateIdentity();
 
   // legacy: no opts → no inviteId, ~24h expiry
-  assert.equal(parseInviteCode(generateInviteCode(id)).inviteId, undefined);
+  assert.match(parseInviteCode(generateInviteCode(id)).inviteId, /^i1\./);
 
   // inviteId echoes through
   assert.equal(parseInviteCode(generateInviteCode(id, { inviteId: "n-1" })).inviteId, "n-1");

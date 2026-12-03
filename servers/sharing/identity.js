@@ -10,7 +10,7 @@
  * - Safety number computation for contact verification
  */
 
-import { randomBytes, createHash, createCipheriv, createDecipheriv, scryptSync } from "node:crypto";
+import { randomBytes, createHash, createCipheriv, createDecipheriv, createHmac, timingSafeEqual, scryptSync } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync, chmodSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -397,11 +397,13 @@ export function parseBotInviteCode(code) {
  * The three-part shape is unchanged, so an older Crow — whose parser ignores
  * the third part — still reads the code.
  *
- * opts.inviteId (string, optional) — additive; when present, echoes through
- * parseInviteCode for short-code single-use ledger tracking (P2/C2).
+ * opts.inviteId (string, optional) — an id minted elsewhere (the short-code
+ * path), echoed through parseInviteCode for single-use ledger tracking (P2/C2).
+ * When absent the code gets a freshly minted `i1.` id (mintInviteId), so every
+ * invite this Crow hands out names itself in a way a sibling instance sharing
+ * the same seed can verify.
  * opts.expiresInMs (positive number, optional) — overrides the default 24h
- * expiry window (used by short-code's 10-min inner-code window). Legacy
- * callers (no opts) are byte-identical to today's behavior.
+ * expiry window (used by short-code's 10-min inner-code window).
  */
 export function generateInviteCode(identity, opts = {}) {
   const ttlMs = (typeof opts.expiresInMs === "number" && opts.expiresInMs > 0)
@@ -414,7 +416,9 @@ export function generateInviteCode(identity, opts = {}) {
     crowId: identity.crowId,
     expires,
   };
-  if (typeof opts.inviteId === "string" && opts.inviteId) payloadObj.inviteId = String(opts.inviteId);
+  payloadObj.inviteId = typeof opts.inviteId === "string" && opts.inviteId
+    ? String(opts.inviteId)
+    : mintInviteId(identity, expires);
   // Marker for the signed payload shape: its presence is what makes a parser
   // require a valid signature instead of falling back to the unsigned path.
   payloadObj.sv = 1;
@@ -436,7 +440,99 @@ export function crowIdMatchesKey(crowId, ed25519Hex) {
 }
 
 /** The one refusal for an invite whose signature is absent or does not verify. */
-const INVITE_SIGNATURE_INVALID = "Invite code signature is missing or invalid";
+export const INVITE_SIGNATURE_INVALID = "Invite code signature is missing or invalid";
+
+/**
+ * INVITE IDS — the id an invite carries so an acceptance can be checked against
+ * an invite this person's Crows actually issued.
+ *
+ * WHY A MAC AND NOT A LEDGER. All of one person's Crows share one identity seed
+ * and one Nostr key (see shortcode-ledger.js), so an `invite_accepted` may be
+ * handled by a sibling instance that never issued that invite. A per-instance
+ * list of issued ids would refuse honest acceptances there, so the id carries
+ * its own proof: `i1.<b64url(nonce16 || uint64be(expiresAtMs))>.<b64url(mac16)>`,
+ * MAC'd under a key derived from the seed. Any sibling derives the same key and
+ * verifies the id statelessly; a different seed cannot mint or check one.
+ *
+ * The key is derived on demand and kept only in memory: it is never part of the
+ * identity object, never written to disk, and never reaches a backup or an
+ * identity print. Nothing here goes on the wire except the id itself.
+ */
+const INVITE_ID_INFO = "crow-invite-id-v1";
+
+/** How long past its own expiry an invitation's id keeps verifying (retries). */
+export const INVITE_ACCEPT_GRACE_MS = 72 * 60 * 60 * 1000;
+
+const B64URL_TEXT = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * The 32-byte invite-id MAC key — HKDF-SHA256 of the master seed, the same way
+ * the ed25519 and secp256k1 keys are derived. Never exported to disk.
+ */
+export function inviteIdKey(identity) {
+  const seed = identity && identity.seed;
+  if (!seed || typeof seed.length !== "number" || seed.length < 32) {
+    throw new Error("inviteIdKey requires the instance seed");
+  }
+  return Buffer.from(deriveKey(Buffer.from(seed), INVITE_ID_INFO, 32));
+}
+
+/** nonce16 ‖ uint64be(expiresAtMs), the bytes an invite id carries and MACs. */
+function inviteIdBody(expiresAtMs) {
+  const nonce = randomBytes(16);
+  const expires = Buffer.alloc(8);
+  expires.writeBigUInt64BE(BigInt(Math.max(0, Math.floor(expiresAtMs))));
+  return Buffer.concat([nonce, expires]);
+}
+
+function inviteIdMac(key, body) {
+  return createHmac("sha256", key).update(INVITE_ID_INFO).update(body).digest().subarray(0, 16);
+}
+
+/** Decode strict base64url text (rejects padding, stray characters, non-canonical text). */
+function fromBase64url(text) {
+  if (typeof text !== "string" || !B64URL_TEXT.test(text)) return null;
+  const buf = Buffer.from(text, "base64url");
+  return buf.toString("base64url") === text ? buf : null;
+}
+
+/**
+ * Mint the id for an invite that expires at `expiresAtMs`.
+ * @returns {string} `i1.<payload>.<mac>`
+ */
+export function mintInviteId(identity, expiresAtMs) {
+  const expires = Number.isFinite(expiresAtMs) && expiresAtMs > 0
+    ? expiresAtMs
+    : Date.now() + 24 * 60 * 60 * 1000;
+  const body = inviteIdBody(expires);
+  const mac = inviteIdMac(inviteIdKey(identity), body);
+  return `i1.${body.toString("base64url")}.${mac.toString("base64url")}`;
+}
+
+/**
+ * Check an invite id minted by this identity or by a sibling sharing its seed.
+ * @returns {"ok"|"unknown"|"expired"} `unknown` for anything that is not exactly
+ *   this shape or whose MAC does not match; `expired` once the invite is more
+ *   than INVITE_ACCEPT_GRACE_MS past its own expiry.
+ */
+export function verifyInviteId(identity, inviteId, now = Date.now()) {
+  try {
+    if (typeof inviteId !== "string") return "unknown";
+    const parts = inviteId.split(".");
+    if (parts.length !== 3 || parts[0] !== "i1") return "unknown";
+    const body = fromBase64url(parts[1]);
+    const mac = fromBase64url(parts[2]);
+    if (!body || body.length !== 24 || !mac || mac.length !== 16) return "unknown";
+    const expected = inviteIdMac(inviteIdKey(identity), body);
+    if (!timingSafeEqual(expected, mac)) return "unknown";
+    const expires = Number(body.readBigUInt64BE(16));
+    const at = Number.isFinite(now) ? now : Date.now();
+    if (at > expires + INVITE_ACCEPT_GRACE_MS) return "expired";
+    return "ok";
+  } catch {
+    return "unknown";
+  }
+}
 
 /**
  * The canonical string an `invite_accepted` acceptance signs. The key order is

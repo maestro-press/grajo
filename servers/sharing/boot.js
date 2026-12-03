@@ -34,7 +34,9 @@ import { PROFILE_SUBTYPE, handleProfileMessage, applyPeerProfile, readLocalProfi
 import { installBirdAvatarHooks } from "./profile-avatar.js";
 import { TRUSTED_PEER_SQL } from "../shared/peer-trust.js";
 import { wireContactBinding } from "./contact-binding.js";
-import { crowIdMatchesKey, verify, inviteAcceptedCanonical } from "./identity.js";
+import { crowIdMatchesKey, verify, inviteAcceptedCanonical, verifyInviteId } from "./identity.js";
+import { LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER, legacyInviteAcceptanceAllowed } from "./invite-legacy.js";
+import { isSignedIdentitySeen, recordSignedIdentitySeen } from "./signed-seen.js";
 import { isPeerLineOverCap } from "./peer-manager.js";
 import { importedShareSource } from "../shared/summary-source.js";
 import { handleC2cFrame } from "./c2c/receive.js";
@@ -332,6 +334,15 @@ async function ackHandshake(nostrManager, senderPubkey, event, db) {
   } catch { /* ack is best-effort */ }
 }
 
+/** The fixed reasons an acceptance can be refused (each logs one line, never a payload). */
+const INVITE_REFUSAL_REASONS = new Set(["no-invite", "unknown-invite", "invite-expired", "downgrade"]);
+
+/** One server-side line for a refused acceptance. Silent to the sender: no ack is sent. */
+function warnInviteRefused(reason) {
+  if (!INVITE_REFUSAL_REASONS.has(reason)) return;
+  try { console.warn(`[sharing] invite_accepted refused: ${reason}`); } catch { /* logging is best effort */ }
+}
+
 /**
  * R4: an authenticated invite_accepted DM completes the handshake. Promotes an
  * existing accepted/pending message-request row for the same secp identity into
@@ -353,8 +364,20 @@ async function ackHandshake(nostrManager, senderPubkey, event, db) {
  * never read as an unsigned (older Crow) acceptance. A refused payload is
  * silent exactly like the refusals above. Only a payload carrying neither key
  * proceeds as before.
+ *
+ * AN ACCEPTANCE MUST ANSWER AN INVITE THIS PERSON'S CROWS ISSUED. The invite id
+ * an invite carries is MAC'd under a key derived from the identity seed, so it
+ * verifies statelessly here — including on a sibling instance that never issued
+ * that invite. A missing id (or one that is not an `i1.` id) is allowed only
+ * while the compatibility window is open (`./invite-legacy.js`); an id that does
+ * not verify is refused, and so is one past the acceptance grace. `opts.now` /
+ * `opts.refusedAfter` override the clock and the window cutoff (tests).
+ *
+ * Once a sender has been seen signing, an unsigned acceptance from the same Crow
+ * ID is refused as a downgrade (./signed-seen.js), and a valid signed acceptance
+ * records that sender.
  */
-export async function handleInviteAccepted(db, managers, payload, senderPubkey, event) {
+export async function handleInviteAccepted(db, managers, payload, senderPubkey, event, opts = {}) {
   try {
     if (!payload || !payload.crowId || !payload.ed25519Pub || !payload.secp256k1Pub) return;
     // Bind promotion to the AUTHENTICATED signing key: the payload's claimed
@@ -389,6 +412,14 @@ export async function handleInviteAccepted(db, managers, payload, senderPubkey, 
       if (!sigValid) return;
     }
 
+    // Signed-seen pin: once this Crow has accepted a SIGNED acceptance from this
+    // Crow ID, an unsigned one claiming to be it is refused. Checked before the
+    // invite-id rules so the sender's own authority is what answers first.
+    if (!hasSigMarker && isSignedIdentitySeen(payload.crowId)) {
+      warnInviteRefused("downgrade");
+      return;
+    }
+
     // F-BLOCK-1 D4d: silence toward a blocked contact. Resolve BEFORE the
     // replay-hygiene and short-code branches below — BOTH of those ack, and
     // the common blocked case ("handshake processed, then blocked") re-sends
@@ -411,6 +442,18 @@ export async function handleInviteAccepted(db, managers, payload, senderPubkey, 
       await ackHandshake(managers?.nostrManager, senderPubkey, event, db);
       return;
     }
+
+    // An acceptance must answer an invite issued by this person's Crows: the id
+    // is MAC'd under a seed-derived key, so a sibling verifies it too (no local
+    // list of issued ids). Only the transition window allows one without an id.
+    const now = Number.isFinite(opts?.now) ? opts.now : Date.now();
+    const inviteId = typeof payload.inviteId === "string" ? payload.inviteId : "";
+    const inviteVerdict = inviteId.startsWith("i1.")
+      ? verifyInviteId(managers?.identity, inviteId, now)
+      : (legacyInviteAcceptanceAllowed(now, opts?.refusedAfter) ? "legacy" : "no-invite");
+    if (inviteVerdict === "unknown") { warnInviteRefused("unknown-invite"); return; }
+    if (inviteVerdict === "expired") { warnInviteRefused("invite-expired"); return; }
+    if (inviteVerdict === "no-invite") { warnInviteRefused("no-invite"); return; }
 
     // P2/C2 single-use gate (runs ONLY after the R4 auth check above, so an
     // unauthenticated forged invite_accepted cannot burn the token — "first
@@ -457,6 +500,8 @@ export async function handleInviteAccepted(db, managers, payload, senderPubkey, 
     // future edit to either of those must not silently open this path.
     try { await applyPeerProfile(db, contactId, { displayName: payload.displayName, avatar: payload.avatar }); }
     catch (err) { try { console.warn("[sharing] invite_accepted peer profile failed:", err?.message); } catch {} }
+    // A verified signed acceptance makes this sender a signing one for good.
+    if (hasSigMarker) recordSignedIdentitySeen(payload.crowId);
     // D4: record the handled event.id AFTER a successful upsert so a stale
     // ~60h retry of this same event cannot re-create a since-deleted contact.
     if (event?.id) await recordProcessedEvent(db, event.id, "invite_accepted");

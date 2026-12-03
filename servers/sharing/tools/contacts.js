@@ -6,9 +6,12 @@
  */
 
 import { z } from "zod";
-import { randomUUID } from "crypto";
 import { isKioskActive, kioskBlockedResponse } from "../../shared/kiosk-guard.js";
-import { generateInviteCode, parseInviteCode, computeSafetyNumber, sign, inviteAcceptedCanonical } from "../identity.js";
+import {
+  generateInviteCode, parseInviteCode, computeSafetyNumber, sign, inviteAcceptedCanonical,
+  mintInviteId, INVITE_SIGNATURE_INVALID,
+} from "../identity.js";
+import { isSignedIdentitySeen, recordSignedIdentitySeen } from "../signed-seen.js";
 import { upsertFullContact } from "../contact-promote.js";
 import { acceptBotInvite } from "../accept-bot-invite.js";
 import { readLocalProfile } from "../peer-profile.js";
@@ -28,13 +31,24 @@ import { recordShortInvite } from "../shortcode-ledger.js";
  * gains `...(peer.inviteId ? { inviteId: peer.inviteId } : {})` so the
  * short-code single-use ledger can consume the token; (b) the payload also
  * carries `sigv`/`sig` — an ed25519 signature over the canonical acceptance, so
- * the inviter can verify every field in it; (c) nothing else — same
- * `{ content: [...] }` shapes, same control flow, same error surface. Module-level (not a closure over registerContactsTools) so both
+ * the inviter can verify every field in it; (c) an UNSIGNED invite from a sender
+ * this Crow has only ever seen signing is refused (`./signed-seen.js`), and a
+ * signed one records that sender — same `{ content: [...] }` shapes, same control
+ * flow, same error surface otherwise. Module-level (not a closure over registerContactsTools) so both
  * crow_accept_invite and crow_accept_short_invite can share it; the
  * previously-in-closure collaborators are passed explicitly instead.
  */
 async function acceptInviteCore({ invite_code, display_name }, { db, identity, syncManager, peerManager, nostrManager }) {
   const peer = parseInviteCode(invite_code);
+
+  // Signed-seen pin: a sender this Crow has only ever seen signing does not get
+  // to fall back to the unsigned invite form, which nothing can check. Refused
+  // with the one existing invite-signature message. Recording happens on the
+  // signed path only, and only after the code parsed and verified.
+  if (!peer.signed && isSignedIdentitySeen(peer.crowId)) {
+    throw new Error(INVITE_SIGNATURE_INVALID);
+  }
+  if (peer.signed) recordSignedIdentitySeen(peer.crowId);
 
   // Idempotent, repairable insert/promote/merge — re-accepting a known or
   // partial contact repairs it instead of erroring (the repair action IS the
@@ -202,8 +216,11 @@ export function registerContactsTools(server, ctx) {
       try {
         const code = generateShortCode();
         const keys = await deriveShortCodeKeys(code); // full-strength — production, no N override
-        const inviteId = randomUUID();
         const expires = Date.now() + SHORTCODE_EXPIRY_MS;
+        // The inner code's id is minted from this instance's seed, so the
+        // inviter (or a sibling sharing its seed) can check the acceptance
+        // against an invite it issued; the ledger keeps its single-use row.
+        const inviteId = mintInviteId(identity, expires);
         // C1 fix (a): the inner code MUST carry expiresInMs so it dies in 10
         // min via ANY accept path — without it, it silently reverts to the
         // 24h default and reopens the acceptor-side leak window.

@@ -294,6 +294,6 @@ test("crow_accept_invite (plain, non-short) still works end-to-end — VERBATIM 
     assert.equal(sent.length, 1);
     const acceptancePayload = JSON.parse(sent[0].content);
     assert.equal(acceptancePayload.type, "invite_accepted");
-    assert.ok(!("inviteId" in acceptancePayload), "plain accept: acceptancePayload carries NO inviteId key");
+    assert.match(acceptancePayload.inviteId, /^i1\./);
   } finally { cleanup(); }
 });

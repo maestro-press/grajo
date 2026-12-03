@@ -137,7 +137,7 @@ test("a new invite round-trips, is signature-checked, and keeps inviteId + a cus
   assert.equal(parsed.crowId, id.crowId);
   assert.equal(parsed.ed25519Pubkey, id.ed25519Pubkey);
   assert.equal(parsed.secp256k1Pubkey, id.secp256k1Pubkey);
-  assert.equal(parsed.inviteId, undefined);
+  assert.match(parsed.inviteId, /^i1\./);
   assert.equal(parsed.signed, true);
 
   const withOpts = parseInviteCode(generateInviteCode(id, { inviteId: "sig-1", expiresInMs: 10 * 60 * 1000 }));
@@ -254,7 +254,7 @@ function makeNostrStub(sent, overrides = {}) {
   };
 }
 
-const stubManagers = (acks = [], ownCrowId = null) => ({
+const stubManagers = (acks = [], identity = null) => ({
   syncManager: { initContact: async () => {} },
   peerManager: { joinContact: async () => {} },
   nostrManager: {
@@ -264,7 +264,7 @@ const stubManagers = (acks = [], ownCrowId = null) => ({
       return { eventId: "ack-evt", relays: [] };
     },
   },
-  ...(ownCrowId ? { identity: { crowId: ownCrowId } } : {}),
+  ...(identity ? { identity } : {}),
 });
 
 // A signed acceptance, built the way acceptInviteCore builds one.
@@ -315,8 +315,8 @@ test("invite_accepted carries every old field unchanged, plus sigv and sig", asy
     assert.equal(payload.secp256k1Pub, acceptor.secp256k1Pubkey);
     assert.deepEqual(
       Object.keys(payload).sort(),
-      ["crowId", "ed25519Pub", "secp256k1Pub", "sig", "sigv", "type"],
-      "only sigv and sig are new",
+      ["crowId", "ed25519Pub", "inviteId", "secp256k1Pub", "sig", "sigv", "type"],
+      "only sigv, sig and the issued inviteId are new",
     );
     assert.equal(payload.sigv, 1);
     assert.ok(
@@ -354,10 +354,10 @@ test("handleInviteAccepted promotes a valid signed acceptance (with and without 
     const two = deriveInstanceIdentity(randomBytes(32));
     const acks = [];
 
-    await handleInviteAccepted(db, stubManagers(acks, ownCrowId), signedAcceptance(one, ownCrowId), SECP, { id: "signed-1" });
+    await handleInviteAccepted(db, stubManagers(acks, { crowId: ownCrowId }), signedAcceptance(one, ownCrowId), SECP, { id: "signed-1" });
     await handleInviteAccepted(
       db,
-      stubManagers(acks, ownCrowId),
+      stubManagers(acks, { crowId: ownCrowId }),
       signedAcceptance(two, ownCrowId, { inviteId: "signed-invite-1", secp256k1Pub: OTHER_SECP }),
       OTHER_SECP,
       { id: "signed-2" },
@@ -392,7 +392,7 @@ test("handleInviteAccepted refuses a signed acceptance it cannot verify — no c
 
     for (const [label, payload, senderPubkey] of cases) {
       const acks = [];
-      await handleInviteAccepted(db, stubManagers(acks, ownCrowId), payload, senderPubkey, { id: "refused-" + label });
+      await handleInviteAccepted(db, stubManagers(acks, { crowId: ownCrowId }), payload, senderPubkey, { id: "refused-" + label });
       const rows = (await db.execute({ sql: "SELECT COUNT(*) AS c FROM contacts", args: [] })).rows;
       assert.equal(Number(rows[0].c), 0, `${label}: no contact row`);
       assert.equal(acks.length, 0, `${label}: no ack`);
@@ -456,7 +456,7 @@ test("a short invite's inner code parses as signed, and its acceptance verifies 
     const acks = [];
     await handleInviteAccepted(
       accepting.db,
-      stubManagers(acks, inviter.crowId),
+      stubManagers(acks, inviter),
       acceptance,
       acceptor.secp256k1Pubkey,
       { id: "short-accept-evt" },
@@ -517,7 +517,7 @@ test("handleInviteAccepted refuses an acceptance carrying a marker at any other 
 
     for (const [label, payload] of cases) {
       const acks = [];
-      await handleInviteAccepted(db, stubManagers(acks, ownCrowId), payload, SECP, { id: "version-" + label });
+      await handleInviteAccepted(db, stubManagers(acks, { crowId: ownCrowId }), payload, SECP, { id: "version-" + label });
       const rows = (await db.execute({
         sql: "SELECT COUNT(*) AS c FROM contacts WHERE crow_id = ?",
         args: [acceptor.crowId],

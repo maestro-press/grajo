@@ -8,6 +8,7 @@
 import { escapeHtml, badge, formField } from "../../shared/components.js";
 import { t } from "../../shared/i18n.js";
 import { renderInviteShare, renderPeerInviteForms, renderShortCodeShare, renderShortCodeForms } from "../../shared/peer-invite-ui.js";
+import { inviteErrorText } from "../../shared/invite-error.js";
 import { computeSafetyNumber } from "../../../../sharing/identity.js";
 import { contactName, contactAvatar } from "../../../../sharing/contact-display.js";
 import { validateAvatar, AVATAR_MAX_BYTES } from "../../../../sharing/avatar.js";
@@ -138,7 +139,7 @@ export function renderContactList(contacts, groups, filters, lang, peerAdd = {})
     <div style="margin-top:0.75rem;padding:1rem;background:var(--crow-bg-elevated);border:1px solid var(--crow-border);border-radius:8px">
       <p style="font-size:0.8rem;color:var(--crow-text-muted);margin:0 0 0.75rem">${t("contacts.addPeerDesc", lang)}</p>
       ${peerAdd.flash ? `<div style="font-size:0.85rem;color:var(--crow-success,#10b981);font-weight:600;margin-bottom:0.5rem">${escapeHtml(peerAdd.flash)}</div>` : ""}
-      ${peerAdd.inviteError ? `<div style="font-size:0.8rem;color:var(--crow-error);margin-bottom:0.5rem">${escapeHtml(peerAdd.inviteError)}</div>` : ""}
+      ${peerAdd.inviteError ? `<div style="font-size:0.8rem;color:var(--crow-error);margin-bottom:0.5rem">${escapeHtml(inviteErrorText(peerAdd.inviteError, lang))}</div>` : ""}
       ${peerAdd.inviteShare ? renderInviteShare(peerAdd.inviteShare, lang) : ""}
       ${peerAdd.shortCodeShare ? renderShortCodeShare(peerAdd.shortCodeShare, lang) : ""}
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:0.75rem;margin-top:0.5rem">
