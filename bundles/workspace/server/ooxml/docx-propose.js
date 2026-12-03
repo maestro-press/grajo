@@ -207,11 +207,25 @@ function textNodesOf(node, out = []) {
 }
 
 /**
+ * Is this node inside a w:del? A w:delText / w:delInstrText outside one is not a deletion's text, it is text no
+ * word processor will show, so it must never be written — by a proposal, or by a resolution that restored only
+ * part of a deletion.
+ */
+function insideDel(node) {
+  for (let n = node.parentNode; n && n.nodeType === 1; n = n.parentNode) {
+    if (n.namespaceURI === W && n.localName === "del") return true;
+  }
+  return false;
+}
+
+/**
  * Before the caller saves: every part that shares the id space reparses from what will be written, every text
- * node in them still holds only characters XML can store, the w:ins / w:del THIS call created carry id, author
- * and date and their ids are unique, and the package zips and unpacks again. Older changes are left as their
- * author wrote them; only the new ids have to clear every w:id the parts already use. A failure throws, so
- * nothing doubtful is written rather than a document a word processor would refuse.
+ * node in them still holds only characters XML can store, no w:delText / w:delInstrText sits outside a w:del in a
+ * part THIS call changed, the w:ins / w:del THIS call created carry id, author and date and their ids are unique,
+ * and the package zips and unpacks again. Older changes are left as their author wrote them; only the new ids have
+ * to clear every w:id the parts already use. The orphan check reads only the parts the call changed (d.pkg.changed())
+ * so a header another producer wrote badly never blocks an edit somewhere else. A failure throws, so nothing
+ * doubtful is written rather than a document a word processor would refuse.
  */
 export function checkTrackedXml(d, created = []) {
   try {
@@ -223,11 +237,13 @@ export function checkTrackedXml(d, created = []) {
       if (mine.has(id)) throw new Error(`change id ${id} is used twice by this call`);
       mine.add(id);
     }
+    const changed = d.pkg.changed();
     const seen = new Map();
     for (const part of trackedParts(d)) {
       const doc = parseXml(serializeXml(d.pkg.xml(part)), part);
       for (const t of textNodesOf(doc)) if (!isXmlText(t.nodeValue ?? "")) throw new Error(`${part}: a text node holds a character XML cannot store`);
       for (const e of all(doc, W, "*")) {
+        if (changed.has(part) && (e.localName === "delText" || e.localName === "delInstrText") && !insideDel(e)) throw new Error(`${part}: a w:${e.localName} sits outside a w:del`);
         const v = e.getAttributeNS(W, "id");
         if (v) seen.set(v, (seen.get(v) || 0) + 1);
       }

@@ -87,9 +87,21 @@ export function textMap(p) {
   return { text, segs };
 }
 export const topBlocks = (d) => kids(d.body, W).filter((n) => n.localName === "p" || n.localName === "tbl" || n.localName === "sdt");
+/**
+ * The parts an edit walks, in order: the main part, then every header and footer part (in relationship order).
+ * ws_docs_propose_edits, ws_docs_list_changes and ws_docs_accept/reject_changes all read exactly this set.
+ * One part reached by two relationships is still one part: a change in it is counted, listed and resolved once.
+ */
+export const contentParts = (d) => [...new Set([
+  d.part,
+  ...partsOfType(d.pkg, d.part, REL.header),
+  ...partsOfType(d.pkg, d.part, REL.footer),
+])];
+/** The root element of one of those parts (the body for the main part, the w:hdr / w:ftr element otherwise). */
+export const partRoot = (d, part) => (part === d.part ? d.body : d.pkg.xml(part).documentElement);
 export function allParagraphs(d) {
-  const out = all(d.body, W, "p").map((p) => ({ p, part: d.part }));
-  for (const part of [...partsOfType(d.pkg, d.part, REL.header), ...partsOfType(d.pkg, d.part, REL.footer)]) for (const p of all(d.pkg.xml(part), W, "p")) out.push({ p, part });
+  const out = [];
+  for (const part of contentParts(d)) for (const p of all(partRoot(d, part), W, "p")) out.push({ p, part });
   return out;
 }
 export const preserve = (t) => t.setAttributeNS(NS.xml, "xml:space", "preserve");

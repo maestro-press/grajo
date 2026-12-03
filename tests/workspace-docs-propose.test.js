@@ -417,6 +417,27 @@ test("an internal check failure aborts the call: internal_check_failed and nothi
   assert.equal(Buffer.compare(before, bytesOf("S/check1.docx")), 0);
 });
 
+test("the orphan delText check reads only the parts a proposal changed", async () => {
+  const stray = `<w:r><w:delText>stray</w:delText></w:r>`;
+  // a header another producer wrote badly is not this call's business
+  const { bytes } = withHeader(para(run("Body text.")), para(run("Header text.") + stray));
+  add("S/check2.docx", bytes);
+  const r = await call("ws_docs_propose_edits", { path: "S/check2.docx", edits: [{ find: "Body text", replace: "Body words" }] });
+  assert.equal(r.success, true, JSON.stringify(r));
+  assert.deepEqual(r.data.results[0].change_ids, ["1", "2"], "the header's stray w:delText did not block the body edit");
+
+  // a stray in the part this call writes is still refused
+  add("S/check3.docx", withBody(para(run("Body text.") + stray)));
+  const before = Buffer.from(bytesOf("S/check3.docx"));
+  const putsBefore = puts();
+  const bad = await call("ws_docs_propose_edits", { path: "S/check3.docx", edits: [{ find: "Body text", replace: "Body words" }] });
+  assert.equal(bad.success, false, JSON.stringify(bad));
+  assert.equal(bad.code, "internal_check_failed");
+  assert.equal(bad.error, INTERNAL);
+  assert.equal(puts() - putsBefore, 0);
+  assert.equal(Buffer.compare(before, bytesOf("S/check3.docx")), 0);
+});
+
 test("a paragraph the call does not hit stays byte-identical, bookmark and formatting included", async () => {
   const untouched = para(`<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">Second paragraph </w:t></w:r><w:bookmarkStart w:id="3" w:name="mark3"/>${run("stays put.")}<w:bookmarkEnd w:id="3"/>`);
   add("S/plain1.docx", withBody(para(run("Touch this one.")) + untouched));

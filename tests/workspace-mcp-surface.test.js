@@ -1,4 +1,4 @@
-/** Task 14: the ws_* MCP surface is spec §4's 76 tools plus the 2 task tools (78), plus the tracked-changes reader and writer (80); instructions carry the guardrails; manifest declares the server. */
+/** Task 14: the ws_* MCP surface is spec §4's 76 tools plus the 2 task tools (78), plus the tracked-changes reader and writer (80) and the accept/reject pair (82); instructions carry the guardrails; manifest declares the server. */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { connectWorkspace } from "./helpers/workspace-client.js";
 
 const EXPECTED = [
   "ws_drive_list_folder", "ws_drive_find_folder", "ws_drive_get_metadata", "ws_drive_get_permissions", "ws_drive_read_file", "ws_drive_search", "ws_drive_create_folder", "ws_drive_move_file", "ws_drive_copy_file", "ws_drive_rename", "ws_drive_trash_file", "ws_drive_upload_file", "ws_drive_upload_new_version", "ws_drive_export", "ws_drive_share", "ws_drive_list_versions", "ws_drive_restore_version",
-  "ws_docs_read", "ws_docs_list_changes", "ws_docs_get_structure", "ws_docs_read_section", "ws_docs_find_replace", "ws_docs_propose_edits", "ws_docs_append", "ws_docs_insert_at_heading", "ws_docs_replace_section", "ws_docs_create", "ws_docs_rewrite_passages", "ws_docs_format_text", "ws_docs_insert_image",
+  "ws_docs_read", "ws_docs_list_changes", "ws_docs_get_structure", "ws_docs_read_section", "ws_docs_find_replace", "ws_docs_propose_edits", "ws_docs_accept_changes", "ws_docs_reject_changes", "ws_docs_append", "ws_docs_insert_at_heading", "ws_docs_replace_section", "ws_docs_create", "ws_docs_rewrite_passages", "ws_docs_format_text", "ws_docs_insert_image",
   "ws_docs_list_comments", "ws_docs_add_comment", "ws_docs_reply_comment", "ws_docs_resolve_comment", "ws_docs_apply_comment_edit",
   "ws_sheets_list", "ws_sheets_get_tabs", "ws_sheets_read", "ws_sheets_write", "ws_sheets_append", "ws_sheets_create", "ws_sheets_add_tab", "ws_sheets_rename_tab", "ws_sheets_delete_tab", "ws_sheets_set_number_format", "ws_sheets_batch_update",
   "ws_slides_read", "ws_slides_get_structure", "ws_slides_read_notes", "ws_slides_find_replace", "ws_slides_create", "ws_slides_add_slide", "ws_slides_duplicate_slide", "ws_slides_delete_slide", "ws_slides_reorder_slides", "ws_slides_add_text_box", "ws_slides_add_image", "ws_slides_format_text", "ws_slides_format_paragraph", "ws_slides_edit_text", "ws_slides_edit_notes", "ws_slides_batch_update",
@@ -17,16 +17,16 @@ const EXPECTED = [
   "ws_contacts_list_addressbooks", "ws_contacts_search", "ws_contacts_get", "ws_contacts_create", "ws_contacts_update", "ws_contacts_delete",
   "ws_undo_last_change", "ws_change_status", "ws_cancel_change",
 ];
-const FAMILIES = { drive: 17, docs: 18, sheets: 11, slides: 16, cal: 7, contacts: 6, tasks: 1, task: 1 };
+const FAMILIES = { drive: 17, docs: 20, sheets: 11, slides: 16, cal: 7, contacts: 6, tasks: 1, task: 1 };
 const DESTRUCTIVE = ["ws_drive_trash_file", "ws_sheets_delete_tab", "ws_slides_delete_slide", "ws_cal_delete_event", "ws_contacts_delete"];
 let fake, client, close;
 before(async () => { fake = await startFakeNextcloud(); ({ client, close } = await connectWorkspace(fake)); });
 after(async () => { await close(); fake.close(); });
 
-test("exactly the 80 tools (spec §4 plus tasks) are registered (no internal ws__ ops)", async () => {
+test("exactly the 82 tools (spec §4 plus tasks) are registered (no internal ws__ ops)", async () => {
   const names = (await client.listTools()).tools.map((t) => t.name).sort();
-  assert.equal(EXPECTED.length, 80);
-  assert.equal(new Set(EXPECTED).size, 80, "no duplicates in the pinned list");
+  assert.equal(EXPECTED.length, 82);
+  assert.equal(new Set(EXPECTED).size, 82, "no duplicates in the pinned list");
   for (const [fam, n] of Object.entries(FAMILIES)) assert.equal(EXPECTED.filter((x) => x.startsWith(`ws_${fam}_`)).length, n, fam);
   assert.deepEqual(names, [...EXPECTED].sort());
   assert.deepEqual(names.filter((n) => n.startsWith("ws__")), [], "internal inverse ops are never MCP tools");

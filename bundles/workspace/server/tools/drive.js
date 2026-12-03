@@ -10,6 +10,8 @@ import { exportAs } from "../nc/onlyoffice.js";
 import { listVersions } from "../nc/versions.js";
 import { withFileWrite, withFileRestore, createFile, refuseShareRoot, MAX_EDIT_BYTES } from "../write-protocol.js";
 import { extractText } from "../ooxml/text-extract.js";
+import { openDocx } from "../ooxml/docx-model.js";
+import { countPending } from "../ooxml/docx-revisions.js";
 
 const PERMS = { R: "can_share", W: "can_write", D: "can_delete", C: "can_create", K: "can_create", N: "can_rename", V: "can_move" };
 
@@ -34,7 +36,7 @@ export const driveReadDefs = [
       catch { note += " Crow bot's own shares could not be read right now."; }
       return { path: e.path, owner: { id: e.ownerId, name: e.ownerName }, crow_bot, shares_by_crow_bot: shares, note };
     } },
-  { name: "ws_drive_read_file", description: "Read a file as text: .docx → markdown, .xlsx → each tab as CSV-like text, .pptx → slide text + notes; text files (text/*, .md, .csv, .json, .ics, .vcf…) as UTF-8. Other files are refused (not_text) with their metadata. truncated:true when cut at max_chars.",
+  { name: "ws_drive_read_file", description: "Read a file as text: .docx → markdown, .xlsx → each tab as CSV-like text, .pptx → slide text + notes; text files (text/*, .md, .csv, .json, .ics, .vcf…) as UTF-8. Other files are refused (not_text) with their metadata. truncated:true when cut at max_chars. A .docx also reports has_tracked_changes.",
     schema: { ...fileRef, max_chars: z.number().int().min(1).max(1000000).optional().default(200000) },
     run: async (args, { getConfig }) => {
       const cfg = getConfig(); const segs = await resolveRef(cfg, refOf(args)); const e = await stat(cfg, segs);
@@ -42,7 +44,10 @@ export const driveReadDefs = [
       const { bytes } = await getFile(cfg, segs, { maxBytes: MAX_EDIT_BYTES });
       const text = extractText(e.name, bytes, e.mime);
       if (text === null) throw new WsError("not_text", `"${e.name}" is not a document or text file Crow can read`, { path: e.path, file_id: e.fileId, size: e.size, mime: e.mime });
-      return { path: e.path, file_id: e.fileId, text: text.slice(0, args.max_chars), truncated: text.length > args.max_chars };
+      // a tracked change in a .docx is never silent, even when the caller reads through this tool (a second, cheap
+      // pass over the same bytes: extractText's contract is the text alone)
+      const tracked = /\.docx$/i.test(e.name) ? { has_tracked_changes: countPending(openDocx(bytes)) > 0 } : {};
+      return { path: e.path, file_id: e.fileId, text: text.slice(0, args.max_chars), truncated: text.length > args.max_chars, ...tracked };
     } },
   { name: "ws_drive_search", description: "Search file and folder names in Crow's Workspace drive (newest first).",
     schema: { query: z.string().min(1).max(200), max_results: z.number().int().min(1).max(100).optional().default(20) },

@@ -13,6 +13,7 @@ import { toMarkdown, structure, sectionRange } from "../ooxml/docx-read.js";
 import { listChanges, countPending } from "../ooxml/docx-revisions.js";
 import { findReplace, rewritePassages, formatText, appendMarkdown, insertAtHeading, replaceSection, insertImage } from "../ooxml/docx-edit.js";
 import { proposeEdits, isoDate, NEW_STRINGS_FOR_REVIEW, isXmlText } from "../ooxml/docx-propose.js";
+import { resolveChanges, NEW_STRINGS_FOR_REVIEW as RESOLVE_STRINGS } from "../ooxml/docx-resolve.js";
 import { authorFor } from "../actor.js";
 import { imageSize } from "../ooxml/image-size.js";
 
@@ -49,11 +50,42 @@ const withPending = (d) => (countPending(d) > 0 ? { has_tracked_changes: true } 
 
 const DELETED_TEXT_NOTE = " Deleted text appears as ~~text~~ in reads and is not searchable by ws_docs_find_replace, so do not copy it into a find.";
 
+/**
+ * Change ids as ws_docs_list_changes returns them (a bare id, which that tool identifies together with its type),
+ * or {type, id} when a caller wants to name one of two changes that share an id.
+ */
+const changeIdsSchema = z.array(z.union([
+  z.string().max(40),
+  z.number().int(),
+  z.object({ type: z.enum(["insert", "delete"]), id: z.union([z.string().max(40), z.number().int()]) }),
+])).max(1000);
+
+/**
+ * ws_docs_accept_changes / ws_docs_reject_changes. Exactly one of change_ids, author or all is required, and that is
+ * refused here — before the file is opened, so a bad call never waits on a lock or a queued write. The author is the
+ * acting identity (authorFor(__actor)), the same string ws_docs_propose_edits writes, so "my own change" has one
+ * meaning across the two tools.
+ */
+function resolveTool(mode) {
+  return (args, ctx) => {
+    const given = [args.change_ids !== undefined, args.author !== undefined, args.all === true].filter(Boolean).length;
+    if (given !== 1 || (args.change_ids !== undefined && args.change_ids.length === 0)) throw new WsError("bad_args", RESOLVE_STRINGS.oneOf);
+    const caller = authorFor(args.__actor).author;
+    const input = args.change_ids !== undefined ? { ids: args.change_ids } : args.all === true ? { all: true } : { author: args.author };
+    return docxWrite(ctx, args, (d) => {
+      const { applied, skipped } = resolveChanges(d, { mode, caller, ...input });
+      const data = { applied, skipped };
+      if (!applied.length) return { changed: 0, data };
+      return { changed: applied.length, summary: `${mode} ${applied.length} change${applied.length === 1 ? "" : "s"}`, data };
+    });
+  };
+}
+
 export const docsReadDefs = [
   { name: "ws_docs_read", description: `Read a .docx as markdown (headings, lists, bold/italic, links, tables). Always reads the live file.${DELETED_TEXT_NOTE}`,
     schema: { ...fileRef },
     run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, file_id: entry.fileId, title: entry.name.replace(/\.docx$/i, ""), etag: entry.etag, markdown: toMarkdown(d), ...withPending(d) }; } },
-  { name: "ws_docs_list_changes", description: `List the tracked changes (insertions and deletions) in a .docx: id, type, author, date, text, paragraph_index and context. A change is identified by type plus id. Never truncated silently: total counts every match before the limit. Change kinds this build cannot name (formatting, move, paragraph mark) are counted under unsupported.${DELETED_TEXT_NOTE}`,
+  { name: "ws_docs_list_changes", description: `List the tracked changes (insertions and deletions) in a .docx: id, type, part (body, header1, footer2…), author, date, text, paragraph_index (within that part) and context. A change is identified by type plus id. Never truncated silently: total counts every match before the limit. Change kinds this build cannot name (formatting, move, paragraph mark, table row) are counted under unsupported.${DELETED_TEXT_NOTE}`,
     schema: { ...fileRef, author: z.string().max(200).optional(), type: z.enum(["insert", "delete"]).optional(), limit: z.number().int().min(1).max(500).optional().default(500) },
     run: async (args, { getConfig }) => { const { entry, d } = await loadDocx(getConfig(), refOf(args)); return { path: entry.path, file_id: entry.fileId, ...listChanges(d, { author: args.author, type: args.type, limit: args.limit }) }; } },
   { name: "ws_docs_get_structure", description: "Heading outline of a .docx: [{level, text, index}].",
@@ -96,6 +128,12 @@ export const docsWriteDefs = [
         return { changed: applied, summary: `propose ${applied} tracked edits`, data: { author, date, results } };
       });
     } },
+  { name: "ws_docs_accept_changes", description: "Accept your own tracked changes in a .docx (insertions stay, deletions go). Give exactly one of change_ids, author or all. Only changes you made can be resolved; others are listed as skipped.",
+    schema: { ...fileRef, change_ids: changeIdsSchema.optional().describe("Change ids from ws_docs_list_changes, or {type, id} objects when two changes share an id"), author: z.string().max(200).optional().describe("Resolve every change by this exact author (only yours can be resolved; the rest are skipped)"), all: z.boolean().optional().describe("Resolve every change of yours in the document, headers and footers included"), if_open: writeOpts.if_open },
+    run: resolveTool("accept") },
+  { name: "ws_docs_reject_changes", description: "Reject your own tracked changes in a .docx (insertions go, deletions come back). Give exactly one of change_ids, author or all. Only changes you made can be resolved; others are listed as skipped.",
+    schema: { ...fileRef, change_ids: changeIdsSchema.optional().describe("Change ids from ws_docs_list_changes, or {type, id} objects when two changes share an id"), author: z.string().max(200).optional().describe("Resolve every change by this exact author (only yours can be resolved; the rest are skipped)"), all: z.boolean().optional().describe("Resolve every change of yours in the document, headers and footers included"), if_open: writeOpts.if_open },
+    run: resolveTool("reject") },
   { name: "ws_docs_append", description: "Append markdown at the end of a .docx (headings, lists, bold/italic, links, tables).",
     schema: { ...fileRef, markdown: z.string().min(1).max(200000), ...writeOpts },
     run: (args, ctx) => docxWrite(ctx, args, (d) => ({ changed: appendMarkdown(d, args.markdown), summary: "append text", data: {} })) },
