@@ -7,8 +7,16 @@
 # fd (servers/gateway/reports/public-door.js names the unit below and the gateway
 # picks its fd by LISTEN_FDNAMES), and the only other process that may open it is
 # the public-link listener, which runs as crow-artifact-public. Root keeps it too,
-# so a reader can be tested by hand. DirectoryMode=0750 gives that one group the
-# directory to traverse and nobody else.
+# so a reader can be tested by hand.
+#
+# WHY DirectoryMode=0755 as well: systemd makes the socket's parent directory
+# root:root, and SocketUser=/SocketGroup= apply to the SOCKET NODE only, never to
+# that directory, so naming a group below gains it nothing there. Neither root nor
+# in group root, the listener therefore reaches door.sock as "other", so the
+# directory has to be traversable for everyone else (o+x) and writable for nobody
+# but root. The gate is the socket node itself — root:crow-artifact-public 0660 —
+# because connect() on a unix socket needs write permission on the node, which
+# nobody outside that one group has.
 #
 # FileDescriptorName= is set explicitly, and to this unit's own name, because the
 # gateway finds its fd by NAME, never by position: the name systemd passes must
@@ -41,7 +49,7 @@ FileDescriptorName=crow-report-readers.socket
 SocketUser=root
 SocketGroup=crow-artifact-public
 SocketMode=0660
-DirectoryMode=0750
+DirectoryMode=0755
 RemoveOnStop=yes
 
 [Install]

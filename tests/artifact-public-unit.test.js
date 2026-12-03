@@ -430,7 +430,8 @@ test("the socket unit is root:crow-artifact-public 0660 and named crow-report-re
   assert.equal(one(d, "Socket/SocketUser"), "root");
   assert.equal(one(d, "Socket/SocketGroup"), "crow-artifact-public", "the listener's own group");
   assert.equal(one(d, "Socket/SocketMode"), "0660", "root and that one group, nobody else");
-  assert.equal(one(d, "Socket/DirectoryMode"), "0750", "the directory is traversable by that group only");
+  assert.equal(one(d, "Socket/DirectoryMode"), "0755",
+    "the directory is root:root, so the listener reaches the socket as other");
   assert.equal(one(d, "Install/WantedBy"), "sockets.target");
   // The unit needs no installer value, so it carries no placeholder that could be left unfilled.
   assert.doesNotMatch(read(SOCKET_UNIT), /@[A-Za-z_][A-Za-z0-9_]*@/);
@@ -447,7 +448,7 @@ test("the socket unit takes its socket node with it when it stops", () => {
   // ever creates or removes that path.
   assert.equal(one(d, "Socket/RemoveOnStop"), "yes",
     "systemd removes the socket node when this unit stops");
-  assert.equal(one(d, "Socket/DirectoryMode"), "0750", "and the directory is still the unit's 0750");
+  assert.equal(one(d, "Socket/DirectoryMode"), "0755", "and the directory is still the unit's 0755");
 
   // The header says what it is for, so it cannot be dropped as noise.
   const header = read(SOCKET_UNIT).split("\n").filter((line) => /^\s*#/.test(line)).join("\n");
@@ -2199,4 +2200,77 @@ test("bash -n parses install.sh", () => {
   const run = spawnSync("bash", ["-n", join(DIR, INSTALL)], { encoding: "utf8" });
   assert.equal(run.status, 0, `bash -n said: ${run.stderr}`);
   assert.equal(run.stderr.trim(), "");
+});
+
+/* ------------------------------------- the two principals, modelled without root */
+
+/**
+ * What one principal gets on one path, given its mode and its owner/group.
+ * A principal is { uid, groups }: the owner when the uid matches, a group member when one
+ * of its groups does, otherwise "other" — which is the whole question here, because the
+ * listener is neither root nor in group root and so only ever gets the "other" bits of the
+ * directory. `who` is the shift of that class: owner 6, group 3, other 0.
+ */
+function permissionsFor(mode, owner, group, principal) {
+  const who = principal.uid === owner ? 6 : (principal.groups.includes(group) ? 3 : 0);
+  return {
+    read: ((mode >> (who + 2)) & 1) === 1,
+    write: ((mode >> (who + 1)) & 1) === 1,
+    execute: ((mode >> who) & 1) === 1,
+  };
+}
+
+/** A unit mode such as 0755 as the number a permission check shifts. */
+function unitMode(raw) {
+  assert.match(raw, /^0[0-7]{3}$/, `a four-digit octal mode (got '${raw}')`);
+  return Number.parseInt(raw, 8);
+}
+
+test("the socket directory is traversable by a listener that only counts as other", () => {
+  // The listener runs as crow-artifact-public, which is neither root nor a member of root, so
+  // on the directory systemd made root:root it is "other" — SocketGroup= names the socket
+  // node and is never applied to the directory. DirectoryMode=0750 gave it no execute bit and
+  // every connect failed; 0755 gives it the traversal, and the socket node stays the gate.
+  const d = unitDirectives(read(SOCKET_UNIT));
+  const directory = {
+    mode: unitMode(one(d, "Socket/DirectoryMode")),
+    owner: "root",
+    group: "root",
+    why: "systemd makes the socket's parent directory root:root, whatever SocketGroup= says",
+  };
+  const socket = {
+    mode: unitMode(one(d, "Socket/SocketMode")),
+    owner: one(d, "Socket/SocketUser"),
+    group: one(d, "Socket/SocketGroup"),
+    why: "SocketUser=/SocketGroup= apply to the socket node itself",
+  };
+  // The two users of this door, as names only: no uid is read and nothing here needs root.
+  const listener = { uid: socket.group, groups: [socket.group] };
+  const outsider = { uid: "another-local-user", groups: ["another-local-group"] };
+
+  // (1) the listener: traverse the directory as "other", connect on the node's group bit.
+  const listenerDir = permissionsFor(directory.mode, directory.owner, directory.group, listener);
+  const listenerNode = permissionsFor(socket.mode, socket.owner, socket.group, listener);
+  assert.equal(listener.uid === directory.owner || listener.groups.includes(directory.group), false,
+    `${directory.why}: the listener is "other" on the directory`);
+  assert.equal(listenerDir.execute, true,
+    "so its traversal is the other execute bit, which 0750 did not have");
+  assert.equal(listenerNode.write, true,
+    "and connect() on a unix socket needs write on the node: the group bit of SocketMode");
+
+  // (2) a principal in neither group — the gateway's own user, a bot — reaches the path but
+  // cannot open the door: the node grants nothing outside root and crow-artifact-public.
+  const outsiderDir = permissionsFor(directory.mode, directory.owner, directory.group, outsider);
+  const outsiderNode = permissionsFor(socket.mode, socket.owner, socket.group, outsider);
+  assert.equal(outsiderDir.execute, true, "it can traverse the directory");
+  assert.equal(outsiderNode.write, false, "but the socket has no other write bit, so no connect");
+
+  // (3) the directory is write-only for nobody but root: traversal for the others, no writes.
+  const rootGroupMember = { uid: "another-local-user", groups: [directory.group] };
+  assert.equal(permissionsFor(directory.mode, directory.owner, directory.group, rootGroupMember).write, false,
+    "the directory's group write bit is clear");
+  assert.equal(outsiderDir.write, false, "and so is its other write bit");
+
+  // A MODEL, and only a model: what really proves the two-user case is the installer's round
+  // trip on a live host, where the listener process itself connects through the rendered unit.
 });
