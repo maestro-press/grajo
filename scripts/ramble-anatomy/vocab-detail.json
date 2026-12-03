@@ -1,0 +1,180 @@
+{
+  "note": "The skull opened into its own parts: the flattened bones of the cranium, the facial bones that show from the side, the lower jaw, the teeth, and the bones of the medial orbit wall and the nasal septum that fill the eye socket the cheek and brow bones frame. Each of those entries replaces the merged `skull` mesh and is bound rigid to the head bone in binding.json. The hyoid bone is here too, but it is no part of the skull: it carries no `replaces` and rides the C3 vertebra bone, which is an approximation, since the hyoid hangs from muscles and ligaments rather than from a joint. The BodyParts3D names are the parts-list english names, so a paired bone resolves to its right and left element meshes.",
+  "vocab": [
+    {
+      "id": "frontal-bone",
+      "layer": "bone",
+      "name": "Forehead bone",
+      "anatomical": "Frontal bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["frontal bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "parietal-bone",
+      "layer": "bone",
+      "name": "Side of the skull roof",
+      "anatomical": "Parietal bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["parietal bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "occipital-bone",
+      "layer": "bone",
+      "name": "Back of the skull",
+      "anatomical": "Occipital bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["occipital bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "temporal-bone",
+      "layer": "bone",
+      "name": "Side of the skull by the ear",
+      "anatomical": "Temporal bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["temporal bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "sphenoid-bone",
+      "layer": "bone",
+      "name": "Bone behind the eye",
+      "anatomical": "Sphenoid bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["sphenoid bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "zygomatic-bone",
+      "layer": "bone",
+      "name": "Cheekbone",
+      "anatomical": "Zygomatic bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["zygomatic bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "maxilla",
+      "layer": "bone",
+      "name": "Upper jaw",
+      "anatomical": "Maxilla",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["maxilla"],
+      "replaces": "skull"
+    },
+    {
+      "id": "nasal-bone",
+      "layer": "bone",
+      "name": "Bridge of the nose",
+      "anatomical": "Nasal bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["nasal bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "mandible",
+      "layer": "bone",
+      "name": "Lower jaw",
+      "anatomical": "Mandible",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["mandible"],
+      "replaces": "skull"
+    },
+    {
+      "id": "teeth",
+      "layer": "bone",
+      "name": "Teeth",
+      "anatomical": "Teeth",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["tooth"],
+      "replaces": "skull"
+    },
+    {
+      "id": "lacrimal-bone",
+      "layer": "bone",
+      "name": "Tear-duct bone (inner wall of the eye socket)",
+      "anatomical": "Lacrimal bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["lacrimal bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "ethmoid-bone",
+      "layer": "bone",
+      "name": "Sieve bone (inner wall of the eye socket)",
+      "anatomical": "Ethmoid bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["ethmoid"],
+      "replaces": "skull"
+    },
+    {
+      "id": "palatine-bone",
+      "layer": "bone",
+      "name": "Palate bone (back of the eye socket floor)",
+      "anatomical": "Palatine bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["palatine bone"],
+      "replaces": "skull"
+    },
+    {
+      "id": "vomer",
+      "layer": "bone",
+      "name": "Vomer (nasal septum)",
+      "anatomical": "Vomer",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["vomer"],
+      "replaces": "skull"
+    },
+    {
+      "id": "inferior-nasal-concha",
+      "layer": "bone",
+      "name": "Lower nasal shell",
+      "anatomical": "Inferior nasal concha",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["inferior nasal concha"],
+      "replaces": "skull"
+    },
+    {
+      "id": "hyoid-bone",
+      "layer": "bone",
+      "name": "Hyoid bone (the floating bone under the jaw)",
+      "anatomical": "Hyoid bone",
+      "area": null,
+      "segments": [],
+      "sideView": true,
+      "bodyParts3D": ["hyoid bone"]
+    }
+  ]
+}

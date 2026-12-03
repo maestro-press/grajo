@@ -80,3 +80,13 @@ bundles/*/docker-compose.override.yml
 # instead; root-anchored so bundle-local models.json files are never swallowed.
 /models.json
 /config/models.json
+
+# Ramble anatomy run outputs: posed meshes, Blender backups and python caches.
+# render-sample.mjs refuses a --cache/--out inside the repo as well; this is the
+# backstop for a run started by hand.
+scripts/ramble-anatomy/**/*.obj
+scripts/ramble-anatomy/**/*.blend
+scripts/ramble-anatomy/**/*.blend1
+scripts/ramble-anatomy/cache/
+scripts/ramble-anatomy/out/
+scripts/ramble-anatomy/**/__pycache__/
