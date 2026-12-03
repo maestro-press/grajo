@@ -15,8 +15,35 @@
  * anatomy vocabulary; the one innerHTML write is the figure, which is
  * RambleFigure.poseSvg's own output (the same write moves.js figureInto makes).
  *
- * mount(host, { entry, vocab, library, storage, clock, copy, reducedMotion })
+ * The anatomy ART (P17) is a second layer beside that figure: one layered SVG
+ * per entry and key position, fetched from /api/ramble/moves/art/ while the
+ * card is open. It is parsed as image/svg+xml and then cut down to the elements
+ * and attributes this card draws, and it is inserted as DOM nodes -- never as
+ * markup -- so no file can bring a script, an event handler or a link with it.
+ *
+ * Nothing that comes from an art file, and nothing from an art-only part id,
+ * ever becomes words a reader meets: no <title> or <desc> (a root <title> is a
+ * hover tooltip in a browser), no role, no aria-label, and the root is
+ * aria-hidden with focusable="false", so the drawing is ornament and the
+ * card's own approved labels and chips stay the accessible content. Every
+ * place the card names a part reads a vocabulary record's approved name: an
+ * art-only id is named by the record it replaces, and one that replaces none
+ * (the hyoid bone) is named nowhere at all. A file's data-part is kept on the
+ * node and never read.
+ * A part the vocabulary pins to ONE segment (found by the path's data-vocab,
+ * never by its id) is moved with that segment; the rest of the drawing is
+ * cross-faded. A position with no art (a 404, a failed request, an entry the
+ * library serves without poses) leaves the stick figure exactly as it was.
+ *
+ * mount(host, { entry, vocab, parts, library, storage, clock, copy, reducedMotion })
  *   -> { destroy(), select(stepIndex), chips() }   (null when nothing is drawn)
+ *
+ * The options' "parts" is the art pipeline's own finer list of part ids
+ * (server/moves/anatomy/art-parts.json, served beside the vocabulary): ids only,
+ * each naming the vocabulary id it stands in for, or null for a part that
+ * stands in for none. A drawing made by the pipeline names those ids, so the
+ * card reads one as the record it replaces; a page that never got the list
+ * knows the vocabulary ids alone.
  */
 (function (root, factory) {
   var api = factory();
@@ -55,6 +82,101 @@
   ];
   var SEE_ANATOMY = "See the anatomy";
   var BACK = "Back";
+
+  /* ---------- the anatomy art (P17) ---------- */
+
+  /* One layered SVG per entry and key position, from this route. A miss (no
+   * file, a file over the route's budget, an entry with no key positions) is
+   * simply no art: the stick figure stays. */
+  var ART_URL = "/api/ramble/moves/art/";
+  /* A little over the route's 600 KB budget: a longer body is not a drawing
+   * this card will read. */
+  var ART_MAX_CHARS = 700000;
+  /* The longest one attribute value may be. */
+  var ART_ATTR_MAX = 4000;
+  /* The elements an art file may draw with. Everything else goes before the
+   * file reaches the page: no script, no foreignObject, no use, no a -- and no
+   * <title> or <desc> either, since those are the drawing's own words (a root
+   * <title> is a hover tooltip in a browser, and together they are the
+   * accessible name and description of an SVG). The two are dropped whole, with
+   * their text. */
+  var ART_ELEMENTS = {
+    svg: true, g: true, path: true, circle: true, ellipse: true,
+    rect: true, line: true, polyline: true, polygon: true, metadata: true
+  };
+  /* <metadata> carries words, never shapes: its element children go, its text
+   * stays, and the browser draws none of it. It is kept because it is where a
+   * file carries its licence line, and nothing reads it: it is not rendered, it
+   * is not announced, and no name on the card comes from it. */
+  var ART_TEXT_ONLY = { metadata: true };
+  /* The attributes each kind of node may keep. A name in none of these lists is
+   * removed, which is what drops every event handler and every href (a
+   * namespaced xlink:href included: no list carries that name). */
+  var ART_ROOT_ATTRS = {
+    viewBox: true, width: true, height: true, preserveAspectRatio: true,
+    fill: true, "fill-rule": true, stroke: true, "stroke-width": true,
+    "stroke-linecap": true, "stroke-linejoin": true, "stroke-dasharray": true,
+    opacity: true, "aria-hidden": true, "focusable": true
+  };
+  var ART_GROUP_ATTRS = {
+    id: true, "data-layer": true, "data-vocab": true, "data-part": true,
+    class: true, transform: true, fill: true, "fill-rule": true,
+    "fill-opacity": true, stroke: true, "stroke-width": true, "stroke-linecap": true,
+    "stroke-linejoin": true, "stroke-dasharray": true, "stroke-opacity": true,
+    opacity: true
+  };
+  var ART_SHAPE_ATTRS = {
+    id: true, "data-layer": true, "data-vocab": true, "data-part": true,
+    class: true, d: true, cx: true, cy: true, r: true, rx: true,
+    ry: true, x: true, y: true, x1: true, y1: true, x2: true, y2: true,
+    width: true, height: true, points: true, transform: true, fill: true,
+    "fill-rule": true, "fill-opacity": true, stroke: true, "stroke-width": true,
+    "stroke-linecap": true, "stroke-linejoin": true, "stroke-dasharray": true,
+    "stroke-opacity": true, opacity: true
+  };
+  /* The four layers an art file draws, and the chip each one answers to. Skin
+   * has no chip of its own: it is the body every other layer is seen through. */
+  var ART_LAYERS = { skin: null, skeleton: "skeleton", muscles: "muscles", nerves: "nerves" };
+  /* The two attributes that take a paint, and everything one of them may hold:
+   * a hex colour, a CSS colour keyword from this short fixed list, none,
+   * currentColor, or this file's own gradient by id. Anything else — a data: or
+   * javascript: URL, an escaped url() — drops the attribute. No other attribute
+   * is read as a paint, so this list is the whole of what can be coloured. */
+  var ART_PAINT_ATTRS = { fill: true, stroke: true };
+  var ART_PAINT_KEYWORDS = {
+    none: true, transparent: true, currentcolor: true,
+    black: true, white: true, grey: true, gray: true, silver: true,
+    red: true, maroon: true, orange: true, gold: true, yellow: true,
+    olive: true, lime: true, green: true, teal: true, aqua: true,
+    blue: true, navy: true, purple: true, fuchsia: true, magenta: true,
+    pink: true, brown: true, tan: true, beige: true, ivory: true
+  };
+  /* #rgb, #rrggbb or #rrggbbaa. */
+  var ART_HEX_COLOUR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+  /* url(#id), where the id is a plain name: no quote, no escape, no second
+   * argument, nothing that could point outside this file. */
+  var ART_PAINT_REF = /^url\(#[A-Za-z][A-Za-z0-9_-]{0,63}\)$/;
+  /* The body outline's id, the one path id that is not a structure: the skin is
+   * drawn as a single outline, not as a vocabulary part. */
+  var ART_OUTLINE_ID = "skin-outline";
+  /* A structure's id, the shape the art pipeline writes:
+   * "<part-id>--FJ<digits>", the atlas figure sometimes carrying a trailing
+   * capital M ("<part-id>--FJ<digits>M"). <part-id> is a vocabulary id, or one
+   * of the pipeline's own finer ids (see art-parts.json). Any other id is
+   * dropped, so a drawing can name nothing of the page's own. */
+  var ART_PART_ID = /^([A-Za-z][A-Za-z0-9_-]{0,63})--FJ\d{1,6}M?$/;
+  /* A structure's own name from the atlas: plain text, never read as markup and
+   * never read at all. It is kept on the node so a drawing round-trips, and the
+   * card never reads it for a label, a tooltip or an accessible name. */
+  var ART_DATA_PART = /^[A-Za-z0-9 ,()'.-]{1,80}$/;
+  /* The one class token the pipeline writes: a part on the far side, drawn
+   * fainter. Any other class value is dropped. */
+  var ART_CLASS_FAR = "far";
+  /* The three attributes that take an opacity, each a number from 0 to 1. */
+  var ART_OPACITY_ATTRS = { opacity: true, "fill-opacity": true, "stroke-opacity": true };
+  /* The word the pipeline writes for the body outline, which is not a
+   * vocabulary record of its own. */
+  var ART_OUTLINE_VOCAB = "skin";
 
   /* ---------- the page around us ---------- */
 
@@ -160,6 +282,28 @@
     return isObject(record) ? record : null;
   }
 
+  /* The art-only part ids as id -> vocabulary id, whichever way they were
+   * handed in (the route's plain object, or a Map). A value that is not a
+   * vocabulary id (null, or anything else) is kept as null: the part is drawn,
+   * and stands in for no record. Anything else is an empty lookup. */
+  function artPartsIndex(parts) {
+    var out = new Map();
+    function add(id, replaces) {
+      if (!isStr(id) || out.has(id)) return;
+      out.set(id, isStr(replaces) ? replaces : null);
+    }
+    if (parts && typeof parts.forEach === "function" && typeof parts.get === "function") {
+      parts.forEach(function (replaces, id) { add(id, replaces); });
+      return out;
+    }
+    if (isObject(parts)) {
+      for (var id in parts) {
+        if (Object.prototype.hasOwnProperty.call(parts, id)) add(id, parts[id]);
+      }
+    }
+    return out;
+  }
+
   function listOf(record, field) {
     var value = record ? record[field] : null;
     if (!Array.isArray(value)) return [];
@@ -190,6 +334,26 @@
     if (!record) return null;
 
     var byId = vocabIndex(options.vocab);
+    /* The art pipeline's finer part ids, which no vocabulary record names. */
+    var partsById = artPartsIndex(options.parts);
+
+    /* Whether the card knows a part id: a vocabulary id, or one of the art
+     * pipeline's own (see art-parts.json). */
+    function partKnown(id) {
+      if (!isStr(id)) return false;
+      if (recordOf(byId, id) !== null) return true;
+      return partsById.has(id);
+    }
+
+    /* The vocabulary record a part id stands in for: a vocabulary id is its own
+     * record, and an art-only id is the record it replaces, if it replaces one
+     * (hyoid-bone replaces none, so it is drawn and never carried or listed). */
+    function partRecord(id) {
+      var own = recordOf(byId, id);
+      if (own !== null) return own;
+      if (!isStr(id) || !partsById.has(id)) return null;
+      return recordOf(byId, partsById.get(id));
+    }
 
     var copy = isObject(options.copy) ? options.copy : {};
     var backText = isStr(copy.back) ? copy.back : BACK;
@@ -207,18 +371,28 @@
     if (steps.length === 0) steps.push(stepOf(""));
 
     /* A pose entry holds its one pose on every step; an exercise step names the
-     * key position it holds with its own "at". */
+     * key position it holds with its own "at". The position is the index into
+     * the entry's poses array, and it is also which art file the card asks for. */
     var poses = [];
-    function poseFor(step) {
+    var positions = [];
+    function poseOfPosition(position) {
       if (entry.kind === "pose") return isObject(entry.pose) ? entry.pose : null;
       var list = Array.isArray(entry.poses) ? entry.poses : [];
-      var at = step.at;
-      if (isObject(list[at])) return list[at];
-      return isObject(list[0]) ? list[0] : null;
+      return isObject(list[position]) ? list[position] : null;
+    }
+    function positionFor(step) {
+      if (entry.kind === "pose") return 0;
+      var list = Array.isArray(entry.poses) ? entry.poses : [];
+      return isObject(list[step.at]) ? step.at : 0;
+    }
+    function poseFor(step) {
+      var pose = poseOfPosition(positionFor(step));
+      return isObject(pose) ? pose : null;
     }
     for (var p = 0; p < steps.length; p += 1) {
       var pose = poseFor(steps[p]);
       poses.push(pose || (poses.length > 0 ? poses[poses.length - 1] : null));
+      positions.push(positionFor(steps[p]));
     }
     /* A first step whose own pose is missing borrows the first one there is. */
     var firstPose = null;
@@ -373,18 +547,25 @@
     }
 
     /* Names beside the figure: the main part and the parts that work or
-     * lengthen, each at its first segment, in the reader's own words. */
+     * lengthen, each at its first segment, in the reader's own words. The words
+     * are the vocabulary record's approved name (partRecord), never an art-only
+     * id and never a drawing's own text: an id the pipeline made up is named by
+     * the record it replaces, and one that replaces none is named nowhere. */
     function labelList() {
       var out = [];
       var seen = Object.create(null);
       function add(id, muscleOnly) {
-        if (!isStr(id) || seen[id]) return;
-        var part = recordOf(byId, id);
+        if (!isStr(id)) return;
+        var part = partRecord(id);
         if (!part || part.sideView === false) return;
         if (muscleOnly && part.layer !== "muscle") return;
         var list = listOf(part, "segments");
         if (list.length === 0) return;
-        seen[id] = true;
+        /* One label per record: two art-only ids that stand in for the same
+         * record (two ribs, two vertebrae) name it once. */
+        var key = isStr(part.id) ? part.id : id;
+        if (seen[key]) return;
+        seen[key] = true;
         out.push({ segment: list[0], text: isStr(part.name) ? part.name : "" });
       }
       if (isStr(record.main)) add(record.main, false);
@@ -436,6 +617,10 @@
     els.card.className = "rb-learn-card";
     els.figure = build("div", "figure");
     els.figure.className = "rb-learn-figure";
+    /* The art layer sits where the figure does, and takes its place once a
+     * drawing for the current position is up. */
+    els.art = build("div", "art");
+    els.art.className = "rb-learn-art";
     els.chips = build("div", "chips");
     els.chips.className = "rb-learn-chips";
     els.anatomy = build("button", "anatomy");
@@ -446,6 +631,7 @@
     els.steps.className = "rb-learn-steps";
 
     els.card.appendChild(els.figure);
+    els.card.appendChild(els.art);
     els.card.appendChild(els.chips);
     els.card.appendChild(els.anatomy);
     els.card.appendChild(els.steps);
@@ -489,6 +675,461 @@
       stepNodes.push({ node: stepBtn, handler: stepHandler });
     }
 
+    /* ---------- the anatomy art: fetching, cutting down, drawing ---------- */
+
+    var entryKey = isStr(entry.id) ? entry.id : "";
+    var art = {
+      /* "entryId/position" -> a drawing, "none" for a position with no art, or
+       * "loading". Kept for the life of the card, so a step back to a position
+       * already fetched never asks the route again. */
+      cache: Object.create(null),
+      /* The position the card wants on screen now. */
+      want: "",
+      /* The drawing showing, and the one fading out under it. */
+      shown: null,
+      leaving: null,
+      /* Bumped by destroy, so a response landing later paints nothing. */
+      token: 0
+    };
+
+    function artTag(node) {
+      var name = node && node.tagName ? String(node.tagName) : "";
+      return name.toLowerCase();
+    }
+
+    function artDrop(node) {
+      if (node && node.parentNode && typeof node.parentNode.removeChild === "function") {
+        node.parentNode.removeChild(node);
+      }
+    }
+
+    /* A value that can neither load nor run anything: no backslash (a CSS
+     * escape would let "\75 rl(" reach the browser as url( after this check
+     * read it as plain text), no script or data URL, no expression or
+     * at-import, no control characters, and a url() only as an internal "#id"
+     * reference inside the same file. */
+    function artSafeValue(value) {
+      var text = String(value === null || value === undefined ? "" : value);
+      if (text.length > ART_ATTR_MAX) return false;
+      if (text.indexOf("\\") >= 0) return false;
+      if (/[\u0000-\u001f\u007f]/.test(text)) return false;
+      var lower = text.toLowerCase();
+      if (lower.indexOf("javascript:") >= 0) return false;
+      if (lower.indexOf("data:") >= 0) return false;
+      if (lower.indexOf("@import") >= 0) return false;
+      if (lower.indexOf("expression(") >= 0) return false;
+      if (/url\s*\(/.test(lower) && !ART_PAINT_REF.test(lower)) return false;
+      return true;
+    }
+
+    /* A paint value, held to the list above: a colour this card draws with, or
+     * this file's own gradient. Anything else is not a paint the card keeps. */
+    function artPaintValue(value) {
+      var text = String(value === null || value === undefined ? "" : value).trim();
+      if (text === "" || text.length > ART_ATTR_MAX) return false;
+      if (text.indexOf("\\") >= 0) return false;
+      if (ART_HEX_COLOUR.test(text)) return true;
+      if (ART_PAINT_REF.test(text)) return true;
+      return ART_PAINT_KEYWORDS[text.toLowerCase()] === true;
+    }
+
+    /* An id the card keeps: one of the four layer groups, the body outline, a
+     * bare part id, or a structure as "<part-id>--FJ<digits>" (the figure
+     * sometimes carrying a trailing M) whose part id the card knows. A nerve
+     * path is named by its bare vocabulary id ("sciatic-nerve"), with no atlas
+     * figure suffixed. A part id is a vocabulary id or one of the art
+     * pipeline's own (art-parts.json). Any other id is dropped, so a drawing can
+     * name nothing of the page's own (no DOM clobbering through a kept id). */
+    function artSafeId(value) {
+      var text = String(value === null || value === undefined ? "" : value);
+      if (text === "") return false;
+      if (Object.prototype.hasOwnProperty.call(ART_LAYERS, text)) return true;
+      if (text === ART_OUTLINE_ID) return true;
+      if (partKnown(text)) return true;
+      var match = ART_PART_ID.exec(text);
+      return Boolean(match) && partKnown(match[1]);
+    }
+
+    /* The structure a path draws, as data-vocab names it: a part id the card
+     * knows (a vocabulary id or one of the pipeline's own), or the one word the
+     * pipeline writes for the body outline. The card reads a part's identity
+     * from here, never from its id, so a structure keeps moving with its
+     * segment whatever suffix the atlas figure left on its id. */
+    function artVocabValue(value) {
+      var text = String(value === null || value === undefined ? "" : value);
+      if (text === "") return false;
+      if (text === ART_OUTLINE_VOCAB) return true;
+      return partKnown(text);
+    }
+
+    /* A structure's own name: bounded plain text, and still held to the general
+     * safe-value check (no backslash, no URL, no control character). It is kept
+     * on the node and never read: no label, tooltip or accessible name on the
+     * card comes from it. */
+    function artDataPartValue(value) {
+      var text = String(value === null || value === undefined ? "" : value);
+      if (!ART_DATA_PART.test(text)) return false;
+      return artSafeValue(value);
+    }
+
+    /* The one class token kept. A class value is never read as markup, but the
+     * card draws only the far-side hint, so anything else is dropped whole. */
+    function artClassValue(value) {
+      var text = String(value === null || value === undefined ? "" : value).trim();
+      return text === ART_CLASS_FAR;
+    }
+
+    /* An opacity: a plain decimal number from 0 to 1, never a calc() or a
+     * percentage, so the attribute cannot carry anything but a number. */
+    function artOpacityValue(value) {
+      var text = String(value === null || value === undefined ? "" : value).trim();
+      if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)) return false;
+      var number = Number(text);
+      return isFinite(number) && number >= 0 && number <= 1;
+    }
+
+    /* Keep only the listed attributes, each by its own rule: a paint one by the
+     * paint list, an id by the ids the card keeps, the rest by the general
+     * safe-value check (which is what drops every style attribute, every event
+     * handler and every href). The names are collected first: removeAttribute
+     * on a live attribute map shifts the rest. */
+    function artAttributes(node, allowed) {
+      var attrs = node ? node.attributes : null;
+      var names = [];
+      var i;
+      if (attrs && typeof attrs.length === "number") {
+        for (i = 0; i < attrs.length; i += 1) {
+          var item = attrs[i];
+          if (item && typeof item.name === "string") names.push(item.name);
+        }
+      }
+      for (i = 0; i < names.length; i += 1) {
+        var name = names[i];
+        var value = node.getAttribute(name);
+        var keep = false;
+        if (allowed[name] === true) {
+          if (ART_PAINT_ATTRS[name] === true) keep = artPaintValue(value);
+          else if (name === "id") keep = artSafeId(value);
+          else if (name === "data-vocab") keep = artVocabValue(value);
+          else if (name === "data-part") keep = artDataPartValue(value);
+          else if (name === "class") keep = artClassValue(value);
+          else if (ART_OPACITY_ATTRS[name] === true) keep = artOpacityValue(value);
+          else keep = artSafeValue(value);
+        }
+        if (!keep) node.removeAttribute(name);
+      }
+    }
+
+    /* The segment span a one-segment vocabulary part is drawn on, read from the
+     * figure engine so the card keeps no second copy of the joint pairs. */
+    function spanOf(segmentName) {
+      var table = Figure.SEGMENT_JOINTS;
+      if (!table || !Object.prototype.hasOwnProperty.call(table, segmentName)) return null;
+      var spans = table[segmentName];
+      return Array.isArray(spans) && Array.isArray(spans[0]) ? spans[0] : null;
+    }
+
+    /* The layer a group draws, or null. The art pipeline marks the group with
+     * its layer's id (<g id="muscles">); data-layer is the older spelling and
+     * is accepted for a drawing made before it. */
+    function artLayerOf(node) {
+      var byId = node.getAttribute("id");
+      if (isStr(byId) && Object.prototype.hasOwnProperty.call(ART_LAYERS, byId)) return byId;
+      var byAttr = node.getAttribute("data-layer");
+      if (isStr(byAttr) && Object.prototype.hasOwnProperty.call(ART_LAYERS, byAttr)) return byAttr;
+      return null;
+    }
+
+    /* Cut one parsed art tree down IN PLACE to the elements and attributes this
+     * card draws, collecting the rigid parts and the layer groups with it.
+     * Nothing is rebuilt from a string: every kept node is one the parser made,
+     * still in the SVG namespace, and no markup is ever assigned. A node the
+     * keep list does not name is dropped with its whole subtree -- which is what
+     * takes <title> and <desc> out before the file reaches the page. */
+    function artScrub(node, isRoot, drawn) {
+      var name = artTag(node);
+      if (!isRoot && ART_ELEMENTS[name] !== true) {
+        artDrop(node);
+        return;
+      }
+      artAttributes(node, isRoot ? ART_ROOT_ATTRS
+        : (name === "g" ? ART_GROUP_ATTRS : ART_SHAPE_ATTRS));
+      if (isRoot) {
+        /* The drawing is ornament. Every word a reader meets on this card comes
+         * from the entry and the vocabulary, so the art is hidden from assistive
+         * tech, takes no focus and carries no role that could expose it. */
+        node.setAttribute("aria-hidden", "true");
+        node.setAttribute("focusable", "false");
+      }
+      if (name === "g") {
+        var layer = artLayerOf(node);
+        if (isStr(layer)) drawn.layers.push({ node: node, layer: layer });
+      }
+      if (name === "path") {
+        var part = partRecord(node.getAttribute("data-vocab"));
+        var segments = listOf(part, "segments");
+        /* Exactly one drawable segment is what makes a part rigid: a part that
+         * spans two segments (a kneecap, a whole limb) cannot be carried by
+         * either of them, so it is part of what cross-fades. An art-only part is
+         * its replaces record here too, so a vertebra is carried by the spine
+         * record it belongs to, and one that replaces none is never moved. */
+        if (segments.length === 1) {
+          var span = spanOf(segments[0]);
+          if (span) drawn.rigid.push({ node: node, span: span });
+        }
+      }
+      var kids = [];
+      var kid = node ? node.firstChild : null;
+      while (kid) {
+        kids.push(kid);
+        kid = kid.nextSibling;
+      }
+      for (var k = 0; k < kids.length; k += 1) {
+        var child = kids[k];
+        if (ART_TEXT_ONLY[name] === true) {
+          if (child && child.nodeType === 1) artDrop(child);
+          continue;
+        }
+        if (!child || child.nodeType !== 1) continue;
+        artScrub(child, false, drawn);
+      }
+    }
+
+    /* One art file, parsed and cut down, or null. The pose it was drawn at is
+     * read here too, so its rigid parts can be moved to the pose on screen. */
+    function buildArt(text, position) {
+      if (typeof text !== "string" || text === "" || text.length > ART_MAX_CHARS) return null;
+      var scope = globalScope();
+      var parser = null;
+      if (typeof scope.DOMParser === "function") {
+        try {
+          parser = new scope.DOMParser();
+        } catch (err) {
+          parser = null;
+        }
+      }
+      if (!parser || typeof parser.parseFromString !== "function") return null;
+      var parsed = null;
+      try {
+        parsed = parser.parseFromString(text, "image/svg+xml");
+      } catch (err) {
+        parsed = null;
+      }
+      var root = parsed && parsed.documentElement ? parsed.documentElement : null;
+      if (!root || artTag(root) !== "svg") return null;
+      var drawn = { root: root, rigid: [], layers: [], joints: null };
+      artScrub(root, true, drawn);
+      var pose = poseOfPosition(position);
+      if (pose) {
+        try {
+          drawn.joints = Figure.solve(pose, 100).joints;
+        } catch (err) {
+          drawn.joints = null;
+        }
+      }
+      return drawn;
+    }
+
+    function setStickFigure(on) {
+      if (!els.figure) return;
+      if (on) els.figure.removeAttribute("hidden");
+      else els.figure.setAttribute("hidden", "hidden");
+    }
+
+    /* No art to show: the stick figure comes back and the layer is emptied. */
+    function clearArt() {
+      if (art.shown && art.shown.root) removeNode(art.shown.root, els.art);
+      if (art.leaving && art.leaving.root) removeNode(art.leaving.root, els.art);
+      art.shown = null;
+      art.leaving = null;
+      setStickFigure(true);
+    }
+
+    /* The chips over an art drawing: each layer group answers to the chip it
+     * names, and skin has none, so it always stays. */
+    function paintArtLayers() {
+      var drawings = [];
+      if (art.shown) drawings.push(art.shown);
+      if (art.leaving) drawings.push(art.leaving);
+      for (var d = 0; d < drawings.length; d += 1) {
+        var groups = drawings[d].drawn.layers;
+        if (!groups) continue;
+        for (var i = 0; i < groups.length; i += 1) {
+          var chip = ART_LAYERS[groups[i].layer];
+          var on = !isStr(chip) || state[chip] === true;
+          if (on) groups[i].node.removeAttribute("display");
+          else groups[i].node.setAttribute("display", "none");
+        }
+      }
+    }
+
+    function artNumber(value) {
+      var n = Number(value);
+      if (!isFinite(n)) return "0";
+      return String(Math.round(n * 1000) / 1000);
+    }
+
+    function artJoint(joints, name) {
+      var joint = joints && joints[name] ? joints[name] : null;
+      return joint && typeof joint.x === "number" && typeof joint.y === "number" ? joint : null;
+    }
+
+    /* The transform that carries one segment from where the art file drew it to
+     * where the figure has it now: the span's midpoint moves and its angle
+     * turns. A segment keeps its length, so nothing is scaled. Null is the
+     * identity, which the caller writes as "no transform". */
+    function segmentTransform(span, fromJoints, toJoints) {
+      if (!span) return null;
+      var a1 = artJoint(fromJoints, span[0]);
+      var a2 = artJoint(fromJoints, span[1]);
+      var b1 = artJoint(toJoints, span[0]);
+      var b2 = artJoint(toJoints, span[1]);
+      if (!a1 || !a2 || !b1 || !b2) return null;
+      var ax = (a1.x + a2.x) / 2;
+      var ay = (a1.y + a2.y) / 2;
+      var bx = (b1.x + b2.x) / 2;
+      var by = (b1.y + b2.y) / 2;
+      var turn = (Math.atan2(b2.y - b1.y, b2.x - b1.x) - Math.atan2(a2.y - a1.y, a2.x - a1.x)) * 180 / Math.PI;
+      while (turn > 180) turn -= 360;
+      while (turn < -180) turn += 360;
+      if (Math.abs(turn) < 0.01 && Math.abs(bx - ax) < 0.01 && Math.abs(by - ay) < 0.01) return null;
+      return "translate(" + artNumber(bx) + " " + artNumber(by) + ") rotate(" + artNumber(turn) +
+        ") translate(" + artNumber(-ax) + " " + artNumber(-ay) + ")";
+    }
+
+    /* Every rigid part of one drawing, moved with its segment. */
+    function moveRigid(drawing, joints) {
+      var list = drawing.drawn ? drawing.drawn.rigid : null;
+      if (!list || !joints) return;
+      for (var i = 0; i < list.length; i += 1) {
+        var item = list[i];
+        var transform = segmentTransform(item.span, drawing.drawn.joints, joints);
+        if (transform) item.node.setAttribute("transform", transform);
+        else item.node.removeAttribute("transform");
+      }
+    }
+
+    /* Show one drawing, and let the one it replaces fade out under it. */
+    function showArt(drawn, position) {
+      if (!drawn) {
+        clearArt();
+        return;
+      }
+      if (art.shown && art.shown.drawn === drawn) return;
+      if (art.leaving && art.leaving.drawn !== drawn) {
+        removeNode(art.leaving.root, els.art);
+        art.leaving = null;
+      }
+      if (art.shown) art.leaving = art.shown;
+      art.shown = { drawn: drawn, position: position, root: drawn.root };
+      /* A drawing arriving over another one fades in; the first one is simply
+       * there, so opening a card never starts on an empty frame. */
+      var crossFade = !!art.leaving && !reduced;
+      drawn.root.setAttribute("opacity", crossFade ? "0" : "1");
+      if (drawn.root.parentNode !== els.art) els.art.appendChild(drawn.root);
+      setStickFigure(false);
+      paintArtLayers();
+      paintArt();
+    }
+
+    /* One beat of the art: rigid parts follow their segment from the pose their
+     * file was drawn at to the pose on screen, and the drawing being replaced
+     * cross-fades out. Reduced motion does neither: the drawing is swapped. */
+    function paintArt() {
+      if (!art.shown) return;
+      var snap = clock.state();
+      var segment = segments[snap.segmentIndex] || segments[0];
+      var pose = poseAt(segment, snap.segmentElapsed);
+      var joints = null;
+      if (pose && !reduced) {
+        try {
+          joints = Figure.solve(pose, 100).joints;
+        } catch (err) {
+          joints = null;
+        }
+      }
+      if (art.leaving) {
+        moveRigid(art.leaving, joints);
+        if (reduced) {
+          removeNode(art.leaving.root, els.art);
+          art.leaving = null;
+        }
+      }
+      moveRigid(art.shown, joints);
+      if (!art.leaving) {
+        art.shown.root.setAttribute("opacity", "1");
+        return;
+      }
+      var span = Math.min(TWEEN_SECONDS, segment.seconds);
+      var into = typeof snap.segmentElapsed === "number" && isFinite(snap.segmentElapsed) ? snap.segmentElapsed : 0;
+      var t = span > 0 ? Math.min(1, Math.max(0, into / span)) : 1;
+      art.shown.root.setAttribute("opacity", String(t));
+      art.leaving.root.setAttribute("opacity", String(1 - t));
+      if (t >= 1) {
+        removeNode(art.leaving.root, els.art);
+        art.leaving = null;
+        art.shown.root.setAttribute("opacity", "1");
+      }
+    }
+
+    /* Ask the route for one position's art, once. A miss is remembered, so a
+     * step back to it never asks again; a card with no fetch (or no entry id)
+     * simply has no art. */
+    function requestArt(key, position) {
+      var hit = art.cache[key];
+      if (hit === "none") {
+        showArt(null);
+        return;
+      }
+      if (hit === "loading") return;
+      if (hit) {
+        showArt(hit, position);
+        return;
+      }
+      var scope = globalScope();
+      if (typeof scope.fetch !== "function" || entryKey === "") {
+        art.cache[key] = "none";
+        showArt(null);
+        return;
+      }
+      art.cache[key] = "loading";
+      var token = art.token;
+      var url = ART_URL + encodeURIComponent(entryKey) + "/" + position + ".svg";
+      var pending = null;
+      try {
+        pending = scope.fetch(url, {
+          credentials: "same-origin",
+          headers: { Accept: "image/svg+xml" }
+        });
+      } catch (err) {
+        art.cache[key] = "none";
+        showArt(null);
+        return;
+      }
+      Promise.resolve(pending).then(function (res) {
+        if (!res || res.ok !== true || typeof res.text !== "function") return null;
+        return res.text();
+      }).then(function (text) {
+        if (destroyed || token !== art.token) return;
+        var drawn = text ? buildArt(text, position) : null;
+        art.cache[key] = drawn || "none";
+        if (art.want === key) showArt(drawn, position);
+      }).catch(function () {
+        if (destroyed || token !== art.token) return;
+        art.cache[key] = "none";
+        if (art.want === key) showArt(null);
+      });
+    }
+
+    /* Want the art for the position the card is on now. */
+    function wantArt(position) {
+      if (destroyed) return;
+      var key = entryKey + "/" + position;
+      if (art.want === key) return;
+      art.want = key;
+      requestArt(key, position);
+    }
+
     /* ---------- the sheet ---------- */
 
     var sheetNode = null;
@@ -502,15 +1143,19 @@
     var sheetStep = -1;
 
     /* The parts one section lists: the main part first in Muscles, then the
-     * parts that work and the parts that lengthen. */
+     * parts that work and the parts that lengthen. The row's words are the
+     * record's approved name and anatomical name (partRecord), so an art-only id
+     * is listed as the record it replaces and one that replaces none is not
+     * listed at all. */
     function structuresOf(layer) {
       var out = [];
       var seen = Object.create(null);
       function add(id) {
-        if (!isStr(id) || seen[id]) return;
-        var part = recordOf(byId, id);
+        var part = partRecord(id);
         if (!part || part.layer !== layer) return;
-        seen[id] = true;
+        var key = isStr(part.id) ? part.id : id;
+        if (seen[key]) return;
+        seen[key] = true;
         out.push(part);
       }
       if (layer === "muscle") add(record.main);
@@ -680,12 +1325,15 @@
         markup = "";
       }
       els.figure.innerHTML = markup;
+      /* The art, if a drawing for this position is up, then follows the beat. */
+      paintArt();
     }
 
     function paintChips() {
       for (var i5 = 0; i5 < chipNodes.length; i5 += 1) {
         chipNodes[i5].node.setAttribute("aria-pressed", state[chipNodes[i5].key] ? "true" : "false");
       }
+      paintArtLayers();
     }
 
     function paintSteps() {
@@ -697,6 +1345,10 @@
     }
 
     function paint() {
+      /* The key position the current step holds, and the art for it. A step
+       * that names a position already fetched never asks the route again. */
+      var index = clock.state().segmentIndex;
+      wantArt(Number.isInteger(positions[index]) ? positions[index] : 0);
       paintFigure();
       paintSteps();
       /* Rebuild the sheet's body only when the step it names has changed (or when
@@ -746,6 +1398,12 @@
     function destroy() {
       if (destroyed) return;
       destroyed = true;
+      /* Before the listeners go: a request already in the air must paint
+       * nothing when it lands. */
+      art.token += 1;
+      clearArt();
+      art.cache = Object.create(null);
+      art.want = "";
       if (intervalLive) {
         clearIntervalFn(intervalId);
         intervalLive = false;

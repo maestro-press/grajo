@@ -1070,13 +1070,21 @@
     }
   }
 
-  /* The anatomy vocabulary the card draws with, fetched once per page. A fetch
-   * that fails is no vocabulary at all, and the page falls back to the plain
-   * figure; a later paint may ask again. */
-  function loadAnatomyVocab() {
+  /* The anatomy vocabulary the card draws with, and the art pipeline's own
+   * part ids beside it, fetched once per page. A fetch that fails is no
+   * vocabulary at all, and the page falls back to the plain figure; a later
+   * paint may ask again. */
+  function loadAnatomy() {
     if (anatomyPromise) return anatomyPromise;
     anatomyPromise = jsonFetch("/api/ramble/moves/anatomy").then(function (out) {
-      return out && Array.isArray(out.vocab) ? out.vocab : [];
+      return {
+        vocab: out && Array.isArray(out.vocab) ? out.vocab : [],
+        /* The art-only ids the pipeline's finer split writes: id -> the
+         * vocabulary id it stands in for, or null for one that stands in for
+         * none. A page served by a route from before they existed has none,
+         * and the card then knows the vocabulary ids alone. */
+        parts: out && out.parts && typeof out.parts === "object" ? out.parts : null
+      };
     }).catch(function () {
       anatomyPromise = null;
       return null;
@@ -1117,14 +1125,15 @@
     if (host) host.textContent = "";
     if (!Card || typeof Card.mount !== "function") { figureInto(host, fallbackPose); return; }
     var token = learnCardToken;
-    loadAnatomyVocab().then(function (vocab) {
+    loadAnatomy().then(function (anatomy) {
       if (token !== learnCardToken) return;
-      if (!vocab) { figureInto(host, fallbackPose); return; }
+      if (!anatomy) { figureInto(host, fallbackPose); return; }
       var handle = null;
       try {
         handle = Card.mount(host, {
           entry: entry,
-          vocab: vocab,
+          vocab: anatomy.vocab,
+          parts: anatomy.parts,
           library: library,
           storage: playerStorage(),
           copy: {},

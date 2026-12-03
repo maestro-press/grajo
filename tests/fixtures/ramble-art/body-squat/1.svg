@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-40 -40 70 100" width="240" height="240">
+  <title>Body squat, position two</title>
+  <metadata>Anatomy art based on BodyParts3D, © The Database Center for Life Science, licensed under CC BY 4.0. Posed and redrawn as 2D outlines.</metadata>
+  <g id="skin" fill="#f2d3bd" stroke="#c69a7d" stroke-width="0.3">
+    <path id="skin-outline" data-vocab="skin" fill-rule="evenodd" d="M -2 -40 L 10 -40 L 14 -26 L 18 20 L 12 42 L 4 42 L -6 20 L -6 -26 Z"/>
+  </g>
+  <g id="skeleton" fill="#f1ece0" stroke="#2b2f3a" stroke-width="1.6">
+    <path id="hip-bone--FJ3011" data-vocab="hip-bone" data-part="hip bone" fill-rule="evenodd" d="M -6 -1 L 4 -1 L 3 5 L -5 5 Z"/>
+    <path id="femur--FJ3012" data-vocab="femur" data-part="shaft of femur" fill-rule="evenodd" d="M 0 2 L 16 18"/>
+    <path id="patella--FJ3013" data-vocab="patella" data-part="patella" fill-rule="evenodd" d="M 14 16 L 18 19 L 16 22 L 12 19 Z"/>
+    <path id="tibia--FJ3014" data-vocab="tibia" data-part="shaft of tibia" fill-rule="evenodd" d="M 17 21 L 9 40"/>
+  </g>
+  <g id="muscles" fill="#c8423b" fill-opacity="0.7" stroke="none">
+    <path id="quadriceps--FJ3015" data-vocab="quadriceps" data-part="rectus femoris" fill-rule="evenodd" d="M 0 4 L 13 17 L 10 21 L -3 8 Z"/>
+    <path id="glutes--FJ3016" data-vocab="glutes" data-part="gluteus maximus" class="far" fill-rule="evenodd" d="M -8 -2 L -2 -3 L -1 4 L -7 5 Z"/>
+  </g>
+  <g id="nerves" fill="none" stroke="#2b2f3a" stroke-width="0.35" stroke-linecap="round" stroke-linejoin="round">
+    <path id="sciatic-nerve--FJ3017" data-vocab="sciatic-nerve" data-part="sciatic nerve" fill-rule="evenodd" d="M 2 -26 L 2 -6"/>
+  </g>
+</svg>

@@ -1332,6 +1332,18 @@
   min-height: 170px;
 }
 #ramble .rb-learn-figure > svg { width: min(240px, 72vw); height: auto; }
+/* The art layer sits where the figure does and takes its place once a drawing
+ * for the current key position is up; the figure is hidden, not removed, so a
+ * position with no art brings it straight back. */
+#ramble .rb-learn-figure[hidden] { display: none; }
+#ramble .rb-learn-art {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 170px;
+}
+#ramble .rb-learn-art > svg { display: block; width: min(240px, 72vw); height: auto; }
 #ramble .rb-learn-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; }
 /* A chip that is on says so with its shape as well as its fill. */
 #ramble .rb-chip[aria-pressed="true"] { background: var(--rb-accent-2); color: var(--rb-accent-2-ink); box-shadow: 0 0 0 var(--rb-shadow-col); }

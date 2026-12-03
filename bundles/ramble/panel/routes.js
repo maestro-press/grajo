@@ -26,7 +26,8 @@ import express from "express";
 import { randomUUID } from "node:crypto";
 import { join, resolve, normalize, dirname, sep } from "node:path";
 import { homedir } from "node:os";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
+import { gzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -47,6 +48,28 @@ const bundleImport = (rel) => import(pathToFileURL(join(BUNDLE_DIR, rel)).href);
 
 const STATIC_DIR = resolve(join(BUNDLE_DIR, "panel", "static"));
 const SERVER_DIR = resolve(join(BUNDLE_DIR, "server"));
+/**
+ * The anatomy art (P17): one layered SVG per library entry and key position.
+ * A directory that does not exist yet is the normal state — the batches land
+ * after the loader, and every request for art then answers the plain 404 the
+ * panel reads as "no art".
+ */
+const ART_DIR = resolve(join(SERVER_DIR, "moves", "anatomy", "art"));
+
+/**
+ * The most one art file may be, UNCOMPRESSED (owner decision 2026-12-01). The
+ * plan's "25 KB gzipped" is replaced by this: the file is the budget, and the
+ * route compresses it for the wire.
+ */
+const ART_MAX_BYTES = 614400;
+/** How many compressed files to keep in memory (a batch is five entries). */
+const ART_CACHE_MAX = 8;
+/** An entry id, as the library's own route validates it. */
+const ART_ENTRY_RE = /^[a-z0-9-]{1,80}$/;
+/** A key position: a small integer, one per pose of the entry. */
+const ART_POSITION_RE = /^\d{1,2}$/;
+/** The most key positions any entry may have art for (an exercise carries two). */
+const ART_MAX_POSITIONS = 15;
 
 /**
  * The bird genome engine is a CLASSIC script (dual Node/browser: it assigns
@@ -229,6 +252,20 @@ export default function rambleRouter(dashboardAuth, options = {}) {
   /** Tiny insertion-ordered LRU for proxied tiles: key "z/x/y" -> {type, body}. */
   const tileCache = new Map();
 
+  /**
+   * Test-only seam, like `emit` and `movesLibrary`: a directory to read the
+   * anatomy art from instead of the bundle's own. Production passes nothing and
+   * reads `server/moves/anatomy/art`.
+   */
+  const injectedArtDir = typeof options.artDir === "string" && options.artDir !== "" ? resolve(options.artDir) : null;
+  /** Absolute path -> { mtimeMs, size, raw, gzip }, insertion-ordered LRU. */
+  const artCache = new Map();
+  /** Art paths already reported as over the budget, so the log carries one line each. */
+  const artOverBudget = new Set();
+
+  /** The art root every read is confined to. */
+  function artRoot() { return injectedArtDir || ART_DIR; }
+
   let mods = null;
   let db = null;
   let emit = null;
@@ -354,6 +391,82 @@ export default function rambleRouter(dashboardAuth, options = {}) {
     if (!entry || typeof entry !== "object") return null;
     const { pose, ...rest } = entry;
     return rest;
+  }
+
+  /* ------------------------------------------------------ anatomy art (P17) */
+
+  /**
+   * A 404 the Learn card reads as "no art": a plain not-found, never an error
+   * body and never a 500. The card falls back to the stick figure on it.
+   */
+  function artMissing(res) { return res.status(404).type("text/plain").send("Not found"); }
+
+  /**
+   * How many key positions an entry can have art for: one per pose, and a single
+   * pose entry has exactly one. Anything that names no pose — a flow, a walk, a
+   * routine — has none, so every art request for it is a 404.
+   */
+  function artPositions(entry) {
+    if (!entry) return 0;
+    if (entry.kind === "pose") return 1;
+    if (!Array.isArray(entry.poses)) return 0;
+    return Math.min(entry.poses.length, ART_MAX_POSITIONS);
+  }
+
+  /** Whether the request accepts a gzip body. */
+  function acceptsGzip(req) {
+    const header = req && req.headers ? req.headers["accept-encoding"] : null;
+    return typeof header === "string" && /(^|[\s,])gzip\s*(;|,|$)/i.test(header);
+  }
+
+  /**
+   * One art file as { raw, gzip }, or null.
+   *
+   * The path is built from validated parts only, resolved, then re-checked
+   * against the art root — by name AND by realpath, so an intermediate
+   * directory that is a symlink out of the art directory is refused too.
+   * lstat — never stat — so a symlink is not a regular file here and is
+   * refused, as is a directory or a device node. A file over
+   * the budget is treated as absent and warned over once per path. The gzip
+   * copy is made once per (path, mtime, size) and cached in memory.
+   */
+  function readArtFile(root, entryId, position) {
+    let artRoot;
+    try { artRoot = realpathSync(root); } catch { return null; }
+    const target = resolve(normalize(join(artRoot, entryId, `${position}.svg`)));
+    if (!target.startsWith(artRoot + sep)) return null;
+    /* Never leave the art directory, through a link in any part of the path. */
+    let real;
+    try { real = realpathSync(target); } catch { return null; }
+    if (!real.startsWith(artRoot + sep)) return null;
+    let info;
+    try { info = lstatSync(real); } catch { return null; }
+    if (!info.isFile()) return null;
+    const overBudget = (size) => {
+      if (!artOverBudget.has(target)) {
+        artOverBudget.add(target);
+        console.warn(`[ramble routes] art file is ${size} bytes, over the ${ART_MAX_BYTES} byte budget, so it is not served: ${entryId}/${position}.svg`);
+      }
+    };
+    if (info.size > ART_MAX_BYTES) { overBudget(info.size); return null; }
+    const cached = artCache.get(target);
+    if (cached && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+      // Keep the hit at the young end of the LRU.
+      artCache.delete(target);
+      artCache.set(target, cached);
+      return cached;
+    }
+    let raw;
+    try { raw = readFileSync(real); } catch { return null; }
+    if (raw.length > ART_MAX_BYTES) { overBudget(raw.length); return null; }
+    // A file that will not compress is still served plain: gzip is an
+    // optimisation here, never a condition for the art existing.
+    let gzip = null;
+    try { gzip = gzipSync(raw); } catch { gzip = null; }
+    const fresh = { mtimeMs: info.mtimeMs, size: raw.length, raw, gzip };
+    artCache.set(target, fresh);
+    while (artCache.size > ART_CACHE_MAX) artCache.delete(artCache.keys().next().value);
+    return fresh;
   }
 
   /**
@@ -2119,9 +2232,55 @@ export default function rambleRouter(dashboardAuth, options = {}) {
   // (id, layer, its common and anatomical names, the segments a side view can
   // draw), read from the moves module's own anatomy/vocab.json so the panel
   // never carries a second copy of it. Read-only, no db.
+  //
+  // `parts` is the art pipeline's own finer list (anatomy/art-parts.json):
+  // ids only, each mapped to the vocabulary id it stands in for, or null for a
+  // part that stands in for none. The card needs it to read a drawing the
+  // pipeline made, and no name in it is ever shown. An unreadable file is an
+  // empty map, so the card simply knows the vocabulary ids.
   router.get("/api/ramble/moves/anatomy", handle(async (req, res) => {
     if (!(await ensureMovesMods(res))) return;
-    res.json({ vocab: Array.from(movesMods.libraryMod.loadVocab().values()) });
+    res.json({
+      vocab: Array.from(movesMods.libraryMod.loadVocab().values()),
+      parts: Object.fromEntries(movesMods.libraryMod.loadArtParts()),
+    });
+  }));
+
+  /**
+   * The anatomy art for one entry at one key position (P17). Behind
+   * dashboardAuth like every other /api/ramble route.
+   *
+   * Only a reviewed entry the served library really carries can have art, only
+   * a position that entry's own poses reach, and only a regular file under the
+   * art root — so the request can name no path of its own. A miss of any kind
+   * is the plain 404 the Learn card reads as "no art".
+   */
+  router.get("/api/ramble/moves/art/:entryId/:position.svg", handle(async (req, res) => {
+    if (!(await ensureMovesMods(res))) return;
+    const entryId = req.params.entryId;
+    const position = req.params.position;
+    if (typeof entryId !== "string" || !ART_ENTRY_RE.test(entryId)) return artMissing(res);
+    if (typeof position !== "string" || !ART_POSITION_RE.test(position)) return artMissing(res);
+    const entry = movesMods.libraryMod.entryById(servedMoves(), entryId);
+    if (!entry) return artMissing(res);
+    if (Number(position) >= artPositions(entry)) return artMissing(res);
+    const art = readArtFile(artRoot(), entryId, Number(position));
+    if (!art) return artMissing(res);
+    res.setHeader("Content-Type", "image/svg+xml");
+    // The panel draws this inline, so the response must never be sniffed into
+    // anything else, and the SVG itself may load nothing and run nothing.
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
+    res.setHeader("Vary", "Accept-Encoding");
+    // `private`, never `public`: this route sits behind dashboardAuth, so a
+    // shared cache must never hold the response (same rule as the static
+    // engines above).
+    res.setHeader("Cache-Control", "private, max-age=3600");
+    if (art.gzip && acceptsGzip(req)) {
+      res.setHeader("Content-Encoding", "gzip");
+      return res.send(art.gzip);
+    }
+    return res.send(art.raw);
   }));
 
   // Only reviewed, licensed entries are served, and the joint-angle data is a

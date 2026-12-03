@@ -26,6 +26,12 @@
  * entry may only point at a part the figure knows how to draw. Like the
  * library, a vocab file that is missing, unreadable or partly broken never
  * throws: bad records are warned over and the rest still load.
+ *
+ * The ART's own finer part ids (anatomy/art-parts.json, read by loadArtParts)
+ * are a different list: no vocabulary record names them, so they never appear
+ * in an entry's anatomy groups. Each maps to the one vocabulary record it
+ * stands in for (or to none), which is what the Learn card's art loader needs
+ * in order to read a drawing the P17 pipeline made. Ids only, no names.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -85,6 +91,9 @@ const MINUTES_MAX = 600;
 const CUE_MAX_CHARS = 60;
 const DEFAULT_DIR = fileURLToPath(new URL("./library/", import.meta.url));
 const DEFAULT_VOCAB = fileURLToPath(new URL("./anatomy/vocab.json", import.meta.url));
+const DEFAULT_ART_PARTS = fileURLToPath(new URL("./anatomy/art-parts.json", import.meta.url));
+/** The shape an art part id takes: the same shape a vocabulary id takes. */
+const ART_PART_ID = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 
 const isStr = (v) => typeof v === "string" && v.trim() !== "";
 /** An array of non-empty strings (possibly empty unless the caller checks length). */
@@ -502,6 +511,45 @@ export function loadVocab(file) {
     }
     out.set(record.id, record);
   });
+  return out;
+}
+
+/**
+ * Read the art-only part ids (default: anatomy/art-parts.json beside this
+ * module) into an id -> vocabulary id Map, or id -> null for a part that stands
+ * in for no record. These are the ids the art pipeline's finer split writes
+ * (one per skull bone, tooth row, rib, vertebra and so on), which no vocabulary
+ * record names: a drawing that uses one is read as the record it replaces.
+ * Never throws: a file that cannot be read or parsed gives an empty Map, and an
+ * entry whose id or value is not a plain id (or null) is skipped with a console
+ * warning while the rest still load. Nothing here is ever shown to a reader.
+ */
+export function loadArtParts(file) {
+  const path = file ? String(file) : DEFAULT_ART_PARTS;
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(path, "utf8"));
+  } catch (err) {
+    console.warn(`[ramble moves] art parts ${path} unreadable: ${err?.message ?? "unknown error"}`);
+    return new Map();
+  }
+  const parts = parsed?.parts;
+  if (!isPlainObject(parts)) {
+    console.warn(`[ramble moves] art parts ${path} has no parts object`);
+    return new Map();
+  }
+  const out = new Map();
+  for (const [id, replaces] of Object.entries(parts)) {
+    if (!ART_PART_ID.test(id)) {
+      console.warn(`[ramble moves] skipping art part ${String(id)}: not a plain part id`);
+      continue;
+    }
+    if (replaces !== null && !(typeof replaces === "string" && ART_PART_ID.test(replaces))) {
+      console.warn(`[ramble moves] skipping art part ${id}: it names no vocabulary id`);
+      continue;
+    }
+    out.set(id, replaces);
+  }
   return out;
 }
 

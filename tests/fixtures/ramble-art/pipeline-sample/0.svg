@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14.11 -103.89 26.35 108.87">
+  <title>Pipeline sample, position one</title>
+  <metadata>Anatomy art based on BodyParts3D, © The Database Center for Life Science, licensed under CC BY 4.0.</metadata>
+  <g id="skin" fill="#e8c9a8" opacity="0.35" stroke="#b08968" stroke-width="0.3">
+    <path id="skin-outline" data-vocab="skin" fill-rule="evenodd" d="M 5.802 0.964 l -0.4 3.1 l 0.9 4.2 l 0.2 1.1 z"/>
+  </g>
+  <g id="skeleton" fill="#f1ece0" stroke="#6b6558" stroke-width="0.25">
+    <path id="radius--FJ3277" data-vocab="radius" data-part="radius" fill-rule="evenodd" d="M 1 2 l 0.5 -0.5 l 0.5 0.5 l -0.2 0.4 z"/>
+  </g>
+  <g id="muscles" stroke="#8a4a44" stroke-width="0.2">
+    <path id="quadriceps--FJ3364" data-vocab="quadriceps" data-part="rectus femoris" class="far" fill-rule="evenodd" d="M 2 3 l 1 0 l 0 1 l -0.3 0.2 z"/>
+  </g>
+  <g id="nerves" fill="none" stroke="#e1b100" stroke-width="0.35" stroke-linecap="round" stroke-linejoin="round">
+    <path id="sciatic-nerve--FJ3365" data-vocab="sciatic-nerve" data-part="sciatic nerve (right)" fill-rule="evenodd" d="M 3 4 l 0.2 0.2 l 0.1 0.3"/>
+  </g>
+</svg>

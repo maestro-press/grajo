@@ -453,6 +453,10 @@
   return {
     SEGMENTS: SEGMENTS, JOINT_LIMITS: JOINT_LIMITS, ROOT_LIMIT: ROOT_LIMIT,
     SUPPORTS: SUPPORTS, SUPPORT_POINTS: SUPPORT_POINTS, SEAT_HEIGHT_FRAC: SEAT_HEIGHT_FRAC,
+    /* The segment -> solved joint pairs, so a caller that has to move a rigid
+     * part with the segment it belongs to (the Learn card's anatomy art, P17)
+     * reads them from here instead of keeping a second copy. */
+    SEGMENT_JOINTS: SEGMENT_JOINTS,
     clampPose: clampPose, solve: solve, interpolate: interpolate, tween: tween, poseSvg: poseSvg
   };
 });

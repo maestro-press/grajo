@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-30 -45 60 105" width="240" height="240">
+  <title>Mountain pose, position one</title>
+  <metadata>Anatomy art based on BodyParts3D, © The Database Center for Life Science, licensed under CC BY 4.0. Posed and redrawn as 2D outlines.</metadata>
+  <g id="skin" fill="#f2d3bd" stroke="#c69a7d" stroke-width="0.3">
+    <path id="skin-outline" data-vocab="skin" fill-rule="evenodd" d="M -6 -45 L 6 -45 L 7 -28 L 8 24 L 4 49 L -4 49 L -8 24 L -7 -28 Z"/>
+  </g>
+  <g id="skeleton" fill="#f1ece0" stroke="#2b2f3a" stroke-width="1.6">
+    <path id="cervical-spine--FJ4400" data-vocab="cervical-spine" data-part="cervical vertebra" fill-rule="evenodd" d="M 0 -33 L 0 -28"/>
+    <path id="lumbar-spine--FJ4401" data-vocab="lumbar-spine" data-part="lumbar vertebra" fill-rule="evenodd" d="M 0 -14 L 0 -8"/>
+    <path id="femur--FJ4402" data-vocab="femur" data-part="shaft of femur" fill-rule="evenodd" d="M 0 1 L 0 24"/>
+  </g>
+  <g id="muscles" fill="#2f6fdb" fill-opacity="0.7" stroke="none">
+    <path id="back-extensors--FJ4403" data-vocab="back-extensors" data-part="erector spinae" fill-rule="evenodd" d="M -4 -28 L -1 -28 L -1 -8 L -4 -8 Z"/>
+    <path id="abdominals--FJ4404" data-vocab="abdominals" data-part="rectus abdominis" fill-rule="evenodd" d="M 1 -26 L 5 -26 L 5 -10 L 1 -10 Z"/>
+  </g>
+  <g id="nerves" fill="none" stroke="#2b2f3a" stroke-width="0.35" stroke-linecap="round" stroke-linejoin="round">
+    <path id="sciatic-nerve--FJ4405" data-vocab="sciatic-nerve" data-part="sciatic nerve" fill-rule="evenodd" d="M 0 -28 L 0 -8"/>
+  </g>
+</svg>
