@@ -370,6 +370,9 @@ export function createToolExecutor(opts = {}) {
   // Project services: a job crow_delegate enqueues is the owner's own turn only when this executor serves
   // the owner's dashboard chat. Every other executor (voice, one-shot, a bound bot) leaves it NULL.
   const jobPrincipal = opts.principal === "owner" ? "owner" : null;
+  // The owner's own dashboard chat (a local password session), unbound and not a peer's task: the
+  // only executor that may create a bot routine (F11).
+  const ownerChatTurn = (opts.principal === "owner" || opts.ownerSession === true) && !boundBotId && opts.peerActor !== true;
   const remote = opts.remote || null; // cross-instance voice routing (null = off)
   // The owner's own session is the ONLY executor that may reach a satellite's tools (spec §9.2):
   // every other caller (voice, one-shot, a bound bot, a peer-relayed task) runs with NO caller
@@ -636,14 +639,14 @@ export function createToolExecutor(opts = {}) {
       }
       if (!read.row.enabled) return { result: `Error: bot '${botId}' is disabled`, isError: true };
 
-      const jobId = "job-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
       const deliverJson = deliverTo == null ? null
         : (typeof deliverTo === "string" ? deliverTo : JSON.stringify(deliverTo));
       const escalate = args && (args.escalate === true || args.escalate === 1) ? 1 : 0;
-      await db.execute({
-        sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source, escalate, principal) "
-           + "VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)",
-        args: [jobId, botId, goal, deliverJson, "chat", escalate, jobPrincipal],
+      // S26: the row is SEALED (keyed MAC + generation) by the one writer, so the runner can tell it
+      // from a row a contained bot planted — above all one that claims the owner's principal.
+      const { insertBotJob } = await import("../../shared/bot-job-seal.js");
+      const { job_id: jobId } = await insertBotJob(db, {
+        bot_id: botId, goal, deliver_to: deliverJson, source: "chat", escalate, principal: jobPrincipal,
       });
       const kind = (deliverTo && deliverTo.kind) || "poll";
       return {
@@ -677,6 +680,10 @@ export function createToolExecutor(opts = {}) {
    * bot_jobs row each time it fires. Mirrors crow_schedule_pipeline.
    */
   async function handleScheduleBot(args) {
+    // F11 (S26 round 5): a bot routine becomes sealed bot jobs, so only the owner's own dashboard
+    // chat may make one: never a bound bot's executor (a force-called tool), a peer-relayed task,
+    // or any other executor that is not the owner's session.
+    if (!ownerChatTurn) return { result: "Error: only you can schedule a bot routine, from your own dashboard chat", isError: true };
     const goal = (args && typeof args.goal === "string") ? args.goal.trim() : "";
     const cron = (args && typeof args.cron === "string") ? args.cron.trim() : "";
     if (!goal) return { result: "Error: crow_schedule_bot requires a 'goal'", isError: true };
@@ -702,11 +709,22 @@ export function createToolExecutor(opts = {}) {
       if (args.escalate === true || args.escalate === 1) spec.escalate = true;
       if (args.label) spec.label = String(args.label);
 
+      const task = BOTCRON_PREFIX + botId;
+      const description = JSON.stringify(spec);
       const { rows: ins } = await db.execute({
         sql: "INSERT INTO schedules (task, cron_expression, description, enabled, next_run) "
            + "VALUES (?, ?, ?, 1, ?) RETURNING id",
-        args: [BOTCRON_PREFIX + botId, cron, JSON.stringify(spec), nextRun],
+        args: [task, cron, description, nextRun],
       });
+      // Seal exactly what was written (creator "owner"); a row that cannot be sealed is removed,
+      // never left to be read as an unsealed routine.
+      try {
+        const { sealBotSchedule } = await import("../../shared/bot-schedule-seal.js");
+        sealBotSchedule({ id: ins[0].id, task, cron_expression: cron, description }, { creator: "owner" });
+      } catch (err) {
+        try { await db.execute({ sql: "DELETE FROM schedules WHERE id=? AND task=?", args: [ins[0].id, task] }); } catch { /* best effort */ }
+        return { result: `Error: the bot routine could not be saved (${(err && err.code) || "seal"})`, isError: true };
+      }
       return {
         result: JSON.stringify({ scheduleId: ins[0].id, bot: botId, cron, next_run: nextRun }),
         isError: false,
@@ -723,12 +741,17 @@ export function createToolExecutor(opts = {}) {
         + "WHERE task LIKE ?" + (botId ? " AND task = ?" : "") + " ORDER BY id";
       const sqlArgs = botId ? [BOTCRON_PREFIX + "%", BOTCRON_PREFIX + botId] : [BOTCRON_PREFIX + "%"];
       const { rows } = await db.execute({ sql, args: sqlArgs });
+      // The SEALED on/off (S26 round 7): the row's enabled is bot-writable. A routine that does not
+      // verify keeps its row value and is marked held (waiting for approval).
+      const { verifyBotSchedule } = await import("../../shared/bot-schedule-seal.js");
       const list = rows.map((r) => {
         let spec = {};
         try { spec = JSON.parse(r.description || "{}"); } catch { spec = {}; }
+        const v = verifyBotSchedule(r);
         return {
           scheduleId: r.id, bot: r.task.slice(BOTCRON_PREFIX.length), cron: r.cron_expression,
-          enabled: !!r.enabled, goal: spec.goal, deliver_to: spec.deliver_to || null,
+          enabled: v.ok && !v.legacy ? v.enabled === true : !!r.enabled,
+          held: !v.ok, goal: spec.goal, deliver_to: spec.deliver_to || null,
           label: spec.label || null, last_run: r.last_run, next_run: r.next_run,
         };
       });
@@ -748,6 +771,12 @@ export function createToolExecutor(opts = {}) {
         args: [id, BOTCRON_PREFIX + "%"],
       });
       if (!rows.length) return { result: `Error: no bot schedule #${id}`, isError: true };
+      // The seal's tombstone goes FIRST; if it cannot be written the row stays (S26 round 6 review).
+      try {
+        (await import("../../shared/bot-schedule-seal.js")).unsealBotSchedule(id);
+      } catch (err) {
+        return { result: `Error: bot schedule #${id} was not deleted; Crow is busy saving another change to bot routines (${(err && err.code) || "error"}). Try again in a moment.`, isError: true };
+      }
       await db.execute({ sql: "DELETE FROM schedules WHERE id=? AND task LIKE ?", args: [id, BOTCRON_PREFIX + "%"] });
       return { result: JSON.stringify({ deleted: id }), isError: false };
     } finally { try { db.close(); } catch {} }

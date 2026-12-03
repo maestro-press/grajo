@@ -33,6 +33,11 @@ import { scheduleKind, reminderText, zoneFor, cronNext, cadenceMinutes, SCHEDULE
 import { parseWhen } from "../shared/schedule-words.js";
 import { instanceZone, instanceLang, hasTzColumn, deleteSchedule, requestRun, runSummaries } from "../shared/schedule-store.js";
 import { validTimeZone } from "../shared/relative-dates.js";
+// S26 round 5 (F11): a bot routine is SEALED by the host (import-free seam; this server is
+// bot-loadable, so it never imports the key module itself).
+import {
+  botScheduleSealInstalled, sealBotScheduleSealed, unsealBotScheduleSealed, verifyBotScheduleSealed,
+} from "../shared/bot-schedule-seam.js";
 
 export function createMemoryServer(dbPath, options = {}) {
   const db = createDbClient(dbPath);
@@ -1343,6 +1348,11 @@ export function createMemoryServer(dbPath, options = {}) {
       if (botcron && isVoiceBotId(botcron[1])) {
         return scheduleError("The Crow voice bot cannot take background jobs, so it cannot be scheduled.");
       }
+      // A bot routine is sealed by the host before the cron will run it, so it can be made only
+      // where the seal is installed: the Crow gateway's own MCP endpoint or dashboard chat.
+      if (kind === "bot_routine" && !botScheduleSealInstalled()) {
+        return scheduleError("Bot routines can be made only through the Crow gateway (its dashboard chat or its MCP endpoint), which seals them; this connection cannot.");
+      }
       if ((cron_expression ? 1 : 0) + (at ? 1 : 0) + (when ? 1 : 0) !== 1) return scheduleError("Give exactly one of when (plain words), cron_expression (repeating) or at (one time).");
       if (tz !== undefined && !validTimeZone(tz)) return scheduleError(`"${tz}" is not a time zone name (use one like America/Chicago).`);
       let summary = null;
@@ -1388,6 +1398,23 @@ export function createMemoryServer(dbPath, options = {}) {
           : "INSERT INTO schedules (task, cron_expression, description, next_run) VALUES (?, ?, ?, ?)",
         args: withTz ? [stored, cron, description ?? null, nextRun, tz ?? null] : [stored, cron, description ?? null, nextRun],
       });
+      if (kind === "bot_routine") {
+        // Seal exactly the row just written. Creator "owner-approved", NEVER "owner": this tool is
+        // reached by any session of the in-process memory server (the dashboard chat's proxy for a
+        // peer-SSO session, a bearer client of /memory/mcp or /router/mcp), and bot-written text can
+        // steer such a session; only the owner's own dashboard chat (tool-executor's ownerChatTurn)
+        // seals "owner", the one creator Run now treats as the owner's turn (review I1). A routine
+        // that cannot be sealed is removed rather than left to be refused at every tick.
+        try {
+          sealBotScheduleSealed({ id: Number(result.lastInsertRowid), task: stored, cron_expression: cron, description: description ?? null }, { creator: "owner-approved", enabled: true });
+        } catch (err) {
+          await db.execute({ sql: "DELETE FROM schedules WHERE id = ? AND task = ?", args: [Number(result.lastInsertRowid), stored] });
+          const why = err && err.code === "BOT_SCHEDULE_NOT_SEALABLE"
+            ? "a bot routine's description must be its JSON spec with a goal, e.g. {\"goal\": \"...\"}"
+            : `it could not be sealed (${(err && err.code) || "error"})`;
+          return scheduleError(`The bot routine was not saved: ${why}.`);
+        }
+      }
       return {
         content: [
           {
@@ -1409,17 +1436,19 @@ export function createMemoryServer(dbPath, options = {}) {
     async ({ enabled_only, type }, extra) => {
       const pass = await shareGate("crow_list_schedules", extra).check(null, {});
       if (pass.isError) return pass;
-      let sql = "SELECT * FROM schedules";
-      const params = [];
-
-      if (enabled_only) {
-        sql += " WHERE enabled = 1";
-      }
-
-      sql += " ORDER BY created_at DESC";
-
-      let { rows } = await db.execute({ sql, args: params });
+      const sql = "SELECT * FROM schedules ORDER BY created_at DESC";
+      let { rows } = await db.execute({ sql, args: [] });
       if (type) rows = rows.filter((r) => scheduleKind(r.task) === type);
+      // A bot routine shows its SEALED on/off (S26 round 7: the row's enabled is bot-writable); one
+      // that does not verify is shown as held, waiting for approval.
+      const shownState = new Map();
+      for (const r of rows) {
+        if (scheduleKind(r.task) !== "bot_routine") { shownState.set(r.id, { enabled: !!r.enabled, held: false }); continue; }
+        const v = verifyBotScheduleSealed(r);
+        if (!v.ok) shownState.set(r.id, { enabled: !!r.enabled, held: true });
+        else shownState.set(r.id, { enabled: v.legacy ? !!r.enabled : v.enabled === true, held: false });
+      }
+      if (enabled_only) rows = rows.filter((r) => shownState.get(r.id).enabled && !shownState.get(r.id).held);
 
       if (rows.length === 0) {
         return { content: [{ type: "text", text: "No schedules found." }] };
@@ -1432,7 +1461,8 @@ export function createMemoryServer(dbPath, options = {}) {
           const kind = scheduleKind(r.task);
           const run = runs.get(Number(r.id));
           const shown = kind === "reminder" ? reminderText(r.task) : r.task;
-          return `[#${r.id}] ${TYPE_LABEL[kind]} | ${r.enabled ? "enabled" : "disabled"} | ${r.cron_expression === ONCE ? "once" : r.cron_expression} | zone: ${zoneFor(r.tz, zone)}${r.tz ? "" : " (instance)"}\n  Task: ${shown}${r.description ? `\n  Description: ${r.description}` : ""}${r.last_run ? `\n  Last run: ${r.last_run}` : ""}${run?.lastStatus ? ` (${run.lastStatus})` : ""}${run?.openMissed ? `\n  Missed: ${run.openMissed} missed run(s) not yet dismissed` : ""}${r.next_run ? `\n  Next run: ${r.next_run}` : ""}\n  Created: ${r.created_at}`;
+          const st = shownState.get(r.id);
+          return `[#${r.id}] ${TYPE_LABEL[kind]} | ${st.enabled ? "enabled" : "disabled"}${st.held ? " | held: waiting for approval (node scripts/cli/bot-schedules.mjs --show)" : ""} | ${r.cron_expression === ONCE ? "once" : r.cron_expression} | zone: ${zoneFor(r.tz, zone)}${r.tz ? "" : " (instance)"}\n  Task: ${shown}${r.description ? `\n  Description: ${r.description}` : ""}${r.last_run ? `\n  Last run: ${r.last_run}` : ""}${run?.lastStatus ? ` (${run.lastStatus})` : ""}${run?.openMissed ? `\n  Missed: ${run.openMissed} missed run(s) not yet dismissed` : ""}${r.next_run ? `\n  Next run: ${r.next_run}` : ""}\n  Created: ${r.created_at}`;
         })
         .join("\n\n");
 
@@ -1473,9 +1503,38 @@ export function createMemoryServer(dbPath, options = {}) {
       // the report page owns, so the refusal sits here, beside the briefing's.
       if (kind === "report") return scheduleError(REPORTS_OWNED_TEXT);
 
+      // A bot routine's on/off is sealed and changes only on the owner's Schedule page (review I2).
+      if (kind === "bot_routine" && enabled !== undefined) {
+        return scheduleError("Pause or resume a bot routine on the Schedule page.");
+      }
+
       if (doDelete) {
+        // Deleting a bot routine leaves a tombstone in the seal file, so a row re-inserted at this id
+        // never verifies (review M1). Where no seal is installed the tombstone cannot be written, so
+        // the delete is refused there.
+        if (kind === "bot_routine" && !botScheduleSealInstalled()) {
+          return scheduleError("Bot routines can be deleted only through the Crow gateway (its dashboard chat, its MCP endpoint or the Schedule page); this connection cannot.");
+        }
+        if (kind === "bot_routine") {
+          // The tombstone goes FIRST (S26 round 6 review): if it cannot be written, the row stays.
+          try {
+            unsealBotScheduleSealed(id);
+          } catch (err) {
+            return scheduleError(`Schedule #${id} was not deleted: Crow is busy saving another change to bot routines (${(err && err.code) || "error"}). Try again in a moment.`);
+          }
+        }
         await deleteSchedule(db, id);
         return { content: [{ type: "text", text: `Schedule #${id} deleted.` }] };
+      }
+
+      // A bot routine's sealed content (its bot, its cron) changes only on a routine that verifies
+      // now, and is re-sealed after: an edit never signs content nobody approved.
+      const resealsRoutine = kind === "bot_routine" && (task !== undefined || cron_expression !== undefined);
+      let routineSeal = null;
+      if (resealsRoutine) {
+        if (!botScheduleSealInstalled()) return scheduleError("Bot routines can be changed only through the Crow gateway (its dashboard chat or its MCP endpoint), which seals them; this connection cannot.");
+        routineSeal = verifyBotScheduleSealed(row);
+        if (!routineSeal.ok) return scheduleError("This bot routine is waiting for approval and cannot be changed. On the Crow host, run node scripts/cli/bot-schedules.mjs --show.");
       }
 
       if (run_now) {
@@ -1539,6 +1598,24 @@ export function createMemoryServer(dbPath, options = {}) {
       params.push(id);
 
       await db.execute({ sql: `UPDATE schedules SET ${updates.join(", ")} WHERE id = ?`, args: params });
+
+      if (resealsRoutine) {
+        // Sealed from what THIS call wrote over the verified row (never a re-read: a write that
+        // lands in between then simply does not verify).
+        const written = {
+          id: row.id,
+          task: task !== undefined ? String(task).trim() : row.task,
+          cron_expression: cron_expression !== undefined ? cron : row.cron_expression,
+          description: row.description,
+        };
+        try {
+          // "owner-approved" whatever it was (review I1): an edit through this tool is never the
+          // owner's own turn, so a re-targeted routine can never run as one.
+          sealBotScheduleSealed(written, { creator: "owner-approved", ...(typeof routineSeal.enabled === "boolean" ? { enabled: routineSeal.enabled } : {}) });
+        } catch {
+          return scheduleError(`Schedule #${id} was updated but could not be sealed, so it will not run until it is approved (node scripts/cli/bot-schedules.mjs --show).`);
+        }
+      }
 
       return { content: [{ type: "text", text: `Schedule #${id} updated.` }] };
     }

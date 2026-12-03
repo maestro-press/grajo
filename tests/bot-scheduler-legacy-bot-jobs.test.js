@@ -11,6 +11,10 @@
  * present) and must not throw on a second tick either.
  */
 import { test, before, after } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
+// S26 round 5: and the schedule seal (the suite home is pre-era for schedules).
+import "../servers/shared/bot-schedule-seal.js";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";

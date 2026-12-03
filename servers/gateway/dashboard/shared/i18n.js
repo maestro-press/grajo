@@ -5124,6 +5124,8 @@ export const translations = {
   "schedule.run.job-running": { en: "Bot job running", es: "Tarea del bot en marcha" },
   "schedule.run.job-completed": { en: "Bot job done", es: "Tarea del bot hecha" },
   "schedule.run.job-failed": { en: "Bot job failed", es: "Falló la tarea del bot" },
+  "schedule.run.job-refused": { en: "Bot job refused: it could not be verified", es: "Tarea del bot rechazada: no se pudo verificar" },
+  "schedule.run.job-cancelled": { en: "Bot job cancelled", es: "Tarea del bot cancelada" },
   "schedule.run.byHand": { en: "(run by hand)", es: "(a mano)" },
   "schedule.p.failed": { en: "The last run failed.", es: "La última ejecución falló." },
   "schedule.p.failedWhy": { en: "The last run failed: {error}", es: "La última ejecución falló: {error}" },
@@ -5177,6 +5179,9 @@ export const translations = {
   "schedule.err.oncePassed": { en: "Its time has passed. Pick a new time: make a new reminder.", es: "Su hora ya pasó. Elige una hora nueva: crea un recordatorio nuevo." },
   "schedule.err.badCron": { en: "Its schedule can't be read, so it can't be turned back on.", es: "No se puede leer su horario, así que no se puede reactivar." },
   "schedule.err.cantRun": { en: "This bot routine can't run: check its bot and goal in Bot Builder.", es: "Esta rutina no puede ejecutarse: revisa su bot y su objetivo en el constructor de bots." },
+  "schedule.err.unverified": { en: "This bot routine is waiting for your approval, so nothing was changed or run. On the Crow host, run node scripts/cli/bot-schedules.mjs --show.", es: "Esta rutina de bot espera tu aprobación, así que no se cambió ni se ejecutó nada. En el equipo de Crow, ejecuta node scripts/cli/bot-schedules.mjs --show." },
+  "schedule.held": { en: "Waiting for approval", es: "Esperando aprobación" },
+  "schedule.err.busy": { en: "Crow is busy saving another change to bot routines. Try again in a moment.", es: "Crow está guardando otro cambio en las rutinas de bots. Inténtalo de nuevo en un momento." },
   "schedule.err.deliveryFailed": { en: "The reminder couldn't be sent. See its last runs.", es: "No se pudo enviar el recordatorio. Mira sus últimas ejecuciones." },
   "schedule.err.badRequest": { en: "That request wasn't understood.", es: "No se entendió esa petición." },
   "schedule.err.ownerOnly": { en: "Only the owner of this Crow can change its schedules.", es: "Solo la persona dueña de este Crow puede cambiar sus programaciones." },
@@ -6451,6 +6456,15 @@ export const translations = {
   // "bots can read the identity file".
   "notif.botIdentity.checkFailedTitle": { en: "Crow could not check whether bots can read its identity file", es: "Crow no pudo comprobar si los bots pueden leer su archivo de identidad" },
   "notif.botIdentity.checkFailedBody": { en: "The identity check could not run, so Crow cannot say yet whether a bot could read the instance's identity file (the master seed every bot key comes from). This is a problem in the check itself, not a finding about the file. Reason:", es: "La comprobación de identidad no se pudo ejecutar, así que Crow todavía no puede decir si un bot podría leer el archivo de identidad de la instancia (la semilla maestra de la que salen todas las claves de los bots). Es un problema de la propia comprobación, no un hallazgo sobre el archivo. Motivo:" },
+  // S26: the boot converter cancelled owner-principal bot jobs queued before jobs were sealed (servers/gateway/boot/bot-job-mac.js).
+  "notif.botJobsCancelled.title": { en: "Crow cancelled bot jobs queued before an update", es: "Crow canceló tareas de bots que estaban en cola antes de una actualización" },
+  "notif.botJobsCancelled.body": { en: "Crow now checks every bot job before it runs. These jobs were set to run as your own turn and were queued before that check existed, so Crow could not tell whether you queued them or a bot did, and cancelled them. If one of them is yours, queue it again from the board:", es: "Crow ahora comprueba cada tarea de bot antes de ejecutarla. Estas tareas iban a ejecutarse como un turno tuyo y se pusieron en cola antes de que existiera esa comprobación, así que Crow no pudo saber si las pusiste tú o un bot, y las canceló. Si alguna es tuya, vuelve a ponerla en cola desde el tablero:" },
+  "notif.botJobsCancelled.item": { en: "{bot}: job {job}, queued {created}", es: "{bot}: tarea {job}, en cola desde {created}" },
+  "notif.botJobsCancelled.more": { en: "and {n} more", es: "y {n} más" },
+  "notif.botSchedulesHeld.title": { en: "Bot routines are waiting for your approval", es: "Hay rutinas de bots esperando tu aprobación" },
+  "notif.botSchedulesHeld.body": { en: "Crow now checks every bot routine before it runs. These routines were made before that check existed, so Crow cannot tell whether you made them or a bot did, and will not run them until you approve each one. On the Crow host, run node scripts/cli/bot-schedules.mjs --show to list them, read each one in full with --show <id>, then --approve <id> <digest> for each one that is yours:", es: "Crow ahora comprueba cada rutina de bot antes de ejecutarla. Estas rutinas se crearon antes de que existiera esa comprobación, así que Crow no puede saber si las creaste tú o un bot, y no las ejecutará hasta que apruebes cada una. En el equipo de Crow, ejecuta node scripts/cli/bot-schedules.mjs --show para listarlas, lee cada una completa con --show <id> y luego usa --approve <id> <digest> para cada una que sea tuya:" },
+  "notif.botSchedulesHeld.item": { en: "#{id} {name}, for {bot}", es: "#{id} {name}, para {bot}" },
+  "notif.botSchedulesHeld.more": { en: "and {n} more", es: "y {n} más" },
   // The containment open line identityExposed adds (containment-status.mjs).
   "settings.containment.openIdentityUnmasked": { en: "the instance's identity file is not hidden (this spawn has no bubblewrap sandbox with its own PID namespace)", es: "el archivo de identidad de la instancia no está oculto (este proceso no tiene el entorno aislado de bubblewrap con su propio espacio de nombres de PID)" },
   // Reports list and report page

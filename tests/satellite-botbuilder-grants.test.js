@@ -180,7 +180,8 @@ test("selecting a satellite tool writes <bundle>/<tool>, and the mount then gran
 
   // The store as the POST handler leaves it, then the part B mount's own check.
   await setDef(def);
-  const actor = { botId: BOT, scope: "job", principal: "owner", jobId: "job-1" };
+  // jobSealed: set only by resolveSignedScope for a row whose seal and file claim verified (S26).
+  const actor = { botId: BOT, scope: "job", principal: "owner", jobId: "job-1", jobSealed: true };
   const ok = await authorizeSatelliteCall(db, actor, { sat: satId, bundle: BUNDLE });
   assert.equal(ok.ok, true, `authorize refused: ${ok.code}`);
   assert.deepEqual(ok.ctx.allowedTools, ["gitea_create_issue"]);

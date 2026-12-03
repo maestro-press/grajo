@@ -192,6 +192,10 @@ async function sessionScope(row) {
 }
 /** The resolved job scope for a job this process "claimed". */
 async function jobScope(jobId, { threadId, gatewayType }) {
+  // A claim by this process, recorded in the host file the way the runner's claim records it
+  // (S26 round 2: an owner turn needs the file's claim, not just a 'running' row).
+  const { claimBotJob } = await import("../servers/shared/bot-job-seal.js");
+  claimBotJob(q("SELECT * FROM bot_jobs WHERE job_id=?", jobId)[0], { pid: process.pid });
   run("UPDATE bot_jobs SET status='running', worker_pid=? WHERE job_id=?", process.pid, jobId);
   const bot = q("SELECT bot_id FROM bot_jobs WHERE job_id=?", jobId)[0].bot_id;
   const db = createDbClient();
@@ -310,6 +314,12 @@ test("owner jobs: dashboard Run now stamps 'owner'; the cron's own job stays NUL
   const goal = JSON.stringify({ goal: "triage", deliver_to: { kind: "poll" } });
   const sid = Number(run("INSERT INTO schedules (task, cron_expression, next_run, enabled, description) VALUES (?, '0 9 * * *', '2000-01-01T00:00:00.000Z', 1, ?)",
     "pipeline:botcron:" + BOT, goal).lastInsertRowid);
+  // S26 round 5: an owner-made routine is SEALED with creator "owner" (the owner's chat or memory
+  // tools do it); only then does Run now stamp the owner's principal.
+  const schedSeal = await import("../servers/shared/bot-schedule-seal.js");
+  schedSeal.sealBotSchedule(q("SELECT * FROM schedules WHERE id=?", sid)[0], { creator: "owner" });
+  // The cron fires on its sealed cron after its host-side last fire (review I2), not on next_run.
+  schedSeal.setBotScheduleLastFire(sid, new Date(Date.now() - 2 * 86_400_000).toISOString());
 
   // The cron fires first (the schedule is due): NULL.
   const fired = tickBotSchedules({ log: () => {} });
@@ -320,6 +330,9 @@ test("owner jobs: dashboard Run now stamps 'owner'; the cron's own job stays NUL
   const cronActor = await jobScope(cron[0].job_id, { threadId: "job-" + cron[0].job_id, gatewayType: "job" });
   assert.ok(cronActor);
   assert.equal(isOwnerTurnScope(cronActor), false);
+  // It finishes the way the runner finishes a job: spent in the host file, then its row (Run now's
+  // coalesce reads the host lifecycle, never the status column; S26 round 8).
+  (await import("../servers/shared/bot-job-seam.js")).spendBotJobSealed(cron[0].job_id);
   run("UPDATE bot_jobs SET status='completed' WHERE job_id=?", cron[0].job_id);
 
   // The owner presses Run now.

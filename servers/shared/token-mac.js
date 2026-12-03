@@ -147,6 +147,16 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // canonical form and the replay counter; the family domain here is what keeps a bot's
   // definition MAC from ever being replayed as a token verifier, and vice versa.
   "bot:def",
+  // S26 — bot JOBS (`bot_jobs`): one MAC per row over the canonical tuple (job_id, bot_id,
+  // principal, sha256(goal), deliver_to, source, schedule_id, card_id, card_action, escalate,
+  // created_at, generation), so a contained bot cannot plant a job — least of all one that runs as
+  // the owner's turn. See `servers/shared/bot-job-seal.js` (host-only).
+  "bot:job",
+  // S26 round 5 (F11) — bot-cron SCHEDULES (`schedules` rows with a `pipeline:botcron:` task): one
+  // MAC per schedule over (id, bot, sha256(goal), deliver_to, cron, escalate, label, creator,
+  // generation), kept in a host file, never in crow.db, so a bot cannot plant a schedule that the
+  // host would turn into a sealed job. See `servers/shared/bot-schedule-seal.js` (host-only).
+  "bot:schedule",
   // The Phone bundle's owner approval (`phone_calls.approval_mac`): one MAC per approved call over
   // the fields that decide what and whom it dials, its generation and the ledger epoch. See
   // `servers/shared/phone-approval-seal.js` (host-only); the dispatcher dials nothing else.

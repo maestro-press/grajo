@@ -3,6 +3,8 @@
 // init-db database. bot_jobs.principal does not exist on main (a later
 // migration adds it): one database runs without it, one with it added here.
 import { test, before, after } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, copyFileSync } from "node:fs";
@@ -102,10 +104,10 @@ test("resolveSignedScope s: a live session of the bot, for exactly its tuple; pr
 
 test("resolveSignedScope j: a running job for its generic tuple or its own card's tuple only", async () => {
   const g = await resolveSignedScope(withP, { botId: "hank", scopeRef: "j:job-own-1@4242", threadId: "job-job-own-1", gatewayType: "job" });
-  assert.deepEqual(g, { scope: "job", id: "job-own-1", botId: "hank", threadId: "job-job-own-1", gatewayType: "job", defProjectId: 42, principal: "owner" });
+  assert.deepEqual(g, { scope: "job", id: "job-own-1", botId: "hank", threadId: "job-job-own-1", gatewayType: "job", defProjectId: 42, principal: "owner", jobSealed: true });
   assert.equal("sessionProjectId" in g, false, "no session project on a job scope");
   const c = await resolveSignedScope(withP, { botId: "hank", scopeRef: "j:job-card-1@4242", threadId: "board-card-5", gatewayType: "board" });
-  assert.deepEqual(c, { scope: "job", id: "job-card-1", botId: "hank", threadId: "board-card-5", gatewayType: "board", defProjectId: 42, principal: "owner" });
+  assert.deepEqual(c, { scope: "job", id: "job-card-1", botId: "hank", threadId: "board-card-5", gatewayType: "board", defProjectId: 42, principal: "owner", jobSealed: true });
   assert.equal((await resolveSignedScope(withP, { botId: "hank", scopeRef: "j:job-card-1@4242", threadId: "job-job-card-1", gatewayType: "job" })).id, "job-card-1",
     "a card job's generic tuple is its own too");
   for (const [name, a] of Object.entries({

@@ -10,9 +10,12 @@ const job = (principal) => ({ scope: "job", id: "job-1", botId: "hank", gatewayT
 const sess = (gatewayType, id = 7) => ({ scope: "session", id, botId: "hank", gatewayType });
 const engine = (live) => ({ sessionServicesLive: (id) => live.has(id) });
 
-test("a job is the owner's turn only for principal === 'owner'", () => {
-  assert.equal(isOwnerTurnScope(job("owner")), true);
-  for (const p of [null, undefined, "", "other", "OWNER", " owner", "device:1"]) assert.equal(isOwnerTurnScope(job(p)), false, String(p));
+test("a job is the owner's turn only for principal === 'owner' on a sealed row", () => {
+  // jobSealed: resolveSignedScope sets it only for a row whose seal verified (S26).
+  assert.equal(isOwnerTurnScope({ ...job("owner"), jobSealed: true }), true);
+  assert.equal(isOwnerTurnScope(job("owner")), false, "an owner principal without the seal is not the owner's turn");
+  assert.equal(isOwnerTurnScope({ ...job("owner"), jobSealed: "yes" }), false, "only exactly true");
+  for (const p of [null, undefined, "", "other", "OWNER", " owner", "device:1"]) assert.equal(isOwnerTurnScope({ ...job(p), jobSealed: true }), false, String(p));
 });
 
 test("a session: never without an engine; only a perch session the engine calls live", () => {

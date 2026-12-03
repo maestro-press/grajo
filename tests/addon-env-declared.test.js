@@ -104,6 +104,8 @@ const APP_MODULES = {
       NODE_TEST_CONTEXT: "set only by the node test runner, to refuse the implicit ~/.crow under a raw `node --test`; a child that does not see it (every real gateway and add-on) keeps the ~/.crow default",
     },
   },
+  // S26: the import-free job-seal seam (phone + PM workspace write bot jobs through it); reads no env.
+  "servers/shared/bot-job-seam.js": { keys: [], exempt: {} },
   "servers/gateway/for-you/flag.js": {
     keys: ["CROW_FOR_YOU"],
     exempt: { CROW_FOR_YOU: "gateway feature flag (=== \"1\"); a child that does not see it keeps the feature off, which is the default" },

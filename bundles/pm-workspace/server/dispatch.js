@@ -5,6 +5,7 @@ import { statSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { loadRules, scanText, scanFiles, redact } from "./output-scan.js";
 import { loadConfig } from "./config.js";
+import { appImport } from "./app-root.js";
 
 // Rules-path resolution (finding 11): the gateway child's process env never
 // carries this key; loadConfig() reads it from $CROW_HOME/env/pm-workspace.env.
@@ -25,10 +26,11 @@ const BOT_JOBS_DDL = `
   CREATE TABLE IF NOT EXISTS bot_jobs (
     job_id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, goal TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued', deliver_to TEXT, source TEXT,
-    schedule_id INTEGER, escalate INTEGER NOT NULL DEFAULT 0,
+    schedule_id INTEGER, card_id INTEGER, card_action TEXT, escalate INTEGER NOT NULL DEFAULT 0,
     attempts INTEGER NOT NULL DEFAULT 0, result TEXT, error TEXT,
     pi_session_id TEXT, tool_calls INTEGER, worker_pid INTEGER, claimed_at TEXT,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')), started_at TEXT, ended_at TEXT
+    created_at TEXT NOT NULL DEFAULT (datetime('now')), started_at TEXT, ended_at TEXT,
+    principal TEXT, job_mac TEXT, job_generation INTEGER
   )`;
 
 // Keep in sync with the identical DDL string in init-tables.js.
@@ -80,6 +82,8 @@ function composeGoal({ dispatchTag, duty, goal, card_id }) {
 // it — there is no `deliver` parameter to plumb through.
 const POLL_DELIVER_TO = JSON.stringify({ kind: "poll" });
 
+export const DISPATCH_PAUSED = "Dispatching to another bot from PM workspace is paused until a safe route is built; nothing was queued. Use the board to give the bot a card instead.";
+
 export async function dispatch(db, { bot_id, duty, goal, card_id = null }) {
   await ensureDispatchTables(db);
   const bot = (await db.execute({
@@ -90,10 +94,19 @@ export async function dispatch(db, { bot_id, duty, goal, card_id = null }) {
   try { model = JSON.parse(bot.definition).models?.default || null; } catch {}
   const job_id = generateJobId();
   const fullGoal = composeGoal({ dispatchTag: job_id, duty, goal, card_id });
-  await db.execute({
-    sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source) VALUES (?,?,?,'queued',?,?)",
-    args: [job_id, bot_id, fullGoal, POLL_DELIVER_TO, "chat"],
-  });
+  // S26: the job is written SEALED through the app's import-free seam
+  // (servers/shared/bot-job-seam.js). Only a host process with the seal installed (the gateway) can
+  // write one; anywhere else this throws BOT_JOB_SEAL_UNAVAILABLE and nothing is written, rather
+  // than a row the runner would refuse.
+  const { insertBotJobSealed } = await appImport("servers/shared/bot-job-seam.js");
+  try {
+    await insertBotJobSealed(db, { job_id, bot_id, goal: fullGoal, deliver_to: POLL_DELIVER_TO, source: "chat" });
+  } catch (err) {
+    // This add-on runs as its own child process, which cannot seal a job; a gateway route for it is
+    // a follow-up. Until then the tool says so plainly (nothing was written).
+    if (err && err.code === "BOT_JOB_SEAL_UNAVAILABLE") throw new Error(DISPATCH_PAUSED);
+    throw err;
+  }
   await db.execute({
     sql: "INSERT INTO pm_bot_dispatches (job_id, bot_id, duty, card_id, model) VALUES (?,?,?,?,?)",
     args: [job_id, bot_id, duty, card_id, model],

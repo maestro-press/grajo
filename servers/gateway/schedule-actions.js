@@ -155,13 +155,33 @@ export async function editReminder(db, id, { text, when, cron, tz, lang, now = D
   return { ok: true, id, paused, words };
 }
 
+/**
+ * A bot routine's on/off lives in its SEAL (S26 round 5 review, I2): the row's enabled column is
+ * display only. Only the owner's Schedule page (owner session + CSRF; it passes `owner: true`) may
+ * change it, and only for a routine that verifies now; the reminder push routes never can.
+ */
+async function setRoutineEnabled(row, enabled, owner) {
+  if (owner !== true) return { ok: false, code: "owned" };
+  let r;
+  try {
+    r = (await import("../shared/bot-schedule-seal.js")).setBotScheduleEnabled(row, enabled);
+  } catch {
+    return { ok: false, code: "busy" };
+  }
+  return r.ok ? { ok: true } : { ok: false, code: "unverified" };
+}
+
 /** Pause. Not for the briefing (News owns it) and not for a report's row (the report page owns it). */
-export async function pauseSchedule(db, id) {
+export async function pauseSchedule(db, id, { owner = false } = {}) {
   const row = await rowOf(db, id);
   if (!row) return { ok: false, code: "not-found" };
   const kind = scheduleKind(row.task);
   if (kind === "briefing") return { ok: false, code: "owned" };
   if (kind === "report") return { ok: false, code: "report-owned" };
+  if (kind === "bot_routine") {
+    const sealed = await setRoutineEnabled(row, false, owner);
+    if (!sealed.ok) return sealed;
+  }
   await db.execute({ sql: "UPDATE schedules SET enabled = 0, updated_at = datetime('now') WHERE id = ? AND task = ?", args: [id, row.task] });
   return { ok: true, row };
 }
@@ -171,13 +191,17 @@ export async function pauseSchedule(db, id) {
  * be recorded as missed on the next tick). A one-shot keeps its time; one whose time has passed
  * cannot resume ("pick a new time"). A system row never runs, so it never resumes.
  */
-export async function resumeSchedule(db, id, { now = Date.now() } = {}) {
+export async function resumeSchedule(db, id, { now = Date.now(), owner = false } = {}) {
   const row = await rowOf(db, id);
   if (!row) return { ok: false, code: "not-found" };
   const kind = scheduleKind(row.task);
   if (kind === "briefing") return { ok: false, code: "owned" };
   if (kind === "report") return { ok: false, code: "report-owned" };
   if (kind === "system") return { ok: false, code: "not-runnable" };
+  if (kind === "bot_routine") {
+    const sealed = await setRoutineEnabled(row, true, owner);
+    if (!sealed.ok) return sealed;
+  }
   let next;
   if (row.cron_expression === ONCE) {
     const at = Date.parse(row.next_run ?? "");
@@ -210,7 +234,15 @@ export async function runScheduleNow(db, id, { now = Date.now(), botReady = asyn
     const r = await runNow(db, row);
     return r.ok ? { ok: true, kind } : { ok: false, code: "delivery-failed", error: r.error };
   }
-  const botId = String(row.task).trim().slice(BOTCRON_PREFIX.length);
+  // F11 (S26 round 5): the row is bot-writable, so it runs only when its seal verifies, and it is
+  // the owner's own turn only when the sealed creator is the owner (made in the owner's own chat or
+  // memory tools). Content the owner approved with the CLI (creator "owner-approved") runs as a
+  // plain job (principal NULL), like the cron itself.
+  const { verifyBotSchedule } = await import("../shared/bot-schedule-seal.js");
+  const seal = verifyBotSchedule(row);
+  if (!seal.ok) return { ok: false, code: "unverified" };
+  // The same UNTRIMMED value the cron scheduler and the seal use (review M4).
+  const botId = String(row.task).slice(BOTCRON_PREFIX.length);
   const spec = botSpec(row);
   if (!botId || isVoiceBotId(botId)) return { ok: false, code: "cant-run" };
   if (!spec.goal) return { ok: false, code: "cant-run" };
@@ -218,32 +250,55 @@ export async function runScheduleNow(db, id, { now = Date.now(), botReady = asyn
   try { def = (await db.execute({ sql: "SELECT enabled FROM pi_bot_defs WHERE bot_id = ?", args: [botId] })).rows[0] || null; } catch { def = null; }
   if (!def || !Number(def.enabled)) return { ok: false, code: "cant-run" };
   if (!(await botReady())) return { ok: false, code: "cant-run", why: "no-runtime" };
-  let queued;
-  try { queued = (await db.execute({ sql: "SELECT job_id FROM bot_jobs WHERE schedule_id = ? AND status = 'queued' LIMIT 1", args: [id] })).rows[0]; } catch { return { ok: false, code: "cant-run" }; }
-  if (queued) return { ok: true, kind, already: true, jobId: queued.job_id };
+  // The coalesce (S26 round 8): "already queued" only for a VERIFIED live job of this routine (its
+  // MAC verifies and the host file holds it queued or claimed), whose id is then shown; a row a bot
+  // planted, or a status a bot rewrote, never answers it. The check and the INSERT run under the
+  // routine run lock the cron takes too, so neither can queue a second job between them.
+  const { liveBotJobIdsSealed, liveJobForSchedule } = await import("../shared/bot-job-seam.js");
+  const { withScheduleRunLock } = await import("../shared/bot-schedule-seal.js");
+  const { botJobInsertStatement } = await import("../shared/bot-job-seal.js");
   const jobId = "job-" + now.toString(36) + "-" + Math.random().toString(36).slice(2, 8);
   const deliver = spec.deliver_to == null ? null : typeof spec.deliver_to === "string" ? spec.deliver_to : JSON.stringify(spec.deliver_to);
-  const stmts = [{
-    // Coalesced in the same statement: no second job while one is still queued.
-    // principal 'owner': "Run now" is the owner pressing the button on the Schedule page (plan decision 1).
-    // Its one caller (dashboard/panels/schedule.js) refuses every POST unless isOwnerRequest, i.e. the
-    // owner's LOCAL password session (local-session.js; an SSO or peer session gets 403), so the stamp
-    // holds the Task 16 fix round 1 (I1) rule. A new caller must make the same check first.
-    // A job the cron already queued stays as it is (NULL, not the owner's): the coalesce returns it.
-    sql: `INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source, schedule_id, escalate, principal)
-          SELECT ?, ?, ?, 'queued', ?, 'schedule', ?, ?, 'owner' WHERE NOT EXISTS (SELECT 1 FROM bot_jobs WHERE schedule_id = ? AND status = 'queued')`,
-    args: [jobId, botId, String(spec.goal), deliver, id, spec.escalate ? 1 : 0, id],
-  }];
-  if (await hasRunsTable(db)) {
-    stmts.push({
-      sql: `INSERT INTO schedule_runs (schedule_id, scheduled_for, ran_at, status, source, job_id)
-            SELECT ?, NULL, ?, 'ok', 'run-now', ? WHERE EXISTS (SELECT 1 FROM bot_jobs WHERE job_id = ?)`,
-      args: [id, iso(now), jobId, jobId],
+  const locked = await withScheduleRunLock(async () => {
+    const ids = liveBotJobIdsSealed();
+    let byIds = [];
+    let legacy = [];
+    try {
+      if (Array.isArray(ids) && ids.length) {
+        byIds = (await db.execute({ sql: "SELECT * FROM bot_jobs WHERE schedule_id = ? AND job_id IN (SELECT value FROM json_each(?))", args: [id, JSON.stringify(ids)] })).rows;
+      }
+      legacy = (await db.execute({ sql: "SELECT * FROM bot_jobs WHERE schedule_id = ? AND (job_mac IS NULL OR job_mac = '') AND status IN ('queued','running') LIMIT 50", args: [id] })).rows;
+    } catch { return { ok: false, code: "cant-run" }; }
+    const live = liveJobForSchedule(id, { liveIds: () => ids, rowsByIds: () => byIds, legacyRows: () => legacy });
+    if (live.busy) return live.jobId ? { ok: true, kind, already: true, jobId: live.jobId } : { ok: false, code: "busy" };
+    // principal 'owner' only for a routine the OWNER created in their own chat (sealed creator
+    // "owner"); its one caller (dashboard/panels/schedule.js) refuses every POST unless
+    // isOwnerRequest (the owner's LOCAL password session). S26: the statement comes SEALED from the
+    // one writer (servers/shared/bot-job-seal.js); a failed batch abandons its planned generation.
+    const sealed = botJobInsertStatement({
+      job_id: jobId, bot_id: botId, goal: String(spec.goal), deliver_to: deliver, source: "schedule",
+      schedule_id: id, escalate: !!spec.escalate, principal: seal.creator === "owner" ? "owner" : null,
     });
-  }
-  const res = await db.batch(stmts, "write");
-  if (!Number(res[0]?.rowsAffected || 0)) return { ok: true, kind, already: true };
-  return { ok: true, kind, jobId };
+    const stmts = [sealed.statement];
+    if (await hasRunsTable(db)) {
+      stmts.push({
+        sql: `INSERT INTO schedule_runs (schedule_id, scheduled_for, ran_at, status, source, job_id)
+              SELECT ?, NULL, ?, 'ok', 'run-now', ? WHERE EXISTS (SELECT 1 FROM bot_jobs WHERE job_id = ?)`,
+        args: [id, iso(now), jobId, jobId],
+      });
+    }
+    let res;
+    try {
+      res = await db.batch(stmts, "write");
+    } catch (err) {
+      sealed.abandon();
+      throw err;
+    }
+    if (!Number(res[0]?.rowsAffected || 0)) { sealed.abandon(); return { ok: false, code: "cant-run" }; }
+    return { ok: true, kind, jobId };
+  });
+  if (!locked.locked) return { ok: false, code: "busy" };
+  return locked.value;
 }
 
 /**
@@ -258,6 +313,16 @@ export async function deleteScheduleRow(db, id) {
   if (kind === "briefing") return { ok: false, code: "owned" };
   if (kind === "report") return { ok: false, code: "report-owned" };
   const guard = kind === "bot_routine" ? " AND task LIKE 'pipeline:botcron:%'" : "";
+  if (kind === "bot_routine") {
+    // The tombstone goes FIRST (S26 round 6 review): if it cannot be written the row stays, so the
+    // seal can never be left live for a bot to re-insert a row under.
+    try {
+      (await import("../shared/bot-schedule-seal.js")).unsealBotSchedule(id);
+    } catch (err) {
+      console.warn(`[bot-schedule] schedule #${id} was not deleted: its tombstone could not be written (${err?.code || err?.message || err})`);
+      return { ok: false, code: "busy" };
+    }
+  }
   const ours = `EXISTS (SELECT 1 FROM schedules WHERE id = ? AND task = ?${guard})`;
   const stmts = [];
   if (await hasRunsTable(db)) stmts.push({ sql: `DELETE FROM schedule_runs WHERE schedule_id = ? AND ${ours}`, args: [id, id, row.task] });
@@ -265,7 +330,8 @@ export async function deleteScheduleRow(db, id) {
   if (kind === "bot_routine" && (await hasBotJobs(db))) stmts.push({ sql: `DELETE FROM bot_jobs WHERE schedule_id = ? AND status = 'queued' AND ${ours}`, args: [id, id, row.task] });
   stmts.push({ sql: `DELETE FROM schedules WHERE id = ? AND task = ?${guard}`, args: [id, row.task] });
   const res = await db.batch(stmts, "write");
-  return Number(res.at(-1)?.rowsAffected || 0) > 0 ? { ok: true, row } : { ok: false, code: "not-found" };
+  const deleted = Number(res.at(-1)?.rowsAffected || 0) > 0;
+  return deleted ? { ok: true, row } : { ok: false, code: "not-found" };
 }
 
 async function hasBotJobs(db) {

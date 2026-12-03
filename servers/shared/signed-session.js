@@ -21,6 +21,21 @@
  * the signature (and with it the call) rather than widening what the caller may reach.
  */
 import { readVerifiedBotDef } from "./bot-def-store.js";
+// S26: a job row is trusted only when its seal verifies as a LIVE job (keyed MAC + generation,
+// servers/shared/bot-job-seal.js). Host-only, like the store above; importing it also installs the
+// bot-loadable job seam in this (gateway) process.
+import { verifyBotJob } from "./bot-job-seal.js";
+
+/** One line per 24 h per reason: a running job the relay or a mount was asked about did not verify. */
+const unsealedSeen = new Map();
+function noteUnsealedJob(reason) {
+  const t = Date.now();
+  const at = unsealedSeen.get(reason);
+  if (typeof at === "number" && t - at < 24 * 60 * 60 * 1000) return;
+  if (unsealedSeen.size > 64) unsealedSeen.clear();
+  unsealedSeen.set(reason, t);
+  console.warn(`[bot-job] a running job's row could not be verified (${reason}); it gets no signature and no owner scope`);
+}
 
 const ENDED = new Set(["done", "stopped"]);
 
@@ -73,7 +88,8 @@ export function sessionMatchesTuple(session, { threadId, gatewayType } = {}) {
 /**
  * The running bot_jobs row a job-bound actor names (the one job check, shared
  * by the signing relay and the mount helper): that job id, that bot, status
- * 'running', and (when `workerPid` is given) claimed by that process.
+ * 'running', (when `workerPid` is given) claimed by that process, and — S26 —
+ * a row whose seal verifies as a live job (servers/shared/bot-job-seal.js).
  * `principal` is read tolerantly: the column arrives with a later migration,
  * and a database without it reads null, which is never the owner.
  * @returns {Promise<{jobId:string, botId:string, cardId:number|null, principal:string|null, workerPid:number|null}|null>}
@@ -92,6 +108,13 @@ export async function resolveRunningJob(db, { botId, jobId, workerPid } = {}) {
   if (!row || row.status !== "running") return null;
   const pid = row.worker_pid == null ? null : Number(row.worker_pid);
   if (workerPid !== undefined && workerPid !== null && pid !== Number(workerPid)) return null;
+  // S26: a contained bot can write bot_jobs, so the row's bot, principal and tuple mean nothing
+  // unless its seal verifies as a live job. An unverified row is no running job at all: the relay
+  // signs nothing for it and no mount resolves a scope from it.
+  // …and the host file must hold it as CLAIMED by exactly the row's worker (S26 round 2): a row a
+  // bot set 'running' by hand, or one whose worker_pid it rewrote, names no claim the file made.
+  const sealed = verifyBotJob(row, { live: true, claimedBy: pid ?? -1 });
+  if (!sealed.ok) { noteUnsealedJob(sealed.reason); return null; }
   return {
     jobId: String(row.job_id),
     botId: String(row.bot_id),
@@ -151,7 +174,8 @@ export async function resolveSignedScope(db, { botId, scopeRef, threadId, gatewa
       const j = await resolveRunningJob(db, { botId: bot, jobId: ref.slice(2, at), workerPid: Number(ref.slice(at + 1)) });
       if (!j || !jobMatchesTuple(j, { threadId, gatewayType })) return null;
       const f = (v) => (v == null ? "" : String(v).trim());
-      out = { scope: "job", id: j.jobId, botId: j.botId, threadId: f(threadId), gatewayType: f(gatewayType), principal: j.principal };
+      // jobSealed: resolveRunningJob returned it, so its seal verified (S26); isOwnerTurnScope requires it.
+      out = { scope: "job", id: j.jobId, botId: j.botId, threadId: f(threadId), gatewayType: f(gatewayType), principal: j.principal, jobSealed: true };
     }
     let def;
     try {
@@ -166,7 +190,7 @@ export async function resolveSignedScope(db, { botId, scopeRef, threadId, gatewa
     const defProjectId = def.project_id == null ? null : Number(def.project_id);
     return out.scope === "session"
       ? { scope: out.scope, id: out.id, botId: out.botId, threadId: out.threadId, gatewayType: out.gatewayType, defProjectId, sessionProjectId: out.sessionProjectId }
-      : { scope: out.scope, id: out.id, botId: out.botId, threadId: out.threadId, gatewayType: out.gatewayType, defProjectId, principal: out.principal };
+      : { scope: out.scope, id: out.id, botId: out.botId, threadId: out.threadId, gatewayType: out.gatewayType, defProjectId, principal: out.principal, jobSealed: out.jobSealed === true };
   } catch {
     return null;
   }

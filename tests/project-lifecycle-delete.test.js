@@ -651,10 +651,17 @@ async function joblessProject(name) {
   await db.execute({ sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, card_id, source) VALUES (?, 'b', 'g', 'queued', ?, 'card')", args: [`j-${id}`, card] });
   // The cancel write fails once; the tombstone is already committed and the cards are gone.
   let boom = true;
-  const flakyJobs = withExecute(db, (real, q) => {
+  const failsOnce = (q) => {
     const sql = typeof q === "string" ? q : String(q.sql || "");
     if (boom && /UPDATE bot_jobs SET status = 'failed'/.test(sql)) { boom = false; throw new Error("database is locked"); }
-    return real.execute(q);
+  };
+  const flakyExecute = withExecute(db, (real, q) => { failsOnce(q); return real.execute(q); });
+  // The cancel runs its read, spend and UPDATE in one transaction (S26): fail the UPDATE there too.
+  const flakyJobs = new Proxy(flakyExecute, {
+    get(target, prop) {
+      if (prop === "runTransaction") return (work) => db.runTransaction((run) => work((q) => { failsOnce(q); return run(q); }));
+      return Reflect.get(target, prop);
+    },
   });
   const r = await L.deleteProject(flakyJobs, id, { confirmName: name, storageDelete: recorder().storageDelete, disconnectBackend: () => true });
   assert.equal(r.ok, true, JSON.stringify(r));

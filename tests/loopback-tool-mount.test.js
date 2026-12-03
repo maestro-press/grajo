@@ -8,6 +8,9 @@
  * forwarding header and with CROW_TRUSTED_PROXIES.
  */
 import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -237,6 +240,7 @@ before(async () => {
   savedHome = process.env.CROW_HOME;
   process.env.CROW_HOME = dir;
   markBotDefPreEra(process.env.CROW_HOME);
+  markBotJobPreEra(process.env.CROW_HOME);
   TOKEN = await EXAMPLE_TOKEN().rotate(db);
   tokens.local = await generateLocalToken(db);
   tokens.board = await generateBoardToken(db);
@@ -424,7 +428,7 @@ test("a throw in each gate step is that step's refusal, never a 500", async () =
     token: { validate: async (db, t) => { if (knobs.tokenThrow) throw new Error("x"); return t === TOKEN; } },
     deps: {
       verifyScopeActorSig: (a) => { if (knobs.verifyThrow) throw new Error("x"); return true; },
-      resolveSignedScope: async () => { if (knobs.resolveThrow) throw new Error("x"); return { scope: "job", id: "job-own-1", botId: "hank", threadId: "job-job-own-1", gatewayType: "job", defProjectId: 42, principal: "owner" }; },
+      resolveSignedScope: async () => { if (knobs.resolveThrow) throw new Error("x"); return { scope: "job", id: "job-own-1", botId: "hank", threadId: "job-job-own-1", gatewayType: "job", defProjectId: 42, principal: "owner", jobSealed: true }; },
     },
   }));
   const s = await new Promise((r) => { const x = app.listen(0, "127.0.0.1", () => r(x)); });

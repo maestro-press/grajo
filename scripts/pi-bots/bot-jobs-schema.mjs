@@ -37,7 +37,9 @@ export const BOT_JOBS_DDL = `
     created_at    TEXT NOT NULL DEFAULT (datetime('now')),
     started_at    TEXT,
     ended_at      TEXT,
-    principal     TEXT                             -- who started it (migration 0019); NULL fails closed
+    principal     TEXT,                            -- who started it (migration 0019); NULL fails closed
+    job_mac       TEXT,                            -- S26: keyed MAC over the job tuple (servers/shared/bot-job-seal.js)
+    job_generation INTEGER                         -- S26: the job's generation (secrets/bot-job-generations.json)
   );
 
   CREATE INDEX IF NOT EXISTS idx_bot_jobs_status
@@ -62,6 +64,12 @@ export const BOT_JOBS_ADDED_COLUMNS = [
   { name: "card_id", ddl: "ALTER TABLE bot_jobs ADD COLUMN card_id INTEGER" },
   { name: "card_action", ddl: "ALTER TABLE bot_jobs ADD COLUMN card_action TEXT" },
   { name: BOT_JOBS_PRINCIPAL_COLUMN.column, ddl: BOT_JOBS_PRINCIPAL_COLUMN.ddl },
+  // S26 (sealed jobs): the MAC and the generation it covers. Both nullable, nothing to backfill
+  // here: the pre-listen converter (servers/gateway/boot/bot-job-mac.js) seals existing rows once
+  // and records the era. Additive, no SCHEMA_GENERATION bump (the card_id / principal precedent):
+  // every entry point lazy-ensures these, and the converter ensures them before it reads.
+  { name: "job_mac", ddl: "ALTER TABLE bot_jobs ADD COLUMN job_mac TEXT" },
+  { name: "job_generation", ddl: "ALTER TABLE bot_jobs ADD COLUMN job_generation INTEGER" },
 ];
 
 /**

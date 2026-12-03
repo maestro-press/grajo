@@ -60,7 +60,7 @@ const DONE = {
 const ERRORS = {
   "not-found": "schedule.err.notFound", owned: "schedule.err.owned", "report-owned": "schedule.err.reportOwned",
   "not-runnable": "schedule.err.notRunnable", "once-passed": "schedule.err.oncePassed",
-  "bad-cron": "schedule.err.badCron", "cant-run": "schedule.err.cantRun", "delivery-failed": "schedule.err.deliveryFailed", "bad-request": "schedule.err.badRequest",
+  "bad-cron": "schedule.err.badCron", "cant-run": "schedule.err.cantRun", unverified: "schedule.err.unverified", busy: "schedule.err.busy", "delivery-failed": "schedule.err.deliveryFailed", "bad-request": "schedule.err.badRequest",
 };
 
 /**
@@ -160,7 +160,7 @@ export default {
           res.status(422);
         }
       } else if (action === "pause") {
-        return result(id, await pauseSchedule(db, id), "paused");
+        return result(id, await pauseSchedule(db, id, { owner: true }), "paused");
       } else if (action === "resume" || action === "run-now") {
         // A fix from the strip names its run: claim (dismiss) it first, so the problem leaves the
         // strip and a second click finds it claimed and sends nothing; undo the claim on failure.
@@ -168,7 +168,7 @@ export default {
         if (one(body.run) !== null && runId === null) return refuse(400, "schedule.err.badRequest");
         if (runId !== null && !(await claimRun(db, runId, id))) return to(id, { done: "already-done" });
         const botReady = async () => botGate.engine() !== "absent" && (await botGate.runtimeOn(db));
-        const r = action === "resume" ? await resumeSchedule(db, id) : await runScheduleNow(db, id, { botReady });
+        const r = action === "resume" ? await resumeSchedule(db, id, { owner: true }) : await runScheduleNow(db, id, { botReady });
         if (!r.ok && runId !== null) await releaseRun(db, runId);
         return result(id, r, action === "resume" ? "resumed" : r.kind === "bot_routine" ? (r.already ? "already-queued" : "queued") : "ran");
       } else if (action === "delete") {

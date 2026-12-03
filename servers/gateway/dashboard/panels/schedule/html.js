@@ -180,7 +180,7 @@ function strip(m) {
 
 // ---------------------------------------------------------------- detail
 
-const RUN_TONE = { ok: "ok", late: "warning", missed: "warning", failed: "error", requested: "info", running: "info", paused: "muted", "job-queued": "info", "job-running": "info", "job-completed": "ok", "job-failed": "error" };
+const RUN_TONE = { ok: "ok", late: "warning", missed: "warning", failed: "error", requested: "info", running: "info", paused: "muted", "job-queued": "info", "job-running": "info", "job-completed": "ok", "job-failed": "error", "job-refused": "error", "job-cancelled": "muted" };
 
 function runLine(r, it, m) {
   const { lang } = m;
@@ -260,7 +260,7 @@ function detail(m) {
   return `<div class="sc-detail" id="sc-detail" role="region" aria-labelledby="sc-detail-h">
     <div class="sc-d-head"><h2 id="sc-detail-h" tabindex="-1">${esc(title)}</h2><a class="sc-close" href="${href("")}#sc-${it.id}" aria-label="${esc(t("schedule.close", lang))}" data-sc-close>✕</a></div>
     ${notice}
-    <div class="sc-chips">${typeChip(it, lang)}${it.enabled ? "" : `<span class="sc-chip sc-chip-muted">${esc(t("schedule.paused", lang))}</span>`}${zoneChip(it, ref, lang)}</div>
+    <div class="sc-chips">${typeChip(it, lang)}${it.held ? `<span class="sc-chip sc-chip-muted">${esc(t("schedule.held", lang))}</span>` : ""}${it.enabled ? "" : `<span class="sc-chip sc-chip-muted">${esc(t("schedule.paused", lang))}</span>`}${zoneChip(it, ref, lang)}</div>
     <div class="sc-d-sec"><b>${esc(t("schedule.d.when", lang))}</b><span>${when}</span><span class="sc-muted">${raw}${esc(it.zone)}</span></div>
     ${bot}${briefing}
     ${detailControls(it, m)}
@@ -315,6 +315,7 @@ function rowHtml(it, m, { group, day = null } = {}) {
   else if (group === "frequent") at = esc(cadenceText(it, lang));
   const meta = [cadenceText(it, lang)];
   if (it.kind === "bot_routine" && it.bot && it.title !== it.bot.display_name) meta.push(it.bot.display_name);
+  if (it.held) meta.push(t("schedule.held", lang));
   if (!it.enabled && group === "paused") meta.push(t("schedule.paused", lang));
   if (it.kind === "system") meta.push(t("schedule.neverRuns", lang));
   const params = qs({ id: it.ref });

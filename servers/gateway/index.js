@@ -634,6 +634,46 @@ try {
   console.error("[bot-def] boot conversion failed:", err.message);
 }
 
+// Sealed bot JOBS (the `bot:job` family, S26): every legacy `bot_jobs` row is sealed (history) or
+// re-sealed (a queued/running job that is not the owner's), every queued/running OWNER job is
+// cancelled with one bell (a bot could have planted it), and the era is recorded — all under one
+// immediate write transaction, before listen, so no claim (the runner checks each row's seal) can
+// see a half-converted table. Importing it also installs the job seal's seam in this process (the
+// phone and PM workspace add-ons write jobs through it). Never takes the gateway down: on a failure
+// unsealed jobs are HELD (never run, never destroyed) until a boot converts them.
+try {
+  const { runBotJobMacBoot } = await import("./boot/bot-job-mac.js");
+  const _botJobDb = createDbClient();
+  try {
+    const _botJob = await runBotJobMacBoot({ db: _botJobDb });
+    if (_botJob.state !== "converted") console.error(`[bot-job] boot conversion did not complete (${_botJob.reason || _botJob.state})`);
+  } finally {
+    _botJobDb.close();
+  }
+} catch (err) {
+  console.error("[bot-job] boot conversion failed:", err.message);
+}
+
+// Bot-cron SCHEDULES (S26 round 5, F11): record the `bot:schedule` era and ring one bell naming
+// every bot routine that is waiting for the owner's approval (nothing is sealed here: an existing
+// row could be a bot's). Importing it also installs the schedule seal's seam in this process (the
+// memory server's schedule tools seal through it). Never takes the gateway down.
+try {
+  const { runBotScheduleMacBoot } = await import("./boot/bot-schedule-mac.js");
+  // A seal write blocks on its file lock synchronously: bound it in THIS process (the event loop
+  // serves every request) to 200 ms; a contended write then fails and its caller says so (review M5).
+  (await import("../shared/bot-schedule-seal.js")).setBotScheduleLockBudget(200);
+  const _botSchedDb = createDbClient();
+  try {
+    const _botSched = await runBotScheduleMacBoot({ db: _botSchedDb });
+    if (_botSched.state !== "converted" && _botSched.state !== "pre-era") console.error(`[bot-schedule] boot did not complete (${_botSched.reason || _botSched.state})`);
+  } finally {
+    _botSchedDb.close();
+  }
+} catch (err) {
+  console.error("[bot-schedule] boot failed:", err.message);
+}
+
 // Keyed token verifiers, the PAIRED-INSTANCE family (§1b/§8 PR 4 of the same design): convert every
 // legacy (bare sha256) `crow_instances.auth_token_hash` to its `h1.` form, record the pre-conversion
 // value the re-pair proof is keyed by (design D4) in `secrets/peer-tokens.json`, and alarm on any

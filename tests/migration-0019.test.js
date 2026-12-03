@@ -3,6 +3,8 @@
 // migration) plus the two lazy ensures (keychain, bot_jobs). Additive, no SCHEMA_GENERATION bump.
 // Scratch DBs only; never touches ~/.crow.
 import { test, after } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
@@ -369,7 +371,8 @@ test("bot_jobs ensure on an old table adds principal", () => {
   try {
     d.exec(OLD_BOT_JOBS);
     const stmts = BJ.missingBotJobsColumns(cols(d, "bot_jobs"));
-    assert.deepEqual(stmts, [S.BOT_JOBS_PRINCIPAL_COLUMN.ddl]);
+    // principal, plus the two S26 seal columns added after it (bot-jobs-schema.mjs).
+    assert.deepEqual(stmts, [S.BOT_JOBS_PRINCIPAL_COLUMN.ddl, "ALTER TABLE bot_jobs ADD COLUMN job_mac TEXT", "ALTER TABLE bot_jobs ADD COLUMN job_generation INTEGER"]);
     for (const s of stmts) d.exec(s);
     d.exec(BJ.BOT_JOBS_DDL);
     assert.ok(cols(d, "bot_jobs").includes("principal"));
@@ -379,7 +382,7 @@ test("bot_jobs ensure on an old table adds principal", () => {
   }
   const f = new Database(":memory:");
   f.exec(BJ.BOT_JOBS_DDL);
-  assert.equal(cols(f, "bot_jobs").at(-1), "principal", "fresh DDL carries it, last");
+  assert.ok(cols(f, "bot_jobs").includes("principal"), "fresh DDL carries it");
   assert.deepEqual(BJ.missingBotJobsColumns(cols(f, "bot_jobs")), []);
   f.close();
 });

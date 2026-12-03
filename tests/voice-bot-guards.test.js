@@ -9,6 +9,9 @@
  * operator's ~/.crow) seeded with the voice row plus two ordinary bots.
  */
 import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -21,6 +24,7 @@ const dir = mkdtempSync(join(tmpdir(), "voice-bot-guards-"));
 process.env.CROW_DATA_DIR = dir;
 process.env.CROW_HOME = join(dir, "home");
 markBotDefPreEra(process.env.CROW_HOME);
+markBotJobPreEra(process.env.CROW_HOME);
 process.env.CROW_TASKS_DB_PATH = join(dir, "tasks.db");
 delete process.env.CROW_DB_PATH;
 const DB_FILE = join(dir, "crow.db");
@@ -195,10 +199,14 @@ test("boards, rosters and delegation leave it out", async () => {
     const d = await ex.executeTool("crow_delegate", { goal: "x", bot: "crow.voice" });
     assert.equal(d.isError, true);
     assert.match(d.result, /cannot take background jobs/);
-    const s = await ex.executeTool("crow_schedule_bot", { goal: "x", cron: "0 9 * * *", bot: "crow.voice" });
+  } finally { await ex.close(); }
+  // Scheduling is the owner's own chat's alone (S26 round 5); even there the voice bot is refused.
+  const own = createToolExecutor({ ownerSession: true });
+  try {
+    const s = await own.executeTool("crow_schedule_bot", { goal: "x", cron: "0 9 * * *", bot: "crow.voice" });
     assert.equal(s.isError, true);
     assert.match(s.result, /cannot take background jobs/);
-  } finally { await ex.close(); }
+  } finally { await own.close(); }
   const c3 = raw();
   assert.equal(c3.prepare("SELECT COUNT(*) AS n FROM bot_jobs WHERE bot_id='crow.voice'").get().n, 0);
   assert.equal(c3.prepare("SELECT COUNT(*) AS n FROM schedules WHERE task LIKE '%crow.voice%'").get().n, 0);
@@ -379,6 +387,7 @@ test("ordinary bot schedules still enqueue", async () => {
 });
 
 test("crow_create_schedule refuses the voice bot's botcron task (trimmed) and inserts no row; other tasks still create", async () => {
+  await import("../servers/shared/bot-schedule-seal.js"); // the gateway's seal (S26 round 5)
   const { createMemoryServer } = await import("../servers/memory/server.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -395,7 +404,7 @@ test("crow_create_schedule refuses the voice bot's botcron task (trimmed) and in
       assert.equal(r.isError, true, "the refusal reads as an error");
     }
     assert.equal(count("%crow.voice%"), before, "no new schedules row for the voice bot");
-    const ok = await client.callTool({ name: "crow_create_schedule", arguments: { task: "pipeline:botcron:alpha", cron_expression: "0 9 * * *" } });
+    const ok = await client.callTool({ name: "crow_create_schedule", arguments: { task: "pipeline:botcron:alpha", cron_expression: "0 9 * * *", description: JSON.stringify({ goal: "notes" }) } });
     assert.match(ok.content[0].text, /Schedule created/);
     assert.ok(!ok.isError, "an ordinary create is not an error");
     const ok2 = await client.callTool({ name: "crow_create_schedule", arguments: { task: "water the plants", cron_expression: "0 9 * * *" } });

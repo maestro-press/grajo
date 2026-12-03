@@ -28,7 +28,7 @@ import { hostAdapters, getAdapter, isHostManaged } from "./index.mjs";
 import { reapStalePi } from "../pi_lifecycle.mjs";
 import { botsDbPath } from "../instance-paths.mjs";
 import { runtimeGate } from "../runtime-gate.mjs";
-import { tickJobs } from "../job_runner.mjs";
+import { tickJobs, ensureJobSeal } from "../job_runner.mjs";
 import { tickBotSchedules } from "../bot_scheduler.mjs";
 import { makeChannelDeliverer } from "./deliver.mjs";
 import { warnIfPiLabIncompatible } from "../pi-lab-compat.mjs";
@@ -142,8 +142,11 @@ function stopJobs() { if (jobTimer) { clearInterval(jobTimer); jobTimer = null; 
 
 // Bot-cron scheduler (Stage 4): enqueues a bot_jobs row for each due
 // pipeline:botcron:<bot_id> schedule; the job runner above then runs+delivers it.
-function cronSweep() {
+async function cronSweep() {
   try {
+    // S26: the scheduler writes SEALED jobs; make sure the seal is installed in this process
+    // first (tickBotSchedules leaves every schedule untouched while it is not).
+    await ensureJobSeal();
     const r = tickBotSchedules({ log: (m) => log("[botcron] " + m) });
     if (r && r.fired) log("[botcron] enqueued " + r.fired + " scheduled job(s)");
   } catch (e) { log("[botcron] error (non-fatal): " + ((e && e.message) || e)); }

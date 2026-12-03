@@ -12,11 +12,14 @@ import express from "express";
 import { fileURLToPath } from "node:url";
 import { startHeadlessChrome } from "./fixtures/headless-chrome.mjs";
 import { markFromLaptop } from "./helpers/off-box.js";
+import { markBotSchedulePreEra } from "./helpers/bot-job-pre-era.mjs";
 
 const scratch = mkdtempSync(join(tmpdir(), "schedule-live-"));
 process.env.CROW_HOME = join(scratch, "home");
 process.env.CROW_DATA_DIR = join(scratch, "home", "data");
 mkdirSync(process.env.CROW_DATA_DIR, { recursive: true });
+// The fixture's raw bot routines predate schedule sealing (S26 round 5); otherwise they show as held.
+markBotSchedulePreEra(process.env.CROW_HOME);
 execFileSync(process.execPath, ["scripts/init-db.js"], { env: { ...process.env }, stdio: "pipe" });
 
 const { createDbClient } = await import("../servers/db.js");

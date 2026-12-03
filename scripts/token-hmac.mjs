@@ -541,6 +541,8 @@ async function reset({ yes, force }) {
     console.log("  - revoke every report link (nothing is sent; recipients get new links on the next scheduled run)");
     console.log("  - move the token HMAC key aside and create a new one");
     console.log("  - clear the dashboard password (the box stays locked; set it again with: npm run reset-password)");
+  console.log("  - leave every queued bot job refused (sealed under the old key); re-queue them from the board");
+  console.log("  - hold every bot routine (sealed under the old key) until you approve it again: node scripts/cli/bot-schedules.mjs --show");
     const ok = await confirm("Continue? [y/N] ");
     if (!ok) {
       console.log("Nothing was changed.");
@@ -695,6 +697,10 @@ async function reset({ yes, force }) {
   console.log("dashboard password cleared — set it again with: npm run reset-password, then start the gateway");
   console.log("Restart the separate bot bridge process(es) too (pibot-bridge, the gateway's own bot");
   console.log("runtime, or both): each one holds the retired key in memory until it restarts.");
+  console.log("Queued bot jobs are refused from now on: each one was sealed under the retired key. Re-queue");
+  console.log("any you still want from the board (their rows say 'refused'; nothing ran).");
+  console.log("Bot routines are held too (sealed under the retired key): approve each one that is yours with");
+  console.log("node scripts/cli/bot-schedules.mjs --show, then --approve <id> <digest>.");
   return 0;
 }
 

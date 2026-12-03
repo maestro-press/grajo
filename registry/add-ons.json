@@ -5912,7 +5912,7 @@
     {
       "id": "phone",
       "name": "Phone",
-      "version": "0.2.12",
+      "version": "0.2.13",
       "description": "Your assistant calls businesses for you: book appointments and ask questions, with your approval on every call.",
       "type": "bundle",
       "author": "Crow",
@@ -6187,7 +6187,7 @@
     {
       "id": "pm-workspace",
       "name": "PM Workspace",
-      "version": "1.0.7",
+      "version": "1.0.9",
       "description": "Personal PM workspace — markdown + handwritten drawing notes with OCR, a daily digest email assembled from local boards/trackers and optional cloud adapters, and deterministic Monday.com board sync (mirror or two-way)",
       "type": "mcp-server",
       "author": "Crow",

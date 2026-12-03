@@ -6,6 +6,9 @@
  * does) and through shapeServiceResult, and requires identical answers.
  */
 import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -20,6 +23,7 @@ const DIR = mkdtempSync(join(tmpdir(), "crow-svcshape-"));
 const DB_PATH = join(DIR, "crow.db");
 process.env.CROW_HOME = DIR;
 markBotDefPreEra(process.env.CROW_HOME);
+markBotJobPreEra(process.env.CROW_HOME);
 process.env.CROW_DATA_DIR = DIR;
 process.env.CROW_DB_PATH = DB_PATH;
 process.env.CROW_DISABLE_INSTANCE_SYNC = "1";

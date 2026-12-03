@@ -7,6 +7,10 @@
  * and CROW_DB_PATH is pinned to a throwaway dir.
  */
 import { test, before, after } from "node:test";
+import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,6 +18,12 @@ import { tmpdir } from "node:os";
 
 const dir = mkdtempSync(join(tmpdir(), "botjob-bell-"));
 process.env.CROW_DB_PATH = join(dir, "crow.db");
+// S26: its OWN home. The host-side job generations file lives in CROW_HOME, and this file leaves
+// claims by dead workers in it; in the suite's shared scratch home another test file's recovery
+// (with its own crow.db, where these jobs have no row) would spend them.
+process.env.CROW_HOME = join(dir, "home");
+markBotDefPreEra(process.env.CROW_HOME);
+markBotJobPreEra(process.env.CROW_HOME);
 after(() => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
 
 let runner;
@@ -32,14 +42,18 @@ function rig() {
   return { bells, notifyFailure: async (n) => { bells.push(n); } };
 }
 
+async function enqueueAs(botId, card) {
+  if (card == null) return runner.enqueueJob({ bot_id: botId, goal: "g", source: "schedule" });
+  const { default: Database } = await import("better-sqlite3");
+  const { insertBotJobSync } = await import("../servers/shared/bot-job-seal.js");
+  const c = new Database(process.env.CROW_DB_PATH);
+  try { return insertBotJobSync(c, { bot_id: botId, goal: "g", source: "card", card_id: card, card_action: "execute" }).job_id; }
+  finally { c.close(); }
+}
+
 async function runOne(botId, { card = null, bridge = failingBridge, notifyFailure, now = () => T0 } = {}) {
-  const job_id = runner.enqueueJob({ bot_id: botId, goal: "g", source: card ? "card" : "schedule" });
-  if (card != null) {
-    const { default: Database } = await import("better-sqlite3");
-    const c = new Database(process.env.CROW_DB_PATH);
-    c.prepare("UPDATE bot_jobs SET card_id=?, card_action='execute' WHERE job_id=?").run(card, job_id);
-    c.close();
-  }
+  // A card job is written with its card fields (they are inside the job's seal, S26).
+  const job_id = await enqueueAs(botId, card);
   const r = await runner.runOnce({ bridge, notifyFailure, now });
   assert.equal(r.ran, job_id);
   return { r, job_id };
@@ -136,16 +150,15 @@ test("(f-busy) a busy-box skip in (f) leaves no queued job behind for later test
 
 test("(f2) gateway_runner drives jobs through job_runner's tickJobs", () => {
   const src = readFileSync(new URL("../scripts/pi-bots/gateways/gateway_runner.mjs", import.meta.url), "utf8");
-  assert.match(src, /import \{ tickJobs \} from "\.\.\/job_runner\.mjs"/);
+  assert.match(src, /import \{ tickJobs(?:, ensureJobSeal)? \} from "\.\.\/job_runner\.mjs"/);
   assert.match(src, /await tickJobs\(/);
 });
 
 async function abandon(botId, { card = null, attempts = 3 } = {}) {
-  const job_id = runner.enqueueJob({ bot_id: botId, goal: "g", source: card ? "card" : "schedule" });
-  const { default: Database } = await import("better-sqlite3");
-  const c = new Database(process.env.CROW_DB_PATH);
-  c.prepare("UPDATE bot_jobs SET status='running', attempts=?, worker_pid=999999999, card_id=? WHERE job_id=?").run(attempts, card, job_id);
-  c.close();
+  const job_id = await enqueueAs(botId, card);
+  // A claim the host file made, by a worker that then died (S26 round 2).
+  const { simulateDeadClaim } = await import("./helpers/bot-job-crash.mjs");
+  simulateDeadClaim(process.env.CROW_DB_PATH, job_id, { attempts });
   return job_id;
 }
 

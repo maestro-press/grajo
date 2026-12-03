@@ -10,6 +10,11 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+// S26 round 5: a bot routine is sealed by the host when it is made (the gateway installs the seal;
+// this in-process server reaches it through servers/shared/bot-schedule-seam.js), and its
+// description is its JSON spec.
+import "../servers/shared/bot-schedule-seal.js";
+const SPEC = JSON.stringify({ goal: "routine goal" });
 
 const dir = mkdtempSync(join(tmpdir(), "memory-schedule-tools-"));
 process.env.CROW_DATA_DIR = dir;
@@ -25,6 +30,8 @@ let client;
 before(async () => {
   execFileSync(process.execPath, ["scripts/init-db.js"], { env: { ...process.env, CROW_DATA_DIR: dir }, stdio: "pipe", cwd: REPO });
   x("INSERT INTO dashboard_settings (key, value) VALUES ('instance_timezone', 'America/Chicago')");
+  // The gateway's boot creates the token-mac key a bot routine's seal is made under.
+  (await import("../servers/shared/bot-def-mac.js")).ensureSigningKeyFor();
   const { createMemoryServer } = await import("../servers/memory/server.js");
   const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -117,7 +124,11 @@ test("a reminder more often than hourly is refused; a bot routine may be", async
   assert.equal(r.isError, true);
   assert.match(r.text, /hour/);
   assert.equal((await create({ task: "hourly", cron_expression: "0 * * * *" })).isError, false);
-  assert.equal((await create({ task: "pipeline:botcron:alpha", cron_expression: "*/10 * * * *" })).isError, false, "today's raw botcron create still works");
+  const routine = await create({ task: "pipeline:botcron:alpha", description: SPEC, cron_expression: "*/10 * * * *" });
+  assert.equal(routine.isError, false, routine.text);
+  const noGoal = await create({ task: "pipeline:botcron:alpha", cron_expression: "*/10 * * * *" });
+  assert.equal(noGoal.isError, true, "a bot routine with no goal cannot be sealed, so it is not saved");
+  assert.match(noGoal.text, /goal/);
 });
 
 test("type refusals: briefing, other pipeline:, a bot routine without a botcron task, a reminder with one", async () => {
@@ -127,7 +138,7 @@ test("type refusals: briefing, other pipeline:, a bot routine without a botcron 
   assert.equal((await create({ task: "media:briefing", cron_expression: "0 8 * * *" })).isError, true);
   assert.equal((await create({ task: "pipeline:other", cron_expression: "0 8 * * *" })).isError, true);
   assert.equal((await create({ task: "do things", cron_expression: "0 8 * * *", type: "bot_routine" })).isError, true);
-  assert.equal((await create({ task: "pipeline:botcron:alpha", cron_expression: "0 8 * * *", type: "reminder" })).isError, true);
+  assert.equal((await create({ task: "pipeline:botcron:alpha", description: SPEC, cron_expression: "0 8 * * *", type: "reminder" })).isError, true);
 });
 
 test("a task edit may not change the type; a briefing row is managed in News", async () => {
@@ -152,7 +163,7 @@ test("run_now writes a requested run and never moves next_run; only reminders", 
   const runs = q("SELECT status, source FROM schedule_runs WHERE schedule_id = ?", id);
   assert.deepEqual(runs.map((x) => ({ ...x })), [{ status: "requested", source: "run-now" }]);
   assert.equal(q("SELECT next_run FROM schedules WHERE id = ?", id)[0].next_run, before);
-  const bot = idOf((await create({ task: "pipeline:botcron:beta", cron_expression: "0 9 * * *" })).text);
+  const bot = idOf((await create({ task: "pipeline:botcron:beta", description: SPEC, cron_expression: "0 9 * * *" })).text);
   assert.equal((await update({ id: bot, run_now: true })).isError, true);
 });
 
@@ -236,10 +247,10 @@ test("`at` needs an offset (Z or ±HH:MM); a bare local time is refused", async 
 });
 
 test("bot routines take no zone until they can use one; a zone can be cleared", async () => {
-  const b = await create({ task: "pipeline:botcron:gamma", cron_expression: "0 9 * * *", tz: "Asia/Tokyo" });
+  const b = await create({ task: "pipeline:botcron:gamma", description: SPEC, cron_expression: "0 9 * * *", tz: "Asia/Tokyo" });
   assert.equal(b.isError, true);
   assert.match(b.text, /zone/);
-  const bid = idOf((await create({ task: "pipeline:botcron:gamma", cron_expression: "0 9 * * *" })).text);
+  const bid = idOf((await create({ task: "pipeline:botcron:gamma", description: SPEC, cron_expression: "0 9 * * *" })).text);
   assert.equal((await update({ id: bid, tz: "Asia/Tokyo" })).isError, true);
   const id = idOf((await create({ task: "zoned", cron_expression: "0 9 * * *", tz: "Asia/Tokyo" })).text);
   const cleared = await update({ id, tz: null });
@@ -267,7 +278,7 @@ test("bot routines are the operator's: a bot caller can't create one or change o
   // The operator's routine can't be re-targeted or switched by a bot. For a bot the share gate
   // refuses every schedule tool before any row is read, so the answer never says whether the id
   // exists or is a routine: an existing routine and a missing id read exactly the same.
-  const id = idOf((await create({ task: "pipeline:botcron:alpha", cron_expression: "0 7 * * *" })).text);
+  const id = idOf((await create({ task: "pipeline:botcron:alpha", description: SPEC, cron_expression: "0 7 * * *" })).text);
   const missing = await asBot("crow_update_schedule", { id: id + 100000, enabled: false });
   for (const args of [{ id, task: "pipeline:botcron:other-bot" }, { id, enabled: false }]) {
     const r = await asBot("crow_update_schedule", args);

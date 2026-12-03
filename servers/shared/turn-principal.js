@@ -8,8 +8,11 @@
  * It judges a scope resolveSignedScope (signed-session.js) has ALREADY
  * resolved from rows, never anything the request claims:
  *  - a job (`scope: "job"`): the owner's turn exactly when bot_jobs.principal
- *    is "owner". NULL (a cron job, a delegation that named no principal), ""
- *    or any other value is not;
+ *    is "owner" AND the scope says the row's seal verified (`jobSealed: true`,
+ *    set only by resolveSignedScope, whose resolveRunningJob verifies the row's
+ *    keyed MAC and live generation — S26: a contained bot can write bot_jobs).
+ *    NULL (a cron job, a delegation that named no principal), "" or any other
+ *    value is not, and neither is an "owner" scope without the seal;
  *  - a session (`scope: "session"`): only a Perch session (gateway_type
  *    "perch") whose live child the injected Perch engine reports as running
  *    the owner's services (`engine.sessionServicesLive(rowId) === true`).
@@ -29,7 +32,7 @@ export const NEVER_OWNER_GATEWAYS = Object.freeze(["gmail", "discord", "telegram
 export function isOwnerTurnScope(actor, { engine = null } = {}) {
   try {
     if (!actor || typeof actor !== "object") return false;
-    if (actor.scope === "job") return actor.principal === "owner";
+    if (actor.scope === "job") return actor.principal === "owner" && actor.jobSealed === true;
     if (actor.scope !== "session") return false;
     const gw = actor.gatewayType == null ? "" : String(actor.gatewayType).trim();
     if (gw !== "perch") return false;

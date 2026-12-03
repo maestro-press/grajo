@@ -177,18 +177,18 @@ async function ensureBotJobs(cdb) {
  * earlier attempt set {kind:"card"} here, which inverted exactly that
  * ownership and was reverted.)
  */
-async function enqueueCardJob(cdb, { botId, cardId, action, goal, principal = null }) {
+export async function enqueueCardJob(cdb, { botId, cardId, action, goal, principal = null }) {
   await ensureBotJobs(cdb);
-  const jobId = "job-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
   // principal 'owner' only when the dispatch route saw the owner's LOCAL password session (plan
   // decision 1, rev 4 H2: a job is the owner's exactly when principal = 'owner'; Task 16 fix round 1, I1:
   // an SSO or peer session is not). Anything else is NULL, not the owner's.
-  await cdb.execute({
-    sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source, card_id, card_action, principal) "
-       + "VALUES (?, ?, ?, 'queued', NULL, 'card', ?, ?, ?)",
-    args: [jobId, botId, goal, cardId, action, principal === "owner" ? "owner" : null],
+  // S26: written SEALED by the one writer (servers/shared/bot-job-seal.js).
+  const { insertBotJob } = await import("../../shared/bot-job-seal.js");
+  const job = await insertBotJob(cdb, {
+    bot_id: botId, goal, deliver_to: null, source: "card", card_id: cardId, card_action: action,
+    principal: principal === "owner" ? "owner" : null,
   });
-  return jobId;
+  return job.job_id;
 }
 
 /**
@@ -913,6 +913,9 @@ export default function botBoardApiRouter(dashboardAuth) {
         // Guarded on the status we OBSERVED: if the runner claimed the queued
         // job between the read and this write, 0 rows change and we report that
         // rather than failing a job that just started running.
+        // S26: the operator ends this job — spend it in the host file FIRST, so its sealed row can
+        // never be claimed (or keep an owner turn) again, whatever the row's status says later.
+        try { (await import("../../shared/bot-job-seal.js")).spendBotJob(row.job_id); } catch { /* spendBotJob logs its own failure */ }
         const upd = await cdb.execute({
           sql: "UPDATE bot_jobs SET status='failed', error=?, ended_at=datetime('now') WHERE job_id=? AND status=?",
           args: ["force-unlocked from the board by an operator (was '" + jobStatus + "')", row.job_id, jobStatus],

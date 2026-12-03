@@ -2738,6 +2738,11 @@ await initTable("bot_runs table", `
 // UPDATE...RETURNING claim is atomic in BOTH modes (writers serialize). Pollers
 // stay coarse (>=60s) to bound lock contention. DDL lives in
 // pi-bots/bot-jobs-schema.mjs (also lazy-ensured by the runner + gateway).
+// S26: job_mac + job_generation are ADDITIVE nullable columns (no
+// SCHEMA_GENERATION bump, like card_id/principal before them). A row is written
+// only through servers/shared/bot-job-seal.js, which seals it (keyed MAC under
+// the token-mac key, generation kept outside crow.db); the gateway's pre-listen
+// converter (servers/gateway/boot/bot-job-mac.js) seals or cancels legacy rows.
 // bot_jobs columns added after the table shipped. This MUST run before the
 // DDL exec below: BOT_JOBS_DDL's newest index is on card_id, and on a DB
 // that predates that column, creating the index (before the ALTER lands it)

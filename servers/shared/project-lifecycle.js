@@ -13,6 +13,7 @@ import { createDbClient, auditLog, resolveDataDir } from "../db.js";
 import { disconnectProjectConnections } from "./service-connections.js";
 import { serviceById, isPanelService } from "./service-catalog.js";
 import { CROW_VOICE_BOT_ID } from "./voice-bot.js";
+import { spendBotJobSealed } from "./bot-job-seam.js";
 import { resolveSqlitePath, tasksDbPath as defaultTasksDbPath } from "../../scripts/pi-bots/instance-paths.mjs";
 
 const ACTORS = ["local", "contact", "bot", "system"];
@@ -552,8 +553,28 @@ async function purgeCards(project, { tasksDbPath }, partial) {
 async function cancelCardJobs(db, id, cards, partial) {
   if (!cards.global || !cards.ids.length) return;
   try {
-    await txWrite(db, `UPDATE bot_jobs SET status = 'failed', error = 'cancelled: its project was deleted', ended_at = datetime('now')
-                        WHERE status = 'queued' AND card_id IN (SELECT value FROM json_each(?))`, [JSON.stringify(cards.ids)]);
+    // S26: ONE immediate write transaction: read the queued jobs, spend each in the host file
+    // (the file is the authority), then fail EXACTLY those ids, still queued. Nothing can be queued
+    // or claimed in between, and no row is failed that was not spent.
+    const SELECT = `SELECT job_id FROM bot_jobs WHERE status = 'queued' AND card_id IN (SELECT value FROM json_each(?))`;
+    const UPDATE = `UPDATE bot_jobs SET status = 'failed', error = 'cancelled: its project was deleted', ended_at = datetime('now') WHERE job_id IN (SELECT value FROM json_each(?)) AND status = 'queued'`;
+    const work = (run) => {
+      let rows;
+      try { rows = run({ sql: SELECT, args: [JSON.stringify(cards.ids)] })?.rows || []; } catch (err) { if (isAbsent(err)) return; throw err; }
+      const jobIds = rows.map((r) => String(r.job_id));
+      if (!jobIds.length) return;
+      for (const jobId of jobIds) spendBotJobSealed(jobId);
+      run({ sql: UPDATE, args: [JSON.stringify(jobIds)] });
+    };
+    if (typeof db.runTransaction === "function") {
+      await db.runTransaction(work);
+    } else {
+      // A client with no transaction (a test double): the same steps, the UPDATE still bound to the spent ids.
+      const rows = (await txWrite(db, SELECT, [JSON.stringify(cards.ids)]))?.rows || [];
+      const jobIds = rows.map((r) => String(r.job_id));
+      for (const jobId of jobIds) spendBotJobSealed(jobId);
+      if (jobIds.length) await txWrite(db, UPDATE, [JSON.stringify(jobIds)]);
+    }
   } catch (err) {
     console.warn(`[project-lifecycle] delete ${id}: cancelling card jobs failed:`, err?.message || err);
     partial.push("jobs");

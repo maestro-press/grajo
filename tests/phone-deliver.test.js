@@ -1,4 +1,6 @@
 import { test } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -43,7 +45,7 @@ test("goal is structured, untrusted-wrapped, and carries no PII or transcript", 
 
 async function freshDb() {
   const db = createDbClient(join(mkdtempSync(join(tmpdir(), "phone-deliver-")), "crow.db"));
-  await db.execute({ sql: `CREATE TABLE bot_jobs (job_id TEXT PRIMARY KEY, bot_id TEXT, goal TEXT, status TEXT, deliver_to TEXT, source TEXT, escalate INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))`, args: [] });
+  await db.execute({ sql: `CREATE TABLE bot_jobs (job_id TEXT PRIMARY KEY, bot_id TEXT, goal TEXT, status TEXT, deliver_to TEXT, source TEXT, schedule_id INTEGER, escalate INTEGER DEFAULT 0, created_at TEXT DEFAULT (datetime('now')))`, args: [] });
   await db.execute({ sql: "CREATE TABLE pi_bot_defs (bot_id TEXT PRIMARY KEY, enabled INTEGER)", args: [] });
   await db.execute({ sql: "INSERT INTO pi_bot_defs VALUES ('bobby', 1)", args: [] });
   await initPhoneTables(db);

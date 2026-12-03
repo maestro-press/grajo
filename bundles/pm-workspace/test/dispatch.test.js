@@ -1,7 +1,22 @@
 import { test, before } from "node:test";
 import assert from "node:assert/strict";
 import { createClient } from "@libsql/client";
-import { ensureDispatchTables, dispatch, result, disposition, telemetry } from "../server/dispatch.js";
+import { ensureDispatchTables, dispatch, result, disposition, telemetry, DISPATCH_PAUSED } from "../server/dispatch.js";
+
+// S26: only a host process holds the job seal. These tests stand in a test-only writer through the
+// seam's process-wide slot (servers/shared/bot-job-seam.js), so the rail's own behaviour is tested
+// here; sealing itself is tested in the repo's tests/bot-job-seal-*.test.js.
+const SEAL_SLOT = Symbol.for("crow.bot-job-seal/1");
+function installTestSeal() {
+  const slot = globalThis[SEAL_SLOT] || (globalThis[SEAL_SLOT] = {});
+  slot.insert = async (db, f) => {
+    await db.execute({
+      sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source) VALUES (?,?,?,'queued',?,?)",
+      args: [f.job_id, f.bot_id, f.goal, typeof f.deliver_to === "string" ? f.deliver_to : JSON.stringify(f.deliver_to), f.source],
+    });
+    return { job_id: f.job_id };
+  };
+}
 
 let db;
 before(async () => {
@@ -9,6 +24,7 @@ before(async () => {
   await db.execute("CREATE TABLE pi_bot_defs (bot_id TEXT PRIMARY KEY, definition TEXT, enabled INTEGER)");
   await db.execute("INSERT INTO pi_bot_defs VALUES ('t-bot', '{\"models\":{\"default\":\"m1\"}}', 1)");
   await ensureDispatchTables(db);
+  installTestSeal();
 });
 
 test("dispatch inserts a queued job row and a telemetry row", async () => {
@@ -185,3 +201,16 @@ function stashEnv(t, keys) {
     }
   });
 }
+
+test("with no job seal in this process, dispatch says it is paused and writes nothing (S26)", async () => {
+  const slot = globalThis[SEAL_SLOT];
+  const saved = slot.insert;
+  slot.insert = null;
+  try {
+    await assert.rejects(dispatch(db, { bot_id: "t-bot", duty: "d", goal: "paused goal" }), (err) => err.message === DISPATCH_PAUSED);
+    const n = (await db.execute("SELECT COUNT(*) AS n FROM bot_jobs WHERE goal LIKE '%paused goal%'")).rows[0].n;
+    assert.equal(Number(n), 0);
+  } finally {
+    slot.insert = saved;
+  }
+});

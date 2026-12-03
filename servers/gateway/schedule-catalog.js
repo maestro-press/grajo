@@ -91,6 +91,8 @@ function toItem(row, { now, zone, briefingZone, bots, lang, reportTitles = new M
     zone: z,
     zoneDiffers: z !== zone,
     enabled: !!Number(row.enabled),
+    // A bot routine that does not verify (sealSchedules below): its row values are shown, labelled held.
+    held: false,
     nextRun,
     lastRun: parseMs(row.last_run),
     updatedAt: sqliteMs(row.updated_at),
@@ -301,6 +303,7 @@ export function problemsFor(items, { now, runsBy = new Map(), jobsBy = new Map()
     out.push({ code: "runtime-off", severity: "error", count: bots.length, fixes: [{ act: "link", href: "/dashboard/settings?section=bot-runtime", label: "botRuntime" }] });
   }
   for (const it of bots) {
+    if (it.held) continue; // waiting for approval: it is not meant to run
     const why = !it.botId ? "no-bot" : isVoiceBotId(it.botId) ? "voice-bot" : !it.bot ? "bot-missing" : !Number(it.bot.enabled) ? "bot-disabled" : !it.goal ? "no-goal" : null;
     if (why) { out.push({ code: "cant-run", severity: "error", why, scheduleId: it.id, item: it, fixes: [{ act: "pause" }, { act: "delete" }] }); continue; }
     if (it.nextRun !== null && it.nextRun < now - (grace + RUNNER_SLACK_MS)) {
@@ -308,7 +311,7 @@ export function problemsFor(items, { now, runsBy = new Map(), jobsBy = new Map()
     }
   }
   for (const it of enabled) {
-    if (it.once || it.kind === "system" || it.kind === "briefing" || it.kind === "report") continue;
+    if (it.once || it.held || it.kind === "system" || it.kind === "briefing" || it.kind === "report") continue;
     const unparseable = cronNext(it.cron, it.zone, now) === null;
     if (unparseable || (it.nextRun === null && (it.updatedAt === null || now - it.updatedAt > NO_NEXT_AFTER_MS))) {
       if (!out.some((p) => p.code === "cant-run" && p.scheduleId === it.id)) {
@@ -362,6 +365,7 @@ export async function buildScheduleModel(db, { now = Date.now(), lang = "en", se
   if (botDefsTable) for (const b of await safeRows(db, "SELECT bot_id, display_name, enabled FROM pi_bot_defs")) bots.set(String(b.bot_id), b);
   const reportTitles = await loadReportTitles(db, rows);
   const items = rows.map((r) => toItem(r, { now, zone, briefingZone, bots, lang, reportTitles }));
+  await sealSchedules(items, rows);
   const ids = items.map((it) => it.id);
   const runsBy = await loadRuns(db, ids);
   const botIds = items.filter((it) => it.kind === "bot_routine").map((it) => it.id);
@@ -400,6 +404,29 @@ export async function buildScheduleModel(db, { now = Date.now(), lang = "en", se
     };
   }
   return { now, zone, items, problems, agenda, detail, running, sources, filter, hosts, notShown };
+}
+
+/**
+ * A bot routine shows its SEALED state (S26 round 7): crow.db's enabled / next_run / last_run are
+ * bot-writable, so a sealed routine's on/off comes from its seal, its next run from its sealed cron
+ * after its host-side last fire (or seal time), and its last run from that last fire. A routine
+ * that does not verify keeps its row values and is marked `held` (waiting for approval).
+ */
+async function sealSchedules(items, rows) {
+  if (!items.some((it) => it.kind === "bot_routine")) return;
+  let verify;
+  try { ({ verifyBotSchedule: verify } = await import("../shared/bot-schedule-seal.js")); } catch { verify = null; }
+  const byId = new Map(rows.map((r) => [Number(r.id), r]));
+  for (const it of items) {
+    if (it.kind !== "bot_routine") continue;
+    const v = verify ? verify(byId.get(it.id)) : { ok: false, reason: "no-seal" };
+    if (!v.ok) { it.held = true; it.heldReason = v.reason; continue; }
+    if (v.legacy) continue;
+    it.enabled = v.enabled === true;
+    const base = Date.parse(v.lastFire || v.sealedAt || "");
+    it.nextRun = it.enabled && Number.isFinite(base) ? cronNext(it.cron, it.zone, base) : null;
+    it.lastRun = v.lastFire ? Date.parse(v.lastFire) : null;
+  }
 }
 
 /** The schedule a run belongs to (?run=<id> from a notification), or null. */

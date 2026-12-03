@@ -4,6 +4,8 @@
  * schema-complete database.
  */
 import { test, after } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert/strict";
 import Database from "better-sqlite3";
 import { execFileSync } from "node:child_process";

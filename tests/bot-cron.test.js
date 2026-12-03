@@ -9,6 +9,11 @@
  *  - gateway tools crow_schedule_bot / crow_list_bot_schedules / crow_delete_bot_schedule.
  */
 import { test, before, after } from "node:test";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
+// S26 round 5: and the schedule seal (servers/shared/bot-schedule-seam.js); this file's raw rows run
+// in the suite home's pre-era for schedules.
+import "../servers/shared/bot-schedule-seal.js";
 import assert from "node:assert";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -100,7 +105,7 @@ test("tickBotSchedules does not fire a future schedule", () => {
 
 test("crow_schedule_bot creates a botcron row; list + delete round-trip", async () => {
   reset();
-  const ex = createToolExecutor({ botDef: { bot_id: "botA" } });
+  const ex = createToolExecutor({ ownerSession: true });
   const created = await ex.executeTool("crow_schedule_bot",
     { goal: "morning brief", cron: "0 8 * * *", bot: "botA", deliver_to: { kind: "memory" }, label: "AM brief" });
   assert.strictEqual(created.isError, false);
@@ -128,7 +133,7 @@ test("crow_schedule_bot creates a botcron row; list + delete round-trip", async 
 });
 
 test("crow_schedule_bot validation: bad cron, missing goal, unknown bot", async () => {
-  const ex = createToolExecutor({ botDef: { bot_id: "botA" } });
+  const ex = createToolExecutor({ ownerSession: true });
   assert.match((await ex.executeTool("crow_schedule_bot", { goal: "x", cron: "not a cron", bot: "botA" })).result, /invalid cron/);
   assert.strictEqual((await ex.executeTool("crow_schedule_bot", { cron: "0 8 * * *", bot: "botA" })).isError, true);
   assert.match((await ex.executeTool("crow_schedule_bot", { goal: "x", cron: "0 8 * * *", bot: "ghost" })).result, /unknown bot/);

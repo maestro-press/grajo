@@ -7,6 +7,11 @@
  * loop). crow.db here is a throwaway DELETE-mode better-sqlite3 file.
  */
 import { test, before, after } from "node:test";
+import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+import { simulateDeadClaim } from "./helpers/bot-job-crash.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import assert from "node:assert";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,6 +22,12 @@ import { BOT_JOBS_DDL } from "../scripts/pi-bots/bot-jobs-schema.mjs";
 const dir = mkdtempSync(join(tmpdir(), "botjobs-test-"));
 const dbPath = join(dir, "crow.db");
 process.env.CROW_DB_PATH = dbPath;
+// S26: its OWN home. The host-side job generations file lives in CROW_HOME, and this file leaves
+// claims by dead workers in it; in the suite's shared scratch home another test file's recovery
+// (with its own crow.db, where these jobs have no row) would spend them.
+process.env.CROW_HOME = join(dir, "home");
+markBotDefPreEra(process.env.CROW_HOME);
+markBotJobPreEra(process.env.CROW_HOME);
 // Keep the runner's reserved-slot math deterministic regardless of host env.
 process.env.PIBOT_MAX_JOB_ATTEMPTS = "3";
 
@@ -86,9 +97,7 @@ test("stale recovery: dead worker re-queues under the attempts cap", async () =>
   reset();
   const id = mod.enqueueJob({ bot_id: "b1", goal: "abandoned" });
   // Simulate a claim by a now-dead host: running, worker_pid unlikely-to-exist, attempts=1.
-  const c = new Database(dbPath);
-  c.prepare("UPDATE bot_jobs SET status='running', worker_pid=999999, attempts=1, started_at=datetime('now') WHERE job_id=?").run(id);
-  c.close();
+  simulateDeadClaim(dbPath, id, { attempts: 1 });
 
   await mod.recoverStaleClaims(() => {});
   const s = mod.jobStatus(id);
@@ -99,9 +108,7 @@ test("stale recovery: dead worker re-queues under the attempts cap", async () =>
 test("stale recovery: fails (no re-queue) once attempts hit the cap", async () => {
   reset();
   const id = mod.enqueueJob({ bot_id: "b1", goal: "wedged" });
-  const c = new Database(dbPath);
-  c.prepare("UPDATE bot_jobs SET status='running', worker_pid=999999, attempts=3, started_at=datetime('now') WHERE job_id=?").run(id);
-  c.close();
+  simulateDeadClaim(dbPath, id, { attempts: 3 });
 
   await mod.recoverStaleClaims(() => {});
   const s = mod.jobStatus(id);

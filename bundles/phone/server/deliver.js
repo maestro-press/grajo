@@ -91,8 +91,11 @@ export async function deliverPhoneResult(db, call, deps) {
     await ensureBotJobs(db);
     // principal stays NULL: a phone-delivered job is not the owner's turn (plan decision 1).
     const jobId = "job-" + Date.now().toString(36) + "-" + randomBytes(3).toString("hex");
-    await db.execute({ sql: "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source, escalate) VALUES (?, ?, ?, 'queued', ?, 'phone', 0)",
-      args: [jobId, botId, goal, JSON.stringify(d)] });
+    // S26: written SEALED through the app's import-free seam (servers/shared/bot-job-seam.js); the
+    // gateway, which runs this panel, has the seal installed. With none, this throws and the sweep
+    // retries rather than writing a row the runner would refuse.
+    const { insertBotJobSealed } = await appImport("servers/shared/bot-job-seam.js");
+    await insertBotJobSealed(db, { job_id: jobId, bot_id: botId, goal, deliver_to: JSON.stringify(d), source: "phone", escalate: 0 });
     return { via: "bot_job", jobId };
   }
   return { via: "notify_only" };

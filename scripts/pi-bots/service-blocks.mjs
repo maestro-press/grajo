@@ -54,6 +54,9 @@ import { readToolCache } from "../../servers/gateway/services/tool-cache.js";
 import { serviceById, serviceCatalog } from "../../servers/shared/service-catalog.js";
 import { connectionBindingOk, isSensitiveConnection } from "../../servers/shared/service-sensitivity.js";
 import { NEVER_OWNER_GATEWAYS } from "../../servers/shared/turn-principal.js";
+// S26: a job row decides "whose turn" only when its seal verifies (import-free seam; the host-only
+// seal is installed by servers/shared/bot-job-seal.js in the bridge and the gateway).
+import { verifyBotJobSealed } from "../../servers/shared/bot-job-seam.js";
 import { isVoiceBotDef, isVoiceBotId } from "../../servers/shared/voice-bot.js";
 
 /** pi tool names past this are refused by the providers (I10). */
@@ -68,24 +71,37 @@ export const WARN_DUPLICATE = (name) => `services: block ${name} named twice, th
 export const WARN_LONG_TOOL = (name) => `services: tool name ${name} is over ${PI_TOOL_NAME_MAX} characters, skipped`;
 export const WARN_LONG_BLOCK = (name) => `services: block ${name} is too long for a tool name, skipped`;
 export const WARN_NOT_CLAIMER = "services: job claimed by another process, connections not offered";
+export const WARN_UNSEALED_JOB = "services: the job's row could not be verified, so it is not the owner's turn; connections not offered";
 
 const empty = () => ({ blocks: {}, byService: {}, skippedTools: [], warnings: [], scopeRef: null });
 
 /**
  * Who started this turn, and the scope its signature binds (lane B spec §4.1, §4.3).
- *  - a job (card or generic): `j:<job_id>@<this pid>`; the owner's only when the job row's
- *    principal is exactly 'owner' AND its worker_pid is this process (the claimer; the relay and
- *    the mount check the same pid, so a job claimed elsewhere fails closed here, loudly);
+ *  - a job (card or generic): `j:<job_id>@<this pid>`; the owner's only when the job ROW (`job`,
+ *    the bot_jobs row itself: the claim's RETURNING row, or a fresh read) has principal exactly
+ *    'owner', its worker_pid is this process (the claimer; the relay and the mount check the same
+ *    pid, so a job claimed elsewhere fails closed here, loudly) AND its seal verifies as a live job
+ *    (S26: `verifyBotJobSealed`, servers/shared/bot-job-seal.js). A principal passed WITHOUT the row
+ *    is never the owner's: a contained bot can write bot_jobs, so only a sealed row may say so.
+ *    `unsealed: true` names an owner row that failed the seal (the caller logs WARN_UNSEALED_JOB);
  *  - a Perch session with a row: `s:<row id>`, the owner's when the engine says (`perchOwner`);
  *  - anything else (every channel, NEVER_OWNER_GATEWAYS included): no scope, not the owner's.
- * @returns {{scopeRef: string|null, ownerTurn: boolean, notClaimer?: boolean}}
+ * @returns {{scopeRef: string|null, ownerTurn: boolean, notClaimer?: boolean, unsealed?: boolean}}
  */
-export function turnScopeFor({ gatewayType, sessionRowId = null, jobId = null, principal = null, workerPid = null, perchOwner = false } = {}) {
+export function turnScopeFor({ gatewayType, sessionRowId = null, jobId = null, job = null, perchOwner = false } = {}) {
   if (jobId != null && jobId !== "") {
     const scopeRef = scopeRefFor({ jobId: String(jobId) });
     if (!scopeRef) return { scopeRef: null, ownerTurn: false };
-    const claimer = Number(workerPid) === process.pid;
-    return { scopeRef, ownerTurn: principal === "owner" && claimer, notClaimer: principal === "owner" && !claimer };
+    const row = job && typeof job === "object" && String(job.job_id) === String(jobId) ? job : null;
+    const ownerRow = row !== null && row.principal === "owner";
+    let sealed = false;
+    // The seal AND the host file's claim: the entry must be `claimed` by the row's worker (S26
+    // round 2) — and below, that worker must be THIS process. A row a bot set 'running' by hand, or
+    // whose worker_pid it rewrote, names no claim the file made.
+    if (ownerRow) { try { sealed = verifyBotJobSealed(row, { live: true, claimedBy: Number(row.worker_pid) }).ok === true; } catch { sealed = false; } }
+    const owner = ownerRow && sealed;
+    const claimer = row !== null && Number(row.worker_pid) === process.pid;
+    return { scopeRef, ownerTurn: owner && claimer, notClaimer: owner && !claimer, ...(ownerRow && !sealed ? { unsealed: true } : {}) };
   }
   if (NEVER_OWNER_GATEWAYS.includes(gatewayType)) return { scopeRef: null, ownerTurn: false };
   if (gatewayType === "perch" && sessionRowId != null) {

@@ -160,6 +160,15 @@ mkdirSync(env.CROW_DATA_DIR, { recursive: true });
 mkdirSync(join(scratch, "secrets"), { recursive: true, mode: 0o700 });
 writeFileSync(join(scratch, "secrets", "bot-def-era.json"),
   JSON.stringify({ v: 1, state: "pre-era", at: new Date().toISOString() }) + "\n", { mode: 0o600 });
+// The same for bot JOBS (S26, servers/shared/bot-job-seal.js): tests that seed raw (unsealed)
+// bot_jobs rows run in a home that predates job sealing. Sealed rows are still checked in full;
+// tests ABOUT job sealing (bot-job-*.test.js) make their own homes.
+writeFileSync(join(scratch, "secrets", "bot-job-era.json"),
+  JSON.stringify({ v: 1, state: "pre-era", at: new Date().toISOString() }) + "\n", { mode: 0o600 });
+// And bot-cron SCHEDULES (S26 round 5, servers/shared/bot-schedule-seal.js): a raw schedule row
+// runs as one from before schedule sealing; bot-schedule-seal.test.js makes its own home.
+writeFileSync(join(scratch, "secrets", "bot-schedule-era.json"),
+  JSON.stringify({ v: 1, state: "pre-era", at: new Date().toISOString() }) + "\n", { mode: 0o600 });
 // Belt and braces: these now resolve per instance (CROW_HOME / CROW_DATA_DIR,
 // servers/shared/crow-home.js), but a suite gateway must never touch a real
 // copy even if a resolver regresses — the same-machine instance registry

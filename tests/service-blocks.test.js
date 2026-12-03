@@ -11,6 +11,9 @@
  * uvx, gateway or ~/.crow is touched.
  */
 import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotJobPreEra } from "./helpers/bot-job-pre-era.mjs";
+// S26: installs the job seal (servers/shared/bot-job-seam.js) in this process, as the bridge and the gateway do.
+import "../servers/shared/bot-job-seal.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -26,6 +29,7 @@ const CROW_HOME = join(dir, "home");
 process.env.CROW_DATA_DIR = dir;
 process.env.CROW_HOME = CROW_HOME;
 markBotDefPreEra(process.env.CROW_HOME);
+markBotJobPreEra(process.env.CROW_HOME);
 delete process.env.CROW_DB_PATH;
 delete process.env.PORT;
 process.env.CROW_GATEWAY_PORT = "1";
@@ -346,9 +350,14 @@ test("not the owner's turn, a missing scope, file mode or the voice bot: no bloc
 });
 
 test("turnScopeFor: a job is the owner's only for principal 'owner' claimed by this process; channels never; perch from the engine", () => {
-  assert.deepEqual(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", principal: "owner", workerPid: process.pid }), { scopeRef: `j:job-a@${process.pid}`, ownerTurn: true, notClaimer: false });
-  for (const p of [null, "other", "Owner", "device:1"]) assert.equal(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", principal: p, workerPid: process.pid }).ownerTurn, false, String(p));
-  const elsewhere = SB.turnScopeFor({ gatewayType: "job", jobId: "job-a", principal: "owner", workerPid: process.pid + 1 });
+  // S26: the decision reads the job ROW (it must verify through the job seal). This file runs in a
+  // pre-era home, where an unsealed row is accepted; tests/bot-job-seal.test.js covers the sealed era.
+  const jobRow = (o = {}) => ({ job_id: "job-a", bot_id: "hank", goal: "g", principal: "owner", worker_pid: process.pid, ...o });
+  assert.deepEqual(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", job: jobRow() }), { scopeRef: `j:job-a@${process.pid}`, ownerTurn: true, notClaimer: false });
+  for (const p of [null, "other", "Owner", "device:1"]) assert.equal(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", job: jobRow({ principal: p }) }).ownerTurn, false, String(p));
+  assert.equal(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", principal: "owner", workerPid: process.pid }).ownerTurn, false, "a principal without the row is never the owner's");
+  assert.equal(SB.turnScopeFor({ gatewayType: "board", jobId: "job-a", job: jobRow({ job_id: "job-b" }) }).ownerTurn, false, "another job's row");
+  const elsewhere = SB.turnScopeFor({ gatewayType: "job", jobId: "job-a", job: jobRow({ worker_pid: process.pid + 1 }) });
   assert.equal(elsewhere.ownerTurn, false);
   assert.equal(elsewhere.notClaimer, true);
   for (const g of ["gmail", "discord", "telegram", "slack", "crow-messages", "board", undefined]) {
@@ -364,7 +373,7 @@ test("lane A: bot_jobs.worker_pid is the claiming process's pid (a move to child
   const row = claimNextJob();
   assert.equal(row.job_id, "job-claim-1");
   assert.equal(row.worker_pid, process.pid, "the claimer is this process");
-  assert.equal(SB.turnScopeFor({ gatewayType: "job", jobId: row.job_id, principal: row.principal, workerPid: row.worker_pid }).ownerTurn, true);
+  assert.equal(SB.turnScopeFor({ gatewayType: "job", jobId: row.job_id, job: row }).ownerTurn, true);
   // The relay and the mount use the same pid: the scope this process signs names it.
   assert.equal(AS.scopeRefFor({ jobId: row.job_id }), `j:${row.job_id}@${row.worker_pid}`);
   run("UPDATE bot_jobs SET status='done' WHERE job_id='job-claim-1'");
@@ -570,7 +579,7 @@ test("bindWorldSession rebuild keeps the blocks (R6 vs PR-B)", async () => {
   addJob("job-rebind", "hank", { principal: "owner", cardId: 46 });
   const world = await buildBotWorld({ botId: "hank", threadId: "board-card-46", gatewayType: "board", jobId: "job-rebind", log: () => {} });
   const prep = { piRpcOpts: { def: world.def, mcpDelivery: world.mcpDelivery, mcpConfig: world.mcpConfig } };
-  const turn = SB.turnScopeFor({ gatewayType: "board", jobId: "job-rebind", principal: "owner", workerPid: process.pid });
+  const turn = SB.turnScopeFor({ gatewayType: "board", jobId: "job-rebind", job: { ...q("SELECT * FROM bot_jobs WHERE job_id='job-rebind'")[0], worker_pid: process.pid } });
   await SB.withServiceBlocks(world, prep, { scopeRef: turn.scopeRef, ownerTurn: turn.ownerTurn });
   assert.equal(serviceUrls(prep.piRpcOpts.mcpConfig).length, 2);
   assert.deepEqual(prep.piRpcOpts.serviceBlocks, { github: ["github-personal", "github-work"] });
@@ -588,7 +597,7 @@ test("a rebuild re-applies a job's blocks only for that job, and a reused world 
   addJob("job-reuse", "hank", { principal: "owner", cardId: 47 });
   const world = await buildBotWorld({ botId: "hank", threadId: "board-card-47", gatewayType: "board", jobId: "job-reuse", log: () => {} });
   const prep = { piRpcOpts: { def: world.def, mcpDelivery: world.mcpDelivery, mcpConfig: world.mcpConfig } };
-  const turn = SB.turnScopeFor({ gatewayType: "board", jobId: "job-reuse", principal: "owner", workerPid: process.pid });
+  const turn = SB.turnScopeFor({ gatewayType: "board", jobId: "job-reuse", job: { ...q("SELECT * FROM bot_jobs WHERE job_id='job-reuse'")[0], worker_pid: process.pid } });
   await SB.withServiceBlocks(world, prep, { scopeRef: turn.scopeRef, ownerTurn: turn.ownerTurn });
   assert.ok(world._mcpArgs.serviceBlocks, "the owner turn stored its blocks");
   // Another job's rebuild of the same world never re-applies job-reuse's blocks.

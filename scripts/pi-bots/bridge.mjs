@@ -93,7 +93,7 @@ import { gatewayHint as resolveGatewayHint } from "./gateways/index.mjs";
 // this module's per-turn channel semantics. bot-world imports back LAZILY —
 // see its CYCLE NOTE.
 import { buildBotWorld, prepareSpawn, bindWorldSession, withServiceBlocks, withSatelliteBlocks } from "./bot-world.mjs";
-import { expandServiceEntry, turnScopeFor } from "./service-blocks.mjs";
+import { expandServiceEntry, turnScopeFor, WARN_UNSEALED_JOB } from "./service-blocks.mjs";
 import { expandSatelliteEntry } from "./satellite-blocks.mjs";
 import { expandBareEntry, isSpellableEntry, warnInvalidEntry } from "./bare-server-tools.mjs";
 import { runSkillReview } from "./skill_review.mjs";
@@ -113,6 +113,15 @@ import { botDefEraConvertedSync, botDefRefusalAlarm, reconcileBotDefPending, ver
 // process, which is what skill promotion (scripts/pi-bots/skill_promote.mjs, run by the post-turn
 // review) writes a definition through. A bot-loadable module may never import the store itself.
 import "../../servers/shared/bot-def-store.js";
+// Side effect, on purpose (S26): importing the host-only job seal INSTALLS the bot-loadable seam
+// (servers/shared/bot-job-seam.js) into every runner process — the bridge tick, the gateways host
+// and the job runner all load this module — so the claim can verify a job's MAC and the cron and
+// runner writers can seal theirs. Like the store above, this is the host side (the bridge is on
+// the seed guard's ALLOWED_HOST_SIDE list); a bot-loadable module never imports it.
+import "../../servers/shared/bot-job-seal.js";
+// S26 round 5: the bot-cron SCHEDULE seal too (host-only; installs into bot-schedule-seam.js), so the
+// cron scheduler in this host verifies each schedule before it enqueues.
+import "../../servers/shared/bot-schedule-seal.js";
 
 // The provider-key display source (design §1.2, review round 1 L2): the masking
 // set includes every sealed `providers.api_key` this home can open, and only a
@@ -2873,14 +2882,13 @@ export async function handleInbound(opts) {
     if (opts.job_id) {
       try {
         const jc = db(CROW_DB);
-        try { jobRow = jc.prepare("SELECT principal, worker_pid FROM bot_jobs WHERE job_id=? AND bot_id=? AND status='running'").get(String(opts.job_id), bot_id) || null; }
+        // The WHOLE row (S26): turnScopeFor verifies its seal before it trusts the principal.
+        try { jobRow = jc.prepare("SELECT * FROM bot_jobs WHERE job_id=? AND bot_id=? AND status='running'").get(String(opts.job_id), bot_id) || null; }
         finally { jc.close(); }
       } catch (e) { jobRow = null; log("services: job row unreadable, connections not offered"); }
     }
-    const turn = turnScopeFor({
-      gatewayType: gateway_type, jobId: jobRow ? opts.job_id : null,
-      principal: jobRow ? jobRow.principal : null, workerPid: jobRow ? jobRow.worker_pid : null,
-    });
+    const turn = turnScopeFor({ gatewayType: gateway_type, jobId: jobRow ? opts.job_id : null, job: jobRow });
+    if (turn.unsealed) log(WARN_UNSEALED_JOB);
     await withServiceBlocks(world, spawnPrep, { scopeRef: turn.scopeRef, ownerTurn: turn.ownerTurn, notClaimer: !!turn.notClaimer, log });
     // Satellite tools (SAT-7 part B): a granted satellite bundle's block, on the owner's own turn
     // or on any turn when the owner opted this bot in (Q2). The mount re-checks both; here it only

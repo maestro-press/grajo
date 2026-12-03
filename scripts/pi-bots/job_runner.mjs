@@ -44,11 +44,19 @@ import { writeBotMcp } from "./mcp_writer.mjs";
 import { hasActorKey, presignActors } from "./actor-sig.mjs";
 import { withSkillTools, botGrantsServer, withServiceBlocks, withSatelliteBlocks, shareWorkspaceRoots } from "./bot-world.mjs";
 import { crowDefaultsBlock, readWritingRules } from "./crow-defaults.mjs";
-import { turnScopeFor } from "./service-blocks.mjs";
+import { turnScopeFor, WARN_UNSEALED_JOB } from "./service-blocks.mjs";
 import { primeBareServerTools } from "./bare-server-tools.mjs";
 import { mcpConfigDelivery } from "./mcp-delivery.mjs";
 import { botsDbPath, botsProjectsRoot } from "./instance-paths.mjs";
 import { BOT_JOBS_DDL, missingBotJobsColumns } from "./bot-jobs-schema.mjs";
+// S26: the sealed-job writer/verifier, through the import-free seam (this module is bot-loadable;
+// the host-only seal is installed by servers/shared/bot-job-seal.js, which bridge.mjs and the
+// gateway import). With nothing installed a write throws and a claim holds every row.
+import {
+  botJobSealInstalled, claimBotJobSealed, insertBotJobSealedSync, listStaleBotJobClaimsSealed,
+  pruneBotJobTombstonesSealed, pruneBotJobsSealed, recoverBotJobClaimSealed, releaseBotJobClaimSealed,
+  retryPendingBotJobSpendsSealed, spendBotJobSealed, verifyBotJobSealed,
+} from "../../servers/shared/bot-job-seam.js";
 import { warmModel } from "./warm.mjs";
 import { meterBotTurn } from "./metering.mjs";
 import { isVoiceBotId, isVoiceBotDef } from "../../servers/shared/voice-bot.js";
@@ -104,6 +112,27 @@ export function generateJobId() {
 }
 
 /**
+ * Make sure this process can seal and verify jobs (S26). The seal is installed by any host module
+ * that imports servers/shared/bot-job-seal.js; on a runner process that has not loaded the bridge
+ * yet (pibot-gateways@, the CLI) the bridge — the allow-listed host side — is what installs it.
+ * @returns {Promise<boolean>}
+ */
+export async function ensureJobSeal() {
+  if (botJobSealInstalled()) return true;
+  try { await import("./bridge.mjs"); } catch { /* the claim then holds every row */ }
+  return botJobSealInstalled();
+}
+
+/** The error an interrupted OWNER job carries (fixed): Crow never re-runs it on its own. */
+export const JOB_INTERRUPTED_ERROR = "interrupted; re-queue from the board";
+
+/** The error text a refused job carries (fixed; never anything from the row). */
+export const JOB_REFUSED_ERROR = "refused: this job could not be verified, so it was not run";
+
+/** A job id for a log line: the row is bot-writable, so only the safe id shape is printed. */
+const safeJobId = (v) => (typeof v === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(v) ? v : "(unprintable id)");
+
+/**
  * Enqueue a background job. Returns the job id. Callable from any process that
  * shares crow.db (the gateway's crow_delegate does its own libsql INSERT; this
  * is for the pi-bots side, the cron scheduler, and the CLI).
@@ -112,19 +141,17 @@ export function generateJobId() {
 export function enqueueJob(opts) {
   const c = dbConn();
   try {
-    const job_id = opts.job_id || generateJobId();
-    const deliver_to = opts.deliver_to == null ? null
-      : (typeof opts.deliver_to === "string" ? opts.deliver_to : JSON.stringify(opts.deliver_to));
     // principal stays NULL (not the owner's turn): plan decision 1 ("only my own turns"). Nothing that
     // reaches this enqueue (the cron scheduler, the CLI, the pi-bots side) records who asked, so its jobs
     // never use the owner's connected accounts (Known bound: schedules record no creator). Stale-claim
     // recovery re-queues the SAME row, so an owner job keeps its own principal.
-    c.prepare(
-      "INSERT INTO bot_jobs (job_id, bot_id, goal, status, deliver_to, source, schedule_id, escalate) " +
-      "VALUES (?,?,?,'queued',?,?,?,?)"
-    ).run(job_id, opts.bot_id, opts.goal, deliver_to, opts.source || "manual",
-      opts.schedule_id == null ? null : opts.schedule_id, opts.escalate ? 1 : 0);
-    return job_id;
+    // S26: the row is SEALED (job_mac + generation) through the one writer, or not written at all.
+    const job = insertBotJobSealedSync(c, {
+      job_id: opts.job_id || generateJobId(),
+      bot_id: opts.bot_id, goal: opts.goal, deliver_to: opts.deliver_to ?? null,
+      source: opts.source || "manual", schedule_id: opts.schedule_id ?? null, escalate: !!opts.escalate,
+    });
+    return job.job_id;
   } finally { c.close(); }
 }
 
@@ -140,56 +167,196 @@ export function jobStatus(job_id) {
 }
 
 /**
- * Atomically claim the oldest queued job (one statement → safe under DELETE-mode
- * single-writer serialization). Returns the claimed row, or null if none queued.
+ * Claim the oldest queued job THAT VERIFIES (S26), atomically.
+ *
+ * The queued rows are read and the chosen one is claimed inside ONE immediate write transaction
+ * (better-sqlite3 `.immediate()`: BEGIN IMMEDIATE), so no other claimer — and not the boot
+ * converter — can change a row between its verification and its claim. The row's `status` is only
+ * bookkeeping (a bot can rewrite it); the HOST-SIDE generations file decides
+ * (`claimBotJobSealed`): the row's MAC must verify and its entry must be `queued`, and the entry
+ * becomes `claimed{pid, attempt}` — written and fsynced — BEFORE the row is claimed and anything
+ * runs. So:
+ *  - claimed: the row goes queued → running and is returned;
+ *  - refused (no MAC on a converted box, a MAC that does not verify, a spent or missing entry —
+ *    a finished job set back to 'queued'): spent, set 'refused' with a fixed error, ONE fixed log
+ *    line — never claimed, and since it leaves 'queued' a later claim never looks at it again;
+ *  - held (`hold`: the era not known yet, the key unusable, the file not writable, or the entry
+ *    already `claimed` — a live run, or a dead one host recovery has not re-queued yet): left
+ *    exactly as it is, and the next row is tried.
+ * Returns the claimed row, or null.
+ *
+ * @param {number} [workerPid]
+ * @param {{log?: (line: string) => void, onRefused?: (refused: Array<{job_id: string, reason: string}>) => void}} [o]
  */
-export function claimNextJob(workerPid = process.pid) {
+export function claimNextJob(workerPid = process.pid, { log = (m) => console.warn("[job-runner] " + m), onRefused = null } = {}) {
   const c = dbConn();
+  const refused = [];
+  let held = 0;
+  let claimed = null;
+  let fileClaim = null; // a file claim not yet matched by the row's claim (released on a throw)
   try {
-    return c.prepare(`
-      UPDATE bot_jobs
-         SET status='running', worker_pid=?, started_at=datetime('now'),
-             claimed_at=datetime('now'), attempts=attempts+1
-       WHERE job_id = (SELECT job_id FROM bot_jobs WHERE status='queued' ORDER BY created_at LIMIT 1)
-      RETURNING *
-    `).get(workerPid) || null;
+    const claimTx = c.transaction(() => {
+      const rows = c.prepare("SELECT * FROM bot_jobs WHERE status='queued' ORDER BY created_at, rowid LIMIT 200").all();
+      for (const row of rows) {
+        const v = claimBotJobSealed(row, { pid: workerPid });
+        if (v.ok) {
+          fileClaim = v.reason === "pre-era" ? null : String(row.job_id);
+          const got = c.prepare(`
+            UPDATE bot_jobs
+               SET status='running', worker_pid=?, started_at=datetime('now'),
+                   claimed_at=datetime('now'), attempts=attempts+1
+             WHERE job_id=? AND status='queued'
+            RETURNING *
+          `).get(workerPid, row.job_id) || null;
+          if (got) { fileClaim = null; return got; }
+          if (fileClaim) { releaseBotJobClaimSealed(fileClaim, workerPid); fileClaim = null; }
+          continue;
+        }
+        if (v.hold) { held += 1; continue; }
+        // Spent FIRST (the file is the authority), then the row's terminal status.
+        spendBotJobSealed(String(row.job_id));
+        c.prepare("UPDATE bot_jobs SET status='refused', error=?, ended_at=datetime('now') WHERE job_id=? AND status='queued'")
+          .run(JOB_REFUSED_ERROR, row.job_id);
+        refused.push({ job_id: String(row.job_id), reason: String(v.reason || "unverified") });
+      }
+      return null;
+    });
+    try {
+      claimed = claimTx.immediate();
+    } catch (err) {
+      if (fileClaim) releaseBotJobClaimSealed(fileClaim, workerPid);
+      throw err;
+    }
   } finally { c.close(); }
+  for (const r of refused) {
+    try { log(`refused job ${safeJobId(r.job_id)}: it could not be verified (${r.reason}); it was not run`); } catch { /* a logger must not matter */ }
+  }
+  if (held) noteHeld(held, log);
+  if (refused.length && typeof onRefused === "function") {
+    try { onRefused(refused); } catch { /* never the claim's failure */ }
+  }
+  return claimed;
+}
+
+let heldNotedAt = 0;
+/** One line per 24 h: queued jobs are waiting because they cannot be judged yet. */
+function noteHeld(n, log) {
+  const t = Date.now();
+  if (t - heldNotedAt < 24 * 60 * 60 * 1000) return;
+  heldNotedAt = t;
+  try { log(`${n} queued job(s) are waiting: they cannot be verified yet (the gateway has not converted its jobs, or its key is unusable)`); } catch { /* ignore */ }
 }
 
 /**
- * Recover jobs left 'running' by a host that died mid-run (worker_pid not alive):
- * re-queue up to MAX_JOB_ATTEMPTS, then fail. A still-alive worker's job is left
- * untouched (it's legitimately running). This is what prevents the reaper-kill →
- * re-run infinite loop: a wedged/reaped job's host is usually still alive, so it
- * is NOT re-queued here; only genuinely abandoned jobs are, and only up to the cap.
+ * Recover jobs left 'running' by a host that died mid-run: re-queue up to MAX_JOB_ATTEMPTS, then
+ * fail. A still-alive worker's job is left untouched (it's legitimately running). This is what
+ * prevents the reaper-kill → re-run infinite loop: a wedged/reaped job's host is usually still
+ * alive, so it is NOT re-queued here; only genuinely abandoned jobs are, and only up to the cap.
+ *
+ * S26: for a SEALED job the host-side generations file decides, never the row (whose status,
+ * worker_pid and attempts a bot can rewrite): `recoverBotJobClaimSealed` moves an entry
+ * `claimed` → `queued` only when its claimer's pid is dead, counting attempts from the FILE, and
+ * spends it at the cap. The row's status follows the file. A legacy (pre-era, unsealed) row keeps
+ * the old row-based rule. A sealed 'running' row with a dead worker that the file does not hold as
+ * that worker's claim is set 'refused' (bookkeeping only: nothing is re-queued for it).
  *
  * Track 0: a job going terminal is the whole release — the dispatcher never
  * wrote the card, so an abandoned job needs no card rescue; the lock predicate
  * stops reporting the card held the moment the row is terminal.
  */
-export async function recoverStaleClaims(log = () => {}, { bridge = null, notifyFailure = defaultNotifyJobFailure, now = Date.now } = {}) {
+export async function recoverStaleClaims(log = () => {}, { bridge = null, notifyFailure = defaultNotifyJobFailure, notifyInterrupted = defaultNotifyJobInterrupted, now = Date.now } = {}) {
   const c = dbConn();
   const abandoned = []; // no-card jobs that just went terminal; belled after the connection closes
+  const interrupted = []; // OWNER jobs whose run was cut off: never re-queued, one bell for all
+  const fail = (r, error) => c.prepare("UPDATE bot_jobs SET status='failed', error=?, ended_at=datetime('now') WHERE job_id=? AND status IN ('running','queued')")
+    .run(error, r.job_id);
+  const abandon = (r, attempts) => {
+    fail(r, "abandoned: worker died, max attempts reached");
+    log(`job ${safeJobId(r.job_id)} failed — abandoned, ${attempts} attempts` +
+      (r.card_id != null ? `; card ${r.card_id} is unlocked — if it reads in_progress, nothing is working it` : ""));
+    if (r.card_id == null) abandoned.push(r);
+  };
+  // Crow never re-runs the owner's own turn by itself (lane B I2): an interrupted owner job is
+  // spent (by the file's recovery, or below for a legacy row), failed, and the owner told.
+  const interrupt = (r) => {
+    fail(r, JOB_INTERRUPTED_ERROR);
+    log(`job ${safeJobId(r.job_id)} was the owner's turn and its worker died; it was not re-queued (re-queue it from the board)`);
+    interrupted.push(String(r.job_id));
+  };
   try {
-    const rows = c.prepare("SELECT job_id, bot_id, worker_pid, attempts, card_id, card_action FROM bot_jobs WHERE status='running'").all();
+    // 1. Sealed jobs: the file's dead claims. Each one is read, judged and written under ONE
+    //    immediate write transaction, so its row cannot change between the file's verdict and the
+    //    row's UPDATE. A dead claim whose row already reads terminal (the run finished; its spend
+    //    was lost) is spent, never re-queued, and the re-queue itself only moves a RUNNING row.
+    for (const stale of listStaleBotJobClaimsSealed()) {
+      c.transaction(() => {
+        const row = c.prepare("SELECT * FROM bot_jobs WHERE job_id=?").get(stale.jobId) || null;
+        const res = recoverBotJobClaimSealed(row, { jobId: stale.jobId, maxAttempts: MAX_JOB_ATTEMPTS });
+        if (res.action === "requeued" && row) {
+          const moved = c.prepare("UPDATE bot_jobs SET status='queued', worker_pid=NULL, started_at=NULL, claimed_at=NULL WHERE job_id=? AND status='running'").run(row.job_id).changes;
+          log(`recovered abandoned job ${safeJobId(row.job_id)} (worker pid ${stale.pid} dead) → re-queued (attempt ${res.attempt}/${MAX_JOB_ATTEMPTS})` + (moved ? "" : " (its row already read queued)"));
+        } else if (res.action === "spent" && row) {
+          if (res.reason === "max-attempts") abandon(row, res.attempt);
+          else if (res.reason === "owner-interrupted") interrupt(row);
+          else if (res.reason === "row-finished") log(`job ${safeJobId(row.job_id)}: its worker died after it finished; spent, not re-queued`);
+          else {
+            c.prepare("UPDATE bot_jobs SET status='refused', error=?, ended_at=datetime('now') WHERE job_id=? AND status IN ('running','queued')")
+              .run(JOB_REFUSED_ERROR, row.job_id);
+            log(`refused job ${safeJobId(row.job_id)}: its worker died and its row could not be verified; it was not re-queued`);
+          }
+        }
+      }).immediate();
+    }
+    // 2. Rows still 'running' under a dead worker.
+    const rows = c.prepare("SELECT * FROM bot_jobs WHERE status='running'").all();
     for (const r of rows) {
       if (isAlive(r.worker_pid)) continue; // host still running it — leave alone
-      if (r.attempts < MAX_JOB_ATTEMPTS) {
-        c.prepare("UPDATE bot_jobs SET status='queued', worker_pid=NULL, started_at=NULL, claimed_at=NULL WHERE job_id=?").run(r.job_id);
-        log(`recovered abandoned job ${r.job_id} (worker pid ${r.worker_pid} dead) → re-queued (attempt ${r.attempts}/${MAX_JOB_ATTEMPTS})`);
+      const sealedRow = typeof r.job_mac === "string" && r.job_mac !== "";
+      if (sealedRow) {
+        const v = verifyBotJobSealed(r, { live: true, claimedBy: Number(r.worker_pid) });
+        if (v.ok || v.hold) continue; // the file's own claim: step 1 handles it (or cannot judge now)
+        c.prepare("UPDATE bot_jobs SET status='refused', error=?, ended_at=datetime('now') WHERE job_id=? AND status='running'")
+          .run(JOB_REFUSED_ERROR, r.job_id);
+        log(`refused job ${safeJobId(r.job_id)}: it read 'running' under a dead worker that never claimed it (${v.reason})`);
+        continue;
+      }
+      // A legacy, unsealed row: only before the era (the claim refuses it after).
+      const v = verifyBotJobSealed(r, { live: true });
+      if (v.hold) continue;
+      if (!v.ok) {
+        c.prepare("UPDATE bot_jobs SET status='refused', error=?, ended_at=datetime('now') WHERE job_id=? AND status='running'")
+          .run(JOB_REFUSED_ERROR, r.job_id);
+        log(`refused job ${safeJobId(r.job_id)}: it could not be verified (${v.reason}); it was not re-queued`);
+        continue;
+      }
+      if (r.principal === "owner") {
+        spendBotJobSealed(String(r.job_id));
+        interrupt(r);
+      } else if (r.attempts < MAX_JOB_ATTEMPTS) {
+        c.prepare("UPDATE bot_jobs SET status='queued', worker_pid=NULL, started_at=NULL, claimed_at=NULL WHERE job_id=? AND status='running'").run(r.job_id);
+        log(`recovered abandoned job ${safeJobId(r.job_id)} (worker pid ${r.worker_pid} dead) → re-queued (attempt ${r.attempts}/${MAX_JOB_ATTEMPTS})`);
       } else {
-        c.prepare("UPDATE bot_jobs SET status='failed', error=?, ended_at=datetime('now') WHERE job_id=?")
-          .run("abandoned: worker died, max attempts reached", r.job_id);
-        log(`job ${r.job_id} failed — abandoned, ${r.attempts} attempts` +
-          (r.card_id != null ? `; card ${r.card_id} is unlocked — if it reads in_progress, nothing is working it` : ""));
-        if (r.card_id == null) abandoned.push(r);
+        abandon(r, r.attempts);
       }
     }
   } finally { c.close(); }
   for (const r of abandoned) await ringJobFailureBell(r, { log, notifyFailure, now });
+  if (interrupted.length) {
+    try { await notifyInterrupted({ job_ids: interrupted }); }
+    catch (e) { try { log(`job-interrupted bell failed (non-fatal): ${(e && (e.code || e.name)) || "error"}`); } catch { /* ignore */ } }
+  }
 }
 
-export function finalizeJob(job_id, { status, result, error, tool_calls, pi_session_id }) {
+/** The statuses finalizeJob writes: terminal only (S26: it can never re-queue or re-run a job). */
+const FINAL_STATUSES = Object.freeze(["completed", "failed"]);
+
+export function finalizeJob(job_id, { status, result, error, tool_calls, pi_session_id } = {}) {
+  if (!FINAL_STATUSES.includes(status)) throw new TypeError(`finalizeJob needs a terminal status (${FINAL_STATUSES.join(" or ")})`);
+  // S26: SPENT FIRST — the host file is the authority, so a finished job is unclaimable before its
+  // row says it is finished. A spend the file cannot take leaves a tombstone (fail closed); if not
+  // even that can be written, spendBotJob logs one line and keeps it in memory: every tick retries
+  // it, and this process never claims it meanwhile.
+  spendBotJobSealed(job_id);
   const c = dbConn();
   try {
     c.prepare(
@@ -197,6 +364,32 @@ export function finalizeJob(job_id, { status, result, error, tool_calls, pi_sess
     ).run(status, result == null ? null : result, error == null ? null : error,
       tool_calls == null ? null : tool_calls, pi_session_id == null ? null : pi_session_id, job_id);
   } finally { c.close(); }
+}
+
+const PRUNE_INTERVAL_MS = 10 * 60 * 1000;
+const PRUNE_MAX_PER_PASS = 500;
+let lastPruneAt = 0;
+/**
+ * Bounded upkeep of the generations file, at most once per PRUNE_INTERVAL_MS per process: spent
+ * entries past their retention are removed, plans whose INSERT never landed are marked spent;
+ * a queued or claimed entry is never touched (`pruneBotJobLive`). Never throws.
+ * @returns {{skipped: true} | {pruned: number}}
+ */
+export function maybePruneJobEntries({ now = Date.now() } = {}) {
+  if (lastPruneAt && now - lastPruneAt < PRUNE_INTERVAL_MS) return { skipped: true };
+  lastPruneAt = now;
+  let c;
+  try {
+    c = dbConn();
+    const stmt = c.prepare("SELECT status FROM bot_jobs WHERE job_id=?");
+    const changed = pruneBotJobsSealed((id) => stmt.get(id)?.status ?? null, { now, max: PRUNE_MAX_PER_PASS });
+    const tombs = pruneBotJobTombstonesSealed({ now, max: PRUNE_MAX_PER_PASS });
+    return { pruned: changed.length, tombstones: tombs.length };
+  } catch {
+    return { pruned: 0 };
+  } finally {
+    try { c?.close(); } catch { /* closed */ }
+  }
 }
 
 /**
@@ -442,7 +635,9 @@ export async function runJob(job, { log = () => {}, bridge: injectedBridge = nul
     // service signature in its own request (never in the "bot" presign above).
     const svcPrep = { piRpcOpts: { def, mcpConfig, mcpDelivery } };
     {
-      const turn = turnScopeFor({ gatewayType: "job", jobId: job.job_id, principal: job.principal ?? null, workerPid: job.worker_pid ?? null });
+      // S26: the claimed row itself (RETURNING *), re-verified: only a sealed, live owner job is the owner's.
+      const turn = turnScopeFor({ gatewayType: "job", jobId: job.job_id, job });
+      if (turn.unsealed) log(WARN_UNSEALED_JOB);
       const jobWorld = { def, crowHome, projectId: bot.project_id == null ? null : Number(bot.project_id), bot, gatewayType: "job", mcpDelivery, mcpConfig };
       await withServiceBlocks(
         jobWorld,
@@ -762,6 +957,77 @@ async function ringJobFailureBell(job, { log, notifyFailure, now }) {
   }
 }
 
+/** When this process last rang the refused-job bell (one per 24 h; in memory, like the failure bell). */
+let refusedBellAt = 0;
+
+/**
+ * Default owner notifier for refused jobs: one in-app bell, fixed EN/ES text. It names nothing from
+ * the refused rows (a refused row is bot-writable: its bot id, job id and goal are all untrusted).
+ */
+async function defaultNotifyJobRefused() {
+  const { createDbClient } = await import("../../servers/db.js");
+  const { createNotification } = await import("../../servers/shared/notifications.js");
+  let db;
+  try {
+    db = createDbClient();
+    const es = (await readNoticeLanguage(db)) === "es";
+    await createNotification(db, {
+      type: "attention",
+      source: "pi-bots",
+      priority: "high",
+      title: es ? "Crow rechazó una tarea de bot" : "Crow refused a bot job",
+      body: es
+        ? "Una tarea de bot en cola no pasó la comprobación de integridad de Crow, así que no se ejecutó. Si la pusiste tú, vuelve a ponerla en cola desde el tablero."
+        : "A queued bot job did not pass Crow's integrity check, so it was not run. If you queued it, queue it again from the board.",
+      action_url: "/dashboard/board",
+      metadata: { kind: "job-refused" },
+    });
+  } finally {
+    if (db) { try { db.close(); } catch { /* already closed */ } }
+  }
+}
+
+/** ONE bell for the owner jobs one recovery pass stopped (their ids only; never a goal). */
+async function defaultNotifyJobInterrupted({ job_ids }) {
+  const { createDbClient } = await import("../../servers/db.js");
+  const { createNotification } = await import("../../servers/shared/notifications.js");
+  let db;
+  try {
+    db = createDbClient();
+    const es = (await readNoticeLanguage(db)) === "es";
+    const ids = (Array.isArray(job_ids) ? job_ids : []).map(safeJobId);
+    await createNotification(db, {
+      type: "attention",
+      source: "pi-bots",
+      priority: "high",
+      title: es ? "Crow detuvo una tarea tuya interrumpida" : "Crow stopped an interrupted job of yours",
+      body: (es
+        ? "Una tarea de bot que se ejecutaba como un turno tuyo se interrumpió (su proceso se detuvo). Crow no vuelve a ejecutar tus turnos por su cuenta, así que no se reintentó. Si todavía la quieres, vuelve a ponerla en cola desde el tablero."
+        : "A bot job running as your own turn was interrupted (its worker stopped). Crow does not re-run your turns on its own, so it was not retried. If you still want it, queue it again from the board.")
+        + "\n" + ids.map((id) => `• ${id}`).join("\n"),
+      action_url: "/dashboard/board",
+      metadata: { kind: "job-interrupted", job_ids: ids },
+    });
+  } finally {
+    if (db) { try { db.close(); } catch { /* already closed */ } }
+  }
+}
+
+/** Never throws; one bell per process per 24 h however many rows were refused. */
+async function ringJobRefusedBell({ log, notifyRefused, now }) {
+  try {
+    const t = now();
+    if (refusedBellAt && t - refusedBellAt < DAY_MS) return;
+    refusedBellAt = t;
+    await notifyRefused();
+  } catch (e) {
+    try { log(`job-refused bell failed (non-fatal): ${(e && (e.code || e.name)) || "error"}`); } catch { /* ignore */ }
+  }
+}
+
+/** Test seam: forget the refused-job bell's 24 h window. */
+export function _resetJobRefusedBellForTest() { refusedBellAt = 0; }
+
 /**
  * One poll tick: recover stale claims, then — only if interactive capacity is
  * spare (reserved-slot gate) — claim and run ONE job to completion, finalize,
@@ -770,16 +1036,21 @@ async function ringJobFailureBell(job, { log, notifyFailure, now }) {
  * `bridge` is injectable for the same reason runJob's is: the terminal paths
  * are provable without spawning a real engine.
  */
-export async function tickJobs({ log = () => {}, deliverChannel = null, bridge = null, notifyFailure, now } = {}) {
+export async function tickJobs({ log = () => {}, deliverChannel = null, bridge = null, notifyFailure, notifyRefused = defaultNotifyJobRefused, now } = {}) {
+  await ensureJobSeal();
+  retryPendingBotJobSpendsSealed(); // spends that could not be written yet (S26: never re-run meanwhile)
   await recoverStaleClaims(log, { bridge, ...(notifyFailure && { notifyFailure }), ...(now && { now }) });
+  maybePruneJobEntries();
 
   const maxPi = LIFECYCLE_DEFAULTS.maxPi;
   const reserve = Math.max(1, maxPi - 1); // leave >=1 slot for an interactive turn
   const live = countLivePi();
   if (live >= reserve) return { skipped: "busy", live, reserve };
 
-  const job = claimNextJob();
-  if (!job) return { idle: true };
+  let refused = [];
+  const job = claimNextJob(process.pid, { log, onRefused: (r) => { refused = r; } });
+  if (refused.length) await ringJobRefusedBell({ log, notifyRefused, now: now || Date.now });
+  if (!job) return { idle: true, ...(refused.length ? { refused: refused.length } : {}) };
   log(`claimed job ${job.job_id} (bot=${job.bot_id}, attempt ${job.attempts})`);
 
   const outcome = await runAndFinalize(job, { log, bridge, ...(notifyFailure && { notifyFailure }), ...(now && { now }) });
@@ -798,9 +1069,13 @@ export async function tickJobs({ log = () => {}, deliverChannel = null, bridge =
  * SAME finalize-and-un-strand helper as tickJobs and can be tested without
  * spawning a real engine.
  */
-export async function runOnce({ log = () => {}, deliverChannel = null, bridge = null, notifyFailure, now } = {}) {
+export async function runOnce({ log = () => {}, deliverChannel = null, bridge = null, notifyFailure, notifyRefused = defaultNotifyJobRefused, now } = {}) {
+  await ensureJobSeal();
+  retryPendingBotJobSpendsSealed();
   await recoverStaleClaims(log, { bridge, ...(notifyFailure && { notifyFailure }), ...(now && { now }) });
-  const job = claimNextJob();
+  let refused = [];
+  const job = claimNextJob(process.pid, { log, onRefused: (r) => { refused = r; } });
+  if (refused.length) await ringJobRefusedBell({ log, notifyRefused, now: now || Date.now });
   if (!job) return { idle: true };
   const outcome = await runAndFinalize(job, { log, bridge, ...(notifyFailure && { notifyFailure }), ...(now && { now }) });
   if (outcome.status === "completed") {
@@ -816,6 +1091,7 @@ if (import.meta.url === "file://" + process.argv[1]) {
   const log = (m) => console.error("[job-runner] " + m);
   (async () => {
     if (a.includes("--enqueue")) {
+      await ensureJobSeal();
       const payload = JSON.parse(flag("--enqueue"));
       const id = enqueueJob(payload);
       console.log(JSON.stringify({ job_id: id }));
