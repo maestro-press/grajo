@@ -120,7 +120,7 @@ function which(command, pathEnv, exists) {
  * @param {object} o
  *   id, profile (deriveProfile's output), entry (the mcp-addons.json entry),
  *   home, crowHome, appRoot, nodeBin, dataDir, dbPath, gatewayPort, otherHomes,
- *   selfTargets, relayDir, doorTokenFd, modelDoor, uid, fdBase, pathEnv, exists,
+ *   selfTargets, relayDir, doorTokenFd, modelDoor, syncDoor, uid, fdBase, pathEnv, exists,
  *   installDir (optional: `<appRoot>/bundles/<id>` or `<crowHome>/bundles/<id>`),
  *   dataSubdir (optional: `services/<uuid>`)
  *
@@ -704,7 +704,9 @@ export function buildAddonPlan(o = {}) {
       const brokerDoor = typeof profile.brokerDoor === "string" && profile.brokerDoor === id;
       // A model-op grant (o.modelDoor, decided by the spawn from the owner's wall file) also
       // reaches the gateway port; the relay's exact model-op predicate decides the route.
-      if ((doors.length > 0 || brokerDoor || o.modelDoor === true) && Number.isInteger(gatewayPort) && gatewayPort > 0 && gatewayPort < 65536) ports.add(gatewayPort);
+      // A sync-door token (o.syncDoor, the owner add-on's own spawn) reaches it the same way: the
+      // relay's exact sync predicate is the only route that carries the token.
+      if ((doors.length > 0 || brokerDoor || o.modelDoor === true || o.syncDoor === true) && Number.isInteger(gatewayPort) && gatewayPort > 0 && gatewayPort < 65536) ports.add(gatewayPort);
       for (const h of hosts) {
         if (!isLoopbackHost(h.host)) continue;
         const port = Number(h.port);

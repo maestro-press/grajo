@@ -34,6 +34,9 @@ import { addonModelOpGrant, wallModeOverride } from "../../servers/shared/addon-
 import {
   ADDON_MODEL_OPS, addonModelPredicateFor, clearAddonModelToken, mintAddonModelToken,
 } from "../../servers/shared/addon-model-door.js";
+import {
+  ADDON_SYNC_DOOR_FLAG, addonSyncDoorAllows, clearAddonSyncToken, isAddonSyncDoorAddon, mintAddonSyncToken,
+} from "../../servers/shared/addon-sync-door.js";
 import { createEgressRelay } from "../pi-bots/pi_egress.mjs";
 import { probePiSandbox, scrubSandboxEnv } from "../pi-bots/pi_sandbox.mjs";
 import { buildSeccompProgram, seccompSupported } from "../pi-bots/pi_seccomp.mjs";
@@ -172,7 +175,7 @@ function openSeccompProgram(build, tmpdirFn) {
  * @param {Function} [o.listenerOwner]
  * @param {Function} [o.containerOwner]
  * @param {object} [o.deps] { probe, buildPlan, createRelay, seccompSupported, buildSeccompProgram, mintToken, clearToken,
- *                            modelGrant, mintModelToken, clearModelToken, log, tmpdir }
+ *                            modelGrant, mintModelToken, clearModelToken, mintSyncToken, clearSyncToken, log, tmpdir }
  * @param {"run"|"warmup"} [o.purpose] a prepare run ("warmup") never gets a model token
  * @returns {Promise<object>} a WallResult
  * @throws {AddonWallRefused}
@@ -246,6 +249,8 @@ export async function wrapAddonSpawn(o = {}) {
   const modelGrant = typeof deps.modelGrant === "function" ? deps.modelGrant : addonModelOpGrant;
   const mintModelToken = typeof deps.mintModelToken === "function" ? deps.mintModelToken : mintAddonModelToken;
   const clearModelToken = typeof deps.clearModelToken === "function" ? deps.clearModelToken : clearAddonModelToken;
+  const mintSyncToken = typeof deps.mintSyncToken === "function" ? deps.mintSyncToken : mintAddonSyncToken;
+  const clearSyncToken = typeof deps.clearSyncToken === "function" ? deps.clearSyncToken : clearAddonSyncToken;
 
   const profile = o.profile && typeof o.profile === "object" ? o.profile : {};
   const net = profile.network && typeof profile.network === "object" ? profile.network : {};
@@ -267,6 +272,8 @@ export async function wrapAddonSpawn(o = {}) {
   // The model-op token (addon-model-door.js): separate from, and beside, the door token above.
   let modelToken = null;
   let modelOps = [];
+  // The sync-door token (addon-sync-door.js): this spawn's own, cleared with the rest.
+  let syncToken = null;
   let cleaned = false;
 
   /** Close every host fd still in `stdioExtra` (the number is dropped first). */
@@ -297,6 +304,9 @@ export async function wrapAddonSpawn(o = {}) {
     }
     if (modelToken) {
       try { clearModelToken(modelToken); } catch { /* nothing held */ }
+    }
+    if (syncToken) {
+      try { clearSyncToken(syncToken); } catch { /* nothing held */ }
     }
     if (relayDir) {
       try { rmSync(relayDir, { recursive: true, force: true }); } catch { /* already gone */ }
@@ -354,6 +364,25 @@ export async function wrapAddonSpawn(o = {}) {
       }
     }
 
+    // 2c. THE SYNC DOOR (servers/shared/addon-sync-door.js): only the OWNER walled spawn of an add-on
+    // on the reviewed list, never a prepare run and never a child copy (a broker child's `bots/<tag>`
+    // folder, a project service's `services/<uuid>` one) - a bot's add-on writes stay local. A listed
+    // add-on with no network block has no relay to reach the gateway through, so it gets no token and
+    // the operator gets one line. The token is never in the child's env: the relay injects it, and the
+    // child sees only the plain flag.
+    const childCopy = typeof o.dataSubdir === "string" && o.dataSubdir !== "";
+    const syncDoorWanted = o.purpose !== "warmup" && !childCopy && isAddonSyncDoorAddon(id);
+    if (syncDoorWanted && !needsNet) {
+      try { log(`[addon-wall] ${id}: sync is open to this add-on, but it has no network block, so the sync door stays closed`); } catch { /* logging never changes the wall */ }
+    }
+    if (syncDoorWanted && needsNet) {
+      try { syncToken = mintSyncToken(id); } catch { syncToken = null; }
+      if (typeof syncToken !== "string" || !/^[0-9a-f]{64}$/.test(syncToken)) {
+        syncToken = null;
+        throw new AddonWallRefused("add-on refused: the door token could not be minted");
+      }
+    }
+
     // 3. The file side of the wall.
     const plan = buildPlan({
       id,
@@ -369,6 +398,7 @@ export async function wrapAddonSpawn(o = {}) {
       relayDir,
       doorTokenFd: token ? -1 : undefined,
       modelDoor: modelToken !== null,
+      syncDoor: syncToken !== null,
       fdBase: 5,
       installDir: o.installDir,
       dataSubdir: o.dataSubdir,
@@ -442,6 +472,8 @@ export async function wrapAddonSpawn(o = {}) {
           isDoor: token && tokenKind === "broker" ? brokerDoorPredicateFor(id) : token ? doorPredicateFor(id) : () => false,
           // ORed with isDoor in the relay; the token is injected on a matching request only.
           modelDoor: modelToken ? { allows: addonModelPredicateFor(modelOps), token: modelToken } : null,
+          // The add-on sync door: its own exact predicate and this spawn's token, same rule.
+          syncDoor: syncToken ? { allows: addonSyncDoorAllows, token: syncToken } : null,
           internet: net.internet === true,
           loopback,
           hosts: listed,
@@ -497,9 +529,13 @@ export async function wrapAddonSpawn(o = {}) {
     for (const name of Array.isArray(plan.unsetEnv) ? plan.unsetEnv : []) delete env[name];
     for (const name of PROXY_VARS) delete env[name];
     for (const name of Object.keys(env)) if (name.startsWith("CROW_ADDON_DOOR")) delete env[name];
+    delete env[ADDON_SYNC_DOOR_FLAG];
     const scrubbed = scrubSandboxEnv(env);
     Object.assign(scrubbed, plan.env && typeof plan.env === "object" ? plan.env : {});
     if (token) scrubbed.CROW_ADDON_DOOR_TOKEN_FILE = DOOR_TOKEN_MOUNT;
+    // Only a spawn that really got the predicate learns the door exists; the token itself never
+    // travels in this env (the relay injects it).
+    if (syncToken) scrubbed[ADDON_SYNC_DOOR_FLAG] = "1";
 
     return {
       walled: true,

@@ -559,6 +559,21 @@ export async function mountMcpServers(app, deps) {
     console.warn(`[gateway] bot sync door skipped: ${err.message}`);
   }
 
+  // THE ADD-ON SYNC DOOR (F1 follow-up): `POST /sync-addon/enqueue`, the path a walled OWNER add-on's
+  // sync change reaches the outbox through. An add-on wall binds no `secrets/`, so its own stdio seal
+  // cannot install and its `emitOrQueue` writes nothing; the gateway emits the row the add-on posts,
+  // under its own live sync manager, so the change rides the normal sealed path. A plain JSON route
+  // (not an MCP mount), admitted only on the add-on relay mark with a LIVE per-spawn token of a listed
+  // add-on (routes/addon-sync-door.js). Mounted on EVERY boot, NOT behind the bot-core-doors flag: it
+  // is the owner's own add-on, not a bot door. A failure never blocks boot.
+  try {
+    const { addonSyncDoorRouter, ADDON_SYNC_DOOR_PATH } = await import("../routes/addon-sync-door.js");
+    app.use(addonSyncDoorRouter({ createDbClient, getSyncManager: () => syncManager }));
+    console.log(`[gateway] add-on sync door mounted at ${ADDON_SYNC_DOOR_PATH}`);
+  } catch (err) {
+    console.warn(`[gateway] add-on sync door skipped: ${err.message}`);
+  }
+
   // Add-on broker door (design D3b): /addon-bot/:id/mcp, ONE installed add-on served to a contained bot
   // from a walled host-side child. Mounted only when CROW_BOT_ADDON_BROKER is on (flag off: the path
   // is not mounted at all). Behind its own guard (addon-bot token + signed `addon` actor + a verified

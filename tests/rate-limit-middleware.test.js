@@ -161,3 +161,22 @@ test("generalLimiterSkip: the loopback mount families /services-tools/ and /sate
   for (const p of ["/services-toolsx/a/mcp", "/services-tools", "/api/services-tools/x", "/satellite-toolsx/a/mcp", "/satellite-tools"]) assert.equal(skip(p), false, p);
   assert.ok(GENERAL_LIMITER_SKIP_PREFIXES.includes("/services-tools/") && GENERAL_LIMITER_SKIP_PREFIXES.includes("/satellite-tools/"));
 });
+
+// F1 follow-up (review round 1): every walled add-on's gateway traffic reaches
+// this process from ONE relay source address, so the general per-IP limiter is
+// one shared bucket for every add-on's sync calls. The add-on sync door has its
+// OWN per-add-on caps (servers/shared/addon-sync-door.js), keyed on the add-on id
+// the token was minted for, so the general limiter adds no protection here.
+test("generalLimiterSkip: the add-on sync door is exempt; /sync-addon/ alone is not", () => {
+  const skip = (path) => generalLimiterSkip({ path });
+  assert.equal(skip("/sync-addon/enqueue"), true);
+  assert.equal(skip("/sync-addon/"), false);
+  assert.equal(skip("/sync-addon"), false);
+  assert.equal(skip("/sync-bot/enqueue"), false);
+  assert.ok(GENERAL_LIMITER_SKIP_PREFIXES.includes("/sync-addon/enqueue"));
+  // Prefix matching, the semantics every entry here uses: a lookalike PAST the
+  // door's path is skipped too, and that is harmless. The door's FIRST check is
+  // the exact raw target, so any other target is a fixed 404 before a header, a
+  // body or any work (tests/addon-sync-door-route.test.js pins it).
+  assert.equal(skip("/sync-addon/enqueuex"), true);
+});

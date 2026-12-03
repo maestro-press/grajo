@@ -163,6 +163,11 @@ export const GENERAL_LIMITER_SKIP_PREFIXES = Object.freeze([
   // token (bundles/studio/server/web.js); every MCP call shares one 127.0.0.1
   // bucket.
   "/api/studio/agent/",
+  // The add-on sync door (F1 follow-up): every walled add-on's gateway traffic
+  // arrives from the ONE relay source address, so the per-IP general limiter is
+  // one shared bucket; the door has its own per-add-on caps
+  // (servers/shared/addon-sync-door.js) keyed on the token's add-on id.
+  "/sync-addon/enqueue",
 ]);
 
 /** express-rate-limit `skip` predicate for the general limiter; `extraPrefixes` = GATEWAY_RATE_LIMIT_SKIP_PREFIXES. */

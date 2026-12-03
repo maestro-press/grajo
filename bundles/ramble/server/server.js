@@ -58,6 +58,9 @@ import { stepsState } from "./steps.js";
 /** The `ramble_settings` key holding the per-boot session id the gateway signs caws with (R11). */
 const SESSION_ID_KEY = "local.session_id";
 
+/** How long one door request may take (one shot, never a retry storm). */
+const SYNC_DOOR_TIMEOUT_MS = 5000;
+
 const text = (t) => ({ content: [{ type: "text", text: t }] });
 const errorText = (t) => ({ content: [{ type: "text", text: t }], isError: true });
 
@@ -132,12 +135,104 @@ export function createRambleServer(db, options = {}) {
   // Sync emit seam: options.emit, else lazily built (promise-memoized for
   // the same reason as identity above) to queue via emitOrQueue (the stdio
   // process has no live sync manager).
+  //
+  // THREE PATHS, and never two of them for one change (F1 follow-up, the add-on sync door):
+  //  1. the LOCAL SEAL, when this process really holds it (an unwalled or standalone Ramble has
+  //     secrets/sync-outbox.key): emitOrQueue queues a SEALED row itself, exactly as before;
+  //  2. else THE DOOR, when the walled owner spawn handed this process the plain flag
+  //     (CROW_SYNC_ADDON_DOOR=1, set only on a spawn whose relay got the door's predicate): the
+  //     change POSTs to this gateway's /sync-addon/enqueue and the GATEWAY emits it under its own
+  //     live sync manager. The token is the relay's to inject; this process never holds it;
+  //  3. else nothing leaves the box, with the seam's existing one line.
+  // A refused or failed door call is LOGGED (one line per hour per reason): a silent 429 would let
+  // two Crows diverge with nothing in either log to say so.
   let emitPromise = options.emit ? Promise.resolve(options.emit) : null;
   function getEmit() {
-    emitPromise ??= appImport("servers/shared/sync-emit.js")
-      .then(({ emitOrQueue }) => (table, op, row) => emitOrQueue(null, db, table, op, row).catch(() => {}))
-      .catch((err) => { emitPromise = null; throw err; });
+    emitPromise ??= buildEmit().catch((err) => { emitPromise = null; throw err; });
     return emitPromise;
+  }
+
+  const syncDoorEnv = options.syncDoorEnv && typeof options.syncDoorEnv === "object" ? options.syncDoorEnv : process.env;
+  const syncDoorFetch = typeof options.syncDoorFetch === "function"
+    ? options.syncDoorFetch
+    : (typeof fetch === "function" ? fetch : null);
+  const syncDoorLog = typeof options.syncDoorLog === "function" ? options.syncDoorLog : (line) => console.warn(line);
+  const syncDoorNow = typeof options.syncDoorNow === "function" ? options.syncDoorNow : () => Date.now();
+  const syncDoorLoggedAt = new Map(); // reason -> last line, at most one per hour each
+
+  /** The door did not take a change: say so once an hour per reason (never a token, never a body). */
+  function noteSyncDoorFailure(reason) {
+    const at = syncDoorNow();
+    const last = syncDoorLoggedAt.get(reason);
+    if (last !== undefined && at - last < 60 * 60 * 1000) return;
+    syncDoorLoggedAt.set(reason, at);
+    try { syncDoorLog(`[ramble] the add-on sync door did not take a change (${reason}); it stays on this box`); } catch { /* logging never changes the write */ }
+  }
+
+  /** The gateway address this add-on already uses: CROW_GATEWAY_PORT, then PORT, then 3001. */
+  function gatewayPortFor(env) {
+    for (const raw of [env?.CROW_GATEWAY_PORT, env?.PORT]) {
+      const port = Number.parseInt(String(raw ?? ""), 10);
+      if (Number.isInteger(port) && port > 0 && port < 65536) return port;
+    }
+    return 3001;
+  }
+
+  async function buildEmit() {
+    const { emitOrQueue } = await appImport("servers/shared/sync-emit.js");
+    const local = (table, op, row) => emitOrQueue(null, db, table, op, row).catch(() => {});
+    // 1. The seal wins whenever it is really installed in this process.
+    let sealed = false;
+    try {
+      const { syncOutboxSealInstalled } = await appImport("servers/shared/sync-outbox-seam.js");
+      sealed = syncOutboxSealInstalled() === true;
+    } catch { sealed = false; }
+    if (sealed) return local;
+    // 2. The door, on the flag alone. Without an address or a fetch there is no door: local-only.
+    // The flag the wall sets on this one spawn is named by ADDON_SYNC_DOOR_FLAG in
+    // servers/shared/addon-sync-door.js; it is read here as a LITERAL so the bundle env-declaration
+    // scan (tests/addon-env-declared.test.js) can see the read, and a policy test pins the two names
+    // together.
+    if (String(syncDoorEnv?.CROW_SYNC_ADDON_DOOR ?? "") !== "1" || !syncDoorFetch) return local;
+    try {
+      const [{ ADDON_SYNC_DOOR_PATH, ADDON_SYNC_META_COLUMNS }, { EXCLUDED_COLUMNS }] = await Promise.all([
+        appImport("servers/shared/addon-sync-door.js"),
+        appImport("servers/sharing/instance-sync.js"),
+      ]);
+      const url = `http://127.0.0.1:${gatewayPortFor(syncDoorEnv)}${ADDON_SYNC_DOOR_PATH}`;
+      return async (table, op, row) => {
+        // The row AS THIS PROCESS WROTE IT, without the columns the door refuses: the sync metadata
+        // (a lamport is the gateway's to mint) and the columns the wire never carries. The door REFUSES
+        // such a column rather than dropping it, so the strip has to happen here.
+        const skip = new Set([...(EXCLUDED_COLUMNS?.[table] || []), ...ADDON_SYNC_META_COLUMNS]);
+        const posted = {};
+        for (const [column, value] of Object.entries(row && typeof row === "object" ? row : {})) {
+          if (!skip.has(column)) posted[column] = value;
+        }
+        const body = JSON.stringify({ table, op, row: posted });
+        try {
+          const res = await syncDoorFetch(url, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body,
+            // One shot: a redirect, a slow door or a dead one all end the same way.
+            redirect: "error",
+            signal: AbortSignal.timeout(SYNC_DOOR_TIMEOUT_MS),
+          });
+          if (!res || res.ok !== true) {
+            noteSyncDoorFailure(`HTTP ${Number(res && res.status) || "no status"}`);
+            return;
+          }
+          try { await res.json?.(); } catch { /* an empty or odd ack is still an acceptance */ }
+        } catch (err) {
+          noteSyncDoorFailure(err?.name === "TimeoutError" ? `no answer in ${SYNC_DOOR_TIMEOUT_MS} ms` : "unreachable");
+        }
+      };
+    } catch {
+      // The door could not even be built (no app module, no columns): the change stays local, which
+      // is this seam's contract, and never becomes an error in the tool that made the write.
+      return local;
+    }
   }
 
   async function getPublicIdentityLevel() {

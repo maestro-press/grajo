@@ -39,6 +39,7 @@ import { createServer as createHttpServer, request as httpRequest } from "node:h
 import { request as httpsRequest } from "node:https";
 import { isDoorPath, RELAY_SOURCE_V4, ADDON_RELAY_SOURCE_V4 } from "../../servers/shared/bot-doors.js";
 import { ADDON_MODEL_HEADER, ADDON_MODEL_STRIP_HEADERS } from "../../servers/shared/addon-model-door.js";
+import { ADDON_SYNC_DOOR_HEADER, ADDON_SYNC_DOOR_STRIP_HEADERS } from "../../servers/shared/addon-sync-door.js";
 import { createStreamRedactor, createTaintDetector, redactHeaderValues } from "./pi_inject_redact.mjs";
 import { TTS_PORT_EXCEPTION, addrInCidr, bridgeSubnetsFromInterfaces } from "../addon-sandbox/listener-owner.mjs";
 import { spawnSync, execFile } from "node:child_process";
@@ -760,6 +761,12 @@ function normalizeAddon(raw) {
       && typeof raw.modelDoor.token === "string" && /^[0-9a-f]{64}$/.test(raw.modelDoor.token)
       ? { allows: raw.modelDoor.allows, token: raw.modelDoor.token }
       : null,
+    // The owner add-on's sync door (servers/shared/addon-sync-door.js): its own exact predicate and
+    // this spawn's token. The bot path never fills it, and a bot's relay never sees this mark.
+    syncDoor: raw.syncDoor && typeof raw.syncDoor === "object" && typeof raw.syncDoor.allows === "function"
+      && typeof raw.syncDoor.token === "string" && /^[0-9a-f]{64}$/.test(raw.syncDoor.token)
+      ? { allows: raw.syncDoor.allows, token: raw.syncDoor.token }
+      : null,
     internet: raw.internet === true,
     loopback: splices(raw.loopback),
     hosts: targets(raw.hosts),
@@ -1349,16 +1356,21 @@ export function createEgressRelay(o) {
   }
 
   /** The headers sent upstream: end-to-end only, and a body is always framed. */
-  function upstreamHeaders(req, modelToken = null) {
+  function upstreamHeaders(req, injected = null) {
     const out = endToEnd(req.headers, { request: true });
     if (addon) {
-      // The model token header is the relay's alone: a client copy never passes,
-      // and on a model-op request the door's provider/pin/hop headers and any
-      // bearer go too before the spawn's own token is set.
+      // The model token header and the sync door's are the relay's alone: a client copy never passes,
+      // on ANY add-on gateway request. On a model-op request the door's provider/pin/hop headers and
+      // any bearer go too; on a sync-door request any bearer goes (the door refuses one outright).
       delete out[ADDON_MODEL_HEADER];
-      if (modelToken) {
+      delete out[ADDON_SYNC_DOOR_HEADER];
+      if (injected && injected.modelToken) {
         for (const name of ADDON_MODEL_STRIP_HEADERS) delete out[name];
-        out[ADDON_MODEL_HEADER] = modelToken;
+        out[ADDON_MODEL_HEADER] = injected.modelToken;
+      }
+      if (injected && injected.syncToken) {
+        for (const name of ADDON_SYNC_DOOR_STRIP_HEADERS) delete out[name];
+        out[ADDON_SYNC_DOOR_HEADER] = injected.syncToken;
       }
     }
     // The client's own framing is hop-by-hop and was stripped above. A decoded
@@ -1370,7 +1382,7 @@ export function createEgressRelay(o) {
     return out;
   }
 
-  function forwardDoor(req, res, modelToken = null) {
+  function forwardDoor(req, res, injected = null) {
     // Relay-wide: a flood of bot connections must not become a flood of
     // upstream sockets either.
     if (upstreamLive >= maxUpstream) return refuseUnavailable(req, res, "relay upstream cap " + maxUpstream);
@@ -1378,7 +1390,7 @@ export function createEgressRelay(o) {
     try {
       up = httpRequest({
         host: "127.0.0.1", port: gatewayPort, localAddress: addon ? ADDON_RELAY_SOURCE_V4 : RELAY_SOURCE_V4,
-        method: req.method, path: req.url, headers: upstreamHeaders(req, modelToken),
+        method: req.method, path: req.url, headers: upstreamHeaders(req, injected),
         // No pooling: the mark belongs to this request's socket, and a pooled
         // socket would outlive the request that earned it.
         agent: false,
@@ -2189,21 +2201,30 @@ export function createEgressRelay(o) {
       return refuseWith(req, res, 400, "bad request", "body on a bodiless method");
     }
     if (addon) {
-      // An add-on gets NO bot doors: only the predicate the wall computed, and
+      // An add-on gets NO bot doors: only the predicates the wall computed, and
       // only for a target shape that cannot be rewritten into another route.
       let modelOp = false;
+      let syncOp = false;
       if (doorFilter) {
         if (!safeDoorTarget(req.url)) return refuseDoor(req, res, "not a door");
         if (cfg.modelDoor) {
           try { modelOp = cfg.modelDoor.allows(req.url, req.method) === true; } catch { modelOp = false; }
         }
-        let door = modelOp;
+        if (!modelOp && cfg.syncDoor) {
+          try { syncOp = cfg.syncDoor.allows(req.url, req.method) === true; } catch { syncOp = false; }
+        }
+        let door = modelOp || syncOp;
         if (!door) {
           try { door = cfg.isDoor(req.url, req.method) === true; } catch { door = false; }
         }
         if (!door) return refuseDoor(req, res, "not a door");
       }
-      return forwardDoor(req, res, modelOp ? cfg.modelDoor.token : null);
+      // The spawn's own token rides ONLY the request its own predicate matched; a door request
+      // carries neither.
+      return forwardDoor(req, res, {
+        modelToken: modelOp ? cfg.modelDoor.token : null,
+        syncToken: syncOp ? cfg.syncDoor.token : null,
+      });
     }
     if (doorFilter && !isDoorPath(req.url)) return refuseDoor(req, res, "not a door");
     forwardDoor(req, res);

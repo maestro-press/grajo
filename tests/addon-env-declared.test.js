@@ -43,6 +43,7 @@ const GLOBAL_EXEMPT = {
   PI_BOT_ID: "set by the bot engine in a bot's own spawn_env, never in the gateway's environment",
   PI_BOT_PERCH_SESSION_ID: "set by the bot engine in a bot's own spawn_env, never in the gateway's environment",
   CROW_ADDON_DOOR_TOKEN_FILE: "set by the add-on wall (scripts/addon-sandbox/spawn.mjs) for a walled add-on with a door, never in the gateway's environment; unset, the add-on uses its unwalled token path",
+  CROW_SYNC_ADDON_DOOR: "set by the add-on wall (scripts/addon-sandbox/spawn.mjs) on the one spawn whose relay got the sync door's predicate, never in the gateway's environment; unset, the add-on keeps its changes local unless its own seal is installed",
 };
 
 const EXEMPT = {
@@ -113,6 +114,20 @@ const APP_MODULES = {
     keys: ["CROW_HOME", "NODE_TEST_CONTEXT"],
     exempt: {
       NODE_TEST_CONTEXT: "set only by the node test runner, to refuse the implicit ~/.crow under a raw `node --test`; a real gateway and add-on child never see it, so it keeps the ~/.crow default like servers/shared/crow-home.js",
+    },
+  },
+  // The add-on sync door's leaf (F1 follow-up): Ramble appImports it for the flag name, the door path
+  // and the sync-meta columns. Pure: no env, no file, no row.
+  "servers/shared/addon-sync-door.js": { keys: [], exempt: {} },
+  // Ramble appImports instance sync for EXCLUDED_COLUMNS (the columns the wire never carries, which
+  // the door refuses rather than drops). Only the pure helper is used; emitChange and the feed paths
+  // stay in the gateway. Its two env reads are gateway sync knobs: a child that does not see them
+  // keeps the shipped default, and the child never constructs a manager or opens a feed.
+  "servers/sharing/instance-sync.js": {
+    keys: ["CROW_CONTEXT_PROJECT_SYNC", "CROW_SYNC_ENTRY_ORIGIN"],
+    exempt: {
+      CROW_CONTEXT_PROJECT_SYNC: "gateway knob for context-project sync; the add-on emits no crow_context row, and unset reads as the shipped default",
+      CROW_SYNC_ENTRY_ORIGIN: "the gateway's inbound-entry mode; the add-on only reads the pure column helper",
     },
   },
   "servers/gateway/for-you/flag.js": {
