@@ -22,6 +22,7 @@ import {
   initGatewayActorKey, _resetActorKeyForTest, verifyActorSig, verifyBoardActorSig, verifyArtifactsActorSig,
   verifyBoardThreadActorSig, verifyPeerRelayActorSig, verifySharingActorSig, verifyReportsActorSig, presignActors, _resetPresignedForTest,
   signPeerRelayActor, signBoardActor, signActor, verifyScopeActorSig, setActorKey,
+  verifySyncActorSig,
 } from "../scripts/pi-bots/actor-sig.mjs";
 
 let dir, dbPath, base, srv;
@@ -36,7 +37,7 @@ const hostUnit = (template, instance) => ({
 const ME = hostUnit("bridge", "alpha");
 let units = [ME];
 let envFiles = {}; // path -> instance config text (filled in before())
-const ALL = ["bot", "board", "artifacts", "board-thread", "peer-relay", "sharing", "reports"];
+const ALL = ["bot", "board", "artifacts", "board-thread", "peer-relay", "sharing", "reports", "sync"];
 
 before(async () => {
   assert.ok(process.env.CROW_SUITE_SCRATCH, "runs only in the scratch suite env");
@@ -142,6 +143,13 @@ test("a bot host's main process gets every kind for a live session; only sigs co
   assert.equal(verifyReportsActorSig({ ...t, threadId: "t-101", sig: s.reports }), false, "bound to the thread");
   assert.equal(verifyReportsActorSig({ ...t, sig: s.sharing }), false, "a sharing signature is not a reports one");
   assert.equal(verifySharingActorSig({ ...t, sig: s.reports }), false, "and the reverse");
+  // F1 PR2 (T9): the bot sync door's kind. A key-less bot host signs the (bot, thread, gateway) its
+  // memory/Ramble writes arrive as, through the relay; the door itself still needs its token and a
+  // verified definition, so a signature alone opens nothing (T12).
+  assert.equal(verifySyncActorSig({ ...t, sig: s.sync }), true);
+  assert.equal(verifySyncActorSig({ ...t, threadId: "t-101", sig: s.sync }), false, "bound to the thread");
+  assert.equal(verifySyncActorSig({ ...t, sig: s.sharing }), false, "a sharing signature is not a sync one");
+  assert.equal(verifySharingActorSig({ ...t, sig: s.sync }), false, "and the reverse");
   for (const l of cap.lines) for (const sig of Object.values(s)) assert.ok(!l.includes(sig), "no signature in a log line");
 });
 

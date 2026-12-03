@@ -35,6 +35,9 @@ import { ensureSyncTables } from "./sync-stamp.js";
 import {
   SYNC_OUTBOX_SEAL_UNAVAILABLE, enforceOutboxCapSealed, insertSealed, syncOutboxSealInstalled,
 } from "./sync-outbox-seam.js";
+import {
+  SYNC_DOOR_ENV, SYNC_DOOR_ENV_NAMES, SYNC_DOOR_PATH, syncDoorPolicyFor,
+} from "./sync-door-policy.js";
 
 /** Spec-verbatim: outbox depth should never reach this on a healthy instance. */
 const OUTBOX_CAP = 10000;
@@ -76,6 +79,132 @@ function noteNoSeal() {
 /** Test seam: forget the once-per-24-h notice. */
 export function _resetNoSealNoticeForTest() {
   noSealLoggedAt = 0;
+}
+
+/* -------------------------------------------------------------- the door (PR2)
+ *
+ * F1 §3.6. A sandboxed stdio child has no derived key, so it cannot seal. When the bot engine
+ * minted the door's three names onto this block (`scripts/pi-bots/mcp_writer.mjs`), the write leaves
+ * the box the one way it may: a `POST {table, op, key}` to this instance's own `/sync-bot/enqueue`.
+ * The GATEWAY re-reads the live row from crow.db and emits THAT — which is why nothing but the key
+ * travels: no row, no content, no lamport. The door's frozen allow-list
+ * (`sync-door-policy.js`) also decides here what is even worth a request, so an op the door would
+ * refuse (a memory update, a table off the list) simply stays local, quietly.
+ *
+ * The URL is judged before anything is sent: this box's loopback, http, the exact door path, no
+ * query, no fragment, no credentials in it. A block whose value is anything else is no door (one
+ * line, and the change stays local).
+ */
+
+/** How long one door request may take (one shot, never a retry storm). */
+export const SYNC_DOOR_TIMEOUT_MS = 5000;
+/** The hosts that ARE this box's loopback (the catalog always mints 127.0.0.1). */
+const SYNC_DOOR_HOSTS = Object.freeze(["127.0.0.1", "::1", "[::1]", "localhost"]);
+/** A bearer token as the gateway writes it: one non-empty run of printable, non-space chars. */
+const DOOR_TOKEN_RE = /^[!-~]{1,4096}$/;
+
+let doorFailureLoggedAt = 0;
+/** One line per 24 h for a door that is unreachable or refusing (never the token, never a key). */
+function noteDoorFailure(reason) {
+  const t = Date.now();
+  if (t - doorFailureLoggedAt <= 24 * 60 * 60 * 1000) return;
+  doorFailureLoggedAt = t;
+  console.warn(
+    `[sync-emit] the bot sync door did not take this change (${reason}), so it stays on this box; `
+    + "the gateway's /sync-bot/enqueue is the only path a sandboxed write has to a paired Crow",
+  );
+}
+/** Test seam: forget the once-per-24-h door notice. */
+export function _resetDoorNoticeForTest() {
+  doorFailureLoggedAt = 0;
+}
+
+/**
+ * The door this process was handed, or null. Complete means all three names are present AND the URL
+ * is this box's door: an incomplete or odd block is no door at all, never a partial request.
+ * @param {Record<string,string|undefined>} env
+ * @returns {{url: string, token: string, headers: Record<string,string>} | null}
+ */
+export function syncDoorTarget(env = process.env) {
+  const rawUrl = env?.[SYNC_DOOR_ENV.URL];
+  const token = env?.[SYNC_DOOR_ENV.TOKEN];
+  const rawActor = env?.[SYNC_DOOR_ENV.ACTOR];
+  if (typeof rawUrl !== "string" || rawUrl === "") return null;
+  if (typeof token !== "string" || !DOOR_TOKEN_RE.test(token)) return null;
+  if (typeof rawActor !== "string" || rawActor === "") return null;
+
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "http:") return null;
+  if (!SYNC_DOOR_HOSTS.includes(url.hostname.toLowerCase())) return null;
+  if (url.port === "") return null;
+  if (url.pathname !== SYNC_DOOR_PATH) return null;
+  if (url.search !== "" || url.hash !== "" || url.username !== "" || url.password !== "") return null;
+
+  let actor;
+  try {
+    actor = JSON.parse(rawActor);
+  } catch {
+    return null;
+  }
+  if (!actor || typeof actor !== "object" || Array.isArray(actor)) return null;
+  if (actor.kind !== "sync") return null;
+  if (typeof actor.id !== "string" || !AUTHOR_BOT_ID.test(actor.id)) return null;
+  if (typeof actor.sig !== "string" || actor.sig === "") return null;
+
+  const headers = {
+    "content-type": "application/json",
+    authorization: `Bearer ${token}`,
+    "x-crow-actor-kind": "sync",
+    "x-crow-actor-id": actor.id,
+    "x-crow-actor-sig": actor.sig,
+  };
+  if (typeof actor.thread === "string" && actor.thread !== "") headers["x-crow-actor-thread"] = actor.thread;
+  if (typeof actor.gateway === "string" && actor.gateway !== "") headers["x-crow-actor-gateway"] = actor.gateway;
+  return { url: rawUrl, token, headers };
+}
+
+/**
+ * POST one change to the door. Answers `{door: true}` on a 2xx, `null` otherwise (one line per 24 h).
+ * The body is `{table, op, key}` and NOTHING else; `key` is the columns the frozen policy names for
+ * that (table, op). An op the policy refuses never reaches the wire: it stays local, as the door
+ * would say anyway.
+ * @returns {Promise<{door: true} | null>}
+ */
+async function queueThroughDoor(door, table, op, row) {
+  const rule = syncDoorPolicyFor(table, op);
+  if (!rule.ok) return null;
+  const key = {};
+  for (const column of rule.keys) {
+    const value = row?.[column];
+    if (value === undefined || value === null) return null;
+    key[column] = value;
+  }
+  if (typeof fetch !== "function") return null;
+  try {
+    const res = await fetch(door.url, {
+      method: "POST",
+      headers: door.headers,
+      body: JSON.stringify({ table, op, key }),
+      // One shot: a redirect, a slow door or a dead one all end the same way — the change stays local.
+      redirect: "error",
+      signal: AbortSignal.timeout(SYNC_DOOR_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      noteDoorFailure(`HTTP ${res.status}`);
+      return null;
+    }
+    // The body is a small ack; reading it keeps the socket from lingering on a full buffer.
+    try { await res.json(); } catch { /* an empty or odd ack is still an acceptance */ }
+    return { door: true };
+  } catch (err) {
+    noteDoorFailure(err?.name === "TimeoutError" ? `no answer in ${SYNC_DOOR_TIMEOUT_MS} ms` : "unreachable");
+    return null;
+  }
 }
 
 /* ------------------------------------------------------------------ seams */
@@ -195,10 +324,20 @@ export async function emitOrQueue(syncManager, db, table, op, row, opts = {}) {
     // door cannot smuggle past it what emitChange would refuse.
     if (op === "erase" && !(await eraseSyncEnabled(db))) return null;
     // NO SEAL, NO ROW (F1 §2.3): a process without the derived key writes nothing at all — never an
-    // unsealed row the peers must hold for owner review. One line per 24 h, then a quiet null, which
-    // is the emit sites' existing "no sync" contract.
+    // unsealed row the peers must hold for owner review. A BOT's child takes the door instead (F1
+    // §3.6): the engine minted its three names onto this spawn's policy-server block, and the
+    // gateway re-reads the live row and emits that. With neither, one line per 24 h and a quiet
+    // null, which is the emit sites' existing "no sync" contract.
     if (!syncOutboxSealInstalled()) {
-      noteNoSeal();
+      const door = syncDoorTarget();
+      if (door) return await queueThroughDoor(door, table, op, row);
+      // A door block that is present but unusable is a CONFIG fault, not the ordinary no-seal state,
+      // so it gets the door's own sentence (still at most one line per 24 h).
+      if (SYNC_DOOR_ENV_NAMES.some((name) => process.env[name] !== undefined)) {
+        noteDoorFailure("the minted door block is incomplete or not this box's door");
+      } else {
+        noteNoSeal();
+      }
       return null;
     }
     // Local-only columns never enter the queue: the outbox row IS the emitted

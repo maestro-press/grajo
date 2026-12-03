@@ -33,6 +33,12 @@ import syncOutboxHeldDetector, {
   handleSyncOutboxCardAction,
   syncOutboxCardModel,
 } from "./detectors/sync-outbox-held.js";
+import botHomePinDetector, {
+  HOME_PIN_ACTION,
+  SOURCE as BOT_HOME_PIN_SOURCE,
+  botHomePinCardModel,
+  handleBotHomePinCardAction,
+} from "./detectors/bot-home-pin.js";
 import { cardRemedyLabel, renderStoredCard } from "./card-copy.js";
 import exposeCapabilityRemedy, { LEGACY_ACTION_ID as LEGACY_EXPOSE_ACTION_ID } from "./remedies/expose-capability.js";
 import restoreBundleCompose, {
@@ -85,6 +91,8 @@ export function wireFixIt() {
   registry.registerDetector(sharingBotAclDetector);
   // F1 §2.5: sync changes Crow could not verify — held for the owner's review, never sent.
   registry.registerDetector(syncOutboxHeldDetector);
+  // F1 §3.3: a bot whose home-project uuid a peer already knows — the owner confirms the pin.
+  registry.registerDetector(botHomePinDetector);
   registry.registerRemedy("expose-capability", exposeCapabilityRemedy);
   // The owner's own copy of a bundle compose, put back with the previous file kept
   // as <composefile>.bak (bundle-bind-drift.js's compose-edited card).
@@ -128,6 +136,7 @@ export const BOOT_CHECK_DETECTORS = Object.freeze([
   browserImageStaleDetector,
   sharingBotAclDetector,
   syncOutboxHeldDetector,
+  botHomePinDetector,
 ]);
 
 /**
@@ -391,11 +400,12 @@ function storedDetails(item, lang) {
 }
 
 /**
- * ONE card's model. Everything a card shows is decided here — including the three
+ * ONE card's model. Everything a card shows is decided here — including the
  * sources whose title, body and buttons are held in CODE (a retired bundle, an
- * add-on that could not run inside its wall, a bot that lost its sharing): their
- * rows are crow.db columns, and the eight add-ons that share crow.db can write
- * them, so nothing stored is rendered for them.
+ * add-on that could not run inside its wall, a bot that lost its sharing, the
+ * held-sync-change review and a bot's home-project pin): their rows are crow.db
+ * columns, and the eight add-ons that share crow.db can write them, so nothing
+ * stored is rendered for them.
  *
  * @returns {{id: number, count: number, title: string, why: string, remedies: Array<object>, details: Array<{label: string, code: string}>}}
  */
@@ -424,6 +434,12 @@ function cardModel(item, lang, req = null, db = null) {
     // ledger — no stored title, why, remedy or context is rendered (the retired-bundle rule) — and it
     // carries each row's digest D, so "send anyway" sends exactly the bytes the owner was shown.
     return syncOutboxCardModel(item, { lang, req, db });
+  }
+
+  if (item.source === BOT_HOME_PIN_SOURCE) {
+    // The bot home-project pin's review card (F1 §3.3). Same rule: the whole body is built in code
+    // from the host state file, and every value it shows is escaped there.
+    return botHomePinCardModel(item, { lang, req, db });
   }
 
   if (item.source === ADDON_WALL_SOURCE) {
@@ -632,6 +648,11 @@ export async function handleFixItAction(req, res, { db }) {
     // itself (the same rules `dashboardAuth` already applied to reach this route).
     if (action === "sync-outbox") {
       return await handleSyncOutboxCardAction(req, res, { db, returnTo });
+    }
+    // F1 §3.3: the bot home-project pin card's "Pin" verb. It carries no `item_id` either (it acts
+    // on the host state file), so it is answered here and applies the owner gates itself.
+    if (action === HOME_PIN_ACTION) {
+      return await handleBotHomePinCardAction(req, res, { db, returnTo });
     }
     if (!Number.isInteger(itemId)) {
       return returnTo("fixit_error");

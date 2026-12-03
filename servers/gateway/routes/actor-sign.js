@@ -123,11 +123,17 @@ export const ACTOR_SIGN_PATH = "/internal/actor-sign";
  * Step 6 binds the tuple exactly as for "sharing"; the door itself also requires the verified
  * definition's opt-in, so a signature alone opens nothing.
  *
+ * "sync" (the bot sync door, POST /sync-bot/enqueue, F1 §3.1) IS here for the same reason: the
+ * memory and Ramble writes a key-less bot host's stdio children make reach a peer only through that
+ * door, which admits a signed actor. Step 6 binds the tuple to a live session (or a job) of that bot
+ * exactly as for "sharing", and the door itself also requires its own path-scoped token and a
+ * verified, enabled, pinned definition, so a signature alone enqueues nothing.
+ *
  * "addon" (the add-on broker door, /addon-bot/:id/mcp, design D3b) is NOT here: its actor is
  * signed in-process only (crow-server-catalog.mjs, in a process holding the key), so a key-less
  * bot host leaves add-ons out rather than asking this relay. Naming it is an unknown kind (400).
  */
-export const ACTOR_SIGN_KINDS = Object.freeze(["bot", "board", "artifacts", "board-thread", "sharing", "reports", "memory", "projects", ...SESSION_ACTOR_KINDS, ...SCOPE_ACTOR_KINDS]);
+export const ACTOR_SIGN_KINDS = Object.freeze(["bot", "board", "artifacts", "board-thread", "sharing", "reports", "memory", "projects", "sync", ...SESSION_ACTOR_KINDS, ...SCOPE_ACTOR_KINDS]);
 
 /**
  * Kinds a caller may name that this relay must never sign, whatever tuple it presents: 403 for the

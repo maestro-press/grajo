@@ -29,6 +29,7 @@ import { csrfInput } from "../../shared/csrf.js";
 import { t, fill } from "../../shared/i18n.js";
 import { loadModelOptions, defaultDefinition, probeAll, loadSkills } from "./data-queries.js";
 import { writeBotDef } from "../../../../shared/bot-def-store.js";
+import { applyHomePin, discardHomePinQuestion, homePinNoticeCode } from "./home-pin.js";
 import {
   renderGatewayFields, normalizeGatewayFields, SIMPLE_GATEWAY_TYPES,
   buildCrowMessagesGatewayConfig,
@@ -367,7 +368,7 @@ export async function renderWizard(req, res, { db, layout, lang, PAGE_CSS, notic
  * carry). nav="back" returns WITHOUT sending, so the panel handler falls
  * through to renderWizard, which re-renders the channel step.
  */
-export async function handleWizardCreate(req, res, { db, lang }) {
+export async function handleWizardCreate(req, res, { db, lang, lookup } = {}) {
   const b = req.body || {};
   if (String(b.nav || "") === "back") return; // fall through to render
 
@@ -469,6 +470,13 @@ export async function handleWizardCreate(req, res, { db, lang }) {
     delete def.project_id;
   }
 
+  // F1 §3.3 (T11): the home-project PIN. The wizard is the owner's own action, but `project_spaces.uuid`
+  // is bot-writable, so the pin is decided by the converter's own rule (a peer that knows the uuid, or
+  // an archived project, sends the question to the card instead of pinning).
+  const pinNote = await applyHomePin(db, def, projectId, {
+    botId, displayName: display, previousProjectId: null, lookup,
+  });
+
   try {
     // The one insert path: the store sets the definition's keyed MAC and its generation in the
     // same statement (servers/shared/bot-def-store.js), so the row is verifiable from birth.
@@ -484,11 +492,17 @@ export async function handleWizardCreate(req, res, { db, lang }) {
       ownerFullReplace: true,
     });
   } catch (e) {
+    // A create that never happened leaves no question behind.
+    await discardHomePinQuestion(db, botId);
     // The fresh wizard keeps the preselected project (a plain id only).
     const keep = projectParam(state.project) ? "&project=" + projectParam(state.project) : "";
     return res.redirectAfterPost("/dashboard/bot-builder?new=1" + keep + "&error=" + encodeURIComponent(String(e.message || e)));
   }
   emitBotDefsChanged(botId);
   const warn = projectDropped ? "&warn=" + encodeURIComponent(t("botbuilder.projectDropped", lang)) : "";
-  return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=review&created=${encodeURIComponent(botId)}${warn}`);
+  // F1 §3.3 (T11): the save confirmation travels as an ENUM (`?pin=pinned|pending`); the panel
+  // composes the fixed notice from its own rows, never from the query string.
+  const pinCode = homePinNoticeCode(pinNote);
+  const pinQ = pinCode ? "&pin=" + pinCode : "";
+  return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=review&created=${encodeURIComponent(botId)}${warn}${pinQ}`);
 }

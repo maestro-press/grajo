@@ -13,6 +13,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// F1 §3.5 (T13): a bot's new context section is stored under this reserved prefix.
+import { botContextPrefix } from "../servers/shared/sync-door-policy.js";
 
 const dir = mkdtempSync(join(tmpdir(), "share-memory-"));
 const DATA = join(dir, "data");
@@ -645,12 +647,16 @@ test("I3: a bot's context calls act on its home project and never on the global 
     const addedKey = `share_added_${token()}`;
     const added = await s.call("crow_add_context_section", { section_key: addedKey, section_title: "Added", content: "added body" });
     assert.match(added.text, /added to crow\.md/);
-    const addedRow = await rows("SELECT project_id FROM crow_context WHERE section_key = ?", [addedKey]);
+    // F1 §3.5 (T13): a bot's NEW section key carries the reserved prefix `bot.<hex(id)>.`, so the
+    // row is found under the prefixed key and never under the bare one.
+    const storedKey = `${botContextPrefix(bot)}${addedKey}`;
+    const addedRow = await rows("SELECT project_id FROM crow_context WHERE section_key = ?", [storedKey]);
     assert.equal(Number(addedRow[0].project_id), A, "a bot's new section belongs to its home project");
     assert.equal(addedRow.length, 1);
+    assert.equal((await rows("SELECT 1 AS x FROM crow_context WHERE section_key = ?", [addedKey])).length, 0);
 
     const listed = await s.call("crow_list_context_sections", {});
-    assert.match(listed.text, new RegExp(addedKey), "the bot lists its own project's sections");
+    assert.match(listed.text, new RegExp(storedKey), "the bot lists its own project's sections");
     // The probe key exists globally, in the home project and in another project; a bot's listing
     // carries the global section and its home project's override, never the other project's.
     assert.equal((listed.text.match(new RegExp(key, "g")) || []).length, 2);

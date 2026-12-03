@@ -3,7 +3,7 @@
  *
  * Kinds signed with the one per-boot key (each its own MAC domain, so none
  * replays as another): "bot" (phone), "board", "board-thread", "artifacts", "secrets",
- * "mail-draft", "report-pickup", "sharing", "reports", "memory", "projects"
+ * "mail-draft", "report-pickup", "sharing", "reports", "memory", "projects", "sync"
  * over the v1 tuple below, and the session-bound (v2) kind "peer-relay"
  * (the loopback relay to paired peers, item 46 PR-B, below).
  *
@@ -216,6 +216,25 @@ export function signProjectsActor({ botId, threadId, gatewayType } = {}) {
 /** Constant-time check of a presented projects door signature. False without a key. */
 export function verifyProjectsActorSig({ botId, threadId, gatewayType, sig } = {}) {
   return verifyActorSig({ kind: "projects", botId, threadId, gatewayType, sig });
+}
+
+// ---- bot sync door actor headers (F1 §3.1, PR2 T9: POST /sync-bot/enqueue) ----
+//
+// A contained bot's write reaches a peer only through the sync door, under that door's own
+// path-scoped token and this signature over (bot, thread, gateway). Kind "sync" is its own MAC
+// domain, so no other door's signature replays here, nor this one there. A key-less bot host gets
+// its signature from the signing relay (routes/actor-sign.js), which signs only a live session's
+// (or a running job's) own tuple; the door itself also requires a VERIFIED, enabled, pinned
+// definition, so a signature alone enqueues nothing.
+
+/** Signature for the sync door's actor headers, or null without a key / bot id. */
+export function signSyncActor({ botId, threadId, gatewayType } = {}) {
+  return signActor({ kind: "sync", botId, threadId, gatewayType });
+}
+
+/** Constant-time check of a presented sync door signature. False without a key. */
+export function verifySyncActorSig({ botId, threadId, gatewayType, sig } = {}) {
+  return verifyActorSig({ kind: "sync", botId, threadId, gatewayType, sig });
 }
 
 // ---- add-on broker door actor headers (design D3b: /addon-bot/<addon-id>/mcp) ----
@@ -543,7 +562,7 @@ function messageFor(kind, { botId, sessionId, threadId, gatewayType, jobId, work
   if (kind === "mail-draft") return v1Message({ kind, botId, threadId, gatewayType: null });
   // report-pickup: the same shape over `<pickupId>:<turnId>`, gatewayType null (signReportPickupActor).
   if (kind === "report-pickup") return v1Message({ kind, botId, threadId, gatewayType: null });
-  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects") return v1Message({ kind, botId, threadId, gatewayType });
+  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects" || kind === "sync") return v1Message({ kind, botId, threadId, gatewayType });
   return null;
 }
 

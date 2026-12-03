@@ -82,6 +82,12 @@ import {
   cardTitle as syncOutboxTitle,
   cardWhy as syncOutboxWhy,
 } from "../../servers/gateway/fix-it/detectors/sync-outbox-held.js";
+import {
+  SOURCE as BOT_HOME_PIN_SOURCE,
+  cardTitleFor as botHomePinTitle,
+  cardWhy as botHomePinWhy,
+} from "../../servers/gateway/fix-it/detectors/bot-home-pin.js";
+import { readHomePinState, writeHomePinState } from "../../servers/shared/bot-home-pin.js";
 import { ensureSyncTables } from "../../servers/shared/sync-stamp.js";
 import { t } from "../../servers/gateway/dashboard/shared/i18n.js";
 
@@ -91,6 +97,7 @@ export const CODE_HELD_SOURCES = Object.freeze([
   addonWallDetector.source, // "addon-wall"
   SHARING_BOT_ACL_SOURCE, // "sharing-bot-acl"
   SYNC_OUTBOX_HELD_SOURCE, // "sync-outbox-held": the whole card is built from the outbox + ledger
+  BOT_HOME_PIN_SOURCE, // "bot-home-pin": the whole card is built from the host pin state file
 ]);
 
 /**
@@ -349,6 +356,32 @@ export async function seedFixItCards(db) {
     severity: "warn",
     remedies: [],
     context: {},
+  });
+
+  // ── a bot whose home project a peer knows (F1 §3.3): the pin review card ──
+  // Code-held like the sync-outbox card: the body comes from the host state file, so the seed writes
+  // ONE review entry with fixed values and the card renders deterministically.
+  const pinUuid = "33333333333333333333333333333333";
+  const pinState = readHomePinState();
+  pinState.review.heron = {
+    uuid: pinUuid,
+    project_id: 12,
+    project_name: "Maple",
+    display_name: "Heron",
+    reason: "peer-knows",
+    peers: [{ peer_id: "peer-b", peer_name: "Bravo", known: true, name: "Old Maple", unreachable: false }],
+    names_match: false,
+    at: Date.UTC(2026, 0, 1),
+  };
+  writeHomePinState(pinState);
+  await add("bot-home-pin", {
+    source: BOT_HOME_PIN_SOURCE,
+    dedupKey: "heron",
+    title: botHomePinTitle(pinState.review.heron, "en"),
+    why: botHomePinWhy("en"),
+    severity: "warn",
+    remedies: [],
+    context: { bot: "heron", uuid: pinUuid },
   });
 
   // One fixed timestamp for every seeded row. listPending() orders by

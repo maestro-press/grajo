@@ -41,6 +41,7 @@ const SENDERS = [
   ["servers/shared/peer-forward.js", "the signed cross-host forwarder (bearer + HMAC)"],
   ["servers/gateway/dashboard/index.js", "the SSO launch ticket (pair-key signature) handed to the browser"],
   ["bundles/meta-glasses/panel/routes.js", "the glasses stream proxy's peer bearer"],
+  ["servers/gateway/peer-project-lookup-client.js", "the pin converter's pair-key MAC (F1 PR2 T10): it dials only a peer's pinned_origin, through peerUrlAllowed, with no redirect"],
 ];
 
 /**

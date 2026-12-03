@@ -240,8 +240,10 @@ test("F2: the diff reports every field, and flags a changed security field with 
   assert.match(text, /[+-]\s*"sharing\/crow_send_message"/);
   assert.match(text, /-\s*"~\/a"/);
   assert.match(text, /^\s*\+\s*"\/"$/m);
-  assert.deepEqual([...SECURITY_FIELDS].filter((f) => !["tools", "permission_policy", "enabled", "project_id"].includes(f)).length, 14,
+  assert.deepEqual([...SECURITY_FIELDS].filter((f) => !["tools", "permission_policy", "enabled", "project_id"].includes(f)).length, 15,
     "the flagged list is the one the operator was promised");
+  // F1 §3.3 (T11): the pin that decides which project every row this bot syncs lands in.
+  assert.ok(SECURITY_FIELDS.includes("home_project_uuid"), "the home-project pin is an authority field");
 
   // A key that only the approved copy has is reported removed.
   const removed = approvedDiffLines(

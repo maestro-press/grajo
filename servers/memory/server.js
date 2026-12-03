@@ -28,6 +28,12 @@ import { summaryRecallClause, askerRank } from "./summary-recall.js";
 import { actorFromEnv, resolveCallActor } from "../research/actor.js";
 import { makeShareGate, scopePredicate, notFoundResult } from "../shared/project-share-scope.js";
 import { jsonObject } from "../shared/tool-schema-types.js";
+// F1 §3.5 (T13): the reserved `bot.` context namespace. PURE and frozen (no imports of its own), so
+// a bot-loadable server may read it: one helper decides the prefix a bot's new section gets and the
+// refusal an owner gets, and the sync door reads the same copy.
+import {
+  CONTEXT_CREATE_REFUSED, isBotContextKey, isBotOwnContextKey, planContextCreateKey,
+} from "../shared/sync-door-policy.js";
 import { isVoiceBotId } from "../shared/voice-bot.js";
 import { scheduleKind, reminderText, zoneFor, cronNext, cadenceMinutes, SCHEDULE_OWNERS, ONCE, REMINDER_PREFIX } from "../shared/schedule-core.js";
 import { parseWhen } from "../shared/schedule-words.js";
@@ -1005,6 +1011,33 @@ export function createMemoryServer(dbPath, options = {}) {
     return notOperatorCall(extra);
   }
 
+  // --- The reserved `bot.` context namespace (F1 §3.5, T13) ---
+  //
+  // A bot's context sections live under `bot.<hex(utf8(bot_id))>.` — the door's prefix, from the same
+  // frozen module. Two rules, both from ONE helper (`planContextCreateKey`):
+  //
+  //   - a NEW section a bot writes is prefixed with its own key prefix, and a key that carries the
+  //     reserved namespace but belongs to ANOTHER bot is refused (a bot may only write its own);
+  //   - an OWNER may not CREATE a `bot.`-prefixed key, while still being able to edit and delete one
+  //     (the section belongs to its bot; the owner may fix it or remove it).
+  //
+  // The base actor is the bot for a core-door mount and for a stdio child (the engine's actor env),
+  // and `resolveCallActor` keeps a per-call bot claim narrow, so both shapes are recognised here
+  // without widening anything.
+  function callerBotId(extra) {
+    const caller = resolveCallActor(baseActor, extra);
+    return caller && caller.kind === "bot" && typeof caller.id === "string" && caller.id !== "" ? caller.id : null;
+  }
+
+  /** A bot may not touch a section in the reserved namespace that is not its own (update/delete). */
+  function refusesOtherBotsSection(sectionKey, extra) {
+    const botId = callerBotId(extra);
+    if (!botId) return false;
+    return isBotContextKey(sectionKey) && !isBotOwnContextKey(sectionKey, botId);
+  }
+
+  const otherBotsSectionRefusal = () => ({ content: [{ type: "text", text: CONTEXT_CREATE_REFUSED.botOther }] });
+
   // --- Cross-Platform Context (crow.md) Tools ---
 
   server.tool(
@@ -1049,6 +1082,9 @@ export function createMemoryServer(dbPath, options = {}) {
       // Refused before any read: a bot (or a peer) changes nothing here, and no
       // sync entry is emitted for a writing_style write it may not make.
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
+      // A bot may edit its OWN reserved sections only: another bot's prefix is refused, while the
+      // owner may still edit any `bot.` section (delete of another bot's key is not a bot's call).
+      if (refusesOtherBotsSection(section_key, extra)) return otherBotsSectionRefusal();
 
       // The section a bot touches is its own project's, never the global one.
       const pass = await shareGate("crow_update_context_section", extra).check(project_id, { device_id });
@@ -1136,20 +1172,27 @@ export function createMemoryServer(dbPath, options = {}) {
     async ({ section_key, section_title, content, sort_order, device_id, project_id }, extra) => {
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
 
+      // The reserved `bot.` namespace: a bot's new key is prefixed with its OWN prefix, and an owner
+      // may not create one at all (both from the one frozen helper). Everything below uses the
+      // effective key, so the protected check, the INSERT, the emitted row and the answer agree.
+      const plan = planContextCreateKey(section_key, callerBotId(extra));
+      if (!plan.ok) return { content: [{ type: "text", text: plan.message }] };
+      const effectiveKey = plan.key;
+
       // A bot adds a section to its own project, never a global one.
       const pass = await shareGate("crow_add_context_section", extra).check(project_id, { device_id });
       if (pass.isError) return pass;
       const scopedProjectId = pass.projectId;
 
       // Protected sections can have scoped overrides but not new global entries
-      if (PROTECTED_SECTIONS.includes(section_key) && !device_id && scopedProjectId == null) {
-        return { content: [{ type: "text", text: `Cannot create section with protected key "${section_key}". Use crow_update_context_section to modify it.` }], isError: true };
+      if (PROTECTED_SECTIONS.includes(effectiveKey) && !device_id && scopedProjectId == null) {
+        return { content: [{ type: "text", text: `Cannot create section with protected key "${effectiveKey}". Use crow_update_context_section to modify it.` }], isError: true };
       }
 
       try {
         await db.execute({
           sql: "INSERT INTO crow_context (section_key, section_title, content, sort_order, device_id, project_id) VALUES (?, ?, ?, ?, ?, ?)",
-          args: [section_key, section_title, content, sort_order, device_id ?? null, scopedProjectId],
+          args: [effectiveKey, section_title, content, sort_order, device_id ?? null, scopedProjectId],
         });
         invalidateContextCache();
 
@@ -1160,7 +1203,7 @@ export function createMemoryServer(dbPath, options = {}) {
           if (buildCrowContextWireRow) {
             const { rows: emitRows } = await db.execute({
               sql: "SELECT * FROM crow_context WHERE section_key = ? AND device_id IS ? AND project_id IS ?",
-              args: [section_key, device_id ?? null, scopedProjectId],
+              args: [effectiveKey, device_id ?? null, scopedProjectId],
             });
             if (emitRows.length > 0) {
               const uuid = await crowContextProjectUuid(db, emitRows[0].project_id ?? null);
@@ -1171,12 +1214,12 @@ export function createMemoryServer(dbPath, options = {}) {
 
         const scope = [device_id ? `device: ${device_id}` : null, scopedProjectId != null ? `project: ${scopedProjectId}` : null].filter(Boolean).join(", ");
         const target = scope ? ` (${scope})` : "";
-        return { content: [{ type: "text", text: `Section "${section_key}"${target} added to crow.md.` }] };
+        return { content: [{ type: "text", text: `Section "${effectiveKey}"${target} added to crow.md.` }] };
       } catch (err) {
         if (err.message?.includes("UNIQUE")) {
           const scope = [device_id ? `device: ${device_id}` : null, scopedProjectId != null ? `project: ${scopedProjectId}` : null].filter(Boolean).join(", ");
           const target = scope ? ` (${scope})` : "";
-          return { content: [{ type: "text", text: `Section "${section_key}"${target} already exists. Use crow_update_context_section to modify it.` }] };
+          return { content: [{ type: "text", text: `Section "${effectiveKey}"${target} already exists. Use crow_update_context_section to modify it.` }] };
         }
         throw err;
       }
@@ -1241,6 +1284,8 @@ export function createMemoryServer(dbPath, options = {}) {
     },
     async ({ section_key, device_id, project_id }, extra) => {
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
+      // A bot deletes its OWN reserved sections only (see crow_update_context_section).
+      if (refusesOtherBotsSection(section_key, extra)) return otherBotsSectionRefusal();
 
       // A bot deletes its own project's override, never a global section.
       const pass = await shareGate("crow_delete_context_section", extra).check(project_id, { device_id });

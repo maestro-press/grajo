@@ -34,6 +34,7 @@ import { applyTrackerChoice, applyShowCards, trackerIsCustom } from "./tracker-c
 import { saveBasics, saveAbilities, saveSafety, saveAdvanced, applySatelliteOptin } from "./save-handlers.js";
 import { guardPolicyForSave } from "./policy-guard.js";
 import { writeBotDef, setBotEnabled } from "../../../../shared/bot-def-store.js";
+import { applyHomePin, discardHomePinQuestion, homePinNoticeCode } from "./home-pin.js";
 import { isVoiceBotId } from "../../../../shared/voice-bot.js";
 import { handleVoiceBotSave, handleVoiceBotPreset } from "./voice-bot-editor.js";
 import { ENGINE_CHANNELS } from "../../../bot-engine-status.js";
@@ -171,6 +172,12 @@ async function handleBoardOn(req, res, { db }) {
   // The column is authoritative (M3b). Like the Edit tab's board save, add no
   // JSON copy; an existing copy is kept in step with the column.
   if (!hadProjectKey) delete def.project_id;
+  // F1 §3.3 (T11): turning a board on can create or link a project, so the same write carries the
+  // home-project pin. This path must not stall on a peer lookup, so it only KEEPS a pin for an
+  // unchanged project and clears it otherwise; the converter's next pass (or the card) decides.
+  await applyHomePin(db, def, projectId, {
+    botId, previousProjectId: row.project_id, displayName: row.display_name, defer: true,
+  });
   // The same compare-and-swap the tab saves use: refuse a stale row. The values read above are
   // `expect*` — the store refuses unless they are still the row it verifies (round D, item F1).
   let r;
@@ -206,7 +213,7 @@ export function sanitizeBotId(raw) {
  * (voice-bot-editor.js). Every generic action is refused. */
 const VOICE_BOT_ACTIONS = new Set(["voice_bot_save", "voice_bot_preset"]);
 
-export async function handleBotBuilderPost(req, res, { db }) {
+export async function handleBotBuilderPost(req, res, { db, lookup } = {}) {
   const b = req.body || {};
   const action = b.action;
 
@@ -238,6 +245,7 @@ export async function handleBotBuilderPost(req, res, { db }) {
         "/dashboard/bot-builder?error=" + encodeURIComponent(t("botbuilder.createModelInvalid", reqLang(req)))
       );
     }
+    let createdPin = null;
     try {
       // M3b: project_id goes in the column, not the JSON. defaultDefinition
       // no longer includes it.
@@ -251,27 +259,40 @@ export async function handleBotBuilderPost(req, res, { db }) {
           "/dashboard/bot-builder?error=" + encodeURIComponent(fill(t("botbuilder.createExists", reqLang(req)), { id: botId }))
         );
       }
+      const newDef = defaultDefinition(botId, projectId, model);
+      // F1 §3.3 (T11): the home-project pin belongs to the owner's create, so the same write carries
+      // it — decided by the converter's own rule (never a bare read of a bot-writable uuid).
+      createdPin = await applyHomePin(db, newDef, projectId, {
+        botId, displayName: display, previousProjectId: null, lookup,
+      });
       await writeBotDef(db, {
         bot_id: botId,
         display_name: display,
-        definition: defaultDefinition(botId, projectId, model),
+        definition: newDef,
         project_id: projectId,
         enabled: 1,
         mode: "insert",
       });
     } catch (e) {
+      // A create that never happened leaves no question behind (a recorded pin review would otherwise
+      // ask the owner about a bot that is not there).
+      await discardHomePinQuestion(db, botId);
       return res.redirectAfterPost("/dashboard/bot-builder?error=" + encodeURIComponent(String(e.message || e)));
     }
     emitBotDefsChanged(botId);
     // Item 5 PR2 (spec §D4): land on the readiness checklist, not the raw AI tab.
-    return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=review&created=${encodeURIComponent(botId)}`);
+    // F1 §3.3 (T11): the home-project confirmation travels as an ENUM (`?pin=pinned|pending`), never
+    // as its own text: the panel composes a fixed notice from its own rows.
+    const createdPinCode = homePinNoticeCode(createdPin);
+    return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=review&created=${encodeURIComponent(botId)}`
+      + (createdPinCode ? "&pin=" + createdPinCode : ""));
   }
 
   // ---- guided-creation wizard final submit (Item 5 PR1, spec §D1) ----
   // PRG like every other action here; the intermediate wizard_step renders
   // happen in the panel handler (bot-builder.js), which has layout/lang.
   if (action === "wizard_create") {
-    return handleWizardCreate(req, res, { db, lang: reqLang(req) });
+    return handleWizardCreate(req, res, { db, lang: reqLang(req), lookup });
   }
 
   // ---- delete a bot (Item 5 PR2, spec §D5) — PRG; confirm page is a GET ----
@@ -625,7 +646,15 @@ export async function handleBotBuilderPost(req, res, { db }) {
           encodeURIComponent(fill(t("botbuilder.policyInvalid", lang), { reason: bad })));
       }
     }
+    // F1 §3.3 (T11): a save that MOVES the bot to another project decides the home pin again, with
+    // the converter's own rule (a peer that knows the new uuid sends it to the card instead).
+    let pinNote = null;
     try {
+      if (columnProjectIdUpdate !== undefined) {
+        pinNote = await applyHomePin(db, def, columnProjectIdUpdate, {
+          botId, previousProjectId: row.project_id, displayName: row.display_name, lookup,
+        });
+      }
       const newText = JSON.stringify(def);
       // Compare values, not text: a stored definition that is pretty-printed
       // (an import, a hand edit) is not rewritten by a save that changed nothing.
@@ -660,12 +689,16 @@ export async function handleBotBuilderPost(req, res, { db }) {
         expectProjectId: row.project_id ?? null,
       });
       if (Number(r && r.rowsAffected) === 0) {
+        // The row did not change, so a home-pin question recorded for it no longer applies.
+        if (pinNote) await discardHomePinQuestion(db, botId);
         return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=${backTab}&error=` +
           encodeURIComponent(t("botbuilder.staleForm", lang)));
       }
       await writeSatOptin();
       await runAfter();
     } catch (e) {
+      // Nothing was written, so nothing is waiting on the card either.
+      if (pinNote) await discardHomePinQuestion(db, botId);
       // An unverified row (a definition changed outside Crow) refuses with `BOT_DEF_UNVERIFIED`; the
       // route answers with its EXISTING "reload and try again" text — nothing new for the operator to
       // read (the `[bot-def]` log line says what to do), and the refusal cannot be mistaken for a save.
@@ -673,7 +706,13 @@ export async function handleBotBuilderPost(req, res, { db }) {
       return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=${backTab}&error=` + encodeURIComponent(msg));
     }
     emitBotDefsChanged(botId);
-    return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=${backTab}&saved=1${extraQ}`);
+    // F1 §3.3 (T11): after a project change the confirmation says whether the home project was
+    // pinned or is waiting on the card. Only the ENUM travels (`?pin=pinned|pending`); the panel
+    // composes the sentence from its own rows, so a crafted query string can never become Crow's
+    // own notice.
+    const pinCode = homePinNoticeCode(pinNote);
+    const pinQ = pinCode ? "&pin=" + pinCode : "";
+    return res.redirectAfterPost(`/dashboard/bot-builder?bot=${encodeURIComponent(botId)}&tab=${backTab}&saved=1${extraQ}${pinQ}`);
   }
 
   if (action === "regen_mcp") {

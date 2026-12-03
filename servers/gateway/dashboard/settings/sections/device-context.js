@@ -4,6 +4,7 @@
 
 import { escapeHtml, badge, dataTable } from "../../shared/components.js";
 import { t } from "../../shared/i18n.js";
+import { contextRefusedNotice, contextRefusedRedirect, isReservedContextCreate } from "../../shared/context-create-guard.js";
 
 export default {
   id: "device-context",
@@ -17,7 +18,8 @@ export default {
     return deviceId || "Not set";
   },
 
-  async render({ db, lang }) {
+  async render({ db, lang, req }) {
+    const refusal = contextRefusedNotice(req, lang);
     const currentDeviceId = process.env.CROW_DEVICE_ID || "";
     const contextSections = await db.execute({
       sql: "SELECT id, section_key, section_title, device_id, enabled FROM crow_context ORDER BY sort_order, section_key",
@@ -56,6 +58,7 @@ export default {
       : `<span style="color:var(--crow-text-muted)">${t("settings.notSetDevice", lang)}</span>`;
 
     return `
+      ${refusal}
       <div style="margin-bottom:1rem">
         <span style="color:var(--crow-text-muted);font-size:0.85rem">${t("settings.deviceId", lang)}</span> ${deviceLabel}
       </div>
@@ -72,7 +75,14 @@ export default {
       </p>`;
   },
 
-  async handleAction() {
-    return false;
+  /**
+   * This view creates nothing: a device override is written through
+   * `crow_add_context_section` with a `device_id`. A POST that names a CREATE of a reserved `bot.`
+   * key is refused here all the same — the shared guard holds the rule (F1 §3.5, T13).
+   */
+  async handleAction({ req, res, action }) {
+    if (!isReservedContextCreate(req, action)) return false;
+    try { res.redirectAfterPost(contextRefusedRedirect("device-context")); } catch { res.redirect(contextRefusedRedirect("device-context")); }
+    return true;
   },
 };

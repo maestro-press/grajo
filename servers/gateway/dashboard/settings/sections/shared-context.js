@@ -10,6 +10,7 @@
 
 import { escapeHtml } from "../../shared/components.js";
 import { t } from "../../shared/i18n.js";
+import { contextRefusedNotice, contextRefusedRedirect, isReservedContextCreate } from "../../shared/context-create-guard.js";
 
 export default {
   id: "shared-context",
@@ -27,7 +28,8 @@ export default {
     }
   },
 
-  async render({ db, lang = "en" }) {
+  async render({ db, lang = "en", req }) {
+    const refusal = contextRefusedNotice(req, lang);
     const { rows } = await db.execute({
       sql: `SELECT id, section_key, section_title, sort_order, device_id, project_id, content
             FROM crow_context ORDER BY sort_order, section_key`,
@@ -60,6 +62,7 @@ export default {
     };
 
     return `
+    ${refusal}
     <div style="margin-bottom:1rem;font-size:0.85rem;color:var(--crow-text-muted)">
       Behavioral context (crow.md sections) the AI sees at session start. Global sections replicate
       across all paired instances. Device-scoped or project-scoped overrides stay local. Edit via
@@ -74,5 +77,17 @@ export default {
       ${scopedSections.map(fmtSection).join("")}
     ` : ""}
     `;
+  },
+
+  /**
+   * This view creates nothing (context sections are written through the `crow_add_context_section`
+   * tool). A POST that names a CREATE of a reserved `bot.` key is still answered here — refused in
+   * the one shared place that holds the rule — so the namespace cannot be created from the
+   * dashboard, by a future form or a hand-made POST (F1 §3.5, T13).
+   */
+  async handleAction({ req, res, action }) {
+    if (!isReservedContextCreate(req, action)) return false;
+    try { res.redirectAfterPost(contextRefusedRedirect("shared-context")); } catch { res.redirect(contextRefusedRedirect("shared-context")); }
+    return true;
   },
 };

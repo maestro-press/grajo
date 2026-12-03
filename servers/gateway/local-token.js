@@ -757,6 +757,23 @@ export const MEMORY_BOT_TOKEN = pathScopedToken({ name: "memory-bot", hashKey: "
 const MEMORY_BOT_PATH_RE = /^\/memory-bot\/(?:mcp|sse|messages)$/;
 export const PROJECTS_BOT_TOKEN = pathScopedToken({ name: "projects-bot", hashKey: "mcp_projects_bot_token_hash", createdKey: "mcp_projects_bot_token_created" });
 const PROJECTS_BOT_PATH_RE = /^\/projects-bot\/(?:mcp|sse|messages)$/;
+
+// Bot sync door (F1 §3.1, PR2 T9): the bots' token for `POST /sync-bot/enqueue` ONLY — the one route
+// a contained bot's write reaches a peer through, without ever holding K_sync. It is NOT an MCP mount
+// and NOT an MCP transport path, so `localTokenAuthMiddleware` never consults it (its path match is
+// the `/mcp|/sse|/messages` shape); the route itself validates it, exactly as the peer relay route
+// validates its own token. Same family shape as the door tokens above: <crowHome>/secrets/sync-bot-token,
+// 0600 in the 0700 dir the pi sandbox masks, rotated at every boot (a bot's config is rebuilt every
+// turn). On that path it proves only "a bot's config", never who: the door also requires a signed
+// `sync` actor (scripts/pi-bots/actor-sig.mjs) and a VERIFIED, enabled, pinned bot definition, so a
+// token alone enqueues nothing. The raw value is read by the bot catalog
+// (scripts/pi-bots/crow-server-catalog.mjs) when it mints the door block.
+//
+// The path is EXACT (F1 §3.1): the design's `^/sync-bot/enqueue$` has no room for a child path, a
+// second mount or a trailing slash, and a request Express routed non-strictly to the trailing-slash
+// spelling therefore fails this check and is refused.
+export const SYNC_BOT_TOKEN = pathScopedToken({ name: "sync-bot", hashKey: "mcp_sync_bot_token_hash", createdKey: "mcp_sync_bot_token_created" });
+export const SYNC_BOT_PATH_RE = /^\/sync-bot\/enqueue$/;
 // The add-on broker door (D3b): one mount per add-on id, so the path carries the id.
 export const ADDON_BOT_TOKEN = pathScopedToken({ name: "addon-bot", hashKey: "mcp_addon_bot_token_hash", createdKey: "mcp_addon_bot_token_created" });
 export const ADDON_BOT_PATH_RE = /^\/addon-bot\/[a-z0-9-]{1,64}\/(?:mcp|sse|messages)$/;

@@ -49,6 +49,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCHEMA_GENERATION } from "../../servers/shared/schema-version.js";
+import { isBotContextKey } from "../../servers/shared/sync-door-policy.js";
 import { maybeInstallHostOutboxSeal, setOutboxHighWaterSealed } from "../../servers/shared/sync-outbox-seam.js";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -189,7 +190,13 @@ export const IMPORT_SPECS = [
   {
     // Already synced; keyed by (section_key, device_id, project_id) — the four
     // partial unique indexes. Crow's section always wins.
+    //
+    // A `bot.`-prefixed section is the ONE key this import refuses to create (F1 §3.5, T13): that
+    // namespace belongs to this instance's bots (the sync door's reserved prefix), and an import is
+    // an owner surface. The row is not dropped silently — a filtered row is counted and copied to
+    // the extract like every other filtered row.
     table: "crow_context", group: "core", pk: "id", idPolicy: "keep-if-free",
+    where: (row) => !isBotContextKey(row.section_key),
     dedupe: [{ cols: ["section_key", "device_id", "project_id"] }],
     fks: { project_id: fk("project_spaces", "skip") },
     syncKey: ["section_key", "device_id", "project_id"],

@@ -22,7 +22,7 @@ import { mountMcpServer } from "../routes/mcp.js";
 import { enforcePeerExposure } from "../peer-exposure.js";
 import { connectedServers } from "../proxy.js";
 import { createBoardMcpServer } from "../board-mcp.js";
-import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
+import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, SYNC_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
 import { peerRelayRouter } from "../routes/peer-relay.js";
 import { addonDoorsRouter } from "../routes/addon-doors.js";
 import { actorSignRouter } from "../routes/actor-sign.js";
@@ -32,6 +32,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { mailEnabled } from "../mail/flag.js";
 import { addonBrokerFlagOn } from "../../shared/addon-broker-flag.js";
+import { coreDoorsFlagOn } from "../../shared/core-doors-flag.js";
 import { createNotification } from "../../shared/notifications.js";
 import { keptSkillNotification } from "../bundle-skill-sync.js";
 import { startOutboxDrain } from "../../sharing/sync-outbox-drain.js";
@@ -94,16 +95,21 @@ export async function rotateCloudDoorTokenAtBoot({
  * Boot step: rotate every loopback-mount family token (pathScopedToken), each
  * with its own DB client. A failed rotation has already deleted that family's
  * stored hash (fail closed: not even the previous boot's token validates), so
- * the log says the family is off until the next boot. Never throws. The add-on broker
- * door's token is rotated (and written) only when its instance flag is on: with the flag off
- * the door is not mounted, so no token file is made for it.
+ * the log says the family is off until the next boot. Two families are rotated
+ * (and written) only when THEIR instance flag is on: the add-on broker door's
+ * token when `CROW_BOT_ADDON_BROKER` is (with the flag off that door is not
+ * mounted, so no token file is made for it), and the bot sync door's when
+ * `CROW_BOT_CORE_DOORS` is (it is mounted under that same flag, so a minted
+ * `secrets/sync-bot-token` with the flag off would only point a bot's block at
+ * a path the gateway does not serve).
  */
 export async function rotateFamilyTokensAtBoot({
   createDb = createDbClient, log = console, env = process.env,
-  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
+  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [SYNC_BOT_TOKEN, "sync-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
 } = {}) {
   for (const [tok, label] of tokens) {
     if (tok === ADDON_BOT_TOKEN && !addonBrokerFlagOn(env)) continue;
+    if (tok === SYNC_BOT_TOKEN && !coreDoorsFlagOn(env)) continue;
     try {
       const tokenDb = createDb();
       try {
@@ -533,6 +539,24 @@ export async function mountMcpServers(app, deps) {
     console.log("[gateway] core bot doors mounted at /memory-bot/mcp and /projects-bot/mcp");
   } catch (err) {
     console.warn(`[gateway] core bot doors skipped: ${err.message}`);
+  }
+
+  // The bot sync door (F1 §3.1, PR2 T12): `POST /sync-bot/enqueue`, the ONE path a contained bot's
+  // memory or Ramble write reaches a paired peer through — a sandboxed writer holds no K_sync, so its
+  // own `emitOrQueue` writes nothing. A plain JSON route (not an MCP mount), behind the `sync`
+  // token family, a signed `sync` actor and a verified, enabled, pinned definition; the route
+  // re-reads the live row and emits it (routes/sync-bot-door.js). Mounted under the SAME instance
+  // flag as the core doors — no separate switch: a bot reaches this door only when the bot-side
+  // doors are rolled out at all, and the door's own per-bot checks decide the rest. A failure never
+  // blocks boot.
+  try {
+    const { coreDoorsFlagOn } = await import("../../shared/core-doors-flag.js");
+    if (!coreDoorsFlagOn()) throw new Error("the core-doors flag is off");
+    const { syncBotDoorRouter, SYNC_BOT_DOOR_PATH } = await import("../routes/sync-bot-door.js");
+    app.use(syncBotDoorRouter({ createDbClient, getSyncManager: () => syncManager }));
+    console.log(`[gateway] bot sync door mounted at ${SYNC_BOT_DOOR_PATH}`);
+  } catch (err) {
+    console.warn(`[gateway] bot sync door skipped: ${err.message}`);
   }
 
   // Add-on broker door (design D3b): /addon-bot/:id/mcp, ONE installed add-on served to a contained bot

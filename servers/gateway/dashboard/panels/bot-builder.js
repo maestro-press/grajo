@@ -18,6 +18,8 @@ import { renderDeleteConfirm } from "./bot-builder/delete-bot.js";
 import { isFingerprint } from "../../../shared/bot-git/host-keys.js";
 import { renderVoiceBotEditor, VOICE_ERROR_KEYS } from "./bot-builder/voice-bot-editor.js";
 import { isVoiceBotId } from "../../../shared/voice-bot.js";
+import { HOME_PROJECT_UUID_KEY, homePinOf } from "../../../shared/bot-home-pin.js";
+import { homePinConfirmation } from "./bot-builder/home-pin.js";
 
 const PAGE_CSS = botBuilderStyles();
 
@@ -98,6 +100,59 @@ function deletedGitNote(q, lang) {
   return " " + escapeHtml(fill(t("botbuilder.delGitKeyNotice", lang), { fp }));
 }
 
+/** The two `?pin=` codes the save handlers may send; anything else renders nothing. */
+const PIN_NOTICE_CODES = Object.freeze({ pinned: true, pending: true });
+
+/**
+ * The save confirmation's home-project pin line, keyed by an ENUM (`?pin=pinned|pending`).
+ *
+ * The query string is attacker-controlled, so it is NEVER rendered: a crafted link could otherwise
+ * put an arbitrary sentence in Crow's own status notice. Only the enum is read, and the project's
+ * name and the pinned uuid come from this instance's own rows (read here, escaped here). The same
+ * sentence composer the save handlers use (`homePinConfirmation`) fills the i18n text.
+ *
+ * Exported for the test that pins the enum rule.
+ *
+ * @returns {Promise<string>} the notice's HTML, or "" when there is nothing to say
+ */
+export async function pinNoticeHtml(q, db, lang) {
+  const code = typeof q?.pin === "string" ? q.pin : "";
+  if (!Object.hasOwn(PIN_NOTICE_CODES, code)) return "";
+  const botId = typeof q?.bot === "string" ? q.bot : "";
+  if (!botId) return "";
+
+  let row = null;
+  try {
+    const { rows } = await db.execute({ sql: "SELECT definition, project_id FROM pi_bot_defs WHERE bot_id = ?", args: [botId] });
+    row = rows?.[0] || null;
+  } catch { row = null; }
+
+  let projectName = "";
+  if (row && row.project_id != null) {
+    try {
+      const { rows } = await db.execute({ sql: "SELECT name FROM project_spaces WHERE id = ?", args: [Number(row.project_id)] });
+      projectName = rows?.[0]?.name ? String(rows[0].name).slice(0, 120) : "";
+    } catch { projectName = ""; }
+  }
+
+  let text = null;
+  if (code === "pending") {
+    if (!projectName) return "";
+    text = homePinConfirmation({ action: "review", project_name: projectName }, lang);
+  } else {
+    let uuid = null;
+    try {
+      const def = row ? JSON.parse(String(row.definition || "{}")) : null;
+      uuid = homePinOf({ [HOME_PROJECT_UUID_KEY]: def?.[HOME_PROJECT_UUID_KEY] });
+    } catch { uuid = null; }
+    text = uuid && projectName
+      ? homePinConfirmation({ uuid, project_name: projectName }, lang)
+      : t("fixit.flash.botHomePinned", lang);
+  }
+  if (!text) return "";
+  return `<p class="btb-notice-ok" role="status">${escapeHtml(text.slice(0, 400))}</p>`;
+}
+
 export default {
   id: "bot-builder",
   name: "Bot Builder",
@@ -145,7 +200,10 @@ export default {
     const warnNotice = warnValues(q.warn).map((w) =>
       w === "bot_runtime_off" ? botRuntimeOffBanner(lang)
         : `<p class="btb-notice-warn">${escapeHtml(w)}</p>`).join("");
-    const notice = runtimeBanner + baseNotice + warnNotice;
+    // F1 §3.3 (T11): the save confirmation's home-project pin line, keyed by an ENUM and composed
+    // from this instance's own rows (see pinNoticeHtml) — never from the reflected query value.
+    const pinNotice = await pinNoticeHtml(q, db, lang);
+    const notice = runtimeBanner + baseNotice + pinNotice + warnNotice;
 
     // ---- guided-creation wizard (Item 5 PR1, spec §D1) ----
     // GET ?new=1 renders step 0 fresh. POST action="wizard_step" renders the

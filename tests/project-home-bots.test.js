@@ -245,7 +245,9 @@ test("a non-Perch bot is listed after the wizard create and after a move", async
     model: "fwprov/m1", gw_type: "none", project: String(P.empty),
   });
   assert.equal(made.status, 303);
-  assert.equal(made.location, "/dashboard/bot-builder?bot=plain-made&tab=review&created=plain-made");
+  // The save confirmation carries only the ENUM (F1 §3.3): the panel composes the sentence (the
+  // project name and the uuid) from its own rows, so the query string is never reflected into it.
+  assert.equal(made.location, "/dashboard/bot-builder?bot=plain-made&tab=review&created=plain-made&pin=pinned");
   assert.equal((await dbRow("plain-made")).project_id, P.empty);
   assert.deepEqual(editIds((await get("/dashboard/project/empty")).body), ["plain-made"], "the wizard's no-channel bot is listed");
 

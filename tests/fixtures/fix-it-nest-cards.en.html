@@ -1,4 +1,24 @@
 <div class="nest-fixits" style="margin:0 1rem 1rem" aria-label="Things Crow noticed"><div class="nest-fixit-card" style="border:1px solid var(--crow-border,#2222);border-left:3px solid var(--crow-warning,#e0a000);border-radius:8px;padding:0.8rem 1rem;margin-bottom:0.6rem;background:var(--crow-surface,rgba(255,255,255,0.02))">
+      <div style="font-weight:600;margin-bottom:0.2rem">Heron needs a home project pinned </div>
+      <div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">Crow will not send this bot's memories and notes to your other Crows until its home project is pinned, and it needs your confirmation first.</div>
+      <div class="fixit-sync-body"><div class="fixit-homepin" data-home-pin="heron" data-home-pin-reason="peer-knows">
+      <p class="fixit-homepin-line">Here, this uuid is &#39;Maple&#39;.</p>
+      <p class="fixit-homepin-uuid"><code>Project uuid: 33333333333333333333333333333333</code></p>
+      <ul class="fixit-homepin-peers"><li>On Bravo, this uuid is &#39;Old Maple&#39;.</li></ul>
+      
+      <div class="fixit-homepin-actions"><form method="POST" action="/dashboard/fix-it/action" class="fixit-homepin-form"><input type="hidden" name="_csrf" value="tok"><input type="hidden" name="action" value="bot-home-pin"><input type="hidden" name="op" value="pin"><input type="hidden" name="bot" value="heron"><input type="hidden" name="return" value="nest"><button type="submit" class="btn btn-secondary">Pin</button></form></div>
+    </div></div>
+      <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
+        
+        <form method="POST" action="/dashboard/fix-it/action" style="display:inline">
+          <input type="hidden" name="_csrf" value="tok">
+          <input type="hidden" name="action" value="dismiss">
+          <input type="hidden" name="item_id" value="20">
+          <button type="submit" class="btn btn-text" style="background:none;border:none;color:var(--crow-text-muted);cursor:pointer">Not now</button>
+        </form>
+      </div>
+      
+    </div><div class="nest-fixit-card" style="border:1px solid var(--crow-border,#2222);border-left:3px solid var(--crow-warning,#e0a000);border-radius:8px;padding:0.8rem 1rem;margin-bottom:0.6rem;background:var(--crow-surface,rgba(255,255,255,0.02))">
       <div style="font-weight:600;margin-bottom:0.2rem">Some sync changes are waiting for you </div>
       <div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">Crow did not send these changes to your other Crows because it could not check who wrote them. Nothing was changed anywhere else. Review one to send it, or discard it. 1 waiting: 0 from before the update, 1 after it.</div>
       <div class="fixit-sync-body"><section class="fixit-sync-class" data-sync-held-class="post-window">

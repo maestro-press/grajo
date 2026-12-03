@@ -818,6 +818,37 @@ test("funnel: the Artifacts upload PUT leg is never funnel-exposed", async () =>
   }
 });
 
+// F1 PR2 (T10): the peer project-lookup route answers a paired peer its own project names — a read
+// that names the owner's projects. It authenticates a pair-key MAC only, and it is never public.
+test("rejectFunneled middleware: the peer project-lookup route is never funnel-exposed", async () => {
+  const path = "/instance-sync/project-lookup";
+  assert.equal(runFunnelMw(path).statusCode, 403, "the Funnel header is refused");
+  assert.equal(runFunnelMw(path, { funnel: false }).nexted, true, "without the header the route's own MAC check decides");
+  const { isFunnelPublicPath, PUBLIC_FUNNEL_PREFIXES } = await import("../servers/gateway/funnel.js");
+  assert.equal(isFunnelPublicPath(path), false);
+  assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => path.startsWith(p)), "not in the public allowlist by any spelling");
+  // A POST (the route's only method) is refused by the same middleware, before a body is read.
+  const server = await startTestApp();
+  try {
+    const r = await request(server.address().port, path, { "tailscale-funnel-request": "?1", "content-type": "application/json" },
+      { method: "POST", body: JSON.stringify({ requester_id: "inst-alpha-0001" }) });
+    assert.equal(r.status, 403, `expected 403 on POST ${path}, got ${r.status}`);
+  } finally {
+    server.close();
+  }
+});
+
+// The bot sync door (F1 §3.1, T9/T12): `POST /sync-bot/enqueue` is a bot door, never a public path.
+test("funnel: the bot sync door path is never funnel-exposed", async () => {
+  for (const p of ["/sync-bot/enqueue", "/sync-bot/enqueue/", "/sync-bot/"]) {
+    assert.equal(runFunnelMw(p).statusCode, 403, p);
+    assert.equal(runFunnelMw(p, { funnel: false }).nexted, true, `${p} without the Funnel header passes this layer`);
+  }
+  const { isFunnelPublicPath, PUBLIC_FUNNEL_PREFIXES } = await import("../servers/gateway/funnel.js");
+  assert.equal(isFunnelPublicPath("/sync-bot/enqueue"), false);
+  assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => "/sync-bot/enqueue".startsWith(p)));
+});
+
 test("funnel: public prefixes pass, lookalike paths are rejected", () => {
   assert.equal(runFunnelMw("/blog").nexted, true);
   assert.equal(runFunnelMw("/blog/feed.xml").nexted, true);

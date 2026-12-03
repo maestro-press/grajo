@@ -405,9 +405,16 @@ test("wizard files the bot on an owned project", async () => {
     action: "wizard_create", nav: "create",
     tpl: "discord-qa", display_name: "Filed Bot", bot_id: "filed-bot", model: "prov/m1", gw_type: "none", project: String(pid),
   } }, res, { db, lang: "en" });
-  assert.equal(res.redirected, "/dashboard/bot-builder?bot=filed-bot&tab=review&created=filed-bot", "no warning");
+  const pinUuid = (await db.execute({ sql: "SELECT uuid FROM project_spaces WHERE id=?", args: [pid] })).rows[0].uuid;
+  // F1 §3.3: the confirmation carries only the ENUM. The panel composes the sentence (project name
+  // and uuid) from its own rows, so the query string is never reflected into the page.
+  assert.equal(res.redirected, `/dashboard/bot-builder?bot=filed-bot&tab=review&created=filed-bot&pin=pinned`,
+    "the save confirmation is the pinned enum");
+  assert.ok(pinUuid, "the created bot is pinned to the project's own uuid");
   const row = (await db.execute({ sql: "SELECT definition, project_id FROM pi_bot_defs WHERE bot_id='filed-bot'", args: [] })).rows[0];
   assert.equal(Number(row.project_id), pid, "the column holds the project");
+  const filed = JSON.parse(row.definition);
+  assert.equal(filed.home_project_uuid, pinUuid, "the owner's create pins the project's uuid");
   const def = JSON.parse(row.definition);
   assert.equal(def.tracker_config.type, "kanban", "filed as a kanban board, whatever the template said");
   assert.equal(def.tracker_config.project_id, undefined);

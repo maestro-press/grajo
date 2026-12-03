@@ -1136,6 +1136,15 @@ app.use(instanceAuthMiddleware(createDbClient()));
 // so req.instanceAuth is populated; under /audio → Funnel-blocked.
 import audioProxyRouter from "./routes/audio-proxy.js";
 app.use(audioProxyRouter({ createDbClient }));
+// F1 PR2 (T10): the read-only peer project lookup — `POST /instance-sync/project-lookup`, the one
+// question a paired Crow asks another before it pins a bot's home project (routes/project-lookup.js).
+// Mounted right after instanceAuthMiddleware so it can be told apart from it: this route reads NO
+// bearer and never consults crow_instances — its only caller authentication is the pair's HMAC under
+// secrets/peer-tokens.json, because crow.db is bot-writable and instanceAuthMiddleware's verifier
+// lives there. It refuses a relayed socket and a Funnel request itself, and the Funnel middleware
+// above refuses it too (the path is not public).
+import { projectLookupRouter } from "./routes/project-lookup.js";
+app.use(projectLookupRouter({ createDbClient }));
 // F6c-2: local MCP token verifier. Runs AFTER instance auth (which wins) and
 // BEFORE OAuth. Sets req.localTokenAuth for a valid static token; the MCP
 // routes' skipAuthForInstance turns that into full local-operator access.

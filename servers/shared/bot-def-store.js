@@ -105,6 +105,16 @@
  * as they always did — `tests/bot-def-single-writer.test.js` lists those sites, and the gateway's
  * own copies of the same decisions are the verified ones. Giving a child the key would hand it
  * exactly what this module exists to withhold.
+ *
+ * OWNER-ONLY AUTHORITY KEYS INSIDE THE DEFINITION. A few definition keys carry authority and are
+ * written only by an OWNER's own action (never by a paired peer, never by a bot's own tools):
+ * `contain_net`, `core_doors`, `addon_broker`/`addon_grants`, and `home_project_uuid` (F1 §3.3, the
+ * home project the sync door puts on the wire — `servers/shared/bot-home-pin.js`,
+ * `servers/gateway/boot/bot-home-pin.js`). Nothing special happens to them HERE: the definition is
+ * signed whole, so a partial writer (a tab save, a toggle, a peer patch, a backfill) keeps every key
+ * it did not touch, and `scripts/cli/bot-def-reapprove.mjs --show` flags each one. The two ways they
+ * can move are an owner full-form save (`ownerFullReplace`, which replaces the whole document) and
+ * the writer that owns that key.
  */
 import {
   macBotDef, canonicalBotDef, canonicalDefinitionText, verifyBotDef, verifyBotDefSync,

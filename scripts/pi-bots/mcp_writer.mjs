@@ -50,7 +50,16 @@ import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonK
 import { isStorageEnvConsumer } from "../../servers/gateway/addon-env.js";
 import { mcpConfigDelivery } from "./mcp-delivery.mjs";
 import { applyActorEnv, actorEnvFor } from "./actor-env.mjs";
-import { signMailDraftActor, signReportPickupActor } from "./actor-sig.mjs";
+import { signMailDraftActor, signReportPickupActor, signSyncActor } from "./actor-sig.mjs";
+// The sync door is mounted only while `CROW_BOT_CORE_DOORS` is on (boot/mcp-mounts.js), so its block
+// is minted only then too: a block naming a path the gateway does not serve would be a dead door.
+import { coreDoorsFlagOn } from "../../servers/shared/core-doors-flag.js";
+// F1 §3.6 (T14): the door's three env names, its one path, and the two servers allowed to carry
+// them. Pure and frozen, and the SAME copy the gateway's door and `servers/shared/sync-emit.js`
+// read, so the minting side and the reading side can never disagree.
+import {
+  SYNC_DOOR_ENV, SYNC_DOOR_ENV_NAMES, SYNC_DOOR_PATH, SYNC_DOOR_SERVERS, withoutSyncDoorEnv,
+} from "../../servers/shared/sync-door-policy.js";
 // Task 2.2: the ONLY place on the bot-config path that unseals — and only for an fd turn.
 // readAddonSecretsSync is all-or-throw (a name with no active row is ROWS_MISSING), so it is
 // never handed another add-on's shared names: those are read through their OWN entry.
@@ -597,6 +606,85 @@ function stripActorEnv(mcpServers) {
     if (Object.keys(env).length === Object.keys(block.env).length) continue;
     mcpServers[name] = { ...block, env };
   }
+}
+
+// ---- F1 §3.6 (T14): the bot sync door's env, on a policy server's stdio block ----
+//
+// A contained bot's stdio `crow-memory` child has no `secrets/`, so it cannot seal an
+// outbox row (`servers/shared/sync-emit.js`: no seal, no row). The engine therefore hands it the
+// door: the URL of THIS instance's own `/sync-bot/enqueue`, this boot's `secrets/sync-bot-token`, and
+// the signed `sync` actor over (bot, thread, gateway). The child POSTs `{table, op, key}`; the
+// gateway re-reads the live row and emits that. (`ramble` is NOT a policy server: no Ramble table is
+// served by the door, so a Ramble block carries none of these names and its writes stay local.)
+//
+// The precedent is the existing door blocks (`sharingBotBlock`, `reportsBlock`, the core doors): the
+// token is read HERE, outside the sandbox, from `<CROW_HOME>/secrets` — the 0700 dir the pi sandbox
+// masks — and it travels only inside the per-turn config the engine builds and hands to pi, exactly
+// as those blocks carry their own door tokens. Nothing is ever written into the bot's world root.
+// `sharingBotBlock`'s rule is the other half: a block is emitted only when it can be COMPLETE (the
+// token file exists, the caller named a bot, this process holds the per-boot actor key or a
+// presigned tuple). An incomplete one would only be refused at the door after a spawn.
+
+/** The door's env for one bot turn, or null when a complete block cannot be minted. */
+function syncDoorEnvFor(crowHome, { botId, threadId, gatewayType, port } = {}) {
+  if (botId == null || String(botId).trim() === "") return null;
+  let token;
+  try {
+    token = readFileSync(join(crowHome, "secrets", "sync-bot-token"), "utf8").trim();
+  } catch {
+    return null;
+  }
+  if (!token) return null;
+  const sig = signSyncActor({ botId: String(botId), threadId, gatewayType });
+  // No key in this process (a GUI/CLI build for a validation): an unsigned actor would be refused at
+  // the door, so it is not emitted at all.
+  if (!sig) return null;
+  const gatewayPort = port || process.env.CROW_GATEWAY_PORT || 3001;
+  const actor = { kind: "sync", id: String(botId), sig };
+  if (threadId) actor.thread = String(threadId);
+  if (gatewayType) actor.gateway = String(gatewayType);
+  return {
+    [SYNC_DOOR_ENV.URL]: `http://127.0.0.1:${gatewayPort}${SYNC_DOOR_PATH}`,
+    [SYNC_DOOR_ENV.TOKEN]: token,
+    [SYNC_DOOR_ENV.ACTOR]: JSON.stringify(actor),
+  };
+}
+
+/**
+ * Put the door's three names on a bot turn's POLICY server only (`SYNC_DOOR_SERVERS`: crow-memory —
+ * the door serves no Ramble table, so a Ramble block gets none of them), and strip them from EVERY
+ * other block — whatever its source (a canonical copy, an add-on
+ * entry) — and from every owner spawn (`botId` absent). A `{url, headers}` door block spawns no child
+ * of ours and is left alone; a disabled block is not in the config at all.
+ *
+ * Gate (e): none of this happens while `CROW_BOT_CORE_DOORS` is off. The gateway mounts
+ * `/sync-bot/enqueue` under that flag and rotates `secrets/sync-bot-token` under it too, so a minted
+ * block with the flag off would carry a stale token and a path the gateway does not serve. The
+ * names are still STRIPPED either way.
+ *
+ * Exported so a test can judge it without spawning, and so a caller that assembles its own config can
+ * apply the same rule.
+ * @param {Record<string, object>} mcpServers mutated in place (each changed block is replaced)
+ * @returns {Record<string, object>} the same map
+ */
+export function applySyncDoorEnv(mcpServers, { crowHome, botId, threadId, gatewayType, port, env } = {}) {
+  if (!mcpServers || typeof mcpServers !== "object") return mcpServers;
+  const doorEnv = typeof crowHome === "string" && crowHome !== "" && coreDoorsFlagOn(env || process.env)
+    ? syncDoorEnvFor(crowHome, { botId, threadId, gatewayType, port })
+    : null;
+  for (const [name, block] of Object.entries(mcpServers)) {
+    if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+    const env = block.env && typeof block.env === "object" ? block.env : undefined;
+    const stripped = env ? withoutSyncDoorEnv(env) : env;
+    const eligible = doorEnv && SYNC_DOOR_SERVERS.includes(name)
+      && typeof block.command === "string" && !block.url && block.disabled !== true;
+    if (eligible) {
+      mcpServers[name] = { ...block, env: { ...stripped, ...doorEnv } };
+      continue;
+    }
+    if (stripped !== env) mcpServers[name] = { ...block, env: stripped };
+  }
+  return mcpServers;
 }
 
 // ---- A5: extension addon servers -> minted per-bot pi blocks ---------------
@@ -1444,6 +1532,15 @@ function writeBotMcpPass(def, opts, doorsOn) {
     if (sharedStorageIds.includes(name)) continue; // decided above (hydrated, or off with a warning)
     block.env = { ...block.env, [STORAGE_FROM_HOST_ENV]: "0" };
   }
+  // ---- F1 §3.6 (T14): the bot sync door, on a policy server's stdio block ----
+  // After every env source has been settled (catalog, canonical, add-on, keychain hydration, the
+  // storage marker) and BEFORE the pinned reviewed integrations below, which judge a block's env by
+  // an exact allow-set: the door names go only to `SYNC_DOOR_SERVERS`, and are stripped from every
+  // other block (and from every owner spawn) here.
+  applySyncDoorEnv(built.json.mcpServers, {
+    crowHome, botId: opts.botId, threadId: opts.threadId, gatewayType: opts.gatewayType, port: opts.gatewayPort,
+    env: opts.env || process.env,
+  });
   // ---- pinned reviewed integrations (brave-search): check the root-owned install, pin the env ----
   // Last, so the env it pins is the env the child gets. A failed check leaves the block out
   // (pinNoDbIntegrations); the names it blanks include every npm_config_* name pi could inherit

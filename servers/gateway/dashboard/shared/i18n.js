@@ -3815,6 +3815,12 @@ export const translations = {
   "settings.section.syncConflicts": { en: "Sync Conflicts", es: "Conflictos de sincronización" },
   "settings.section.auditLog": { en: "Cross-Host Audit", es: "Auditoría entre hosts" },
   "settings.section.sharedContext": { en: "Shared Context (crow.md)", es: "Contexto compartido (crow.md)" },
+  // F1 (T13): the owner cannot create a `bot.`-prefixed context section. A bot's section belongs to
+  // that bot; the owner may still edit or delete one (the message says where to go instead).
+  "settings.contextBotKeyRefused": {
+    en: "Section keys starting with \"bot.\" belong to bots, so Crow will not create one from here. Create the section without that prefix, or ask the bot to add it.",
+    es: "Las claves de sección que empiezan por \"bot.\" pertenecen a los bots, así que Crow no va a crear ninguna desde aquí. Crea la sección sin ese prefijo o pídele al bot que la añada.",
+  },
   "settings.section.tts": { en: "Text-to-Speech", es: "Texto a voz" },
   "settings.ttsSearchVoices": { en: "Search voices...", es: "Buscar voces..." },
   "settings.ttsAllGenders": { en: "All voices", es: "Todas las voces" },
@@ -6513,6 +6519,30 @@ export const translations = {
   "fixit.flash.syncRefusedStale": { en: "That change is not the one you looked at any more, so Crow did not send it. Review it again.", es: "Ese cambio ya no es el que revisaste, así que Crow no lo envió. Revísalo de nuevo." },
   "fixit.flash.syncRefusedNever": { en: "Crow never sends this kind of change on its own yet, so it was not sent.", es: "Crow todavía no envía solo este tipo de cambio, así que no se envió." },
   "fixit.flash.syncRefusedId": { en: "That change's item number looks wrong, so Crow did not send it. Ask Claude to check sync numbers on the Crow host.", es: "El número de elemento de ese cambio parece incorrecto, así que Crow no lo envió. Pídele a Claude que revise los números de sincronización en el equipo de Crow." },
+  // ─── F1 §3.3: a bot's HOME PROJECT pin (the boot converter and its review card) ───
+  // The card is servers/gateway/fix-it/detectors/bot-home-pin.js. Every value it shows comes from
+  // crow.db (bot-writable), so it is flattened and escaped there; these are the words around them.
+  "botHomePin.titleFor": { en: "{bot} needs a home project pinned", es: "{bot} necesita un proyecto base fijado" },
+  "botHomePin.why": { en: "Crow will not send this bot's memories and notes to your other Crows until its home project is pinned, and it needs your confirmation first.", es: "Crow no enviará las memorias y notas de este bot a tus otros Crows hasta que su proyecto base esté fijado, y necesita tu confirmación primero." },
+  "botHomePin.localLine": { en: "Here, this uuid is '{project}'.", es: "Aquí, este uuid es '{project}'." },
+  "botHomePin.uuidLine": { en: "Project uuid: {uuid}", es: "Uuid del proyecto: {uuid}" },
+  "botHomePin.peerLine": { en: "On {peer}, this uuid is '{name}'.", es: "En {peer}, este uuid es '{name}'." },
+  "botHomePin.peerUnreachable": { en: "Crow could not ask {peer} for more than 7 days.", es: "Crow no pudo preguntar a {peer} durante más de 7 días." },
+  "botHomePin.peerArchived": { en: "On {peer}, that project is archived.", es: "En {peer}, ese proyecto está archivado." },
+  "botHomePin.namesMatch": { en: "The names match, but a name can be changed here, so Crow still needs your answer.", es: "Los nombres coinciden, pero un nombre se puede cambiar aquí, así que Crow todavía necesita tu respuesta." },
+  "botHomePin.pin": { en: "Pin", es: "Fijar" },
+  "botHomePin.goneTitle": { en: "A bot's home project question is out of date", es: "Una pregunta sobre el proyecto base de un bot ya no está vigente" },
+  "botHomePin.gone": { en: "Crow rechecked this bot and it no longer needs an answer here. Nothing was changed. If it still needs a home project, the card comes back on the next check.", es: "Crow volvió a comprobar este bot y ya no necesita una respuesta aquí. No se cambió nada. Si todavía necesita un proyecto base, la tarjeta vuelve en la próxima comprobación." },
+  "fixit.flash.botHomePinned": { en: "Done: that bot's home project is pinned.", es: "Listo: el proyecto base de ese bot está fijado." },
+  "fixit.flash.botHomePinRefused": { en: "Crow could not pin that bot's home project. Check the bot in Bot Builder and try again.", es: "Crow no pudo fijar el proyecto base de ese bot. Revisa el bot en Bot Builder e inténtalo de nuevo." },
+  "fixit.flash.botHomePinStale": { en: "That question is out of date: Crow rechecked it and nothing was changed. Look at the card again.", es: "Esa pregunta ya no está vigente: Crow la volvió a comprobar y no se cambió nada. Mira la tarjeta de nuevo." },
+  "fixit.flash.botHomePinChanged": { en: "That bot's project changed since this card was written, so nothing was pinned. Crow asks again on its next check.", es: "El proyecto de ese bot cambió desde que se escribió esta tarjeta, así que no se fijó nada. Crow vuelve a preguntar en su próxima comprobación." },
+  // The owner save's confirmation (the wizard and the Bot Builder save that moves a bot): the
+  // project's name and the uuid that was pinned, plus any peer's name for it (botHomePin.peerLine).
+  "botbuilder.homePinSaved": { en: "Home project {project} (uuid {uuid}).", es: "Proyecto base {project} (uuid {uuid})." },
+  // The same confirmation when NO pin was written: the project changed and the owner still has to
+  // confirm it on the Fix-it card (a bot-writable uuid is never pinned on its own).
+  "botbuilder.homePinPending": { en: "Home project {project} is waiting for your confirmation on the Fix-it card.", es: "El proyecto base {project} espera tu confirmación en la tarjeta de Fix-it." },
   // The containment open line identityExposed adds (containment-status.mjs).
   "settings.containment.openIdentityUnmasked": { en: "the instance's identity file is not hidden (this spawn has no bubblewrap sandbox with its own PID namespace)", es: "el archivo de identidad de la instancia no está oculto (este proceso no tiene el entorno aislado de bubblewrap con su propio espacio de nombres de PID)" },
   // Reports list and report page

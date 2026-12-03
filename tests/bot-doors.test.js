@@ -40,6 +40,10 @@ test("path spellings", () => {
     "/memory-bot/mcp?x=1",
     "/projects-bot/mcp",
     "/projects-bot/mcp/",
+    "/sync-bot/enqueue",
+    // The relay's allowlist is the door's PATH, and a child path under it is still on the wire path
+    // (the route itself serves the exact path only: SYNC_BOT_PATH_RE refuses `/sync-bot/enqueue/x`).
+    "/sync-bot/enqueue/extra",
     "/mail-draft/mcp",
     "/mail-draft/mcp?x=1",
     "/report-pickup/mcp",
@@ -86,6 +90,8 @@ test("path spellings", () => {
     "/memory-bot",
     "/projects-bot/mcpx",
     "/projects-bot/sse",
+    "/sync-bot/",
+    "/sync-botenqueue",
     "/dashboard",
     // any percent-escape at all, not only the traversal ones
     "/llm/v1/x%41",
@@ -100,7 +106,7 @@ test("path spellings", () => {
 
 test("the door list is exactly the doors the operator's ruling fixed, frozen", () => {
   assert.deepEqual([...BOT_DOOR_PREFIXES],
-    ["/llm/v1/", "/llm/p/", "/llm/c/", "/board/mcp", "/phone/mcp", "/artifacts/mcp", "/artifacts/upload/", "/secrets/mcp", "/sharing-bot/mcp", "/reports/mcp", "/memory-bot/mcp", "/projects-bot/mcp", "/addon-bot/", "/mail-draft/mcp", "/report-pickup/mcp", "/peer-relay/"]);
+    ["/llm/v1/", "/llm/p/", "/llm/c/", "/board/mcp", "/phone/mcp", "/artifacts/mcp", "/artifacts/upload/", "/secrets/mcp", "/sharing-bot/mcp", "/reports/mcp", "/memory-bot/mcp", "/projects-bot/mcp", "/addon-bot/", "/mail-draft/mcp", "/report-pickup/mcp", "/sync-bot/enqueue", "/peer-relay/"]);
   assert.equal(Object.isFrozen(BOT_DOOR_PREFIXES), true);
   assert.equal(RELAY_SOURCE_V4, "127.0.77.1");
 });

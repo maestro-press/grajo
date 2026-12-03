@@ -46,6 +46,12 @@
  * bot's identity and project scope come from that verified definition, never from the
  * request. They are NOT `/memory` and `/projects`, which stay the owner's surfaces.
  *
+ * THE BOT SYNC DOOR (F1 §3.1) adds `/sync-bot/enqueue`: the ONE path a sandboxed writer's
+ * memory or Ramble change reaches a paired peer through, since a bot holds no `K_sync`.
+ * It is a plain POST route (not an MCP mount), behind the `sync` token family, a signed
+ * `sync` actor and a verified, enabled, pinned definition; the gateway re-reads the live
+ * row and emits it (servers/gateway/routes/sync-bot-door.js).
+ *
  * A LOCKED TURN'S MOUNT adds one path per kind: `/mail-draft/mcp` for Crow Mail's drafting turn and
  * `/report-pickup/mcp` for a report pickup. Each admits exactly one per-turn token of its own prefix
  * and one signed actor of its own kind, and neither token opens the other's mount.
@@ -74,6 +80,7 @@ export const BOT_DOOR_PREFIXES = Object.freeze([
   "/addon-bot/",  // the add-on broker door (D3b): /addon-bot/<addon-id>/mcp, under the addon-bot token, a signed `addon` actor and a verified, opted-in definition
   "/mail-draft/mcp",  // Crow Mail's drafting mount: a per-turn `mdt_` token and a `mail-draft` actor signature
   "/report-pickup/mcp",  // a report pickup's mount: a per-turn `rpk_` token and a `report-pickup` actor signature
+  "/sync-bot/enqueue",  // the bot sync door (F1 §3.1): `SYNC_BOT_TOKEN`, a signed `sync` actor and a verified, enabled, pinned definition
   "/peer-relay/",  // the relay to paired peers, under the relay token
 ]);
 

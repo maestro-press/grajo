@@ -243,6 +243,21 @@ test("the model door's own relayed path still works: no bearer, no forwarding he
   assert.match(upstreamSeen.at(-1).path, /chat\/completions$/);
 });
 
+// F1 PR2 (T9): the bot sync door's family is a DOOR credential, never an owner one. It validates as
+// neither the full local token nor the models token, and it buys no escape from the model door's
+// source rule on either socket kind.
+test("the sync door's token is not an owner token at the model door", async () => {
+  const { SYNC_BOT_TOKEN } = await import("../servers/gateway/local-token.js");
+  const token = await SYNC_BOT_TOKEN.rotate(db);
+  assert.equal(await validateLocalToken(db, token), false, "it is not the operator's full local token");
+  assert.equal(await validateModelsToken(db, token), false, "nor the models lifecycle token");
+  for (const [name, localAddress] of [["loopback", LOOPBACK], ["relayed", RELAY]]) {
+    const r = await chat({ localAddress, headers: { authorization: `Bearer ${token}`, ...FORWARDED } });
+    assert.equal(r.status, 403, `${name}: a door token never takes the model door's owner escape`);
+    assert.equal(JSON.parse(r.body).error.code, "DOOR_SOURCE_REFUSED", name);
+  }
+});
+
 test("/llm/models (lifecycle): both bearer tokens work on loopback and neither on a relayed socket", async () => {
   for (const [name, token] of [["local", LOCAL_TOKEN], ["models", MODELS_TOKEN]]) {
     const ok = await request(mainBase, "GET", "/llm/models", { headers: { authorization: `Bearer ${token}` } });

@@ -42,6 +42,15 @@
  * verified for a different tuple is refused 401, so one bot cannot ride another bot's session even
  * if it learned the id.
  *
+ * A BOT'S SYNC MUST PASS THE SYNC DOOR (I1). These doors run the memory server INSIDE the gateway,
+ * where a live instance-sync manager exists, so its emits used to reach `emitOrQueue` with the
+ * owner's authority: a core-door bot updating one of the owner's context sections was signed and
+ * delivered to every peer, which is exactly what the reserved `bot.` prefix and the sync door's
+ * policy exist to stop. `createMemoryBotServer` therefore hands the server `botSyncEmitAdapter`
+ * (`applySyncDoorChange` from `routes/sync-bot-door.js`: the SAME per-change decision
+ * `POST /sync-bot/enqueue` applies) instead of the raw manager, so a bot's change is judged with the
+ * bot's verified identity and a refused one stays local.
+ *
  * A CONTAINED BOT GETS NO NEW EGRESS. A relayed socket (servers/shared/bot-doors.js isRelayedSocket)
  * is a contained bot, which has no network of its own; the project tools that fetch a page or run a
  * web search would otherwise fetch FOR it from the gateway. On a relayed session those two seams are
@@ -66,6 +75,8 @@ import { CORE_DOORS_DEF_KEY, defOptsIntoCoreDoors } from "../shared/core-doors-f
 import { doorFetchFlagOn } from "../shared/door-fetch-flag.js";
 import { createRelayedDoorFetch, refusedFetch } from "./door-page-fetch.js";
 import { currentCaller } from "./caller-context.js";
+import { applySyncDoorChange } from "./routes/sync-bot-door.js";
+import { syncDoorPolicyFor } from "../shared/sync-door-policy.js";
 import { MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, localOperatorAuth } from "./local-token.js";
 import { verifyMemoryActorSig, verifyProjectsActorSig } from "../../scripts/pi-bots/actor-sig.mjs";
 
@@ -335,14 +346,65 @@ function verifiedAskerRank({ createDb, threadId, readDef }) {
 }
 
 /**
+ * THE BOT'S SYNC EMIT ADAPTER (I1). A core-door bot's memory tools run in the GATEWAY
+ * (`createMemoryServer` here, with the gateway's LIVE sync manager), so without this the server's
+ * emits would reach `emitOrQueue` as the owner: a bot's `crow_update_context_section` on one of the
+ * owner's sections would be signed and delivered to every peer. With it, every emit a bot's memory
+ * server makes is judged by `applySyncDoorChange` — the very decision `POST /sync-bot/enqueue`
+ * applies — with the bot's verified identity, and a refused change simply stays local (the local
+ * write already happened; that is the door's contract for a sandboxed child too).
+ *
+ * It re-reads the VERIFIED definition on every emit (never a cached one), exactly as the HTTP door
+ * does per request. The key comes from the row the server is emitting, because the door re-reads the
+ * live row by key anyway and never trusts a payload.
+ *
+ * `feedsDisabled: false` is what makes `emitOrQueue` treat this as a live manager; `emitChange`
+ * answers a truthy ack when the door accepted, and `null` ("not emitted", which is what the emit
+ * sites already tolerate) otherwise.
+ *
+ * @param {{botId: string, createDb?: Function, readDef?: Function, getSyncManager?: () => object|null}} o
+ * @returns {{feedsDisabled: false, emitChange: Function}}
+ */
+export function botSyncEmitAdapter({ botId, createDb = createDbClient, readDef, getSyncManager } = {}) {
+  const effectiveReadDef = typeof readDef === "function" ? readDef : readVerifiedBotDef;
+  return {
+    feedsDisabled: false,
+    async emitChange(table, op, row) {
+      const rule = syncDoorPolicyFor(table, op);
+      if (!rule.ok) return null;
+      const key = {};
+      for (const column of rule.keys) {
+        const value = row?.[column];
+        if (value === undefined || value === null) return null;
+        key[column] = value;
+      }
+      let db = null;
+      try {
+        db = createDb();
+        const outcome = await applySyncDoorChange({ db, botId, table, op, key, readDef: effectiveReadDef, getSyncManager });
+        if (!outcome.ok) return null;
+        return { queued: outcome.queued === true };
+      } catch {
+        return null;
+      } finally {
+        if (db) { try { db.close(); } catch { /* already closed */ } }
+      }
+    },
+  };
+}
+
+/**
  * Build the memory server for the bot the door's guard verified (read from the caller context).
  *
  * `verifyActor` is the door's own credential, checked by the MOUNT GUARD (coreBotDoorMountAuth) and
  * never here; boot names it on this factory so the mount reads as a SIGNED bot door in
  * boot/mcp-mounts.js (tests/mcp-writer-owner-mounts.test.js classifies every mount by that name).
  *
+ * The server is handed the SYNC EMIT ADAPTER, never the raw manager (I1): a bot actor's change must
+ * pass the same rules as the HTTP door before it can reach `emitOrQueue`.
+ *
  * @param {{instructions?: string, syncManager?: object, verifyActor?: Function, createDb?: Function,
- *   readDef?: Function, createServer?: Function, caller?: object}} [options]
+ *   readDef?: Function, createServer?: Function, caller?: object, env?: object}} [options]
  */
 export function createMemoryBotServer(options = {}) {
   if (options.verifyActor !== undefined && typeof options.verifyActor !== "function") {
@@ -350,16 +412,20 @@ export function createMemoryBotServer(options = {}) {
   }
   const { actor, threadId } = doorBot(MEMORY_BOT_TOKEN_SCOPE, options.caller);
   const build = typeof options.createServer === "function" ? options.createServer : createMemoryServer;
+  const createDb = typeof options.createDb === "function" ? options.createDb : createDbClient;
+  const readDef = typeof options.readDef === "function" ? options.readDef : readVerifiedBotDef;
+  const liveManager = options.syncManager || null;
   return build(options.dbPath, {
     ...(options.instructions ? { instructions: options.instructions } : {}),
-    syncManager: options.syncManager || null,
+    syncManager: botSyncEmitAdapter({
+      botId: actor.id,
+      createDb: () => createDb(options.dbPath),
+      readDef,
+      getSyncManager: () => liveManager,
+    }),
     actor,
     actorThread: threadId,
-    summaryAskerRank: verifiedAskerRank({
-      createDb: typeof options.createDb === "function" ? options.createDb : createDbClient,
-      readDef: typeof options.readDef === "function" ? options.readDef : readVerifiedBotDef,
-      threadId,
-    }),
+    summaryAskerRank: verifiedAskerRank({ createDb, readDef, threadId }),
   });
 }
 

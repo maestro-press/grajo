@@ -222,6 +222,20 @@ test("the path-scoped board token still opens nothing else", async () => {
   assert.equal(r.status, 401, "the board token stays path-scoped");
 });
 
+// F1 PR2 (T9): the bot sync door's family is a door credential, not an OAuth or owner one. Its token
+// authenticates nothing here — no MCP mount, loopback or relayed — and it is not the full local token.
+test("the sync door's token opens no MCP mount and is not an OAuth credential", async () => {
+  const { SYNC_BOT_TOKEN, validateLocalToken } = await import("../servers/gateway/local-token.js");
+  const token = await SYNC_BOT_TOKEN.rotate(db);
+  assert.equal(await validateLocalToken(db, token), false, "it is not the operator's full local token");
+  for (const path of MOUNTS) {
+    const loopback = await mcpInit(path, { headers: { authorization: `Bearer ${token}` } });
+    assert.equal(loopback.status, 401, `${path}: the door token opens no mount from loopback`);
+    const relayed = await mcpInit(path, { localAddress: RELAY, headers: { authorization: `Bearer ${token}` } });
+    assert.equal(relayed.status, 401, `${path}: nor from a relayed socket`);
+  }
+});
+
 test("a dashboard session cookie on a relayed socket is refused for /dashboard and /api", async () => {
   const cookie = { cookie: `crow_session=${SESSION_TOKEN}` };
   // CROW_DASHBOARD_PUBLIC opens the network gate for EVERY caller, which is the

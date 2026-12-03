@@ -205,7 +205,9 @@ export function houseStylePromptBlock(hs) {
 }
 
 /** The kinds a turn's config carries signatures for (crow-server-catalog.mjs + remote-blocks.mjs). */
-const PRESIGN_KINDS = ["bot", "board", "artifacts", "board-thread"];
+// "sync" (F1 §3.6, T14): the bot sync door's actor, which a policy server's stdio block carries in
+// its env (mcp_writer.mjs applySyncDoorEnv). A key-less host presigns it here like the rest.
+const PRESIGN_KINDS = ["bot", "board", "artifacts", "board-thread", "sync"];
 // The core bot doors' actor kinds (design D2), presigned only for a def the catalog will serve
 // through the doors (the instance flag AND the def's own opt-in, coreDoorsWanted).
 const CORE_DOOR_KINDS = ["memory", "projects"];

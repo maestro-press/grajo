@@ -94,6 +94,11 @@ export const FLASH_CODES = Object.freeze([
   "fixit_sync_refused_stale",
   "fixit_sync_refused_never",
   "fixit_sync_refused_id",
+  // F1 §3.3 — the bot home-project pin's review card (fix-it/detectors/bot-home-pin.js).
+  "fixit_bot_home_pinned",
+  "fixit_bot_home_pin_refused",
+  "fixit_bot_home_pin_stale",
+  "fixit_bot_home_pin_changed",
 ]);
 
 /**
@@ -211,6 +216,15 @@ export function flashBanner(flash, lang = "en", { addon = null, key = null } = {
       return { tone: "error", text: t("fixit.flash.syncRefusedId", language) };
     case "fixit_sync_refused":
       return { tone: "error", text: t("fixit.flash.syncRefused", language) };
+    // The bot home-project pin (§3.3): the pin landed, or why it did not.
+    case "fixit_bot_home_pinned":
+      return { tone: "success", text: t("fixit.flash.botHomePinned", language) };
+    case "fixit_bot_home_pin_refused":
+      return { tone: "error", text: t("fixit.flash.botHomePinRefused", language) };
+    case "fixit_bot_home_pin_stale":
+      return { tone: "info", text: t("fixit.flash.botHomePinStale", language) };
+    case "fixit_bot_home_pin_changed":
+      return { tone: "info", text: t("fixit.flash.botHomePinChanged", language) };
     default:
       return null;
   }

@@ -14,6 +14,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// F1 §3.5 (T13): a bot's new context section is stored under this reserved prefix.
+import { botContextPrefix } from "../servers/shared/sync-door-policy.js";
 
 const scratch = mkdtempSync(join(tmpdir(), "crow-writing-style-"));
 process.env.CROW_HOME = scratch;
@@ -239,6 +241,9 @@ test("an unknown-actor server with no actor meta still updates the writing rules
 test("a bot actor can still add, update and delete a section in its own project", async () => {
   const { db, file, home } = await freshDb("other-section", { botHome: "b3" });
   const { client, close } = await openMemoryServer(file, { actor: { kind: "bot", id: "b3" } });
+  // F1 §3.5 (T13): a bot's NEW context key carries the reserved prefix `bot.<hex(id)>.`, so the row
+  // it adds is stored under the prefixed key, and its update and delete name that same key.
+  const key = `${botContextPrefix("b3")}project_guidelines`;
   const projectRow = async (sectionKey) => (await db.execute({
     sql: "SELECT section_key, content, project_id FROM crow_context WHERE section_key = ? AND project_id = ?",
     args: [sectionKey, home],
@@ -250,20 +255,21 @@ test("a bot actor can still add, update and delete a section in its own project"
       content: "v1",
     });
     assert.match(add.text, /added to crow\.md/);
-    assert.equal((await projectRow("project_guidelines")).content, "v1");
-    assert.equal(await sectionRow(db, { sectionKey: "project_guidelines" }), null,
+    assert.equal((await projectRow(key)).content, "v1");
+    assert.equal(await projectRow("project_guidelines"), null, "never under the bare key");
+    assert.equal(await sectionRow(db, { sectionKey: key }), null,
       "the bot's section is the home project's, never a global one");
 
     const update = await callTool(client, "crow_update_context_section", {
-      section_key: "project_guidelines",
+      section_key: key,
       content: "v2",
     });
     assert.match(update.text, /updated/);
-    assert.equal((await projectRow("project_guidelines")).content, "v2");
+    assert.equal((await projectRow(key)).content, "v2");
 
-    const del = await callTool(client, "crow_delete_context_section", { section_key: "project_guidelines" });
+    const del = await callTool(client, "crow_delete_context_section", { section_key: key });
     assert.match(del.text, /deleted/);
-    assert.equal(await projectRow("project_guidelines"), null);
+    assert.equal(await projectRow(key), null);
   } finally {
     await close();
   }

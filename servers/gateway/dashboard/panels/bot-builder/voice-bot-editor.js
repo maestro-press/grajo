@@ -53,6 +53,7 @@ import { fastVoiceKeyFor } from "../../../voice/crow-voice.js";
 import { connectedAddonToolNames, createToolExecutor } from "../../../ai/tool-executor.js";
 import { loadModelOptions, loadRoleRefs } from "./data-queries.js";
 import { writeBotDef, readVerifiedBotDef } from "../../../../shared/bot-def-store.js";
+import { applyHomePin } from "./home-pin.js";
 import { rowRev, defRev } from "./def-adapter.js";
 import { emitBotDefsChanged } from "./defs-changed.js";
 import { abilityLineHtml, voiceAbilityScript } from "./voice-use.js";
@@ -157,6 +158,22 @@ async function loadProfiles(db, key) {
  */
 export const VOICE_CAS_NEEDS_FIELDS = "VOICE_CAS_NEEDS_FIELDS";
 export async function casWrite(db, row, { definition, displayName, enabled, projectId, verified }) {
+  // F1 §3.3 (T11): a FULL-FORM save that carries a project must also decide that project's home pin
+  // through the converter's own rule (`applyHomePin`): a pin is never a bare read of
+  // `project_spaces.uuid`, which a contained bot can write. The voice bot has no project today
+  // (`VOICE_BOT_PROJECT_ID` is null), so this changes nothing for it; it is the rule that keeps a
+  // replaced definition from leaving a project-bound bot's sync door closed with no explanation.
+  // A verified row's partial save passes no `projectId`, so the owner's existing pin is untouched.
+  if (projectId !== undefined && projectId !== null) {
+    let parsed = null;
+    try { parsed = typeof definition === "string" ? JSON.parse(definition) : definition; } catch { parsed = null; }
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      await applyHomePin(db, parsed, projectId, {
+        botId: CROW_VOICE_BOT_ID, previousProjectId: row?.project_id, displayName: row?.display_name,
+      });
+      definition = typeof definition === "string" ? JSON.stringify(parsed) : parsed;
+    }
+  }
   if (!verified) {
     // Round G1(b): an unverified row is REPLACED, so every field that would otherwise be taken from
     // it must come from the caller — the clean base, the instance's rule, or the posted form.

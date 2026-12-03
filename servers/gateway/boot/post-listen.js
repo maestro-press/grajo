@@ -1372,6 +1372,24 @@ export async function runPostListenSetup(server, app, deps) {
     }, OFFER_SWEEP_INTERVAL_MS).unref();
   })).catch((err) => console.warn("[card-offers] sweep not armed:", err.message));
 
+  // F1 §3.3 (T11): the bot home-project pin converter. Every verified, enabled bot without a
+  // `home_project_uuid` gets one when the paired peers leave its uuid unclaimed, or an owner review
+  // card when one of them knows it (or could not be asked for 7 days). Once after listen, then hourly
+  // on an unref'd timer; each pass opens its own db client and is caught, so it can never take the
+  // gateway down. The door (T12) stays closed for a bot until this settles.
+  import("./bot-home-pin.js")
+    .then(({ startBotHomePinSweep }) => startBotHomePinSweep({ dbFactory: createDbClient }))
+    .catch((err) => console.warn("[bot-home-pin] not armed:", err?.message || err));
+
+  // F1 §3.5 (T12): the sync door's legacy-key converter. Any EXISTING crow_context section whose key
+  // already starts with the reserved `bot.` prefix predates the convention, so the door refuses it
+  // until the owner renames it; the list is host-held (`secrets/sync-door-legacy-bot-keys.json`) and
+  // a key drops off it once the section is gone. One pass shortly after listen, then hourly on an
+  // unref'd timer, each pass with its own db client and fully caught.
+  import("./sync-door-legacy-keys.js")
+    .then(({ startSyncDoorLegacyKeySweep }) => startSyncDoorLegacyKeySweep({ dbFactory: createDbClient }))
+    .catch((err) => console.warn("[sync-door] legacy key check not armed:", err?.message || err));
+
   // The opt-in one-week voice transcript log (voice/transcript-log.js): an hourly sweep deletes entries past seven days
   // even when nothing is written, and the whole log when the setting is off — also on every bot-definition save, so
   // unticking it deletes the log at once. Files only; never throws.

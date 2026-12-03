@@ -135,7 +135,11 @@ test("a bot with no project gets a new '<Name>'s board' project, linked, as a ka
   // (save-handlers.js, section "board"), the project lives in the column only:
   // no JSON project_id key is added.
   assert.ok(!Object.prototype.hasOwnProperty.call(def, "project_id"), "no JSON project_id copy added");
-  const { tracker_config, ...rest } = def;
+  // F1 §3.3 (T11): a project change decides the home-project pin again. This path must not stall on a
+  // peer lookup, and `project_spaces.uuid` is bot-writable, so it writes NO pin and CLEARS any stale
+  // one: the boot converter's next pass (or its Fix-it card) decides (see tests/bot-home-pin.test.js).
+  const { tracker_config, home_project_uuid, ...rest } = def;
+  assert.equal(home_project_uuid, undefined, "no pin is written from a bot-writable uuid here");
   assert.deepEqual(rest, BASE_DEF());
   const audit = (await db.execute({ sql: "SELECT * FROM project_audit_log WHERE project_id=?", args: [row.project_id] })).rows;
   assert.ok(audit.some((a) => a.action === "project.create" && a.actor_type === "local" && String(a.target) === "bot:plain-bot"),
@@ -478,7 +482,11 @@ test("applyTrackerChoice is what the Edit tab's tracker save writes", async () =
   const viaTab = JSON.parse((await bot("tab-bot")).definition);
   // The legacy tab save also normalises these containers (unchanged behaviour).
   const expected = applyTrackerChoice({ ...structuredClone(def), tools: {}, permission_policy: {}, triggers: {} }, { projectId: pid, type: "kanban" });
-  assert.deepEqual(viaTab, expected);
+  // F1 §3.3 (T11): the project move also writes the home-project pin (the project's own uuid).
+  const pinned = (await db.execute({ sql: "SELECT uuid FROM project_spaces WHERE id=?", args: [pid] })).rows[0].uuid;
+  assert.equal(viaTab.home_project_uuid, pinned, "the project change pins the new project's uuid");
+  const { home_project_uuid, ...rest } = viaTab;
+  assert.deepEqual(rest, expected);
   assert.equal(Number((await bot("tab-bot")).project_id), pid);
 });
 

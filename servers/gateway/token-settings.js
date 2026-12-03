@@ -65,6 +65,7 @@ export const SETTINGS_TOKEN_FAMILIES = Object.freeze([
   "mcp_reports_token_hash",
   "mcp_memory_bot_token_hash",
   "mcp_projects_bot_token_hash",
+  "mcp_sync_bot_token_hash",
   "mcp_addon_bot_token_hash",
   "mcp_mail_hook_token_hash",
   "kiosk_announce_token_hash",
@@ -105,6 +106,7 @@ export const ROTATED_AT_BOOT = Object.freeze([
   "mcp_reports_token_hash",
   "mcp_memory_bot_token_hash",
   "mcp_projects_bot_token_hash",
+  "mcp_sync_bot_token_hash",
   "mcp_addon_bot_token_hash",
   "mcp_mail_hook_token_hash",
 ]);

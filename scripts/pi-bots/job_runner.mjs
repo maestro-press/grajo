@@ -611,7 +611,9 @@ export async function runJob(job, { log = () => {}, bridge: injectedBridge = nul
     // key never reaches it. The gateway signs only for a running job of this
     // bot, and only its own (bot, "job-<id>", "job") tuple. Never throws.
     if (!hasActorKey()) {
-      await presignActors({ gatewayUrl: "http://127.0.0.1:" + (process.env.CROW_GATEWAY_PORT || 3001), ...jobActor(job), jobId: job.job_id, kinds: ["bot"] });
+      // "sync" (F1 §3.6, T14): the bot sync door's actor, which this job's crow-memory / ramble
+      // stdio blocks carry in their env, presigned like the phone signature above.
+      await presignActors({ gatewayUrl: "http://127.0.0.1:" + (process.env.CROW_GATEWAY_PORT || 3001), ...jobActor(job), jobId: job.job_id, kinds: ["bot", "sync"] });
     }
     try {
       const w = writeBotMcp(def, { sessionDir, crowHome, remoteEnabled: false, peerGatewayUrls: {}, ...jobActor(job), displayName: bot.display_name,

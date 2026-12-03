@@ -28,6 +28,7 @@ import { boardState } from "../../shared/bot-display.js";
 import { applyTrackerChoice } from "./tracker-choice.js";
 import { emitBotDefsChanged } from "./defs-changed.js";
 import { writeBotDef } from "../../../../shared/bot-def-store.js";
+import { applyHomePin } from "./home-pin.js";
 import { lstatSync } from "node:fs";
 
 function pathPresent(p) {
@@ -105,6 +106,15 @@ export async function moveBotToProject(db, botId, projectId, { crowHome, actor =
   // The column is authoritative (M3b): add no JSON copy; an existing copy is
   // kept in step with the column (as handleBoardOn does).
   if (!hadProjectKey) delete def.project_id;
+  // F1 §3.3 (T11): moving a bot is an owner project change, so the home-project
+  // pin moves with it in the SAME write. A pin left naming the old project would
+  // make the sync door refuse the bot (pinMatchesProject) with no way to tell why.
+  // The pin is NEVER re-read here (`project_spaces.uuid` is bot-writable) and a
+  // move must not stall on a peer lookup, so the pin is CLEARED: the converter's
+  // next pass decides, or the Fix-it card asks the owner.
+  await applyHomePin(db, def, toId, {
+    botId, previousProjectId: row.project_id, displayName: row.display_name, defer: true,
+  });
   let r;
   try {
     // The definition and the project_id column change together, and the row's keyed MAC covers
