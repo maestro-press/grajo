@@ -34,6 +34,12 @@ import { setRelaysConnected, markInbound, markDecryptFailure } from "./receive-h
 import { readIncomingSince, persistIncomingCursor } from "./contact-promote.js";
 import { shouldEnqueue, enqueueRetry, dueRetries, recordAttempt, buildDeliveryReceipt, normalizePubkey } from "./retry-queue.js";
 import { emitMessageInsert } from "./message-sync.js";
+import {
+  resolveRelayAllowlist,
+  filterToAllowlist,
+  relayAllowed,
+  noteRelayRowsIgnored,
+} from "../shared/nostr-relay-allowlist.js";
 
 // Heavily-operated public relays, each verified (2026-07-02) to accept an
 // anonymous kind-4 publish (a throwaway-key connect+publish probe). Dropped
@@ -115,7 +121,15 @@ export class NostrManager {
   }
 
   async _doConnectRelays(customRelays) {
-    const relayUrls = customRelays || (await this.getConfiguredRelays());
+    // CROW_NOSTR_RELAYS (servers/shared/nostr-relay-allowlist.js) replaces the
+    // relay set: when it is set, neither a caller-supplied list nor the merged
+    // defaults+rows set decides what is dialled. An invalid value reads as []
+    // (fail closed), so nothing is dialled at all.
+    const allow = resolveRelayAllowlist();
+    const relayUrls = filterToAllowlist(
+      customRelays || (await this.getConfiguredRelays()),
+      allow
+    );
 
     // Connect to relays in parallel with a per-relay timeout
     const results = await Promise.allSettled(
@@ -195,7 +209,7 @@ export class NostrManager {
     // dropped relay so a closed-connection send() can't leak an unhandled
     // rejection and crash the process (see safe-relay-publish.js).
     const published = [];
-    for (const [url, relay] of this.relays) {
+    for (const [url, relay] of this._allowedRelayEntries()) {
       try {
         if (await safeRelayPublish(relay, event)) published.push(url);
       } catch (err) {
@@ -264,7 +278,7 @@ export class NostrManager {
       await this.connectRelays();
     }
     const published = [];
-    for (const [url, relay] of this.relays) {
+    for (const [url, relay] of this._allowedRelayEntries()) {
       try {
         if (await safeRelayPublish(relay, event)) published.push(url);
       } catch (err) {
@@ -291,12 +305,13 @@ export class NostrManager {
       await this.connectRelays();
     }
     const filter = { kinds: [4], authors: [authorHex], limit: 4 };
+    const relays = this._allowedRelayEntries();
     const events = new Map(); // dedupe by event.id
     const subs = [];
 
     await new Promise((resolve) => {
       let done = false;
-      let remaining = this.relays.size;
+      let remaining = relays.size;
       let timer;
       const finish = () => {
         if (done) return;
@@ -308,7 +323,7 @@ export class NostrManager {
       timer = setTimeout(finish, timeoutMs);
       if (timer.unref) timer.unref();
 
-      for (const [, relay] of this.relays) {
+      for (const [, relay] of relays) {
         try {
           const sub = relay.subscribe([filter], {
             onevent: (event) => { if (event && event.id) events.set(event.id, event); },
@@ -352,7 +367,7 @@ export class NostrManager {
     const encrypted = nip44.v2.encrypt(content, conversationKey);
     const event = finalizeEvent({ kind: 4, created_at: Math.floor(Date.now() / 1000), tags: [["p", recipientPubkey]], content: encrypted }, this.identity.secp256k1Priv);
     const published = [];
-    for (const [url, relay] of this.relays) {
+    for (const [url, relay] of this._allowedRelayEntries()) {
       try { if (await safeRelayPublish(relay, event)) published.push(url); } catch { /* relay best-effort */ }
     }
     return { eventId: event.id, relays: published, event };
@@ -468,7 +483,7 @@ export class NostrManager {
       }
       // Advance/expire even if every relay was down this tick (bounded by the
       // 12h tail + ~60h expiry) — avoids a tight re-publish loop during an outage.
-      for (const [, relay] of this.relays) {
+      for (const [, relay] of this._allowedRelayEntries()) {
         try { await safeRelayPublish(relay, event); } catch { /* relay best-effort */ }
       }
       try { await recordAttempt(this.db, row, nowSec, maxAgeSec); } catch {}
@@ -505,7 +520,7 @@ export class NostrManager {
     // Own pubkey also needs x-only format
     const ownPubkey = this.pubkey?.length === 66 ? this.pubkey.slice(2) : this.pubkey;
 
-    for (const [url, relay] of this.relays) {
+    for (const [url, relay] of this._allowedRelayEntries()) {
       try {
         const onevent = async (event) => {
           try {
@@ -720,14 +735,15 @@ export class NostrManager {
   async subscribeToIncoming(onInviteAccepted, onSocialMessage, onMessageRequest) {
     await this.connectRelays();
 
-    if (this.relays.size > 0) {
-      console.log(`[nostr] Subscribed to incoming on ${this.relays.size} relay(s)`);
+    const relays = this._allowedRelayEntries();
+    if (relays.size > 0) {
+      console.log(`[nostr] Subscribed to incoming on ${relays.size} relay(s)`);
     }
     const ownPubkey = this.pubkey?.length === 66 ? this.pubkey.slice(2) : this.pubkey;
     const seenEventIds = new Set();
 
     const incomingSince = await readIncomingSince(this.db, Math.floor(Date.now() / 1000));
-    for (const [url, relay] of this.relays) {
+    for (const [url, relay] of relays) {
       try {
         const onevent = async (event) => {
           if (seenEventIds.has(event.id)) return;
@@ -811,14 +827,56 @@ export class NostrManager {
   }
 
   /**
+   * The relay entries this instance may actually use. A relay_config row or a
+   * caller-supplied URL outside CROW_NOSTR_RELAYS is never dialled, so the map
+   * is normally already the allowed set; this re-checks it for anything that
+   * wrote `this.relays` directly. With no allowlist the map is returned as-is.
+   * @returns {Map<string, any>}
+   */
+  _allowedRelayEntries() {
+    const allow = resolveRelayAllowlist();
+    if (allow === null) return this.relays;
+    const allowed = new Map();
+    for (const [url, relay] of this.relays) {
+      if (relayAllowed(url, allow)) allowed.set(url, relay);
+    }
+    return allowed;
+  }
+
+  /**
    * Get configured relays: DEFAULT_RELAYS merged with any enabled user-added
    * relay_config rows (deduped, case-insensitively, by exact URL). Defaults
    * are ALWAYS a floor — this must never shrink to just the config rows,
    * or an install that ran crow_add_relay once would drop to a single relay
    * (the SPOF this fixes). Never throws: any DB error falls back to
    * DEFAULT_RELAYS so a broken relay_config read can't break connectRelays().
+   *
+   * CROW_NOSTR_RELAYS replaces all of it: when set, this returns exactly the
+   * allowlist (rows and defaults are ignored, one fixed log line if rows
+   * existed). An invalid value returns [] — nothing is dialled.
    */
   async getConfiguredRelays() {
+    const allow = resolveRelayAllowlist();
+    if (allow) {
+      let rows = [];
+      if (this.db) {
+        try {
+          const result = await this.db.execute({
+            sql: `SELECT relay_url FROM relay_config
+                  WHERE relay_type = 'nostr' AND enabled = 1`,
+            args: [],
+          });
+          rows = result.rows.map((r) => r.relay_url);
+        } catch {
+          // The allowlist is authoritative; a broken relay_config read cannot
+          // change the answer (and must not fall back to the defaults).
+          rows = [];
+        }
+      }
+      if (rows.length > 0) noteRelayRowsIgnored();
+      return [...allow];
+    }
+
     if (!this.db) return DEFAULT_RELAYS;
 
     let configured = [];

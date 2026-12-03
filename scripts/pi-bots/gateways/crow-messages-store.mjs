@@ -2,12 +2,24 @@
  * Crow Messages gateway store — per-bot authorization + invite tokens, for the
  * pi-bots host (better-sqlite3, synchronous). Pubkeys are x-only 64-hex.
  */
+import { resolveRelayAllowlist } from "../../../servers/shared/nostr-relay-allowlist.js";
+
 const DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol"];
 
 function xOnly(hex) { const h = String(hex || ""); return h.length === 66 ? h.slice(2) : h; }
 
-/** Resolve the instance's configured Nostr relays (mirror nostr.js), else default. */
+/**
+ * Resolve the instance's configured Nostr relays (mirror nostr.js), else default.
+ *
+ * CROW_NOSTR_RELAYS replaces the whole set: when the operator sets it, this
+ * returns exactly the allowlist and relays are neither read from relay_config
+ * nor defaulted here — the pi-bots host dials only those relays. The variable
+ * belongs on the pi-bots unit's environment as well as the gateway's (this
+ * process reads its own env; it never inherits the gateway's). Invalid → [].
+ */
 export function resolveRelays(db) {
+  const allow = resolveRelayAllowlist(process.env);
+  if (allow) return [...allow];
   try {
     const rows = db.prepare("SELECT relay_url FROM relay_config WHERE relay_type='nostr' AND enabled=1").all();
     if (rows.length) return rows.map((r) => r.relay_url);

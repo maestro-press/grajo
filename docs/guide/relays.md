@@ -99,6 +99,16 @@ Or add a friend's gateway as a trusted relay:
 
 The `crow_sharing_status` tool displays your current relays, whether relay mode is enabled on your gateway, and pending blob counts.
 
+### Restricting the Nostr relay set
+
+Set `CROW_NOSTR_RELAYS` in the environment of the Crow gateway (and of the pi-bots unit, which dials relays for Crow Messages bots) to replace the built-in Nostr relays with your own list:
+
+```
+CROW_NOSTR_RELAYS=wss://relay.example.org,wss://relay2.example.org
+```
+
+When it is set, Crow dials only those relays: the defaults and any relay added with `crow_add_relay` are ignored. Entries are comma- or whitespace-separated `wss://` URLs (a `ws://` URL is accepted only for a loopback host); if any entry is invalid, Crow dials nothing and logs one line. `CROW_DISABLE_NOSTR=1` still disables relay traffic entirely.
+
 ## Capacity and retention
 
 Relays enforce limits to prevent abuse:

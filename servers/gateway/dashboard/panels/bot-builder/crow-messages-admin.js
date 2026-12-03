@@ -14,6 +14,7 @@ import {
 } from "../../../../sharing/identity.js";
 import { instanceSeedDir } from "../../../../../scripts/pi-bots/instance-paths.mjs";
 import { CROW_VOICE_BOT_ID } from "../../../../shared/voice-bot.js";
+import { resolveRelayAllowlist } from "../../../../shared/nostr-relay-allowlist.js";
 
 const DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol"];
 
@@ -34,6 +35,11 @@ export function botIdentityFor(botId) {
 
 /** Instance-configured Nostr relays (libsql), else defaults. Mirrors store.resolveRelays. */
 export async function resolveRelays(db) {
+  // CROW_NOSTR_RELAYS replaces the set: exactly the allowlist, no relay_config
+  // rows and no defaults. An invalid value yields [] (dial nothing) and the
+  // invite code carries that empty hint set rather than public defaults.
+  const allow = resolveRelayAllowlist();
+  if (allow) return [...allow];
   try {
     const { rows } = await db.execute({
       sql: "SELECT relay_url FROM relay_config WHERE relay_type='nostr' AND enabled=1", args: [],

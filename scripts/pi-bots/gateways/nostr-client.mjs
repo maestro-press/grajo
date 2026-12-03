@@ -26,6 +26,7 @@ import { Relay, useWebSocketImplementation } from "nostr-tools/relay";
 import { safeRelayPublish } from "../../../servers/sharing/safe-relay-publish.js";
 import { makeResilientSub } from "../../../servers/sharing/resilient-subscribe.js";
 import { installNostrCrashGuard } from "../../../servers/sharing/nostr-crash-guard.js";
+import { resolveRelayAllowlist, filterToAllowlist } from "../../../servers/shared/nostr-relay-allowlist.js";
 // Pin the implementation explicitly (survives a future nostr-tools that drops
 // the constructor-time `|| WebSocket` fallback).
 if (globalThis.WebSocket) { try { useWebSocketImplementation(globalThis.WebSocket); } catch { /* older nostr-tools: runtime fallback covers it */ } }
@@ -78,8 +79,14 @@ export async function connectRelays(urls, timeoutMs = 10000) {
   // (2c-F1 C1b). Idempotent; connectRelays is the choke point of the one
   // pi-bots process that talks nostr (crow-messages via gateway_runner).
   installNostrCrashGuard();
+  // Last guard before a socket: CROW_NOSTR_RELAYS replaces the list, so a URL
+  // that reached here from any caller is dropped unless it is on the allowlist
+  // (an invalid value means nothing is dialled at all). The pi-bots unit must
+  // carry the variable too — this process does not inherit the gateway's env.
+  const allow = resolveRelayAllowlist(process.env);
+  const relayUrls = filterToAllowlist(urls, allow);
   const relays = new Map();
-  const results = await Promise.allSettled(urls.map(async (url) => {
+  const results = await Promise.allSettled(relayUrls.map(async (url) => {
     const relay = await Promise.race([
       // enablePing is load-bearing for the health loop: a ping timeout closes a
       // silently-dead half-open socket (ws.close → relay.connected = false), which

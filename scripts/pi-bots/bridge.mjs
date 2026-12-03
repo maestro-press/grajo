@@ -549,10 +549,20 @@ const PROMPT_ACK_TIMEOUT_MS = Number(process.env.PIBOT_PROMPT_ACK_TIMEOUT_MS || 
 // at the OPEN. Every card-database path in this module flows through here.
 /** C-12 spawn_env hygiene: drops engine-reserved keys (PI_BOT_*, PIBOT_*,
  *  CROW_PI_SANDBOX, CROW_MODEL_ROLES_FILE) and the actor identity (CROW_ACTOR_* and the
- *  engine marker CROW_BOT_SESSION: a def must not spoof who its pi is). */
-export function filterSpawnEnvWithReport(def) {
+ *  engine marker CROW_BOT_SESSION: a def must not spoof who its pi is).
+ *
+ *  CROW_NOSTR_RELAYS is the OPERATOR's relay allowlist
+ *  (servers/shared/nostr-relay-allowlist.js): when this engine's env carries it, that value is
+ *  the one pi is started with and a def's spawn_env cannot replace it (the def's key is
+ *  reported as stripped). With no value in this env, nothing changes: the def's key passes
+ *  through as it always did. `env` is the injection seam for a test.
+ */
+export function filterSpawnEnvWithReport(def, env = process.env) {
   const spawnEnv = {};
   const stripped = [];
+  const relays = env && typeof env.CROW_NOSTR_RELAYS === "string" && env.CROW_NOSTR_RELAYS.trim() !== ""
+    ? env.CROW_NOSTR_RELAYS
+    : null;
   for (const k of Object.keys((def && def.spawn_env) || {})) {
     // CROW_PI_SANDBOX (and CROW_PI_CONTAIN_BOTS / _EXCLUDE / _DATA_KEEP / _NET) is the operator's switch for the pi sandbox; a bot def must
     // not be able to turn the sandbox off for itself (or exempt itself from the contain tier).
@@ -562,6 +572,8 @@ export function filterSpawnEnvWithReport(def) {
     // peer credential store. OWNER_ONLY_ADDON_ENV: a def must not put its add-on copies
     // in the gateway copy's owner mode (CROW_ADDON_HOST) or start pm-workspace's crons.
     if (/^PI_BOT_|^PIBOT_|^CROW_ACTOR_/.test(k) || k === "CROW_BOT_SESSION" || k === "CROW_PI_SANDBOX" || k === "CROW_PI_CONTAIN_BOTS" || k === "CROW_PI_CONTAIN_EXCLUDE" || k === "CROW_PI_CONTAIN_DATA_KEEP" || k === "CROW_PI_CONTAIN_NET" || k === "CROW_MODEL_ROLES_FILE" || PEER_CREDENTIAL_ENV.includes(k) || OWNER_ONLY_ADDON_ENV.includes(k)) { stripped.push(k); continue; }
+    // The operator's allowlist wins over a def's own value (see above).
+    if (relays !== null && k === "CROW_NOSTR_RELAYS") { stripped.push(k); continue; }
     // Loader hooks run code before pi starts (and a bot can edit its own def
     // through its DB-touching tools): never from a def. A NODE_OPTIONS made
     // only of heap-size flags is kept.
@@ -569,6 +581,7 @@ export function filterSpawnEnvWithReport(def) {
       || (k === "NODE_OPTIONS" && !/^(\s*--max-old-space-size=\d+\s*)+$/.test(String(def.spawn_env[k])))) { stripped.push(k); continue; }
     spawnEnv[k] = def.spawn_env[k];
   }
+  if (relays !== null) spawnEnv.CROW_NOSTR_RELAYS = relays;
   return { spawnEnv, stripped };
 }
 export function filterSpawnEnv(def) { return filterSpawnEnvWithReport(def).spawnEnv; }

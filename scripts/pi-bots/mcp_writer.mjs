@@ -687,6 +687,43 @@ export function applySyncDoorEnv(mcpServers, { crowHome, botId, threadId, gatewa
   return mcpServers;
 }
 
+// ---- the operator's relay allowlist (CROW_NOSTR_RELAYS) on a sharing block ----
+//
+// A bot's pi does not inherit the operator's environment: servers/shared/bot-env.js is an
+// explicit allowlist and does not carry this name. A sharing server a bot starts as its own
+// stdio child would therefore dial DEFAULT_RELAYS while the gateway dials the operator's list.
+// The writer copies the value from ITS OWN env (this process: the bridge, the gateway, a CLI)
+// onto the bot blocks that run the sharing server, and it does so LAST — after every other env
+// source — so neither a def's spawn_env nor any other block value can replace it. Unset (or
+// blank): nothing is added, and every block stays exactly as it is today. A `{url, headers}`
+// door block spawns no child of ours and is left alone.
+
+/** The env name the parser reads (servers/shared/nostr-relay-allowlist.js). */
+export const NOSTR_RELAYS_ENV = "CROW_NOSTR_RELAYS";
+
+/** The bot blocks that run the sharing server (the combined core entry included). */
+export const NOSTR_RELAY_SERVERS = Object.freeze(["crow-sharing", "crow-core"]);
+
+/**
+ * Put this instance's relay allowlist on every bot block that runs the sharing server.
+ * Returns the same map; a block with nothing to do keeps its identity.
+ * @param {Record<string, object>} mcpServers
+ * @param {{env?: Record<string, string | undefined>}} [opts]
+ */
+export function applyNostrRelayEnv(mcpServers, { env = process.env } = {}) {
+  if (!mcpServers || typeof mcpServers !== "object") return mcpServers;
+  const raw = env ? env[NOSTR_RELAYS_ENV] : undefined;
+  if (typeof raw !== "string" || raw.trim() === "") return mcpServers;
+  for (const name of NOSTR_RELAY_SERVERS) {
+    const block = mcpServers[name];
+    if (!block || typeof block !== "object" || Array.isArray(block) || block.disabled === true) continue;
+    if (typeof block.command !== "string") continue; // a door block spawns no child
+    const base = block.env && typeof block.env === "object" ? block.env : {};
+    mcpServers[name] = { ...block, env: { ...base, [NOSTR_RELAYS_ENV]: raw } };
+  }
+  return mcpServers;
+}
+
 // ---- A5: extension addon servers -> minted per-bot pi blocks ---------------
 /**
  * This instance's peer-relay token, read here (outside the pi sandbox): its
@@ -1557,6 +1594,11 @@ function writeBotMcpPass(def, opts, doorsOn) {
     }
     built.warnings.push(...pin.warnings);
   }
+  // ---- the operator's relay allowlist, set LAST ----
+  // After every other env source above (catalog, canonical, add-on, hydration, the storage
+  // marker, the sync door, the pinned integrations), so nothing a def or a block carries can
+  // replace the operator's value. `opts.env` is the test seam, as for the flags above.
+  applyNostrRelayEnv(built.json.mcpServers, { env: opts.env || process.env });
   // S6-CROW: opts.write === false is fd delivery (mcp-delivery.mjs) — the
   // config is returned for the bridge to pipe to pi, NOTHING is written, and a
   // stale <sessionDir>/.mcp.json left by an earlier file-mode turn is removed

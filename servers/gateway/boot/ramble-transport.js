@@ -84,6 +84,20 @@ function defaultPrecision() {
   return Math.min(12, Math.max(1, Math.floor(n)));
 }
 
+/**
+ * The relay entries this instance may use. CROW_NOSTR_RELAYS is the operator's allowlist
+ * (servers/shared/nostr-relay-allowlist.js), and NostrManager._allowedRelayEntries() is the
+ * one rule for it: with no allowlist it returns `relays` itself, so behaviour is unchanged.
+ * A manager handed in by a seam (a test stub, an installed copy from before the allowlist)
+ * may carry no accessor; its map is then the whole story.
+ */
+function allowedRelayEntries(nostrManager) {
+  if (nostrManager && typeof nostrManager._allowedRelayEntries === "function") {
+    return nostrManager._allowedRelayEntries();
+  }
+  return nostrManager.relays;
+}
+
 export async function startRambleTransport({
   db,
   nostrManager,
@@ -660,7 +674,7 @@ export async function startRambleTransport({
     // Build into a local list: stop() may have fired while we awaited the relay
     // dial, and handles adopted after teardown would never be closed.
     const built = [];
-    for (const relay of nostrManager.relays.values()) {
+    for (const relay of allowedRelayEntries(nostrManager).values()) {
       try {
         built.push(makeResilientSub(relay, nextFilter, onEvent));
       } catch (err) {

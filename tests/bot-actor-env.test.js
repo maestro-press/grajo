@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildBotMcp, writeBotMcp } from "../scripts/pi-bots/mcp_writer.mjs";
 import { sanitizeActorName, actorEnvFor } from "../scripts/pi-bots/actor-env.mjs";
-import { filterSpawnEnv } from "../scripts/pi-bots/bridge.mjs";
+import { filterSpawnEnv, filterSpawnEnvWithReport } from "../scripts/pi-bots/bridge.mjs";
 
 const def = { tools: { crow_mcp: ["memory/x", "remote/y"] } };
 const mk = (extra = {}) => ({
@@ -102,4 +102,23 @@ test("writeBotMcp derives the actor from opts.botId/displayName/threadId", () =>
   assert.ok(!("CROW_ACTOR_THREAD" in f));
   const g = run({});
   assert.ok(!("CROW_ACTOR_KIND" in g), "no botId -> no actor env");
+});
+
+// The operator's relay allowlist is the operator's alone: a bot def's spawn_env may not
+// replace the value pi is started with. Unset in the engine's env, today's behaviour
+// (the def's key passes through) is unchanged.
+test("spawn_env cannot override the operator's CROW_NOSTR_RELAYS", () => {
+  const fromDef = { spawn_env: { CROW_NOSTR_RELAYS: "wss://bot.example.org", FOO: "bar" } };
+  const got = filterSpawnEnvWithReport(fromDef, { CROW_NOSTR_RELAYS: "wss://relay.example.org" });
+  assert.deepEqual(got.spawnEnv, { FOO: "bar", CROW_NOSTR_RELAYS: "wss://relay.example.org" }, "the operator's value wins");
+  assert.deepEqual(got.stripped, ["CROW_NOSTR_RELAYS"], "the def's value is reported as dropped");
+
+  // No operator value: nothing is added and nothing is taken away.
+  const unset = filterSpawnEnvWithReport(fromDef, {});
+  assert.deepEqual(unset.spawnEnv, { CROW_NOSTR_RELAYS: "wss://bot.example.org", FOO: "bar" });
+  assert.deepEqual(unset.stripped, []);
+
+  // A blank operator value is not a value (the parser reads it as "no allowlist").
+  const blank = filterSpawnEnvWithReport(fromDef, { CROW_NOSTR_RELAYS: "   " });
+  assert.deepEqual(blank.spawnEnv, { CROW_NOSTR_RELAYS: "wss://bot.example.org", FOO: "bar" });
 });
