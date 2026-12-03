@@ -57,6 +57,7 @@ import * as ed from "../node_modules/@noble/ed25519/index.js";
 import { trustRemotesOnApply } from "./fixtures/trusted-apply.mjs";
 import { installTestKeyring } from "./fixtures/provider-keys.mjs";
 import { providerRowToObject } from "../servers/shared/provider-row.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 
 // A saved provider key is SEALED at rest now (design §1.2), so every write in
 // this file needs a keyring installed — exactly as the gateway has one.
@@ -81,6 +82,9 @@ const idDir = mkdtempSync(join(tmpdir(), "crow-n1b7-instanceid-"));
 const PREV_DATA_DIR = process.env.CROW_DATA_DIR;
 process.env.CROW_DATA_DIR = idDir;
 
+// The stdio outbox door writes a SEALED row (F1 T4): install a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "providers-key-locality" });
+
 const _dirs = [];
 after(() => {
   setProviderSyncManager(null);
@@ -90,6 +94,7 @@ after(() => {
   rmSync(idDir, { recursive: true, force: true });
   for (const d of _dirs) rmSync(d, { recursive: true, force: true });
   _dirs.length = 0;
+  sealedOutbox.cleanup();
 });
 
 /** A real, migrated instance DB + a real sync manager driving stub feeds. */

@@ -1,4 +1,37 @@
 <div class="nest-fixits" style="margin:0 1rem 1rem" aria-label="Things Crow noticed"><div class="nest-fixit-card" style="border:1px solid var(--crow-border,#2222);border-left:3px solid var(--crow-warning,#e0a000);border-radius:8px;padding:0.8rem 1rem;margin-bottom:0.6rem;background:var(--crow-surface,rgba(255,255,255,0.02))">
+      <div style="font-weight:600;margin-bottom:0.2rem">Some sync changes are waiting for you </div>
+      <div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">Crow did not send these changes to your other Crows because it could not check who wrote them. Nothing was changed anywhere else. Review one to send it, or discard it. 1 waiting: 0 from before the update, 1 after it.</div>
+      <div class="fixit-sync-body"><section class="fixit-sync-class" data-sync-held-class="post-window">
+      <h4 class="fixit-sync-class-title">Arrived after the update, or changed since</h4>
+      <p class="fixit-sync-note">These changes appeared after Crow closed the update window, or they changed afterwards, so they are probably not from you. Crow never sends one unless you say so.</p>
+      <table class="fixit-sync-groups"><tbody><tr>
+      <td>1 waiting: research_notes (insert)</td>
+      <td><form method="POST" action="/dashboard/fix-it/action" class="fixit-sync-form"><input type="hidden" name="_csrf" value="tok"><input type="hidden" name="action" value="sync-outbox"><input type="hidden" name="op" value="discard-group"><input type="hidden" name="table" value="research_notes"><input type="hidden" name="opName" value="insert"><input type="hidden" name="klass" value="post-window"><input type="hidden" name="return" value="nest"><button type="submit" class="btn btn-text">Discard all 1</button></form></td></tr></tbody></table>
+      <table class="fixit-sync-rows"><tbody><tr data-sync-held-row="1">
+      <td><code>#5</code><div class="fixit-sync-note">research_notes · insert</div></td>
+      <td>Written: 2026-01-01 00:00:00</td>
+      <td>unknown (unsealed)</td>
+      <td><code class="fixit-sync-digest">e0d1feece694f6cb6868da040d7b6481d1a5901d116c2414d2b5a6ffd333e584</code></td>
+      <td><div class="fixit-sync-note">this kind of change is not one a bot can normally queue</div><div class="fixit-sync-refused">Crow will not send this one: That change's item number looks wrong, so Crow did not send it. Ask Claude to check sync numbers on the Crow host.</div><form method="POST" action="/dashboard/fix-it/action" class="fixit-sync-form"><input type="hidden" name="_csrf" value="tok"><input type="hidden" name="action" value="sync-outbox"><input type="hidden" name="id" value="1"><input type="hidden" name="return" value="nest"><input type="hidden" name="op" value="discard"><button type="submit" class="btn btn-text">Discard</button></form></td>
+    </tr>
+    <tr class="fixit-sync-payload-row"><td colspan="5">
+      <details><summary>Show what would be sent</summary>
+        <pre class="fixit-sync-payload">{\u000a  &quot;id&quot;: 5,\u000a  &quot;title&quot;: &quot;a note from before the update&quot;\u000a}</pre>
+        <p class="fixit-sync-note">Shown escaped. Nothing is sent until you choose.</p>
+      </details>
+    </td></tr></tbody></table>
+    </section></div>
+      <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
+        
+        <form method="POST" action="/dashboard/fix-it/action" style="display:inline">
+          <input type="hidden" name="_csrf" value="tok">
+          <input type="hidden" name="action" value="dismiss">
+          <input type="hidden" name="item_id" value="19">
+          <button type="submit" class="btn btn-text" style="background:none;border:none;color:var(--crow-text-muted);cursor:pointer">Not now</button>
+        </form>
+      </div>
+      
+    </div><div class="nest-fixit-card" style="border:1px solid var(--crow-border,#2222);border-left:3px solid var(--crow-warning,#e0a000);border-radius:8px;padding:0.8rem 1rem;margin-bottom:0.6rem;background:var(--crow-surface,rgba(255,255,255,0.02))">
       <div style="font-weight:600;margin-bottom:0.2rem">&lt;script&gt;alert('title')&lt;/script&gt; </div>
       <div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">&lt;script&gt;alert('why')&lt;/script&gt; Allow it for that device only?</div>
       <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">

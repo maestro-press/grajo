@@ -28,6 +28,11 @@ import addonWallDetector, {
   SOURCE as ADDON_WALL_SOURCE,
   whyTextForRecord as addonWallWhyTextForRecord,
 } from "./detectors/addon-wall.js";
+import syncOutboxHeldDetector, {
+  SOURCE as SYNC_OUTBOX_HELD_SOURCE,
+  handleSyncOutboxCardAction,
+  syncOutboxCardModel,
+} from "./detectors/sync-outbox-held.js";
 import { cardRemedyLabel, renderStoredCard } from "./card-copy.js";
 import exposeCapabilityRemedy, { LEGACY_ACTION_ID as LEGACY_EXPOSE_ACTION_ID } from "./remedies/expose-capability.js";
 import restoreBundleCompose, {
@@ -78,6 +83,8 @@ export function wireFixIt() {
   // An enabled bot that still selects crow-sharing with no allow-list entry (the bot door's
   // Sharing section is where the owner fixes it; the second button takes messaging away).
   registry.registerDetector(sharingBotAclDetector);
+  // F1 §2.5: sync changes Crow could not verify — held for the owner's review, never sent.
+  registry.registerDetector(syncOutboxHeldDetector);
   registry.registerRemedy("expose-capability", exposeCapabilityRemedy);
   // The owner's own copy of a bundle compose, put back with the previous file kept
   // as <composefile>.bak (bundle-bind-drift.js's compose-edited card).
@@ -120,6 +127,7 @@ export const BOOT_CHECK_DETECTORS = Object.freeze([
   retiredBundleDetector,
   browserImageStaleDetector,
   sharingBotAclDetector,
+  syncOutboxHeldDetector,
 ]);
 
 /**
@@ -391,7 +399,7 @@ function storedDetails(item, lang) {
  *
  * @returns {{id: number, count: number, title: string, why: string, remedies: Array<object>, details: Array<{label: string, code: string}>}}
  */
-function cardModel(item, lang) {
+function cardModel(item, lang, req = null, db = null) {
   const base = { id: item.id, count: item.count };
 
   if (item.source === RETIRED_BUNDLE_SOURCE) {
@@ -409,6 +417,13 @@ function cardModel(item, lang) {
       remedies: [{ kind: "form", label: removeRetiredLabel(lang), actionId: REMOVE_RETIRED_ACTION }],
       details: [],
     };
+  }
+
+  if (item.source === SYNC_OUTBOX_HELD_SOURCE) {
+    // The held-sync-change review card. Its whole body is built in code from the outbox and the host
+    // ledger — no stored title, why, remedy or context is rendered (the retired-bundle rule) — and it
+    // carries each row's digest D, so "send anyway" sends exactly the bytes the owner was shown.
+    return syncOutboxCardModel(item, { lang, req, db });
   }
 
   if (item.source === ADDON_WALL_SOURCE) {
@@ -498,11 +513,11 @@ function cardModel(item, lang) {
  * @returns {Promise<Array<object>>} [] when nothing is pending (or the read fails)
  */
 export async function fixItCardModels(db, { lang = "en", req } = {}) {
-  void req;
   let items = [];
   try { items = await store.listPending(db); } catch { return []; }
   const language = LANG(lang);
-  return items.map((item) => cardModel(item, language));
+  const models = await Promise.all(items.map((item) => cardModel(item, language, req, db)));
+  return models.filter(Boolean);
 }
 
 /** One model as the Nest's card (byte-identical to what the Nest rendered before). */
@@ -516,7 +531,7 @@ function nestCardHtml(card, req, lang) {
     : "";
   return `<div class="nest-fixit-card" style="border:1px solid var(--crow-border,#2222);border-left:3px solid var(--crow-warning,#e0a000);border-radius:8px;padding:0.8rem 1rem;margin-bottom:0.6rem;background:var(--crow-surface,rgba(255,255,255,0.02))">
       <div style="font-weight:600;margin-bottom:0.2rem">${escapeHtml(card.title)} ${countBadge}</div>
-      ${card.why ? `<div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">${escapeHtml(card.why)}</div>` : ""}
+      ${card.why ? `<div style="color:var(--crow-text-secondary);font-size:0.9rem;margin-bottom:0.6rem">${escapeHtml(card.why)}</div>` : ""}${card.html ? `\n      <div class="fixit-sync-body">${card.html}</div>` : ""}
       <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap">
         ${buttons}
         <form method="POST" action="/dashboard/fix-it/action" style="display:inline">
@@ -572,6 +587,7 @@ function sheetCardHtml(card, lang) {
   return `<div class="shell-fixit-card" data-fixit-item="${escapeHtml(String(card.id))}">`
     + `<div class="shell-fixit-title">${escapeHtml(card.title)}${countBadge}</div>`
     + (card.why ? `<div class="shell-fixit-why">${escapeHtml(card.why)}</div>` : "")
+    + (card.html ? `<div class="fixit-sync-body">${card.html}</div>` : "")
     + `<div class="shell-fixit-actions">${remedies}`
       + `<form class="shell-fixit-form" method="POST" action="/dashboard/fix-it/action">`
         + `<input type="hidden" name="_csrf" value="">`
@@ -610,6 +626,13 @@ export async function handleFixItAction(req, res, { db }) {
   const returnTo = (flash, params) =>
     res.redirectAfterPost(returnUrl(returnTargetOf(body.return), flash, params));
   try {
+    // F1 §2.5: the held-sync-change review card's own verbs (send anyway / discard / discard
+    // group). It carries no `item_id` — it acts on outbox rows, not on a stored card — so it is
+    // answered BEFORE the card-id check, and its handler applies the owner/relayed/Funnel gates
+    // itself (the same rules `dashboardAuth` already applied to reach this route).
+    if (action === "sync-outbox") {
+      return await handleSyncOutboxCardAction(req, res, { db, returnTo });
+    }
     if (!Number.isInteger(itemId)) {
       return returnTo("fixit_error");
     }

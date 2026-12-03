@@ -86,6 +86,14 @@ export const FLASH_CODES = Object.freeze([
   RETIRED_REMOVED_FLASH,
   RETIRED_REMOVING_FLASH,
   "fixit_done",
+  // F1 §2.5 — the held-sync-change review card's three verbs (fix-it/detectors/sync-outbox-held.js).
+  // Each refusal reason has its own code, so the owner is told *why* Crow would not send it.
+  "fixit_sync_sent",
+  "fixit_sync_discarded",
+  "fixit_sync_refused",
+  "fixit_sync_refused_stale",
+  "fixit_sync_refused_never",
+  "fixit_sync_refused_id",
 ]);
 
 /**
@@ -189,6 +197,20 @@ export function flashBanner(flash, lang = "en", { addon = null, key = null } = {
       return { tone: "info", text: t("fixit.flash.alreadyRestarting", language) };
     case NEEDS_KEY_FLASH:
       return { tone: "error", text: needsKeyMessage(key, language) };
+    // The held-sync-change review (§2.5). `sent` is the only outcome that changed anything on a peer;
+    // a discard is a success too (the owner said no) but sends nothing, and each refusal says why.
+    case "fixit_sync_sent":
+      return { tone: "success", text: t("fixit.flash.syncSent", language) };
+    case "fixit_sync_discarded":
+      return { tone: "success", text: t("fixit.flash.syncDiscarded", language) };
+    case "fixit_sync_refused_stale":
+      return { tone: "error", text: t("fixit.flash.syncRefusedStale", language) };
+    case "fixit_sync_refused_never":
+      return { tone: "error", text: t("fixit.flash.syncRefusedNever", language) };
+    case "fixit_sync_refused_id":
+      return { tone: "error", text: t("fixit.flash.syncRefusedId", language) };
+    case "fixit_sync_refused":
+      return { tone: "error", text: t("fixit.flash.syncRefused", language) };
     default:
       return null;
   }

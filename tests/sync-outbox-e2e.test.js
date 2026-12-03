@@ -46,7 +46,13 @@ import { InstanceSyncManager } from "../servers/sharing/instance-sync.js";
 import { drainOnce } from "../servers/sharing/sync-outbox-drain.js";
 import { emitOrQueue } from "../servers/shared/sync-emit.js";
 import { getOrCreateLocalInstanceId } from "../servers/gateway/instance-registry.js";
+import { installSealedOutbox, createSealedOutboxHome } from "./helpers/sealed-outbox.mjs";
 import * as ed from "../node_modules/@noble/ed25519/index.js";
+
+// The queue door writes SEALED rows (F1 T4): this process needs a real seal over a scratch Crow home,
+// and the stdio CHILD gets its own (it installs the seal itself from the home its entry probes).
+const sealedOutbox = await installSealedOutbox({ label: "sync-outbox-e2e", highWater: { memories: 5000 } });
+test.after(() => sealedOutbox.cleanup());
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 const MEMORY_SERVER_ENTRY = fileURLToPath(new URL("../servers/memory/index.js", import.meta.url));
@@ -149,6 +155,10 @@ test(
     const dataDir = mkScratch("child-data");
     const crowHome = mkScratch("child-home"); // hard rule: scratch HOME too, never real ~/.crow
     runInitDb(dataDir);
+    // The child runs with THIS Crow home (`sealedOutbox.home`): one Crow has ONE derived key and ONE
+    // host ledger, so the row the child seals is the row the parent's drain can verify and judge. Its
+    // own scratch HOME stays separate, and both are temp dirs. The memories high-water mark the host
+    // allocator needs is already seeded there (a sealed host write takes an EXPLICIT id).
 
     // Pre-seed eligibility BEFORE the child boots (own short-lived client,
     // closed before spawn to avoid two writers contending on the file).
@@ -166,12 +176,13 @@ test(
     delete env.CROW_DISABLE_INSTANCE_SYNC;
     env.CROW_DATA_DIR = dataDir;
     env.CROW_DB_PATH = "";
-    env.CROW_HOME = crowHome;
+    env.CROW_HOME = sealedOutbox.home;
     env.HOME = crowHome;
 
     let transport = null;
     let client = null;
     let db = null;
+    let prevDataDir;
     const stderrChunks = [];
 
     try {
@@ -257,15 +268,13 @@ test(
       // THIS process's CROW_DATA_DIR at the same scratch dir the child
       // used, so getOrCreateLocalInstanceId() reads the file the child
       // already created (never writes a new one — the file exists).
-      const prevDataDir = process.env.CROW_DATA_DIR;
+      // THIS process's CROW_DATA_DIR stays pointed at the same scratch dir for the WHOLE test: the
+      // seal's own verification resolves this Crow's instance id the same way the child did (a MAC
+      // covers `origin_instance_id`), so a restore here would make the parent verify under a different
+      // id and refuse the child's row as `mac-mismatch`. The finally below restores it.
+      prevDataDir = process.env.CROW_DATA_DIR;
       process.env.CROW_DATA_DIR = dataDir;
-      let childInstanceId;
-      try {
-        childInstanceId = getOrCreateLocalInstanceId();
-      } finally {
-        if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
-        else process.env.CROW_DATA_DIR = prevDataDir;
-      }
+      const childInstanceId = getOrCreateLocalInstanceId();
 
       const mgr = new InstanceSyncManager(IDENTITY, db, childInstanceId);
       mgr.feedsDisabled = false; // suite-env override trap (see file header)
@@ -276,7 +285,11 @@ test(
       mgr.outFeeds.set(PEER_ID, { append: async (e) => captured.push(JSON.parse(JSON.stringify(e))) });
 
       const drainResult = await drainOnce(mgr, db, {});
-      assert.equal(drainResult.deleted, 1, `drain should have delivered+deleted exactly 1 row: ${JSON.stringify(drainResult)}`);
+      if (drainResult.deleted !== 1) {
+        const { rows: left } = await db.execute("SELECT id, refusal, refused_at, outbox_mac, entry_uuid FROM sync_outbox");
+        assert.equal(drainResult.deleted, 1,
+          `drain should have delivered+deleted exactly 1 row: ${JSON.stringify(drainResult)} rows=${JSON.stringify(left)}`);
+      }
       assert.equal(captured.length, 1, "the stub feed must have received exactly one entry");
       assert.equal(captured[0].table, "memories");
       assert.equal(captured[0].op, "insert");
@@ -295,6 +308,8 @@ test(
       }
       throw err;
     } finally {
+      if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
+      else process.env.CROW_DATA_DIR = prevDataDir;
       // Kill the child even on failure — no leaked processes (hard rule).
       const pid = transport?.pid ?? null;
       try {

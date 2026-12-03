@@ -30,10 +30,15 @@ import {
   sentinel, makeIdentity, scratchRoot, freshInstance, link, pair, newEntries, deliver, connect,
   saveSetting, putSetting, storedValue, anyKeyField,
 } from "./helpers/profile-key-local-harness.mjs";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 
 const T = { timeout: 120_000 };
 const { root, cleanup } = scratchRoot("gate");
 after(cleanup);
+// The drain only ever claims SEALED rows (F1 T5), so the queue below goes through the real seal over a
+// scratch Crow home (derived key, host ledger, era record) rather than a raw INSERT.
+const sealedOutbox = await installSealedOutbox({ label: "profile-key-local-gate" });
+after(() => sealedOutbox.cleanup());
 before(() => _setAllowLoopbackAddressesForTest(true));
 after(() => _setAllowLoopbackAddressesForTest(false));
 
@@ -109,10 +114,8 @@ test("the strict drain does not stall: a skipped profile row is deleted, later r
   const { a, b } = await setup();
   await newEntries(a, b);
   await ensureSyncTables(a.db);
-  const q = (table, row, ts) => a.db.execute({
-    sql: "INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts, delivered_json, claimed_at) VALUES (?, 'update', ?, ?, '{}', NULL)",
-    args: [table, JSON.stringify(row), ts],
-  });
+  const { insertSealed } = await import("../servers/shared/sync-outbox-seal.js");
+  const q = (table, row, ts) => insertSealed(a.db, { table, op: "update", row, author: "owner", lamportTs: ts });
   await q("dashboard_settings", { key: "tts_profiles", value: JSON.stringify([prof("t1", { apiKey: sentinel() })]), instance_id: null }, 30);
   await q("dashboard_settings", { key: "nav_groups", value: "[3]", instance_id: null }, 31);
   const r = await drainOnce(a.m, a.db);

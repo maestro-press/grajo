@@ -22,7 +22,7 @@
  * quietly inert.
  */
 
-import { test } from "node:test";
+import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -32,7 +32,16 @@ import { createDbClient } from "../servers/db.js";
 import { InstanceSyncManager } from "../servers/sharing/instance-sync.js";
 import { ensureSyncTables } from "../servers/shared/sync-stamp.js";
 import { drainOnce, startOutboxDrain, getStats } from "../servers/sharing/sync-outbox-drain.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
+import { outboxKeyIdSealed, verifyOutboxRowSealed } from "../servers/shared/sync-outbox-seam.js";
+import * as review from "../servers/shared/sync-outbox-review.js";
 import * as ed from "../node_modules/@noble/ed25519/index.js";
+
+// Since F1 T5 the drain only ever claims SEALED rows (`outbox_mac IS NOT NULL`): an unsealed row is
+// held for owner review, never sent. So every row below is queued through the real seal, over a
+// scratch Crow home (its derived key, its host ledger and the era record).
+const sealedOutbox = await installSealedOutbox({ label: "sync-outbox-drain", highWater: {} });
+after(() => sealedOutbox.cleanup());
 
 // ── Shared setup ────────────────────────────────────────────────────────
 //
@@ -75,15 +84,22 @@ async function registerPeer(db, id, status = "active") {
 
 /** Directly INSERT a queued row into sync_outbox — bypasses emitOrQueue
  *  (Task 2, already tested elsewhere) so these tests exercise drainOnce in
- *  isolation against a known lamport/delivered_json/claimed_at shape. */
+ *  isolation against a known lamport/delivered_json/claimed_at shape.
+ *  The row is SEALED (F1 §2.4): the seal owns the INSERT, so the test asks it
+ *  for one and then applies the bookkeeping the test is about. */
 async function queueRow(db, { table = "contacts", op = "update", row, lamportTs, delivered = {}, claimedAt = null }) {
+  const { insertSealed } = await import("../servers/shared/sync-outbox-seal.js");
   await ensureSyncTables(db);
-  const { rows } = await db.execute({
-    sql: `INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts, delivered_json, claimed_at)
-          VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-    args: [table, op, JSON.stringify(row), lamportTs, JSON.stringify(delivered), claimedAt],
-  });
-  return rows[0].id;
+  const sealed = await insertSealed(db, { table, op, row, author: "owner", lamportTs });
+  const { rows } = await db.execute({ sql: "SELECT id FROM sync_outbox WHERE entry_uuid = ?", args: [sealed.entryUuid] });
+  const id = rows[0].id;
+  if (Object.keys(delivered).length > 0 || claimedAt) {
+    await db.execute({
+      sql: "UPDATE sync_outbox SET delivered_json = ?, claimed_at = ? WHERE id = ?",
+      args: [JSON.stringify(delivered), claimedAt, id],
+    });
+  }
+  return id;
 }
 
 async function outboxRow(db, id) {
@@ -393,6 +409,64 @@ test("drainOnce: zero currently-paired peers deletes the row on first pass (live
   const row = await outboxRow(db, id);
   assert.equal(row, null);
   cleanup({ db, dir });
+});
+
+// ── A forged foreign-key row must not stop the owner's queue (B1) ──────
+
+/** A well-formed MAC under a DIFFERENT key id: exactly what a bot can plant, and what a stale writer
+ *  holding the old key produces after `token-hmac.mjs --reset`. */
+function foreignMac() {
+  const current = outboxKeyIdSealed();
+  const other = current === "0000000000000000" ? "1111111111111111" : "0000000000000000";
+  return `h1.${other}.${"c".repeat(64)}`;
+}
+
+test("drainOnce: a forged foreign-key row at the LOWEST id is held, and the owner's rows behind it still go out (B1)", async () => {
+  const { mgr, db, dir } = freshManager("inst-foreign");
+  await ensureSyncTables(db);
+  await registerPeer(db, "peer-foreign");
+  const captured = [];
+  mgr.outFeeds.set("peer-foreign", { append: async (e) => captured.push(e) });
+
+  // The bot's row goes in FIRST, so it is the lowest id and every pass would meet it before anything
+  // of the owner's.
+  const { rows } = await db.execute({
+    sql: `INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts, entry_uuid, author, outbox_mac,
+            outbox_generation, created_at)
+          VALUES ('contacts', 'insert', ?, 1, ?, 'bot:hank', ?, 1, datetime('now')) RETURNING id`,
+    args: [JSON.stringify({ crow_id: "crow:forged" }), "d".repeat(32), foreignMac()],
+  });
+  const forgedId = Number(rows[0].id);
+  const first = await queueRow(db, { row: { crow_id: "crow:owner-1" }, lamportTs: 10 });
+  const second = await queueRow(db, { row: { crow_id: "crow:owner-2" }, lamportTs: 11 });
+  assert.ok(forgedId < first && first < second, "the forged row really is first in drain order");
+
+  const pass = await drainOnce(mgr, db);
+  assert.equal(pass.deleted, 2, JSON.stringify(pass));
+  assert.deepEqual(captured.map((e) => e.row.crow_id), ["crow:owner-1", "crow:owner-2"],
+    "both of the owner's rows left in the SAME pass, behind the forged one");
+
+  const forged = await outboxRow(db, forgedId);
+  assert.ok(forged, "the forged row is not purged unseen");
+  assert.equal(forged.refused_at, null, "held is not refused (it is not a MAC mismatch — it is another key)");
+  assert.equal(forged.claimed_at, null, "and it is not even claimed again: one row cannot crowd the batch forever");
+
+  // …and the owner's review lists it, with the fixed author label and a digest that can be sent.
+  const listing = await review.listHeldChanges(db);
+  assert.equal(listing.ok, true, JSON.stringify(listing));
+  const held = listing.rows.find((r) => r.id === forgedId);
+  assert.ok(held, "the card and the CLI list the forged row");
+  assert.equal(held.author, review.authorLabel("en"));
+  assert.equal(held.digest.length, 64);
+
+  // "Send anyway" re-seals those bytes under the CURRENT key, exactly as for an unsealed row.
+  const sent = await review.sendHeldRow(db, { id: forgedId, digest: held.digest });
+  assert.equal(sent.ok, true, JSON.stringify(sent));
+  const resealed = (await db.execute({ sql: "SELECT * FROM sync_outbox WHERE entry_uuid = ?", args: [sent.entryUuid] })).rows[0];
+  assert.equal(resealed.row_json, JSON.stringify({ crow_id: "crow:forged" }), "the reviewed bytes are what got sealed");
+  assert.equal(resealed.author, "owner-approved");
+  assert.equal(verifyOutboxRowSealed(resealed).ok, true, "and it verifies under the current key");
+  assert.equal(await outboxRow(db, forgedId), null, "the held row is gone");
 });
 
 // ── startOutboxDrain: boot pass + unref'd interval, stop() clears it ────

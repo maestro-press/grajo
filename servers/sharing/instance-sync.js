@@ -60,6 +60,7 @@ import { readStorageEraState } from "../shared/storage-shared-era.js";
 import { noteStorageCredentialRefusal } from "../shared/storage-shared-alert.js";
 import { SYNC_PB_KEY_PREFIX, SYNC_PB_CLEARED_PREFIX } from "../shared/self-dial-address.js";
 import { mintLamport, advanceCounter, stampSql, ensureLamportOriginColumn, incomingLosesLww, settingsOriginReady, normalizeLamportOrigin, NO_ORIGIN_COLUMN } from "../shared/sync-stamp.js";
+import { SYNC_ID_TABLES, advanceHighWaterSealed, idInRangeSealed, queueBlockedIdRangeSealed, syncOutboxSealInstalled } from "../shared/sync-outbox-seam.js";
 import { deleteContactArtifactComments } from "../shared/artifact-comment-delete.js";
 import { noticeProviderKeyNeeded } from "../shared/provider-key-need.js";
 import { hasProviderKey } from "../shared/provider-key-shape.js";
@@ -1757,6 +1758,66 @@ function parseScopeKey(key) {
   }
 }
 
+/** One line per (table, hour): the live path refused an out-of-range id. */
+const _idRangeBlockedAt = new Map();
+function noteIdRangeBlock(table, id) {
+  const t = Date.now();
+  const last = _idRangeBlockedAt.get(table) || 0;
+  if (t - last <= 60 * 60 * 1000) return;
+  _idRangeBlockedAt.set(table, t);
+  console.warn(
+    `[instance-sync] not emitting an out-of-range ${table} id (${String(id).slice(0, 24)}): it is outside the sync id range `
+      + `([1, min(high-water + 1000, 2^40)]); nothing left this box. The owner can raise the high-water mark `
+      + `(node scripts/cli/sync-outbox-review.mjs --raise-hw).`,
+  );
+}
+
+/**
+ * F1 §2.4 (N1), the LIVE path: the five integer-id tables carry an id into a peer's INSERT, so an
+ * INSERT/UPDATE id outside `[1, min(hw + 1000, 2^40)]` is never emitted — it protects peers whose
+ * sequence an id like 2^63-1 would poison forever, and it is the SAME rule the drain applies to a
+ * sealed row. A delete/erase names an already-gone row by key (often a string: a note's uuid) and
+ * inserts nothing anywhere, so it is not judged.
+ *
+ * NOT EMITTED, BUT NOT DROPPED (I3, §2.4's "live path" rule). The change is SEALED into the outbox and
+ * left BLOCKED (`blocked: "id-range"`) instead: the drain re-checks it every pass and never emits it,
+ * the id-range bell counts it, and the owner's `sync-outbox-review --raise-hw <table> <n>` makes it
+ * sendable. Before this it was dropped with a log line, so the write was simply gone.
+ *
+ * With no seal installed in this process there is no ledger to judge against (a stdio process, or a
+ * gateway whose derived key could not be written): the rule cannot be applied, and blocking every
+ * memory write would be worse than the exposure it closes — the drain's and the door's own checks
+ * still cover every row that would reach a peer from here.
+ */
+function syncableIdInRange(table, row, op) {
+  if (!SYNC_ID_TABLES.includes(table)) return true;
+  if (op === "delete" || op === "erase") return true;
+  if (!syncOutboxSealInstalled()) return true;
+  const id = row && typeof row === "object" ? row.id : undefined;
+  if (typeof id === "number" && Number.isSafeInteger(id) && idInRangeSealed(table, id)) return true;
+  noteIdRangeBlock(table, id);
+  return false;
+}
+
+/**
+ * I3: queue an out-of-range live change as a SEALED, BLOCKED row instead of dropping it. Never throws
+ * into the caller (a live emit is fire-and-forget): a queue that cannot be written is the one case
+ * where the old behaviour — the change stays local — is still the answer, and the log line above
+ * already said so.
+ */
+async function queueBlockedLiveChange(db, table, op, row) {
+  if (!syncOutboxSealInstalled()) return;
+  // The queue door's own syncability parity: a row the live path would never send must not be queued
+  // either (the drain would drop it with a not-syncable null, leaving nothing to review).
+  if (!SYNCED_TABLES.includes(table)) return;
+  if (!shouldSyncRow(table, row)) return;
+  try {
+    await queueBlockedIdRangeSealed(db, { table, op, row: stripLocalOnlyColumns(table, row), author: "owner" });
+  } catch (err) {
+    console.warn(`[instance-sync] the out-of-range ${table} change could not even be queued (${err?.message ?? err})`);
+  }
+}
+
 export class InstanceSyncManager {
   /**
    * @param {object} identity - Crow identity (from loadOrCreateIdentity)
@@ -3205,6 +3266,11 @@ export class InstanceSyncManager {
     // --no-auth companion doesn't drive fleet sync (and has no outFeeds).
     if (this.feedsDisabled) return null;
     if (!SYNCED_TABLES.includes(table)) return null;
+    if (!syncableIdInRange(table, row, op)) {
+      // §2.4 / I3: sealed, queued and BLOCKED — never emitted, never dropped.
+      await queueBlockedLiveChange(this.db, table, op, row);
+      return null;
+    }
     if (!shouldSyncRow(table, row)) return null; // local-only row; don't broadcast
 
     // AN ERASE TRAVELS ONLY WHEN THE OPERATOR SAYS SO (servers/shared/history/
@@ -5572,6 +5638,14 @@ export class InstanceSyncManager {
       sql: `INSERT OR IGNORE INTO ${quoteIdent(table)} (${colNames}) VALUES (${placeholders})`,
       args: values,
     });
+
+    // §2.4's ADVANCE after an inbound INSERT APPLY (B2): this instance now really holds that id, so the
+    // table's high-water mark must know it — otherwise the next LOCAL write allocates a slot a peer
+    // just filled (`UNIQUE constraint failed: memories.id`). Same bound as every other advance: in
+    // range only, never lowered, never past S28's 2^40.
+    if (Number(result.rowsAffected) > 0 && SYNC_ID_TABLES.includes(table) && syncOutboxSealInstalled()) {
+      advanceHighWaterSealed(table, Number(row.id));
+    }
 
     if (result.rowsAffected === 0) {
       // INSERT OR IGNORE skipped — figure out why.

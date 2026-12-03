@@ -9,8 +9,15 @@
  * apply path fails on a key the local table lacks. The outbound transform also
  * drops a null project_uuid; this keeps the local INSERT working on an
  * un-migrated store as well.
+ *
+ * EXPLICIT IDS (F1 §2.4, N1). With the sync outbox seal installed in this process — the owner's own
+ * memory server holds the derived key — `insertMemory` takes its id from the host ledger's allocator
+ * (`withAllocatedId` → `allocateId("memories")`), never from `sqlite_sequence`, which a contained bot
+ * can write. Without a seal (a bot's stdio child) the INSERT keeps AUTOINCREMENT: that process cannot
+ * seal an outbox row at all, so there is no id window to respect.
  */
 import { emitOrQueue } from "../shared/sync-emit.js";
+import { withAllocatedId } from "../shared/sync-id-alloc.js";
 
 const orNull = (v) => (v === undefined ? null : v);
 const hasUuid = (v) => typeof v === "string" && v.length > 0;
@@ -36,11 +43,20 @@ export async function insertMemory(db, f, { syncManager = null, onStored = null 
   };
   if (hasUuid(f.project_uuid)) row.project_uuid = f.project_uuid;
   const cols = Object.keys(row);
-  const result = await db.execute({
-    sql: `INSERT INTO memories (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
-    args: cols.map((c) => row[c]),
-  });
-  const id = Number(result.lastInsertRowid);
+  const id = await withAllocatedId("memories", async (allocated) => {
+    if (allocated === null) {
+      const result = await db.execute({
+        sql: `INSERT INTO memories (${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`,
+        args: cols.map((c) => row[c]),
+      });
+      return Number(result.lastInsertRowid);
+    }
+    await db.execute({
+      sql: `INSERT INTO memories (id, ${cols.join(", ")}) VALUES (?, ${cols.map(() => "?").join(", ")})`,
+      args: [allocated, ...cols.map((c) => row[c])],
+    });
+    return allocated;
+  }, { db });
   if (onStored) { try { onStored(id, f.content); } catch { /* embedding is best effort */ } }
   emitOrQueue(syncManager, db, "memories", "insert", { id, ...row }).catch(() => {});
   return id;

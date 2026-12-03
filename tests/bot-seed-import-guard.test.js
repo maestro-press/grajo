@@ -122,6 +122,13 @@ const GUARDED_MODULES = [
   // the gateway reads it (For You's weather falls back to the home city), and a bot that could
   // import the reader could read the address — the file lives in the directory no sandbox binds.
   "servers/shared/home-location.js",
+  // The derived sync-outbox key (F1 §2.3): K_sync = HKDF-SHA256(<token-hmac master>, "",
+  // "sync:outbox"), written to <CROW_HOME>/secrets/sync-outbox.key. A bot that could read it could
+  // forge a sealed outbox row (the MAC's whole point is that it cannot); the loader of the MASTER it
+  // is derived from is token-mac (guarded above), and the derivation itself is the gateway boot's
+  // (servers/gateway/boot/sync-outbox-key.js, which imports token-mac). The host-only seal
+  // (servers/shared/sync-outbox-seal.js) reads the derived key through this module.
+  "servers/shared/sync-outbox-key.js",
 ].map((p) => resolve(ROOT, p));
 
 /** Where those modules live: not a ROOT of the walk, see the header. */
@@ -228,6 +235,17 @@ export const ALLOWED_DYNAMIC_IMPORT = Object.freeze({
     "set of add-ons is the operator's, not the repo's. The gateway calls this at boot; " +
     "bot-reachable code reaches the module only for readSetting/writeSetting (never GROUPS, " +
     "never loadAddonSettings).",
+  "servers/shared/sync-outbox-seam.js":
+    "the sync-outbox SEAM itself (F1 §2.3), the reviewed door between bot-loadable code " +
+    "(servers/shared/sync-emit.js, which the memory server, sharing and Ramble all load) and the " +
+    "HOST-ONLY seal (servers/shared/sync-outbox-seal.js, which holds the derived key and writes the " +
+    "one sync_outbox INSERT). The specifier is built from this module's own directory " +
+    "(new URL('./sync-outbox-seal.js', import.meta.url)) — never a caller-controlled path — and the " +
+    "import runs ONLY after the derived-key probe in this same file accepted a 32-byte 0600 " +
+    "secrets/sync-outbox.key in this user's 0700 secrets dir, so a sandboxed bot (no secrets/, no " +
+    "key) never loads the key-holding module at all. It cannot be a literal specifier: the seam is " +
+    "node-builtins-only by contract (it sits on a bot's load path) and a static import of the seal " +
+    "would put the derived key's loader on that path.",
 });
 
 /** File extensions the guard reads (the trees it scans are JS/ESM). */

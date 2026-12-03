@@ -27,6 +27,7 @@ import { setReceiveWired } from "./receive-health.js";
 import { wasProcessed, recordProcessedEvent } from "./processed-events.js";
 import { sanitizeDisplayName } from "./display-name.js";
 import { emitOrQueue } from "../shared/sync-emit.js";
+import { withAllocatedId } from "../shared/sync-id-alloc.js";
 import { insertSharedSource } from "./shared-source-insert.js";
 import { withoutProvenance } from "../research/provenance-schema.js";
 import { PROFILE_SUBTYPE, handleProfileMessage, applyPeerProfile, readLocalProfile, ensurePeerProfileColumns, isEstablishedContact, applyBindingAdvert, scheduleBindingAdverts } from "./peer-profile.js";
@@ -1109,19 +1110,27 @@ export async function initSharingRuntime(managers, helpers) {
           // The session-summary source is reserved for this instance's summary
           // job: a shared memory carrying it is renamed, never imported as one.
           const importSource = importedShareSource(payload.payload.source || "");
-          const result = await db.execute({
-            sql: `INSERT INTO memories (content, category, importance, context, source, tags)
-                  VALUES (?, ?, ?, ?, ?, ?)`,
-            args: [
-              payload.payload.content || "",
-              payload.payload.category || "general",
-              payload.payload.importance || 5,
-              payload.payload.context || "",
-              importSource,
-              payload.payload.tags || "",
-            ],
-          });
-          importedItemId = Number(result.lastInsertRowid);
+          // An EXPLICIT id (F1 §2.4): this insert emits, so a host writer must not take its id from
+          // sqlite_sequence, which a contained bot can write.
+          importedItemId = await withAllocatedId("memories", async (allocated) => {
+            const result = await db.execute({
+              sql: allocated === null
+                ? `INSERT INTO memories (content, category, importance, context, source, tags)
+                   VALUES (?, ?, ?, ?, ?, ?)`
+                : `INSERT INTO memories (id, content, category, importance, context, source, tags)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)`,
+              args: [
+                ...(allocated === null ? [] : [allocated]),
+                payload.payload.content || "",
+                payload.payload.category || "general",
+                payload.payload.importance || 5,
+                payload.payload.context || "",
+                importSource,
+                payload.payload.tags || "",
+              ],
+            });
+            return allocated === null ? Number(result.lastInsertRowid) : allocated;
+          }, { db });
           // Emit sync entry — mirrors servers/memory/server.js's crow_store_memory
           // insert shape ({id, content, category, context, tags, source, importance,
           // instance_id, project_id}); this share-import never sets instance_id/
@@ -1142,12 +1151,18 @@ export async function initSharingRuntime(managers, helpers) {
           // citable here until the user opens it (S4 title cap lives in insertSharedSource).
           importedItemId = await insertSharedSource(db, payload.payload);
         } else if (payload.share_type === "note") {
-          const result = await db.execute({
-            sql: `INSERT INTO research_notes (project_id, content)
-                  VALUES (NULL, ?)`,
-            args: [payload.payload.content || ""],
-          });
-          importedItemId = Number(result.lastInsertRowid);
+          // An EXPLICIT id (F1 §2.4): this insert emits, so it uses the host allocator too.
+          importedItemId = await withAllocatedId("research_notes", async (allocated) => {
+            const result = await db.execute({
+              sql: allocated === null
+                ? `INSERT INTO research_notes (project_id, content)
+                   VALUES (NULL, ?)`
+                : `INSERT INTO research_notes (id, project_id, content)
+                   VALUES (?, NULL, ?)`,
+              args: allocated === null ? [payload.payload.content || ""] : [allocated, payload.payload.content || ""],
+            });
+            return allocated === null ? Number(result.lastInsertRowid) : allocated;
+          }, { db });
           // Emit sync entry — no memory-server precedent for this table (first
           // emitter), so re-select the committed full row (same "SELECT then
           // emit" shape as group-sync.js's emitGroupUpsert). project_id rides

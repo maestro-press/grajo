@@ -15,6 +15,7 @@ import { stripProfileKeysFromValue, stripProfileKeysFromSettingRow, PROFILE_KEY_
 import { ensureSyncTables } from "../servers/shared/sync-stamp.js";
 import { drainOnce } from "../servers/sharing/sync-outbox-drain.js";
 import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 import {
   sentinel, makeIdentity, makeKeyring, scratchRoot, freshInstance, link, pair, newEntries, connect,
   saveSetting, putSetting, anyKeyField, scanDir, scanOutbox,
@@ -23,6 +24,10 @@ import {
 const { root, cleanup } = scratchRoot("outbound");
 after(cleanup);
 after(() => _setEligibilityForTest(null));
+
+// The stdio outbox door writes a SEALED row (F1 T4): a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "profile-key-outbound", home: join(root, "home") });
+after(() => sealedOutbox.cleanup());
 
 const ID_A = "aaaaaaaa-0000-4000-8000-0000000000a1";
 const ID_B = "bbbbbbbb-0000-4000-8000-0000000000b2";

@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { SYNCED_TABLES, EXCLUDED_COLUMNS, applyRemoteOp, shouldSyncRow } from "../servers/sharing/instance-sync.js";
 import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 import { initRambleTables } from "../bundles/ramble/server/init-tables.js";
 import { createMark, blockPersona } from "../bundles/ramble/server/marks.js";
 import { mintIncubatingEgg, isoWeek } from "../bundles/ramble/server/eggs.js";
@@ -32,6 +33,9 @@ const instanceIdDir = mkdtempSync(join(tmpdir(), "crow-ramble-sync-instanceid-")
 const prevDataDir = process.env.CROW_DATA_DIR;
 process.env.CROW_DATA_DIR = instanceIdDir;
 
+// The queue path writes a SEALED row (F1 T4): a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "ramble-sync" });
+
 let a, b; // instance A (author) and B (peer)
 before(async () => {
   a = createClient({ url: "file::memory:" }); await initRambleTables(a);
@@ -46,6 +50,7 @@ after(() => {
   if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
   else process.env.CROW_DATA_DIR = prevDataDir;
   rmSync(instanceIdDir, { recursive: true, force: true });
+  sealedOutbox.cleanup();
 });
 
 test("allowlist + exclusions", () => {

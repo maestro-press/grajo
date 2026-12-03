@@ -106,6 +106,15 @@ const APP_MODULES = {
   },
   // S26: the import-free job-seal seam (phone + PM workspace write bot jobs through it); reads no env.
   "servers/shared/bot-job-seam.js": { keys: [], exempt: {} },
+  // F1 §2.3: the import-free sync-outbox seam (Ramble appImports it and calls it at context build).
+  // It reads CROW_HOME — an add-on base key, so it IS delivered — to find the instance's derived
+  // outbox key, and NODE_TEST_CONTEXT only to refuse the implicit ~/.crow under a raw `node --test`.
+  "servers/shared/sync-outbox-seam.js": {
+    keys: ["CROW_HOME", "NODE_TEST_CONTEXT"],
+    exempt: {
+      NODE_TEST_CONTEXT: "set only by the node test runner, to refuse the implicit ~/.crow under a raw `node --test`; a real gateway and add-on child never see it, so it keeps the ~/.crow default like servers/shared/crow-home.js",
+    },
+  },
   "servers/gateway/for-you/flag.js": {
     keys: ["CROW_FOR_YOU"],
     exempt: { CROW_FOR_YOU: "gateway feature flag (=== \"1\"); a child that does not see it keeps the feature off, which is the default" },
@@ -133,7 +142,13 @@ const APP_MODULES = {
   "servers/shared/rate-limiter.js": { keys: [], exempt: {} },
   "servers/shared/notifications.js": { keys: [], exempt: {} },
   "servers/shared/history/covered.js": { keys: [], exempt: {} },
-  "servers/shared/sync-emit.js": { keys: [], exempt: {} },
+  "servers/shared/sync-emit.js": {
+    keys: ["CROW_ACTOR_KIND", "CROW_ACTOR_BOT_ID"],
+    exempt: {
+      CROW_ACTOR_KIND: "set by the bot engine in a bot's own spawn (scripts/pi-bots/actor-env.mjs), never in the gateway's environment; a gateway-spawned add-on child does not see it and labels its queued change \"owner\", which is the correct author for that child (the label is local attribution only, never on the wire)",
+      CROW_ACTOR_BOT_ID: "read only when CROW_ACTOR_KIND is \"bot\" (the engine's bot spawn, never the gateway's environment); without it the same \"owner\" label stands",
+    },
+  },
   "servers/shared/bot-mention.js": { keys: [], exempt: {} },
   "servers/shared/fetch-page.js": { keys: [], exempt: {} },
   "servers/shared/ip-classify.js": { keys: [], exempt: {} },

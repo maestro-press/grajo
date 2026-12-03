@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { createDbClient } from "../servers/db.js";
 import { InstanceSyncManager } from "../servers/sharing/instance-sync.js";
 import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 import { getOrCreateLocalInstanceId } from "../servers/gateway/instance-registry.js";
 import { initRambleTables } from "../bundles/ramble/server/init-tables.js";
 import * as ed from "../node_modules/@noble/ed25519/index.js";
@@ -23,6 +24,9 @@ import * as ed from "../node_modules/@noble/ed25519/index.js";
 const tmpDir = mkdtempSync(join(tmpdir(), "crow-ramble-origin-stamp-"));
 const prevDataDir = process.env.CROW_DATA_DIR;
 process.env.CROW_DATA_DIR = tmpDir; // the queue door's instance-id file lives here
+
+// The queue path writes a SEALED row (F1 T4): a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "ramble-origin-stamp" });
 
 function freshDbPath(name) {
   const dir = join(tmpDir, name);
@@ -44,6 +48,7 @@ after(() => {
   if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
   else process.env.CROW_DATA_DIR = prevDataDir;
   rmSync(tmpDir, { recursive: true, force: true });
+  sealedOutbox.cleanup();
 });
 
 function liveManager(db) {
@@ -120,7 +125,9 @@ test("QUEUE door, preserve-lamport: the origin is stamped with the caller's lite
   await initRambleTables(db);
   const row = await insertEgg(db, "e-pres");
   const res = await emitOrQueue(null, db, "ramble_eggs", "update", row, { lamportTs: 77 });
-  assert.deepEqual(res, { queued: true, lamport: 77 });
+  assert.equal(res.queued, true);
+  assert.equal(res.lamport, 77, "the caller's literal lamport, never a fresh mint");
+  assert.match(String(res.entryUuid), /^[0-9a-f]{32}$/, "and the sealed row it wrote");
   const st = await stampOf(db, "e-pres");
   assert.equal(Number(st.lamport_ts), 77);
   assert.equal(st.lamport_origin, getOrCreateLocalInstanceId());

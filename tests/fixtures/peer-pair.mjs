@@ -803,8 +803,13 @@ export function pairPinned(inst, peerId) {
  * instance tree's own memory MCP server (servers/memory/index.js) in a child
  * with the instance's env and no InstanceSyncManager, so the write is queued
  * in sync_outbox and reaches peers only through the gateway's outbox drain.
+ *
+ * `raiseHighWater: false` leaves the ledger's `hw.memories` where the boot converter seeded it, which
+ * is what a real box does — the raise below exists only to give each marker a random, collision-free
+ * id. Both sides then allocate their OWN next slot, exactly as two live Crows do (B2's regression
+ * test: the mark moved by the write itself, and by an inbound apply, must be enough).
  */
-export async function writeMarker(inst, text) {
+export async function writeMarker(inst, text, { raiseHighWater = true } = {}) {
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
   // memories.id is INTEGER AUTOINCREMENT and a sync insert is INSERT OR
@@ -814,14 +819,68 @@ export async function writeMarker(inst, text) {
   // fails to arrive because the link did not carry it.
   // (A random gap ABOVE everything this side has seen: after a sync both
   // sides hold the same ids, so a fixed range would collide again.)
+  //
+  // TWO allocators must be moved, because two kinds of tree write here. An
+  // OLD-tree memory server keeps AUTOINCREMENT, so `sqlite_sequence` is bumped
+  // as it always was. A NEW-tree one takes an explicit id from the host
+  // ledger's allocator (`allocateId`, servers/shared/sync-id-alloc.js), which
+  // reads `hw.memories`, never `sqlite_sequence` — so the mark is raised through
+  // the product's own path (`sync-outbox-review --raise-hw`, the review module's
+  // raiseHighWater) with THIS instance's env, which is what makes the ledger
+  // file it writes the instance's. The raise is to `id - 1`, so the allocator's
+  // next slot IS the id below: `idInRange` allows at most `hw + 1000` and the
+  // mark advances at most +1000 per write, so `hw + 1` is always in range.
   const top = Number(inst.sql("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'memories'), 0), COALESCE((SELECT MAX(id) FROM memories), 0)) AS t")[0].t);
-  const seq = top + 1 + randomBytes(4).readUInt32BE(0);
-  const bumped = inst.sql("UPDATE sqlite_sequence SET seq = ? WHERE name = 'memories'", [seq]);
-  if (bumped.changes === 0) inst.sql("INSERT INTO sqlite_sequence (name, seq) VALUES ('memories', ?)", [seq]);
+  // At most 2^31, so `top + gap` stays far below S28's 2^40 outbound bound.
+  const gap = 1 + (randomBytes(4).readUInt32BE(0) >>> 1);
+  const id = top + gap;
+  const bumped = inst.sql("UPDATE sqlite_sequence SET seq = ? WHERE name = 'memories'", [id]);
+  if (bumped.changes === 0) inst.sql("INSERT INTO sqlite_sequence (name, seq) VALUES ('memories', ?)", [id]);
+  if (raiseHighWater) await raiseMemoryHighWater(inst, id - 1);
   const { queued } = await callMemoryTool(inst, "crow_store_memory", { content: text, category: "general", importance: 5, source: "pt2a-gate" },
     { queuedWhen: () => outboxAudit(inst, text).length > 0 });
   if (!await until(() => hasMarker(inst, text), 15_000)) throw new Error(`${inst.name}: marker not stored`);
   return { queued };
+}
+
+/**
+ * Raise this instance's `memories` high-water mark, through the product's own `--raise-hw` path
+ * (`servers/shared/sync-outbox-review.js` `raiseHighWater`) in a child with `inst.env`, so the
+ * ledger it writes is the instance's own `secrets/sync-outbox-generations.json`.
+ *
+ * A child with no seal (no derived key yet, i.e. this instance's gateway never booted) has no
+ * allocator either — its memory server writes with AUTOINCREMENT — so the `sqlite_sequence` bump is
+ * the whole story there and the missing ledger is not an error. Any other refusal throws: a mark
+ * that silently did not move would bring back the id collision this exists to prevent.
+ */
+async function raiseMemoryHighWater(inst, value) {
+  const code = `
+    const { maybeInstallHostOutboxSeal } = await import(${mod("servers/shared/sync-outbox-seam.js")});
+    if (!(await maybeInstallHostOutboxSeal())) {
+      console.log("RESULT " + JSON.stringify({ ok: false, reason: "no-seal" }));
+      process.exit(0);
+    }
+    const { createDbClient } = await import(${mod("servers/db.js")});
+    const review = await import(${mod("servers/shared/sync-outbox-review.js")});
+    const db = createDbClient();
+    let r;
+    try { r = await review.raiseHighWater(db, { table: "memories", value: ${JSON.stringify(value)} }); }
+    finally { try { db.close(); } catch {} }
+    console.log("RESULT " + JSON.stringify({ ok: r.ok, value: r.value ?? null, reason: r.reason ?? null }));
+    process.exit(0);`;
+  // The ledger's own cross-process lock is held by the running gateway's drain from time to time; a
+  // refusal that says so is retried (the mark is a read-modify-write under that lock).
+  for (let attempt = 1; ; attempt += 1) {
+    const r = await inst.runAs(code);
+    const line = r.out.split("\n").find((l) => l.startsWith("RESULT "));
+    if (!line) throw new Error(`${inst.name}: raising the memories high-water mark failed: ${r.err.slice(-2000)}`);
+    const res = JSON.parse(line.slice(7));
+    if (res.ok || res.reason === "no-seal") return res;
+    if (!/LOCK/i.test(String(res.reason)) || attempt >= 4) {
+      throw new Error(`${inst.name}: raising the memories high-water mark to ${value} was refused (${res.reason})`);
+    }
+    await new Promise((r2) => setTimeout(r2, 250));
+  }
 }
 
 /**

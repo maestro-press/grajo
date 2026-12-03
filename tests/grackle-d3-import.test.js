@@ -26,6 +26,7 @@ import { SCHEMA_GENERATION } from "../servers/shared/schema-version.js";
 import {
   buildPair, buildSource, fixturePeerFlags, CROW_ID, GRACKLE_ID, BLACK_SWAN_ID, RAVEN_ID, MPA_ID, UNCLASSIFIED_WITH_ROWS,
 } from "./fixtures/grackle-d3/build.mjs";
+import { createSealedOutboxHome } from "./helpers/sealed-outbox.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(REPO, "scripts/ops/grackle-d3-import.mjs");
@@ -39,7 +40,13 @@ function scratch() {
   roots.push(d);
   return d;
 }
-after(() => { for (const d of roots) rmSync(d, { recursive: true, force: true }); _setEligibilityForTest(null); });
+const PREV_CROW_HOME = process.env.CROW_HOME;
+after(() => {
+  for (const d of roots) rmSync(d, { recursive: true, force: true });
+  if (PREV_CROW_HOME === undefined) delete process.env.CROW_HOME;
+  else process.env.CROW_HOME = PREV_CROW_HOME;
+  _setEligibilityForTest(null);
+});
 before(() => _setEligibilityForTest(() => true));
 
 function fileState(p) {
@@ -72,6 +79,12 @@ async function setup(buildOpts = {}) {
   const root = scratch();
   const pair = await buildPair(root, buildOpts);
   process.env.CROW_DATA_DIR = pair.crowDataDir;
+  // Phase B queues SEALED rows (F1 T4), so the target Crow home needs the derived key the seal reads:
+  // the importer installs the seal from it, and the injected `emitter` below runs in THIS process, so
+  // the same home is installed here too.
+  const sealedHome = join(root, "sealed-home");
+  await createSealedOutboxHome(sealedHome);
+  process.env.CROW_HOME = sealedHome;
   const backup = join(root, "crow-pre-d3.db");
   copyFileSync(pair.target, backup);
   const applyOpts = {

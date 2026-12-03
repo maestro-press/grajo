@@ -183,6 +183,12 @@ if (!existsSync(TEMP)) bail("init-db.js did not produce the temp DB file.");
 // otherwise silently drops queued rows on a .dump rebuild"). Creating it
 // here (empty) puts it in the known-table set the loop already walks, so
 // the normal readable-copy / completeness-gate path covers it too.
+//
+// F1's sealed columns are covered by the same path with no change here: ensureSyncTables creates
+// them on TEMP (and ALTers them in on an older target), the copy loop takes the SHARED columns of
+// old and new, so entry_uuid / author / outbox_mac / outbox_generation / refused_at / refusal come
+// across whenever the backup carries them — and a pre-F1 backup simply has none, which reads as
+// unsealed rows (held for owner review), never as lost ones.
 // ---------------------------------------------------------------------------
 {
   const { createDbClient } = await import("../servers/db.js");

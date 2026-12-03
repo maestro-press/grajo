@@ -26,6 +26,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { createMemoryServer } from "../servers/memory/server.js";
 import { _setEligibilityForTest } from "../servers/shared/sync-emit.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 import memoryPanel from "../servers/gateway/dashboard/panels/memory.js";
 import { initSharingRuntime } from "../servers/sharing/boot.js";
 import { writeSetting } from "../servers/gateway/dashboard/settings/registry.js";
@@ -43,10 +44,19 @@ const prevDataDir = process.env.CROW_DATA_DIR;
 process.env.CROW_DATA_DIR = instanceIdDir;
 process.env.CROW_SKIP_CONFIRM_GATES = "1"; // crow_delete_memory's confirm-token gate — irrelevant here
 
+// The queue path writes SEALED rows (F1 T4), so this file needs a real seal over a scratch Crow home.
+// `hw` is seeded for the two integer-id tables these sites insert into: a host writer takes its id
+// from the ledger's allocator (`allocateId`), which refuses while a mark is unset.
+const sealedOutbox = await installSealedOutbox({
+  label: "sync-emit-sites",
+  highWater: { memories: 1000, research_notes: 1000 },
+});
+
 test.after(() => {
   if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
   else process.env.CROW_DATA_DIR = prevDataDir;
   rmSync(instanceIdDir, { recursive: true, force: true });
+  sealedOutbox.cleanup();
 });
 
 /** Build a fresh, fully-migrated scratch crow.db; returns {db, dbPath, dir, cleanup}. */
@@ -62,10 +72,20 @@ function freshDb(label) {
 }
 
 async function lastOutboxRow(db) {
-  const { rows } = await db.execute(
-    "SELECT table_name, op, row_json FROM sync_outbox ORDER BY id DESC LIMIT 1",
-  );
-  return rows[0] || null;
+  // The emit is fire-and-forget, and sync_outbox is created lazily by the first queue write, so an
+  // early poll can run before the table exists.
+  for (let i = 0; i < 40; i++) {
+    try {
+      const { rows } = await db.execute(
+        "SELECT table_name, op, row_json, outbox_mac, entry_uuid FROM sync_outbox ORDER BY id DESC LIMIT 1",
+      );
+      if (rows[0]) return rows[0];
+    } catch (err) {
+      if (!/no such table/i.test(String(err?.message))) throw err;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return null;
 }
 
 // ensureSyncTables (inside emitOrQueue) creates sync_outbox lazily — a site

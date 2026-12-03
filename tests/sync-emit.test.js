@@ -4,6 +4,11 @@
  * pass-through vs. queue routing, the syncability + eligibility gates, the
  * atomic-batch lamport-equality observable, the cap eviction, and the
  * never-throws contract.
+ *
+ * Since F1 T4 the queue path writes a SEALED row through the host seal, so this file installs a real
+ * seal over a scratch Crow home (tests/helpers/sealed-outbox.mjs). The batch shape is the seal's:
+ * seed, floor, row stamp, sealed INSERT — four statements (three for a delete), the same assertion the
+ * old mint path made.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -14,6 +19,7 @@ import { join } from "node:path";
 import { createDbClient } from "../servers/db.js";
 import { ensureSyncTables } from "../servers/shared/sync-stamp.js";
 import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 
 // getOrCreateLocalInstanceId() (called internally by emitOrQueue/readSetting)
 // reads process.env.CROW_DATA_DIR directly — point it at a scratch dir for
@@ -21,6 +27,9 @@ import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit
 const instanceIdDir = mkdtempSync(join(tmpdir(), "crow-sync-emit-instanceid-"));
 const prevDataDir = process.env.CROW_DATA_DIR;
 process.env.CROW_DATA_DIR = instanceIdDir;
+
+// The queue path's writer: a real seal over a scratch home (key 0600 in a 0700 secrets dir).
+const sealedOutbox = await installSealedOutbox({ label: "sync-emit", highWater: { memories: 1000 } });
 
 /** Build a fresh, fully-migrated scratch crow.db and return a client for it. */
 function freshDb(label) {
@@ -73,6 +82,7 @@ test.after(() => {
   if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR;
   else process.env.CROW_DATA_DIR = prevDataDir;
   rmSync(instanceIdDir, { recursive: true, force: true });
+  sealedOutbox.cleanup();
   _setEligibilityForTest(null);
 });
 
@@ -139,7 +149,7 @@ test("queue path: row-stamp and outbox row carry the SAME lamport, minted inside
 
     // Fault-injection observable: a crash between logical steps is
     // unobservable because it's one batch — assert exactly one call, and
-    // that it carried every statement (seed, bump, stamp, insert = 4).
+    // that it carried every statement (seed, floor, stamp, sealed INSERT).
     assert.equal(batchCalls.length, 1, "emitOrQueue must issue exactly one db.batch() call");
     assert.equal(batchCalls[0].length, 4, "the single batch call must carry all four statements");
 
@@ -148,7 +158,7 @@ test("queue path: row-stamp and outbox row carry the SAME lamport, minted inside
       args: [202],
     });
     const { rows: outboxRows } = await shared.db.execute(
-      "SELECT lamport_ts, row_json FROM sync_outbox ORDER BY id DESC LIMIT 1",
+      "SELECT lamport_ts, row_json, outbox_mac, entry_uuid, author FROM sync_outbox ORDER BY id DESC LIMIT 1",
     );
 
     assert.equal(Number(memRows[0].lamport_ts), result.lamport, "stamped row lamport must equal the returned lamport");
@@ -158,6 +168,10 @@ test("queue path: row-stamp and outbox row carry the SAME lamport, minted inside
       "outbox row lamport must equal the returned lamport (atomicity observable)",
     );
     assert.deepEqual(JSON.parse(outboxRows[0].row_json), { id: 202, content: "z" });
+    // ... and the row is SEALED, not a bare INSERT.
+    assert.match(String(outboxRows[0].outbox_mac), /^h1\.[0-9a-f]{16}\.[0-9a-f]{64}$/);
+    assert.equal(outboxRows[0].entry_uuid, result.entryUuid);
+    assert.equal(outboxRows[0].author, "owner");
   } finally {
     shared.db.batch = rawBatch;
     _setEligibilityForTest(null);
@@ -178,7 +192,7 @@ test("queue path: delete op skips the row-stamp statement — batch carries 3, n
     const result = await emitOrQueue(null, shared.db, "memories", "delete", { id: 606 });
     assert.ok(result && result.queued === true);
     assert.equal(batchCalls.length, 1);
-    assert.equal(batchCalls[0].length, 3, "delete must skip the row-stamp statement (seed, bump, insert)");
+    assert.equal(batchCalls[0].length, 3, "delete must skip the row-stamp statement (seed, floor, sealed INSERT)");
 
     const { rows: outboxRows } = await shared.db.execute(
       "SELECT op, row_json, lamport_ts FROM sync_outbox ORDER BY id DESC LIMIT 1",
@@ -211,7 +225,9 @@ test("queue path: opts.lamportTs is honored — no fresh mint; row + outbox stam
     { lamportTs: providedLamport },
   );
 
-  assert.deepEqual(result, { queued: true, lamport: providedLamport }, "must return the PROVIDED lamport verbatim, not a fresh mint");
+  assert.equal(result.queued, true);
+  assert.equal(result.lamport, providedLamport, "must return the PROVIDED lamport verbatim, not a fresh mint");
+  assert.match(String(result.entryUuid), /^[0-9a-f]{32}$/, "and name the sealed row it wrote");
 
   const { rows: memRows } = await shared.db.execute({
     sql: "SELECT lamport_ts FROM memories WHERE id = ?",
@@ -312,16 +328,16 @@ test("a throwing db never throws out of emitOrQueue — returns null", async () 
   _setEligibilityForTest(null);
 });
 
-// ── cap eviction ─────────────────────────────────────────────────────────
+// ── cap: only LIVE ledger entries count (F1 §2.6) ──────────────────
 
-test("cap: at >= 10000 queued rows, drop-oldest NULLs the evicted source row's lamport_ts and warns", async () => {
+test("cap: a 10 000-row unsealed flood neither evicts a sealed row nor NULLs a stamp (the cap counts live ledger entries)", async () => {
   const { db, dir } = freshDb("cap");
   try {
     await ensureSyncTables(db);
     _setEligibilityForTest(() => true);
 
-    // Bulk-seed exactly 10000 dummy outbox rows via a single recursive-CTE
-    // INSERT (fast) — row n=1 (oldest by id ASC) references memories.id=1.
+    // The bot's flood: 10 000 UNSEALED rows via one recursive-CTE INSERT (fast). Row n=1 (oldest by id
+    // ASC) references memories.id=1 — the old rule would have evicted it and NULLed that stamp.
     await db.execute(`
       WITH RECURSIVE seq(n) AS (
         SELECT 1
@@ -334,36 +350,30 @@ test("cap: at >= 10000 queued rows, drop-oldest NULLs the evicted source row's l
     const { rows: seeded } = await db.execute("SELECT COUNT(*) AS n FROM sync_outbox");
     assert.equal(Number(seeded[0].n), 10000);
 
-    await insertMemory(db, 1, 555); // the victim's source row — nonzero so NULL is observable
+    await insertMemory(db, 1, 555); // the old victim's source row — nonzero so NULL is observable
     await insertMemory(db, 2, 0); // the row we're about to actually queue
 
     const warnCalls = await withWarnSpy(async () => {
       const result = await emitOrQueue(null, db, "memories", "update", { id: 2, content: "new" });
-      assert.ok(result && result.queued === true);
+      assert.ok(result && result.queued === true, "the owner's change is queued as usual");
     });
 
-    assert.ok(
-      warnCalls.some((args) => String(args[0]).includes("sync_outbox cap") && String(args[0]).includes("10000")),
-      "must warn loudly about the cap drop",
+    assert.equal(
+      warnCalls.some((args) => String(args[0]).includes("sync_outbox cap")), false,
+      "no eviction happened, so there is nothing to warn about",
     );
 
     const { rows: countRows } = await db.execute("SELECT COUNT(*) AS n FROM sync_outbox");
-    assert.equal(Number(countRows[0].n), 10000, "one evicted + one inserted nets back to the cap");
+    assert.equal(Number(countRows[0].n), 10001, "nothing was purged; the sealed row was added");
 
-    const { rows: oldestAfter } = await db.execute(
-      "SELECT row_json FROM sync_outbox ORDER BY id ASC LIMIT 1",
-    );
-    assert.notDeepEqual(
-      JSON.parse(oldestAfter[0].row_json),
-      { id: 1 },
-      "the id=1 dummy row (oldest) must have been evicted",
-    );
+    const { rows: sealedRows } = await db.execute("SELECT COUNT(*) AS n FROM sync_outbox WHERE outbox_mac IS NOT NULL");
+    assert.equal(Number(sealedRows[0].n), 1, "the owner's sealed row is still there");
 
     const { rows: victimRow } = await db.execute({
       sql: "SELECT lamport_ts FROM memories WHERE id = ?",
       args: [1],
     });
-    assert.equal(victimRow[0].lamport_ts, null, "the evicted row's source lamport_ts must be NULLed");
+    assert.equal(Number(victimRow[0].lamport_ts), 555, "and no held row's stamp was NULLed");
   } finally {
     _setEligibilityForTest(null);
     db.close();

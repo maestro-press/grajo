@@ -65,8 +65,7 @@
  * `tests/bot-job-single-writer.test.js` keeps the INSERT here.
  */
 import {
-  closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync, linkSync, openSync, readFileSync,
-  readSync, readdirSync, renameSync, unlinkSync, writeSync,
+  closeSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -76,6 +75,7 @@ import {
 } from "./bot-def-mac.js";
 import { ensureSecretsDir } from "./secrets-dir.js";
 import { installBotJobSealImpl } from "./bot-job-seam.js";
+import { HOST_LEDGER_MAX_BYTES, HostLedgerError, readLedgerFile, updateLedger } from "./host-ledger.js";
 
 /** The family domain of a bot job's MAC. */
 export const BOT_JOB_FAMILY = "bot:job";
@@ -88,19 +88,17 @@ export const JOB_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 const GENERATIONS_VERSION = 1;
 /** The generations file's size cap (an entry is ~150 bytes; spent entries are pruned). */
-const GENERATIONS_MAX_BYTES = 8 * 1024 * 1024;
-const LOCK_STALE_MS = 30 * 1000;
-const LOCK_ATTEMPTS = 400;
-const LOCK_SLEEP_MS = 5;
+const GENERATIONS_MAX_BYTES = HOST_LEDGER_MAX_BYTES;
 
-/** A coded failure of the generations FILE (never of a job). */
-export class BotJobStateError extends Error {
-  constructor(code, message, cause) {
-    super(message, cause ? { cause } : undefined);
-    this.name = "BotJobStateError";
-    this.code = code;
-  }
-}
+/**
+ * A coded failure of the generations FILE (never of a job).
+ *
+ * The file engine itself (hardened reader, `O_EXCL` lock, atomic write, missing-file rule) lives in
+ * `servers/shared/host-ledger.js`, which throws `HostLedgerError`; this is that same class under the
+ * name callers of this module have always used, because every ledger failure here IS a file
+ * failure.
+ */
+export const BotJobStateError = HostLedgerError;
 
 // ─── the canonical tuple ───────────────────────────────────────────────────
 
@@ -221,125 +219,49 @@ function cleanEntry(entry) {
  * Read the generations file. ENOENT is "no file" (`exists: false`); any other read error THROWS
  * (unreadable is not empty); structural damage is `corrupt: true`. An entry of an unknown shape is
  * dropped from the reading (it then reads as MISSING: never claimable).
+ *
+ * The HARDENED part (opened `O_NOFOLLOW` and judged from the open fd — a regular file, this user's,
+ * no group/other bits, at most the size cap, and anything else `unsafe`) lives in
+ * `servers/shared/host-ledger.js`, shared with the sync outbox ledger; the SCHEMA below is this
+ * file's own (`{v, next, live}`).
  */
 export function readBotJobGenerations(opts = {}) {
   const path = botJobGenerationsPath(opts);
-  // HARDENED, like bot-def-mac.js reads its era record: opened O_NOFOLLOW and judged from the open
-  // fd — a regular file, this user's, no group/other bits, at most GENERATIONS_MAX_BYTES. Anything
-  // else is `unsafe` (every reader HOLDS on it; no writer touches it).
-  let raw;
-  let fd = null;
-  try {
-    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
-    const st = fstatSync(fd);
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    if (!st.isFile() || st.size > GENERATIONS_MAX_BYTES || (st.mode & 0o077) !== 0 || (uid !== null && st.uid !== uid)) {
-      return { ...emptyGenerations(path, { exists: true }), unsafe: true };
-    }
-    const buf = Buffer.alloc(st.size);
-    let off = 0;
-    while (off < st.size) {
-      const n = readSync(fd, buf, off, st.size - off, off);
-      if (n <= 0) break;
-      off += n;
-    }
-    raw = buf.subarray(0, off).toString("utf8");
-  } catch (err) {
-    if (err.code === "ENOENT") return emptyGenerations(path);
-    if (err.code === "ELOOP" || err.code === "EMLINK") return { ...emptyGenerations(path, { exists: true }), unsafe: true };
-    throw new BotJobStateError("BOT_JOB_GENERATIONS_UNREADABLE", `bot job generations ${path} could not be read: ${err.message}`, err);
-  } finally {
-    if (fd !== null) { try { closeSync(fd); } catch { /* closed */ } }
-  }
-  let j;
-  try { j = JSON.parse(raw); } catch { return emptyGenerations(path, { exists: true, corrupt: true }); }
-  if (!j || typeof j !== "object" || Array.isArray(j)) return emptyGenerations(path, { exists: true, corrupt: true });
-  const next = Number(j.next);
-  const live = j.live === undefined ? {} : j.live;
+  const st = readLedgerFile(path, {
+    label: "bot job generations",
+    maxBytes: GENERATIONS_MAX_BYTES,
+    unreadableCode: "BOT_JOB_GENERATIONS_UNREADABLE",
+  });
+  if (st.unsafe) return { ...emptyGenerations(path, { exists: true }), unsafe: true };
+  if (st.corrupt) return emptyGenerations(path, { exists: true, corrupt: true });
+  if (!st.exists) return emptyGenerations(path);
+  const parsed = parseGenerations(st.doc, path);
+  if (parsed.corrupt) return emptyGenerations(path, { exists: true, corrupt: true });
+  return parsed.state;
+}
+
+/**
+ * This file's schema: `{v, next, live}` → `{path, exists, corrupt, next, live}`. An entry of an
+ * unknown shape is dropped (it then reads as missing: never claimable).
+ * @returns {{corrupt: boolean, state?: object}}
+ */
+function parseGenerations(doc, path) {
+  const next = Number(doc?.next);
+  const live = doc?.live === undefined ? {} : doc?.live;
   if (!Number.isSafeInteger(next) || next < 0 || !live || typeof live !== "object" || Array.isArray(live)) {
-    return emptyGenerations(path, { exists: true, corrupt: true });
+    return { corrupt: true };
   }
   const out = {};
   for (const [id, entry] of Object.entries(live)) {
     const e = cleanEntry(entry);
     if (e) out[String(id)] = e;
   }
-  return { path, exists: true, corrupt: false, next, live: out };
+  return { corrupt: false, state: { path, exists: true, corrupt: false, next, live: out } };
 }
 
-function writeBotJobGenerations(path, next, live) {
-  ensureSecretsDir(dirname(path));
-  const body = { v: GENERATIONS_VERSION, next, live, updated_at: new Date().toISOString() };
-  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
-  const fd = openSync(tmp, "wx", 0o600);
-  try {
-    writeSync(fd, JSON.stringify(body) + "\n");
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
-  }
-  try {
-    renameSync(tmp, path);
-  } catch (err) {
-    try { unlinkSync(tmp); } catch { /* already gone */ }
-    throw err;
-  }
-  try {
-    const dfd = openSync(dirname(path), "r");
-    fsyncSync(dfd);
-    closeSync(dfd);
-  } catch { /* best effort */ }
-}
-
-function sleepSync(ms) {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-/** Take over an abandoned lock without letting two takers both win (bot-def-mac.js's rule). */
-function takeOverStaleLock(lockPath) {
-  let stale;
-  try { stale = lstatSync(lockPath); } catch { return false; }
-  if (!stale.isFile()) return false;
-  if (Date.now() - stale.mtimeMs <= LOCK_STALE_MS) return false;
-  const aside = `${lockPath}.stale-${process.pid}-${randomBytes(4).toString("hex")}`;
-  try { renameSync(lockPath, aside); } catch { return false; }
-  let moved;
-  try { moved = lstatSync(aside); } catch { return false; }
-  if (moved.ino !== stale.ino || moved.dev !== stale.dev) {
-    try { linkSync(aside, lockPath); } catch { /* superseded */ }
-    try { unlinkSync(aside); } catch { /* already gone */ }
-    return false;
-  }
-  try { unlinkSync(aside); } catch { /* the O_EXCL retry decides */ }
-  return true;
-}
-
-/**
- * Cross-process read-modify-write lock (`<file>.lock`, O_EXCL 0600): the gateway, the bridge tick
- * and the gateways host all write this file. The critical section is synchronous.
- */
-function withFileLock(path, fn) {
-  const lockPath = `${path}.lock`;
-  ensureSecretsDir(dirname(path));
-  let fd = null;
-  for (let attempt = 0; attempt < LOCK_ATTEMPTS; attempt += 1) {
-    try {
-      fd = openSync(lockPath, "wx", 0o600);
-      break;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-      if (takeOverStaleLock(lockPath)) continue;
-      sleepSync(LOCK_SLEEP_MS);
-    }
-  }
-  if (fd === null) throw new BotJobStateError("BOT_JOB_GENERATIONS_LOCKED", `bot job generations ${path} is locked by another process`);
-  try {
-    try { writeSync(fd, JSON.stringify({ pid: process.pid, ts: new Date().toISOString() })); } catch { /* the file IS the lock */ }
-    return fn();
-  } finally {
-    try { closeSync(fd); } catch { /* closed */ }
-    try { unlinkSync(lockPath); } catch { /* gone */ }
-  }
+/** The exact body this file persists (the engine writes it atomically). */
+function generationsBody(next, live) {
+  return { v: GENERATIONS_VERSION, next, live, updated_at: new Date().toISOString() };
 }
 
 /**
@@ -347,23 +269,28 @@ function withFileLock(path, fn) {
  * created only when `allowCreate` (the boot seed, and a plan before the era is converted);
  * otherwise the call throws BOT_JOB_GENERATIONS_MISSING: once jobs are sealed, a lost file must be
  * restored, never started over (that would reset the counter and forget every live job).
+ *
+ * The lock, the atomic write and the missing-file rule are `host-ledger.js`'s; `mutate` returns
+ * `{next?, value}` (or `{write: false, value}`).
  */
 function lockedUpdate(opts, mutate, { allowCreate = false } = {}) {
   const path = botJobGenerationsPath(opts);
-  return withFileLock(path, () => {
-    const st = readBotJobGenerations(opts);
-    if (st.corrupt || st.unsafe) {
-      throw new BotJobStateError("BOT_JOB_GENERATIONS_CORRUPT", `bot job generations ${path} is ${st.unsafe ? "not a private regular file" : "corrupt"}; left untouched`);
-    }
-    if (!st.exists && !allowCreate) {
-      noteMissing(st.path);
-      throw new BotJobStateError("BOT_JOB_GENERATIONS_MISSING", `bot job generations ${path} is missing; restore it from the instance's backups`);
-    }
+  return updateLedger(path, (st) => {
     const live = { ...st.live };
     const res = mutate({ st, live });
-    if (res && res.write === false) return res.value;
-    writeBotJobGenerations(path, res?.next ?? st.next, live);
-    return res?.value;
+    if (res && res.write === false) return { write: false, value: res.value };
+    return { doc: generationsBody(res?.next ?? st.next, live), value: res?.value };
+  }, {
+    parse: (doc, meta) => (meta.exists ? parseGenerations(doc, path) : { corrupt: false, state: emptyGenerations(path) }),
+    allowCreate,
+    label: "bot job generations",
+    codes: {
+      unreadable: "BOT_JOB_GENERATIONS_UNREADABLE",
+      corrupt: "BOT_JOB_GENERATIONS_CORRUPT",
+      missing: "BOT_JOB_GENERATIONS_MISSING",
+      locked: "BOT_JOB_GENERATIONS_LOCKED",
+    },
+    onMissing: noteMissing,
   });
 }
 

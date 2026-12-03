@@ -563,6 +563,20 @@ export const LOCAL_INSTANCE_ID_RE = /^[0-9a-f]{32}$/;
 let _unpinnedId = null;
 
 /**
+ * Is this the PER-PROCESS id `getOrCreateLocalInstanceId` mints for a process that may not own a
+ * persisted instance-id (a non-default CROW_HOME with neither CROW_DATA_DIR nor CROW_DB_PATH)?
+ *
+ * Nothing may be SEALED under such an id: it exists only in this process's memory, so the gateway's
+ * drain (which resolves its own, persisted id) can never reproduce the MAC's `origin_instance_id` and
+ * would refuse every row this process wrote as `mac-mismatch`. The sync outbox therefore queues an
+ * unsealed row (held for owner review) instead — see `insertSealed` in
+ * servers/shared/sync-outbox-seal.js.
+ */
+export function isUnpinnedInstanceId(id) {
+  return typeof id === "string" && id !== "" && _unpinnedId !== null && id === _unpinnedId;
+}
+
+/**
  * Get the current instance's ID. Reads from <data dir>/instance-id or generates one.
  *
  * The file can EXIST and still not be readable: inside an add-on wall,

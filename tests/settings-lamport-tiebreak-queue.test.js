@@ -15,6 +15,7 @@ import { drainOnce } from "../servers/sharing/sync-outbox-drain.js";
 import * as ed from "../node_modules/@noble/ed25519/index.js";
 import { emitOrQueue, _setEligibilityForTest } from "../servers/shared/sync-emit.js";
 import { getOrCreateLocalInstanceId } from "../servers/gateway/instance-registry.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
 
 const idDir = mkdtempSync(join(tmpdir(), "crow-m6q-id-"));
 const prevDataDir = process.env.CROW_DATA_DIR;
@@ -25,11 +26,15 @@ const db = createDbClient(join(dir, "crow.db"));
 const KEY = "profile_display_name";
 const OTHER = "zzzzzzzz-0000-4000-8000-00000000000f";
 
+// The queue path writes a SEALED row (F1 T4): install a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "settings-queue" });
+
 test.after(() => {
   db.close();
   rmSync(dir, { recursive: true, force: true });
   rmSync(idDir, { recursive: true, force: true });
   if (prevDataDir === undefined) delete process.env.CROW_DATA_DIR; else process.env.CROW_DATA_DIR = prevDataDir;
+  sealedOutbox.cleanup();
   _setEligibilityForTest(null);
 });
 

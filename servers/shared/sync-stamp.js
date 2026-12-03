@@ -19,7 +19,16 @@
 
 /** sync_outbox DDL — spec-verbatim. NOT in init-db.js/SCHEMA_GENERATION: a
  *  bundle-init pattern so a standalone stdio process that never runs
- *  init-db.js can still create it. */
+ *  init-db.js can still create it.
+ *
+ *  F1 (§2.1) adds the SEALED columns to the same module DDL, so `SCHEMA_GENERATION` never moves:
+ *    entry_uuid        binds a row's MAC to that row (UNIQUE, so no uuid is ever used twice)
+ *    author            who queued it here: 'owner' or 'bot:<id>'. LOCAL ONLY, never in row_json.
+ *    outbox_mac        the keyed MAC over the canonical tuple (§2.2). NULL = unsealed = HELD for
+ *                      owner review, never sent, never purged unseen.
+ *    outbox_generation this row's generation, from the host ledger (secrets/).
+ *    refused_at/refusal a DISPLAY MIRROR of a refusal; the host ledger decides (N3).
+ */
 const SYNC_OUTBOX_DDL = `
   CREATE TABLE IF NOT EXISTS sync_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,   -- drain order = local write order
@@ -29,9 +38,40 @@ const SYNC_OUTBOX_DDL = `
     lamport_ts INTEGER NOT NULL,             -- minted at write time (see above)
     delivered_json TEXT NOT NULL DEFAULT '{}', -- {peerId: true} per real append (see drain)
     claimed_at TEXT,                         -- drain batch claim (see below)
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    entry_uuid TEXT,                         -- F1: this row's MAC binding (UNIQUE below)
+    author TEXT,                             -- F1: 'owner' | 'bot:<id>' (local only)
+    outbox_mac TEXT,                         -- F1: keyed MAC; NULL = held for owner review
+    outbox_generation INTEGER,               -- F1: generation from the host ledger
+    refused_at TEXT,                         -- F1: display mirror of a refusal
+    refusal TEXT                             -- F1: why (see the ledger)
   );
 `;
+
+// NB: the UNIQUE index over entry_uuid is NOT in the DDL above. On an OLD table (the seven-column
+// shape) it would run before the guarded ALTERs have added the column and fail the whole CREATE
+// batch; `ensureSyncOutboxColumns` creates it once the column is there, which also covers the fresh
+// table (whose CREATE already carries it).
+
+/**
+ * The columns F1 adds to an EXISTING `sync_outbox` (guarded `ALTER`s, §2.1). Each is additive with
+ * no default, so pre-F1 rows keep NULL there: they are unsealed, which is exactly how the drain
+ * holds them for owner review.
+ */
+const SYNC_OUTBOX_ADDED_COLUMNS = Object.freeze([
+  ["entry_uuid", "TEXT"],
+  ["author", "TEXT"],
+  ["outbox_mac", "TEXT"],
+  ["outbox_generation", "INTEGER"],
+  ["refused_at", "TEXT"],
+  ["refusal", "TEXT"],
+]);
+
+/** The unique index over `entry_uuid` (created once the column exists). */
+const SYNC_OUTBOX_UUID_INDEX = "CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_outbox_entry_uuid ON sync_outbox(entry_uuid)";
+
+/** db handle → the table already carries every sealed column. */
+const _outboxColumnsReady = new WeakMap();
 
 /** sync_state DDL — verbatim copy of scripts/init-db.js's table (~:1667-1674).
  *  Duplicated here (not imported) for the same fresh-stdio-instance reason:
@@ -47,13 +87,52 @@ const SYNC_STATE_DDL = `
 `;
 
 /**
- * Idempotent: CREATE TABLE IF NOT EXISTS for both sync_state and sync_outbox.
- * Not marked `async` — forwards the db client's own promise so callers can
+ * Idempotent: CREATE TABLE IF NOT EXISTS for both sync_state and sync_outbox, then the GUARDED
+ * `ALTER`s that bring a table created by an older release up to the sealed shape (§2.1) — so an
+ * existing install needs no migration rail and no `SCHEMA_GENERATION` bump.
+ * Not marked `async` in spirit — it forwards the db client's own promises, so callers can
  * still `await ensureSyncTables(db)`.
  * @param {ReturnType<import("../db.js").createDbClient>} db
  */
-export function ensureSyncTables(db) {
-  return db.executeMultiple(SYNC_STATE_DDL + SYNC_OUTBOX_DDL);
+export async function ensureSyncTables(db) {
+  await db.executeMultiple(SYNC_STATE_DDL + SYNC_OUTBOX_DDL);
+  await ensureSyncOutboxColumns(db);
+  return [];
+}
+
+/**
+ * Add the F1 sealed columns to an existing `sync_outbox` and create its UNIQUE `entry_uuid` index.
+ *
+ * `PRAGMA table_info` first, one additive `ALTER TABLE … ADD COLUMN` per missing column (tolerating
+ * a concurrent writer's "duplicate column"), then the index — which SQLite allows over a table full
+ * of NULLs, so every pre-F1 row simply has no uuid. Memoised per db handle; a failure (BUSY on the
+ * PRAGMA, a read-only view) answers false and is retried on the next call, because each ALTER is its
+ * own atomic statement and none is ever re-run.
+ *
+ * @returns {Promise<boolean>} true when the table carries every sealed column
+ */
+export async function ensureSyncOutboxColumns(db) {
+  if (_outboxColumnsReady.get(db)) return true;
+  try {
+    const { rows } = await db.execute("PRAGMA table_info(sync_outbox)");
+    if (!rows || rows.length === 0) return false; // no table yet (a read-only view, or a race)
+    const have = new Set(rows.map((r) => r.name));
+    for (const [name, type] of SYNC_OUTBOX_ADDED_COLUMNS) {
+      if (have.has(name)) continue;
+      try {
+        await db.execute(`ALTER TABLE sync_outbox ADD COLUMN ${name} ${type}`);
+      } catch (err) {
+        // A concurrent writer added it between our PRAGMA and this ALTER: that is fine.
+        if (!/duplicate column/i.test(String(err?.message))) throw err;
+      }
+      have.add(name);
+    }
+    await db.execute(SYNC_OUTBOX_UUID_INDEX);
+    _outboxColumnsReady.set(db, true);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

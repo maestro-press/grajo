@@ -6466,6 +6466,53 @@ export const translations = {
   "notif.botSchedulesHeld.body": { en: "Crow now checks every bot routine before it runs. These routines were made before that check existed, so Crow cannot tell whether you made them or a bot did, and will not run them until you approve each one. On the Crow host, run node scripts/cli/bot-schedules.mjs --show to list them, read each one in full with --show <id>, then --approve <id> <digest> for each one that is yours:", es: "Crow ahora comprueba cada rutina de bot antes de ejecutarla. Estas rutinas se crearon antes de que existiera esa comprobación, así que Crow no puede saber si las creaste tú o un bot, y no las ejecutará hasta que apruebes cada una. En el equipo de Crow, ejecuta node scripts/cli/bot-schedules.mjs --show para listarlas, lee cada una completa con --show <id> y luego usa --approve <id> <digest> para cada una que sea tuya:" },
   "notif.botSchedulesHeld.item": { en: "#{id} {name}, for {bot}", es: "#{id} {name}, para {bot}" },
   "notif.botSchedulesHeld.more": { en: "and {n} more", es: "y {n} más" },
+  // F1 §2.5: the sync outbox's owner bells (servers/shared/sync-outbox-bells.js, the drain's sweep and
+  // the boot converter). Copy is verbatim from the design: the title every kind shares, then one body
+  // per kind (held = unsealed rows waiting for review, refused = altered or replayed, idRange = an item
+  // number outside the safe range, stuck = not reaching an armed peer for over 10 minutes).
+  "syncOutbox.heldTitle": { en: "Some sync changes are waiting for you", es: "Algunos cambios de sincronización te esperan" },
+  "syncOutbox.heldBody": { en: "Crow did not send {count} sync change(s) to your other Crows because they could not be verified. Review them to send or discard.", es: "Crow no envió {count} cambio(s) de sincronización a tus otros Crows porque no se pudieron verificar. Revísalos para enviarlos o descartarlos." },
+  "syncOutbox.refusedBody": { en: "Crow refused {count} sync change(s) that had been altered or replayed. Nothing was changed on your other Crows.", es: "Crow rechazó {count} cambio(s) de sincronización que habían sido alterados o repetidos. No se cambió nada en tus otros Crows." },
+  "syncOutbox.idRangeBody": { en: "Crow held back {count} change(s) whose item number looks wrong, so it did not send them. Review them under Things Crow noticed.", es: "Crow retuvo {count} cambio(s) cuyo número de elemento parece incorrecto, así que no los envió. Revísalos en «Cosas que Crow notó»." },
+  "syncOutbox.stuckBody": { en: "{count} sync change(s) have not reached your other Crows for more than 10 minutes.", es: "{count} cambio(s) de sincronización llevan más de 10 minutos sin llegar a tus otros Crows." },
+  // The boot converter's own bell: a table whose id sequence failed S28's check has NO high-water mark,
+  // so every new item of that kind is refused (fail closed). The design gives no wording for this one;
+  // this is the copy added for it.
+  "syncOutbox.sequenceBody": { en: "Crow stopped adding new {tables} items because their item numbers look wrong. Nothing new was written for those kinds, and nothing was sent to your other Crows. Ask Claude to check sync numbers on the Crow host.", es: "Crow dejó de añadir elementos nuevos de {tables} porque sus números de elemento parecen incorrectos. No se escribió nada nuevo para esos tipos y no se envió nada a tus otros Crows. Pídele a Claude que revise los números de sincronización en el equipo de Crow." },
+  // ─── F1 §2.5: the owner's review of HELD (unsealed) sync changes ───
+  // The Fix-it card (servers/gateway/fix-it/detectors/sync-outbox-held.js) and the flashes its three
+  // verbs answer with. Every value the card shows is escaped; the author is ALWAYS this label, never
+  // the row's own author column, and the row's payload only appears inside a collapsed details.
+  "syncOutbox.authorUnknown": { en: "unknown (unsealed)", es: "desconocido (sin sellar)" },
+  "syncOutbox.reviewWhy": { en: "Crow did not send these changes to your other Crows because it could not check who wrote them. Nothing was changed anywhere else. Review one to send it, or discard it.", es: "Crow no envió estos cambios a tus otros Crows porque no pudo comprobar quién los escribió. No se cambió nada en ningún otro sitio. Revisa uno para enviarlo o descártalo." },
+  "syncOutbox.reviewTitleDeploy": { en: "Waiting from before the update", es: "Esperando desde antes de la actualización" },
+  "syncOutbox.reviewWhyDeploy": { en: "Crow wrote down which changes were already waiting when you closed the update window. These are exactly those, and they have not changed since, so they are probably your own, from apps that were still running old code.", es: "Crow anotó qué cambios ya estaban esperando cuando cerraste la ventana de actualización. Estos son exactamente esos, y no han cambiado desde entonces, así que probablemente son tuyos, de aplicaciones que aún usaban código antiguo." },
+  "syncOutbox.reviewTitlePost": { en: "Arrived after the update, or changed since", es: "Llegaron después de la actualización o cambiaron después" },
+  "syncOutbox.reviewWhyPost": { en: "These changes appeared after Crow closed the update window, or they changed afterwards, so they are probably not from you. Crow never sends one unless you say so.", es: "Estos cambios aparecieron después de que Crow cerrara la ventana de actualización, o cambiaron después, así que probablemente no son tuyos. Crow no envía ninguno a menos que tú lo digas." },
+  "syncOutbox.reviewCounts": { en: "{held} waiting: {deploy} from before the update, {post} after it.", es: "{held} en espera: {deploy} de antes de la actualización, {post} posteriores." },
+  "syncOutbox.reviewCapped": { en: "the first 5000 are listed", es: "se listan los primeros 5000" },
+  "syncOutbox.reviewGroupLine": { en: "{count} waiting: {table} ({op})", es: "{count} en espera: {table} ({op})" },
+  "syncOutbox.reviewDiscardGroup": { en: "Discard all {count}", es: "Descartar los {count}" },
+  "syncOutbox.reviewSend": { en: "Send anyway", es: "Enviar de todos modos" },
+  "syncOutbox.reviewDiscard": { en: "Discard", es: "Descartar" },
+  "syncOutbox.reviewSendRefused": { en: "Crow will not send this one", es: "Crow no enviará este" },
+  "syncOutbox.reviewShowPayload": { en: "Show what would be sent", es: "Ver qué se enviaría" },
+  "syncOutbox.reviewPayloadNote": { en: "Shown escaped. Nothing is sent until you choose.", es: "Se muestra con escapes. No se envía nada hasta que elijas." },
+  "syncOutbox.reviewWhen": { en: "Written: {when}", es: "Escrito: {when}" },
+  "syncOutbox.reviewPage": { en: "Showing {from}–{to} of {total}", es: "Se muestran del {from} al {to} de {total}" },
+  "syncOutbox.reviewPageNewer": { en: "Newer", es: "Más recientes" },
+  "syncOutbox.reviewPageOlder": { en: "Older", es: "Más antiguos" },
+  "syncOutbox.reviewNoKey": { en: "(no key)", es: "(sin clave)" },
+  "syncOutbox.reviewNotBotChange": { en: "this kind of change is not one a bot can normally queue", es: "este tipo de cambio no es uno que un bot pueda poner en cola normalmente" },
+  "syncOutbox.reviewUnreadable": { en: "Crow could not read the queue of changes just now, so it cannot list them. The gateway's log has the reason; nothing was sent or discarded.", es: "Crow no pudo leer ahora la cola de cambios, así que no puede listarlos. El registro del gateway tiene el motivo; no se envió ni se descartó nada." },
+  // The rev-5 refusal `sync-outbox-review --close-window` answers past 5000 held rows (design §2.5).
+  "syncOutbox.closeWindowTooMany": { en: "More than 5000 changes are waiting. Bots are stopped, so these are probably your own, from apps that were still running old code. Review or discard some groups, then close the window again.", es: "Hay más de 5000 cambios en espera. Los bots están detenidos, así que probablemente son tuyos, de aplicaciones que aún usaban código antiguo. Revisa o descarta algunos grupos y vuelve a cerrar la ventana." },
+  "fixit.flash.syncSent": { en: "Done: Crow will send that change to your other Crows.", es: "Listo: Crow enviará ese cambio a tus otros Crows." },
+  "fixit.flash.syncDiscarded": { en: "Done: Crow discarded that change. Nothing was sent.", es: "Listo: Crow descartó ese cambio. No se envió nada." },
+  "fixit.flash.syncRefused": { en: "Crow did not send that change. It is still waiting for you.", es: "Crow no envió ese cambio. Sigue esperándote." },
+  "fixit.flash.syncRefusedStale": { en: "That change is not the one you looked at any more, so Crow did not send it. Review it again.", es: "Ese cambio ya no es el que revisaste, así que Crow no lo envió. Revísalo de nuevo." },
+  "fixit.flash.syncRefusedNever": { en: "Crow never sends this kind of change on its own yet, so it was not sent.", es: "Crow todavía no envía solo este tipo de cambio, así que no se envió." },
+  "fixit.flash.syncRefusedId": { en: "That change's item number looks wrong, so Crow did not send it. Ask Claude to check sync numbers on the Crow host.", es: "El número de elemento de ese cambio parece incorrecto, así que Crow no lo envió. Pídele a Claude que revise los números de sincronización en el equipo de Crow." },
   // The containment open line identityExposed adds (containment-status.mjs).
   "settings.containment.openIdentityUnmasked": { en: "the instance's identity file is not hidden (this spawn has no bubblewrap sandbox with its own PID namespace)", es: "el archivo de identidad de la instancia no está oculto (este proceso no tiene el entorno aislado de bubblewrap con su propio espacio de nombres de PID)" },
   // Reports list and report page

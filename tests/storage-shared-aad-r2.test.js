@@ -39,6 +39,12 @@ import { _setAlertsRootForTest, alertsDirs } from "../servers/shared/alert-spool
 import { makeRealDb, addPeerRow } from "./fixtures/sync-fleet.mjs";
 import { _setEligibilityForTest } from "../servers/shared/sync-emit.js";
 import { InstanceSyncManager } from "../servers/sharing/instance-sync.js";
+import { installSealedOutbox } from "./helpers/sealed-outbox.mjs";
+
+// The settings save queues a SEALED outbox row (F1 T4), and a queue write stamps the source row with
+// its lamport — so a test about the emitted stamp needs a real seal over this file's own Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "storage-aad-r2", home: process.env.CROW_HOME });
+after(() => sealedOutbox.cleanup());
 
 const [KEY_ACCESS, KEY_SECRET] = STORAGE_SHARED_CREDENTIAL_KEYS;
 const ACCESS = "crow-access-key-01";

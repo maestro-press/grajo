@@ -77,6 +77,12 @@ import {
 import { ACTION_ID as RESTART_BROWSER_ADDON_ACTION } from "../../servers/gateway/fix-it/remedies/restart-browser-addon.js";
 import { ACTION_ID as REMOVE_RETIRED_ACTION, LABEL as REMOVE_RETIRED_LABEL } from "../../servers/gateway/fix-it/remedies/remove-retired-bundle.js";
 import { ACTION_ID as REMOVE_BOT_SHARING_ACTION, label as removeBotSharingLabel } from "../../servers/gateway/fix-it/remedies/remove-bot-sharing.js";
+import {
+  SOURCE as SYNC_OUTBOX_HELD_SOURCE,
+  cardTitle as syncOutboxTitle,
+  cardWhy as syncOutboxWhy,
+} from "../../servers/gateway/fix-it/detectors/sync-outbox-held.js";
+import { ensureSyncTables } from "../../servers/shared/sync-stamp.js";
 import { t } from "../../servers/gateway/dashboard/shared/i18n.js";
 
 /** The cards whose title/why/buttons come from CODE, never from the stored row. */
@@ -84,6 +90,7 @@ export const CODE_HELD_SOURCES = Object.freeze([
   RETIRED_BUNDLE_SOURCE, // "retired-bundle"
   addonWallDetector.source, // "addon-wall"
   SHARING_BOT_ACL_SOURCE, // "sharing-bot-acl"
+  SYNC_OUTBOX_HELD_SOURCE, // "sync-outbox-held": the whole card is built from the outbox + ledger
 ]);
 
 /**
@@ -322,6 +329,26 @@ export async function seedFixItCards(db) {
     severity: "warn",
     remedies: [{ actionId: CARD_ACTION_IDS[0], kind: "instant", label: "Allow for 30 days", args: { capability: "markup", requestingInstance: "peer-xss", days: 30 } }],
     context: { capability: "<script>alert('ctx')</script>", requestingInstance: "peer-xss" },
+  });
+
+  // ── sync changes Crow could not verify (F1 §2.5): the review card ──
+  // The card's whole body is built from the outbox and the host ledger, so the seed writes ONE held
+  // row with fixed bytes and a fixed timestamp: the rendered page is deterministic, and the sheet's
+  // rendering of a graded-in row (key, digest, escaped payload, the two verbs) is checked.
+  await ensureSyncTables(db);
+  await db.execute({
+    sql: `INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts, author, created_at)
+          VALUES ('research_notes', 'insert', ?, 7, 'bot:hank', '2026-01-01 00:00:00')`,
+    args: ['{"id": 5, "title": "a note from before the update"}'],
+  });
+  await add("sync-outbox-held", {
+    source: SYNC_OUTBOX_HELD_SOURCE,
+    dedupKey: "held",
+    title: syncOutboxTitle("en"),
+    why: syncOutboxWhy("en"),
+    severity: "warn",
+    remedies: [],
+    context: {},
   });
 
   // One fixed timestamp for every seeded row. listPending() orders by

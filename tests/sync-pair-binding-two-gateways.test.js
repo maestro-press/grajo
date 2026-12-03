@@ -541,6 +541,73 @@ for (const oldSide of ["B", "A"]) {
   });
 }
 
+// ---------------------------------------------------------------- B2 (the mark, no --raise-hw)
+
+/**
+ * B2: two LIVE Crows writing at the ledger's real seed, with NO `--raise-hw`.
+ *
+ * `writeMarker` raises `hw.memories` only so each marker gets a random, collision-free id; on a real
+ * box nothing raises it, and the mark moves by itself: the write advances it (the write's own step),
+ * and an INBOUND APPLY advances it (the peer's row really is at that id here now). Without the second
+ * half, the receiving side's next local write would take the same id the peer just filled — a written
+ * conflict at best, `UNIQUE constraint failed` at worst.
+ *
+ * So the markers alternate strictly, each one waited on: A writes, B applies it, B writes, A applies
+ * it, A writes again. Every marker must arrive at the SAME id it was written at, and no gateway may
+ * log a failed write.
+ */
+describe("B2: both sides write without raising the high-water mark", () => {
+  let P;
+  before(async () => {
+    P = await bootPair({ sameIdentity: true });
+    await useLoopbackSync(P.A, P.B);
+    await P.B.boot();
+    await P.A.boot();
+    // No primeLink(): this is a FIRST pairing, which carries no re-pair fence, and every marker below
+    // must be written at the real seed (primeLink's markers raise the mark by design).
+    assert.ok(await until(() => /replicating with peer/.test(P.A.log) && /replicating with peer/.test(P.B.log), FLOW_MS, 250),
+      `the link came up\n--- ${P.A.name}\n${syncLines(P.A.log)}\n--- ${P.B.name}\n${syncLines(P.B.log)}`);
+  }, { timeout: 600_000 });
+  after(async () => { await P?.cleanup(); }, { timeout: 120_000 });
+
+  test("B2: alternating markers with NO raise still flow, at the id they were written at, and no write throws", T, async () => {
+    const { A, B } = P;
+    const idOf = (inst, text) => inst.sql("SELECT id FROM memories WHERE content = ?", [text])[0]?.id ?? null;
+
+    const rounds = [
+      [A, B, "b2 a1"],
+      [B, A, "b2 b1"],
+      [A, B, "b2 a2"],
+      [B, A, "b2 b2"],
+    ];
+    for (const [from, to, label] of rounds) {
+      const text = `pt2a ${label} ${from.name}->${to.name} ${tag()}`;
+      const res = await writeMarker(from, text, { raiseHighWater: false });
+      assert.ok(res.queued, `${label}: the marker was never queued\n${outboxDiag(from, text)}`);
+      assert.ok(await until(() => hasMarker(to, text), FLOW_MS, 500),
+        `${label}: ${from.name}'s marker never reached ${to.name}\n--- ${from.name}\n${syncLines(from.log)}\n--- ${to.name}\n${syncLines(to.log)}`);
+      assert.equal(idOf(to, text), idOf(from, text), `${label}: it arrived at the id it was written at`);
+    }
+
+    // Every marker took its own id: the mark moved with each write AND each inbound apply, so no two
+    // markers share one and nothing was left behind as an insert conflict.
+    const contents = (inst) => inst.sql("SELECT content, id FROM memories ORDER BY id").filter((r) => String(r.content).startsWith("pt2a b2 "));
+    for (const [inst, other] of [[A, B], [B, A]]) {
+      const mine = contents(inst);
+      const ids = mine.map((r) => r.id);
+      assert.equal(new Set(ids).size, ids.length, `${inst.name}: no two markers share an id`);
+      for (const row of mine) {
+        assert.ok(await until(() => contents(other).some((o) => o.content === row.content && o.id === row.id), FLOW_MS, 250),
+          `${inst.name}: marker "${row.content}" is not on ${other.name} at id ${row.id} (an insert conflict?)\n--- ${inst.name}\n${syncLines(inst.log)}\n--- ${other.name}\n${syncLines(other.log)}`);
+      }
+    }
+    for (const n of [A, B]) {
+      assert.doesNotMatch(n.log, /UNIQUE constraint failed/, `${n.name}: no write was refused by a taken id`);
+      assert.doesNotMatch(n.log, /\[sync-emit\] emitOrQueue failed/, `${n.name}: no queue write failed`);
+    }
+  });
+});
+
 // ---------------------------------------------------------------- T1b + T10
 describe("new↔new pair, session-bound (T1b, then the T10 rollback drill on the same link)", () => {
   let P, pt2a;

@@ -49,6 +49,7 @@ import { tmpdir, homedir } from "node:os";
 import { join, resolve, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCHEMA_GENERATION } from "../../servers/shared/schema-version.js";
+import { maybeInstallHostOutboxSeal, setOutboxHighWaterSealed } from "../../servers/shared/sync-outbox-seam.js";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -709,6 +710,52 @@ export function resolveTargetCrowHome(opts = {}) {
   if (opts.targetCrowHome) return resolve(opts.targetCrowHome);
   if (process.env.CROW_HOME) return resolve(process.env.CROW_HOME);
   return dirname(dirname(instanceIdPath()));
+}
+
+/**
+ * Install the sync outbox seal for the TARGET instance (F1 §2.3, T4).
+ *
+ * Phase B queues SEALED rows (`emitOrQueue` → `insertSealed`), so this process must hold the target's
+ * DERIVED key (`secrets/sync-outbox.key`) — never the master, which only the gateway derives. The
+ * seal resolves `secrets/` from CROW_HOME when it writes, so the target instance's home (the same one
+ * `--target-crow-home` names) is pinned as this process's CROW_HOME for the rest of the run: key,
+ * ledger and probe then all describe ONE instance.
+ *
+ * With no key there, nothing is installed and every item is reported `not-queued` — a change is never
+ * queued unsealed.
+ *
+ * @returns {Promise<boolean>} true when this process can seal a row
+ */
+export async function installOutboxSealForTarget(opts = {}) {
+  const home = resolveTargetCrowHome(opts);
+  if (!process.env.CROW_HOME || resolve(process.env.CROW_HOME) !== home) process.env.CROW_HOME = home;
+  try {
+    return await maybeInstallHostOutboxSeal({ crowHome: home });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Raise the target's sync outbox high-water marks to the ids phase A inserted (F1 §2.4, N1).
+ *
+ * The import's own id policy (`fresh-above-peers`) places rows ABOVE the local sequence, so their ids
+ * can sit past the table's high-water window; without this an otherwise honest row would be blocked at
+ * the drain forever. Never lowers a mark, capped at S28's bound. A table without an integer id range
+ * (or a process with no seal) is skipped: its rows are judged by their natural keys.
+ */
+export function raiseHighWaterForEmits(emits) {
+  const highest = new Map();
+  for (const item of emits?.items || []) {
+    const id = Number(item?.key?.id);
+    if (!Number.isSafeInteger(id) || id < 1) continue;
+    highest.set(item.table, Math.max(highest.get(item.table) ?? 0, id));
+  }
+  const raised = {};
+  for (const [table, value] of highest) {
+    try { raised[table] = setOutboxHighWaterSealed(table, value); } catch { /* not an integer-id table, or no seal here */ }
+  }
+  return raised;
 }
 
 function applyTransform(spec, row, ctx) {
@@ -1507,6 +1554,7 @@ export async function run(opts, deps = {}) {
 
   if (mode === "emit-only") return runEmitOnly(opts, deps, peerMax, probes);
   if (!opts.source) throw new UsageError("--source is required");
+  await installOutboxSealForTarget(opts);
 
   if (existsSync(`${opts.source}-wal`) && statSync(`${opts.source}-wal`).size > 0) {
     throw new Error(`source has a non-empty -wal next to it; its sha would not cover the data. Use the API backup file.`);
@@ -1638,6 +1686,7 @@ export async function run(opts, deps = {}) {
       persist();
 
       const emitter = await loadEmitter(deps.emitter);
+      raiseHighWaterForEmits(emits);
       await phaseB(tgt, emits, emitter, persist);
       report.target_after_counts = countAll(tgt);
       report.phase_b = summarizeEmits(emits);
@@ -1691,6 +1740,7 @@ function summarizeEmits(emits) {
  */
 async function runEmitOnly(opts, deps, peerMax, probes) {
   if (!existsSync(opts.report)) return { exitCode: 2, refused: [`report not found: ${opts.report}`], report: null };
+  await installOutboxSealForTarget(opts);
   const prev = JSON.parse(readFileSync(opts.report, "utf8"));
   const fails = [];
   if (prev.mode !== "apply") fails.push(`report is from mode '${prev.mode}', not apply`);
@@ -1746,6 +1796,7 @@ async function runEmitOnly(opts, deps, peerMax, probes) {
     if (sourceStatus !== "revoked") report.phase_b_refused = `crow's row for the source reads '${sourceStatus ?? "missing"}', not 'revoked'`;
     const persist = () => writeJsonAtomic(opts.report, report);
     const emitter = await loadEmitter(deps.emitter);
+    raiseHighWaterForEmits(emits);
     await phaseB(tgt, emits, emitter, persist, { requeue: !!opts.requeue });
     report.phase_b = summarizeEmits(emits);
     persist();

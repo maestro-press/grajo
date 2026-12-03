@@ -575,6 +575,29 @@ try {
   console.error("[token-hmac] boot conversion failed:", err.message);
 }
 
+// The sync outbox's DERIVED key, its SEALED tables, the id high-water marks and the era (F1 §2.3, §2.7).
+// Runs here, right after the token-hmac boot created or loaded the master, and long before listen: every
+// `emitOrQueue` queue write in this process (a feeds-off gateway, a settings save, a bot's own write)
+// then queues a SEALED row, and the gateway's own memory writes find their id marks already seeded —
+// `insertMemory` fails closed (`SYNC_OUTBOX_HW_UNSET`) while a table's mark is unset, so the seed MUST
+// happen before anything writes. A table whose id sequence fails S28's check stays unset (fail closed)
+// with one bell; a box where this step fails logs one line and holds every queued change (the era is
+// what lets the drain act). Never creates a master, never throws.
+try {
+  const { runSyncOutboxMacBoot } = await import("./boot/sync-outbox-mac.js");
+  const _syncOutboxDb = createDbClient();
+  try {
+    const _syncOutbox = await runSyncOutboxMacBoot({ db: _syncOutboxDb });
+    if (_syncOutbox.state !== "converted") {
+      console.error(`[sync-outbox] boot did not complete (${_syncOutbox.reason || _syncOutbox.state}); every queued sync change stays on HOLD`);
+    }
+  } finally {
+    _syncOutboxDb.close();
+  }
+} catch (err) {
+  console.error("[sync-outbox] boot step failed:", err?.message || err);
+}
+
 // Keyed token verifiers, §1a half (§8 PR 3a of the same design): the SETTINGS-BACKED families
 // (`mcp_local_token_hash`, board, phone, artifacts, models, peer relay, kiosk announce, the
 // cloud door and the path-scoped loopback families). Same rail and the same reason: it runs

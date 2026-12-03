@@ -18,10 +18,16 @@ process.env.CROW_TASKS_DB_PATH = join(dir, "tasks.db"); // never created: no car
 const { makeFleet, linkPeers, until, hasMemory } = await import("./fixtures/sync-fleet.mjs");
 const { drainOnce } = await import("../servers/sharing/sync-outbox-drain.js");
 const { emitOrQueue, _setEligibilityForTest } = await import("../servers/shared/sync-emit.js");
+const { installSealedOutbox } = await import("./helpers/sealed-outbox.mjs");
 const { createProjectSpace } = await import("../servers/shared/project-spaces.js");
 const L = await import("../servers/shared/project-lifecycle.js");
 
 const rows = async (db, sql, args = []) => (await db.execute({ sql, args })).rows.map((r) => ({ ...r }));
+
+// The queue path writes a SEALED row (F1 T4): a real seal over a scratch Crow home.
+const sealedOutbox = await installSealedOutbox({ label: "project-lifecycle-delete-peer" });
+test.after(() => sealedOutbox.cleanup());
+test.after(() => _setEligibilityForTest(null));
 
 /** Queue a memory on A (the stdio door), drain it, and wait for B to have it. */
 async function markerReaches(a, b, id) {

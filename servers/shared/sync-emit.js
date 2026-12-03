@@ -11,27 +11,72 @@
  * drop-in wrapper: pass-through when the manager is live, queue when it
  * isn't (missing OR feeds-disabled — a `--no-auth` companion's manager
  * still exists but must never be treated as live, spec round-2 finding).
+ *
+ * THE QUEUE PATH IS SEALED (F1 §2.3). A `sync_outbox` row is what every paired peer receives as
+ * this instance's signed change, and crow.db is bound read-write into every contained bot, so the
+ * queue path no longer writes an INSERT of its own: it asks `servers/shared/sync-outbox-seal.js`
+ * (host-only; holds K_sync and the host ledger) through the import-free seam
+ * `servers/shared/sync-outbox-seam.js` to seal one row (mint the lamport, record the ledger entry,
+ * MAC the tuple, write the row). There is no unsealed fallback:
+ *
+ *   - a process with the derived key (`secrets/sync-outbox.key`) installs the seal at its entry
+ *     (the gateway's boot, the memory/sharing/Ramble stdio entries, the operator CLIs);
+ *   - a process WITHOUT it — a contained bot's stdio child — queues NOTHING and says so once per
+ *     24 h. Its writes stay local until the bot's own door exists (PR2). Writing an unsealed row
+ *     instead would hand every peer a change it must hold for owner review, and a silent
+ *     `console.warn` per write would flood the log.
  */
 
-import { getOrCreateLocalInstanceId } from "../gateway/instance-registry.js";
 import { readSetting } from "../gateway/dashboard/settings/registry.js";
 import { SYNCED_TABLES, shouldSyncRow, shouldInitInstanceSync, stripLocalOnlyColumns } from "../sharing/instance-sync.js";
 import { eraseSyncEnabled } from "./history/erase.js";
 import { stripProfileKeysFromSettingRow } from "./profile-key-settings.js";
+import { ensureSyncTables } from "./sync-stamp.js";
 import {
-  ensureSyncTables,
-  seedCounterSql,
-  bumpCounterSql,
-  floorCounterSql,
-  stampSql,
-  ensureLamportOriginColumn,
-  settingsOriginReady,
-  NO_ORIGIN_COLUMN,
-  normalizeLamportOrigin,
-} from "./sync-stamp.js";
+  SYNC_OUTBOX_SEAL_UNAVAILABLE, enforceOutboxCapSealed, insertSealed, syncOutboxSealInstalled,
+} from "./sync-outbox-seam.js";
 
 /** Spec-verbatim: outbox depth should never reach this on a healthy instance. */
 const OUTBOX_CAP = 10000;
+/** The cap's own hold notice, at most once an hour. */
+let _capHoldLoggedAt = 0;
+
+/* ------------------------------------------------------------- the author */
+
+/** The shape a bot id may take in the local `author` column (never on the wire). */
+const AUTHOR_BOT_ID = /^[A-Za-z0-9._:@-]{1,128}$/;
+
+/**
+ * Who is queuing this change in THIS process: `"owner"`, or `"bot:<id>"` when the bot engine's actor
+ * env names a bot (scripts/pi-bots/actor-env.mjs). It is LOCAL attribution only — it never enters
+ * `row_json` — so it is what the drained row's `author` column and the host ledger record.
+ *
+ * A bot actor in the env does NOT let a bot queue anything: a contained bot has no derived key, so
+ * it never reaches this function's caller's write at all. It labels the cases where the owner's own
+ * spawn carries a bot's actor env.
+ */
+export function emitAuthor(env = process.env) {
+  const id = env && env.CROW_ACTOR_KIND === "bot" ? env.CROW_ACTOR_BOT_ID : null;
+  return typeof id === "string" && AUTHOR_BOT_ID.test(id) ? `bot:${id}` : "owner";
+}
+
+/* --------------------------------------------------------- no-seal notice */
+
+let noSealLoggedAt = 0;
+/** One line per 24 h: this process cannot seal, so its changes stay local. */
+function noteNoSeal() {
+  const t = Date.now();
+  if (t - noSealLoggedAt <= 24 * 60 * 60 * 1000) return;
+  noSealLoggedAt = t;
+  console.warn(
+    "[sync-emit] no sync outbox seal in this process (its secrets dir has no sync-outbox.key), so the "
+    + "change was NOT queued and stays on this box; the gateway seals and drains the owner's writes",
+  );
+}
+/** Test seam: forget the once-per-24-h notice. */
+export function _resetNoSealNoticeForTest() {
+  noSealLoggedAt = 0;
+}
 
 /* ------------------------------------------------------------------ seams */
 
@@ -68,109 +113,36 @@ async function isDeploymentEligible(db) {
   return true;
 }
 
-/* ------------------------------------------------------------- statement builders */
+/* -------------------------------------------------------------- cap enforcement */
 
 /**
- * Build the row-stamp UPDATE with the lamport value read via a subselect
- * against `sync_state.local_counter` — NOT a JS-known literal — so it can
- * ride in the same atomic `db.batch()` as the counter increment and read
- * the value that increment just committed (same transaction, same
- * connection: better-sqlite3's synchronous single-writer semantics make
- * this safe without a second round trip).
+ * Cap enforcement: run BEFORE the new row's insert.
  *
- * Reuses `stampSql` (Task 1) for the table-specific shape (dashboard_settings
- * by key / crow_context by composite key / else by id) rather than
- * re-deriving those rules here. Every shape `stampSql` returns puts the
- * lamport value as `args[0]` — the FIRST `?` in the generated SQL — so
- * swapping that one placeholder for the subselect (and re-homing args[0] to
- * the subselect's own bound `instance_id`) is safe.
- *
- * @param {string} table
- * @param {object} row
- * @param {string} instanceId
- * @param {string|undefined} origin
- * @returns {{sql: string, args: any[]} | null}
- */
-function subselectStampSql(table, row, instanceId, origin) {
-  // 0: shape-detection placeholder only, never bound. origin: this Crow's id
-  // for an LWW Ramble row when its lamport_origin column exists (undefined
-  // otherwise); it is the second placeholder, after the lamport, so the
-  // args[0] swap below still lines up.
-  const probe = stampSql(table, row, 0, origin);
-  if (!probe) return null;
-  const qIdx = probe.sql.indexOf("?");
-  const sql =
-    probe.sql.slice(0, qIdx) +
-    "(SELECT local_counter FROM sync_state WHERE instance_id = ?)" +
-    probe.sql.slice(qIdx + 1);
-  return { sql, args: [instanceId, ...probe.args.slice(1)] };
-}
-
-/** The outbox INSERT — lamport also via subselect, for the same reason. */
-function outboxInsertSql(table, op, row, instanceId) {
-  return {
-    sql: `INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts)
-          VALUES (?, ?, ?, (SELECT local_counter FROM sync_state WHERE instance_id = ?))`,
-    args: [table, op, JSON.stringify(row), instanceId],
-  };
-}
-
-/**
- * The outbox INSERT for the preserve-lamport path — the caller already
- * knows the exact literal value (it's not being minted in this batch), so
- * this binds it directly instead of the subselect `outboxInsertSql` uses.
- */
-function outboxInsertLiteralSql(table, op, row, lamportTs) {
-  return {
-    sql: `INSERT INTO sync_outbox (table_name, op, row_json, lamport_ts) VALUES (?, ?, ?, ?)`,
-    args: [table, op, JSON.stringify(row), lamportTs],
-  };
-}
-
-/**
- * Cap enforcement: run BEFORE the new row's insert. At >= OUTBOX_CAP rows,
- * delete the single oldest queued row and NULL its source row's lamport_ts
- * (via `stampSql`'s own null-safety — passing `null` as lamportTs sets the
- * column to NULL directly for the by-key/by-id shapes, and the crow_context
- * shape's `MAX(COALESCE(lamport_ts, 0), ?)` is documented to collapse to
- * NULL when the incoming value is NULL). A stamped-but-cap-dropped row would
- * otherwise be invisible to the documented NULL-lamport repair rail while
- * still armed to locally reject a peer's later, lower-lamport edit it never
- * saw — worse than never having stamped it.
+ * §2.6 (F1): the cap counts only rows whose LEDGER entry is `queued` or `sending`, and evicts only a
+ * VERIFIED victim — its entry to `refused` (`cap-evicted`) first, then its source row's lamport NULLed
+ * (via `stampSql`'s own null-safety: passing `null` as lamportTs sets the column to NULL directly for
+ * the by-key/by-id shapes), so a stamped-but-cap-dropped row is at least visible to the documented
+ * NULL-lamport repair rail. Held rows (no MAC) are NOT counted and refused rows are purged after 7
+ * days, so a bot's flood of unsealed rows can never evict — or NULL the stamp of — the owner's
+ * sealed queue. The ledger lives behind the host seal, so this runs through the seam; with no seal
+ * in this process nothing is queued at all and there is nothing to cap.
  * @param {object} db
  */
 async function enforceOutboxCap(db) {
-  const { rows } = await db.execute("SELECT COUNT(*) AS n FROM sync_outbox");
-  const count = Number(rows[0]?.n ?? 0);
-  if (count < OUTBOX_CAP) return;
-
-  const { rows: oldestRows } = await db.execute(
-    "SELECT id, table_name, row_json FROM sync_outbox ORDER BY id ASC LIMIT 1",
-  );
-  const victim = oldestRows[0];
-  if (!victim) return;
-
-  await db.execute({ sql: "DELETE FROM sync_outbox WHERE id = ?", args: [victim.id] });
-
-  let sourceRow = null;
-  try {
-    sourceRow = JSON.parse(victim.row_json);
-  } catch {
-    sourceRow = null;
+  const res = await enforceOutboxCapSealed(db, OUTBOX_CAP);
+  if (res.evicted > 0) {
+    console.warn(
+      `[sync-emit] sync_outbox cap (${OUTBOX_CAP}) reached — dropped oldest queued row ` +
+        `id=${res.victim} table=${res.table}`,
+    );
+  } else if (res.hold) {
+    // One line per hour: a ledger that cannot be read is a standing condition, not a per-write event.
+    const t = Date.now();
+    if (t - _capHoldLoggedAt > 60 * 60 * 1000) {
+      _capHoldLoggedAt = t;
+      console.warn(`[sync-emit] the sync_outbox cap could not be applied (${res.hold})`);
+    }
   }
-  if (sourceRow) {
-    // A dashboard_settings NULL re-stamp also clears lamport_origin (stampSql's
-    // no-origin shape) — unless the column is truly absent.
-    const origin = victim.table_name === "dashboard_settings" && !(await settingsOriginReady(db))
-      ? NO_ORIGIN_COLUMN : undefined;
-    const nullStmt = stampSql(victim.table_name, sourceRow, null, origin);
-    if (nullStmt) await db.execute(nullStmt);
-  }
-
-  console.warn(
-    `[sync-emit] sync_outbox cap (${OUTBOX_CAP}) reached — dropped oldest queued row ` +
-      `id=${victim.id} table=${victim.table_name}`,
-  );
 }
 
 /* --------------------------------------------------------------------- main */
@@ -222,6 +194,13 @@ export async function emitOrQueue(syncManager, db, table, op, row, opts = {}) {
     // ERASE_SYNC_SETTING): the same gate the live manager applies, so the queue
     // door cannot smuggle past it what emitChange would refuse.
     if (op === "erase" && !(await eraseSyncEnabled(db))) return null;
+    // NO SEAL, NO ROW (F1 §2.3): a process without the derived key writes nothing at all — never an
+    // unsealed row the peers must hold for owner review. One line per 24 h, then a quiet null, which
+    // is the emit sites' existing "no sync" contract.
+    if (!syncOutboxSealInstalled()) {
+      noteNoSeal();
+      return null;
+    }
     // Local-only columns never enter the queue: the outbox row IS the emitted
     // payload (`row_json`, replayed verbatim by the drain's emitChange), and a
     // providers row's api_key belongs to this instance alone — the same strip
@@ -236,68 +215,28 @@ export async function emitOrQueue(syncManager, db, table, op, row, opts = {}) {
     if (!eligible) return null;
 
     await ensureSyncTables(db);
-    const instanceId = getOrCreateLocalInstanceId();
-    // The stamp below writes lamport_origin on an LWW Ramble row; make sure
-    // the column exists first (an installed bundle copy may predate it).
-    // Only pass the origin when the column is really there: a failed ALTER
-    // must leave the pre-origin stamp, not sink the whole atomic batch (N-2).
-    const isSettings = table === "dashboard_settings";
-    // A synced setting retries the ensure once and probes the column, so a
-    // transient BUSY on a table that HAS the column never reads as "absent"
-    // (M6 LOW-1). The origin goes on the wire only when the stamp writes it.
-    const originReady = isSettings ? await settingsOriginReady(db) : await ensureLamportOriginColumn(db, table);
-    const origin = originReady ? instanceId : undefined;
+    const preserveLamport = Number.isFinite(opts.lamportTs) ? Number(opts.lamportTs) : null;
     await enforceOutboxCap(db);
 
-    const preserveLamport = Number.isFinite(opts.lamportTs) ? Number(opts.lamportTs) : null;
-    // A synced setting carries its writer in the ROW (`lamport_origin`), so a
-    // preserve-mode re-emit by another instance keeps the ORIGINAL writer. A
-    // live write names this Crow; a preserve-mode write keeps what the caller
-    // read from the row (never restamped here, never invented).
-    if (isSettings) {
-      row = { ...row };
-      if (preserveLamport === null && originReady) row.lamport_origin = instanceId;
-      else if (preserveLamport === null) delete row.lamport_origin;
-      else row.lamport_origin = normalizeLamportOrigin(row.lamport_origin);
-    }
-
-    if (preserveLamport !== null) {
-      // Preserve-lamport batch: seed, floor (never a fresh mint), row-stamp
-      // (skipped on delete or shape mismatch, same as the mint path), outbox
-      // INSERT — all with the caller's literal value, still one atomic batch.
-      const statements = [seedCounterSql(instanceId), floorCounterSql(instanceId, preserveLamport)];
-      if (op !== "delete" && op !== "erase") {
-        // dashboard_settings: a re-delivery keeps its original origin, so the
-        // preserve stamp never rewrites lamport_origin (Ramble tables still do).
-        const stampStmt = stampSql(table, row, preserveLamport, isSettings ? NO_ORIGIN_COLUMN : origin);
-        if (stampStmt) statements.push(stampStmt);
-      }
-      statements.push(outboxInsertLiteralSql(table, op, row, preserveLamport));
-
-      await db.batch(statements);
-      return { queued: true, lamport: preserveLamport };
-    }
-
-    // ONE atomic batch: seed, counter bump, row-stamp (skipped on delete or
-    // when the row's shape doesn't match), outbox INSERT. A stamp failure
-    // here is fatal to the whole batch by design — do NOT wrap these
-    // statements individually, that reopens the crash window the spec calls
-    // out (stamped-but-never-queued).
-    const statements = [seedCounterSql(instanceId)];
-    const bumpIdx = statements.push(bumpCounterSql(instanceId)) - 1;
-    if (op !== "delete" && op !== "erase") {
-      const stampStmt = subselectStampSql(table, row, instanceId, isSettings ? (origin ?? NO_ORIGIN_COLUMN) : origin);
-      if (stampStmt) statements.push(stampStmt);
-    }
-    statements.push(outboxInsertSql(table, op, row, instanceId));
-
-    const results = await db.batch(statements);
-    const lamport = Number(results[bumpIdx]?.rows?.[0]?.local_counter);
-    if (!Number.isFinite(lamport)) {
-      throw new Error("emitOrQueue: batch did not return the incremented counter");
-    }
-    return { queued: true, lamport };
+    // THE SEAL: one sealed row (lamport minted, ledger entry written before the INSERT, MAC over the
+    // canonical tuple). The seal owns the INSERT, the counter seed/floor and the row stamp, in one
+    // atomic batch — see servers/shared/sync-outbox-seal.js `insertSealed`.
+    const sealed = await insertSealed(db, {
+      table,
+      op,
+      row,
+      author: typeof opts.author === "string" && opts.author !== "" ? opts.author : emitAuthor(),
+      lamportTs: preserveLamport === null ? undefined : preserveLamport,
+    });
+    // A process with no PINNED instance id cannot seal (I4): its write is queued unsealed and HELD for
+    // the owner's review. Say so in the answer, so a caller can tell the two apart.
+    if (sealed.unsealed) return { queued: true, unsealed: true, lamport: sealed.lamport };
+    return { queued: true, lamport: sealed.lamport, entryUuid: sealed.entryUuid, generation: sealed.generation };
   } catch (err) {
+    if (err?.code === SYNC_OUTBOX_SEAL_UNAVAILABLE) {
+      noteNoSeal();
+      return null;
+    }
     console.warn("[sync-emit] emitOrQueue failed:", err?.message ?? err);
     return null;
   }

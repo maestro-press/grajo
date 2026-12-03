@@ -13,6 +13,16 @@ import { createSharingServer } from "./server.js";
 import { createDbClient, verifyDb } from "../db.js";
 import { generateInstructions } from "../shared/instructions.js";
 import { stdioCompanionEnv } from "./instance-sync.js";
+import { maybeInstallHostOutboxSeal } from "../shared/sync-outbox-seam.js";
+
+// The queue door's writer (F1 §2.3): this owner-side stdio process queues its sync changes as SEALED
+// rows. `maybeInstallHostOutboxSeal` installs the seal only when `secrets/sync-outbox.key` is really
+// here (32 bytes, 0600, in this user's 0700 `secrets/`) and never creates one — only the gateway
+// derives it. With no key nothing is installed and the queue door writes nothing (never an unsealed
+// row); a bot's sandboxed child never gets past the probe.
+try {
+  await maybeInstallHostOutboxSeal();
+} catch { /* fail closed: an uninstalled seal writes nothing */ }
 
 // Companion-process sync gate: this stdio entry must never own the
 // instance-sync Hypercore feeds (the primary gateway does). Applied to
