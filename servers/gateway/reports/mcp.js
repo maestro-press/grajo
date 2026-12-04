@@ -4,7 +4,7 @@
  *
  * A report is the owner's: it reads the owner's sources, mails the owner's recipients and can go live
  * only behind an owner approval (reports/approvals.js, reports/steps.js, reports/source-approvals.js).
- * So this door proposes; it never approves. Nine tools, and nothing else:
+ * So this door proposes; it never approves. Thirteen tools, and nothing else:
  *
  *   crow_report_create               a draft report in the bot's own project
  *   crow_report_set_recipe           a draft revision of its recipe (a bot save)
@@ -15,6 +15,19 @@
  *   crow_report_request_credential   the LABEL a bot hands to crow_request_secret, never a secret
  *   crow_report_preview              a preview request in the run queue, answered as an id and nothing more
  *   crow_report_status               status and counts only: no content, no address, no secret
+ *   crow_dashboard_create            a draft DASHBOARD (delivery mode `dashboard`) in the bot's own project
+ *   crow_dashboard_update            the set_recipe path, for a dashboard only (`not_a_dashboard` otherwise)
+ *   crow_dashboard_run               the preview path, for a dashboard only
+ *   crow_dashboard_list              this bot's own project's dashboards: id, title, a status word
+ *
+ * THE FOUR DASHBOARD TOOLS ARE NOT A SECOND DOOR. A dashboard is a report whose `delivery_mode` is
+ * `dashboard` (reports/delivery-mode.js): the owner opens it by hand, it is never scheduled and it goes to
+ * nobody. These four tools therefore only name a mode and narrow two existing paths — `crow_dashboard_update`
+ * IS `crow_report_set_recipe` and `crow_dashboard_run` IS `crow_report_preview`, called through the same
+ * handlers, so the validation, the bot author, the never-re-stamp rule, the preview window and the answer
+ * words are one implementation and cannot drift. They add no authority: the mode is written through the
+ * store's own column writer, an approval is still the owner's, and `crow_dashboard_list` answers an id, a
+ * title and a status word — never a recipe, a source, an address or a secret.
  *
  * There is no approve, no go live, no apply, no add recipient, no credential read and no project id:
  * every tool's input is a closed object (`z.object({...}).strict()`), and a caller that names a project
@@ -43,7 +56,8 @@
  * content. The import closure is pinned by tests/mail-no-tap-invariant.test.js case (d).
  *
  * THE THREE RATE CAPS, all answered with one fixed sentence code (`rate_limited`): `crow_report_create`
- * refuses a bot that already made ten reports in the last day; `crow_report_preview` refuses a report
+ * and `crow_dashboard_create` refuse a bot that already made ten reports in the last day (one budget for
+ * both, because a dashboard IS a report); `crow_report_preview` and `crow_dashboard_run` refuse a report
  * whose queue already holds three unclaimed requests, or that was previewed twenty times in the last
  * day. Each is counted on this instance's own rows, and a count that cannot be read refuses rather than
  * waving the call through.
@@ -64,11 +78,14 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createDbClient } from "../../db.js";
 import { REPORTS_TOKEN, localOperatorAuth } from "../local-token.js";
 import { verifyReportsActorSig } from "../../../scripts/pi-bots/actor-sig.mjs";
-import { SETTINGS_CHANGED_PAUSE_REASON, botSaveRecipe, isLive, listRecipients, proposeRecipient } from "./approvals.js";
+import {
+  SETTINGS_CHANGED_PAUSE_REASON, botSaveRecipe, isDashboard, isLive, listRecipients, proposeRecipient,
+} from "./approvals.js";
+import { DASHBOARD_DELIVERY_MODE } from "./delivery-mode.js";
 import {
   credentialSpecLabel, hostApproved, listCredentials, listHosts, listSteps, proposeHost, proposeStep,
 } from "./steps.js";
-import { createReport, getReport, getState, setState } from "./store.js";
+import { createReport, getReport, getState, listReports, setState, updateReportColumns } from "./store.js";
 import { requestRun } from "./run-requests.js";
 import { listDraftSources } from "./source-approvals.js";
 import { cronNext } from "../../shared/schedule-core.js";
@@ -126,7 +143,7 @@ const PAUSE_CODES = Object.freeze({
   paused: "paused",
 });
 
-/** The nine tools and the whole surface of this mount. */
+/** The thirteen tools and the whole surface of this mount. */
 export const REPORTS_TOOL_NAMES = Object.freeze([
   "crow_report_create",
   "crow_report_set_recipe",
@@ -137,6 +154,10 @@ export const REPORTS_TOOL_NAMES = Object.freeze([
   "crow_report_request_credential",
   "crow_report_preview",
   "crow_report_status",
+  "crow_dashboard_create",
+  "crow_dashboard_update",
+  "crow_dashboard_run",
+  "crow_dashboard_list",
 ]);
 
 /**
@@ -154,6 +175,7 @@ const REFUSAL_TEXT = Object.freeze({
   too_large: "That request is too large, so nothing was saved.",
   bad_credential: "That credential request could not be built, so nothing was asked.",
   host_not_approved: "The owner has not approved that host yet, so nothing was asked.",
+  not_a_dashboard: "That report is not a dashboard, so nothing happened.",
   dashboard_no_recipients: "This report is a dashboard, which goes to nobody, so no recipient was added.",
   dashboard_no_schedule: "This report is a dashboard, which is opened by hand, so it is never scheduled.",
   rate_limited: "That was asked too often, so nothing was done. Try again later.",
@@ -211,6 +233,10 @@ const STORE_CODE = Object.freeze({
   bad_credential: "bad_credential",
   host_not_approved: "host_not_approved",
   not_found: "not_found",
+  // A dashboard's own two refusals, raised by the stores that own the rule (approvals.js refuses a
+  // recipient; the schedule proposal below refuses itself). They are sentences of their own, not `error`.
+  dashboard_no_recipients: "dashboard_no_recipients",
+  dashboard_no_schedule: "dashboard_no_schedule",
 });
 
 /** The refusal for a store error: a known code, otherwise `error`. */
@@ -472,11 +498,82 @@ const REPORT_ONLY = z.object({
   reportId: z.string().describe("The report id"),
 }).strict();
 
+const CREATE_DASHBOARD = z.object({
+  title: z.string().describe("The dashboard title, 1 to 200 characters"),
+  recipe: z.record(z.string(), z.unknown()).optional()
+    .describe("The whole recipe, when the dashboard starts from one. Omit it to start empty"),
+}).strict();
+
+/** A tool that names nothing: the list answers this bot's own project's dashboards, and no argument at all. */
+const NO_ARGUMENTS = z.object({}).strict();
+
 /* ------------------------------------------------------------------------ handlers */
 
 /** `bot:<id>` as the provenance word a proposal row carries. */
 function proposedByOf(claims) {
   return `bot:${claims.botId}`;
+}
+
+/**
+ * The one save a bot makes of a report's recipe: `crow_report_set_recipe`'s whole body, so a caller that
+ * saves a dashboard's recipe (`crow_dashboard_update`, `crow_dashboard_create`) reaches the SAME store
+ * call, with the same validation, the same bot author and the same never-re-stamp rule.
+ *
+ * Answers `{saved}` from the store, or `{refusal}` — the MCP result — when it was refused.
+ */
+async function saveRecipeForBot(db, ctx, report, recipe) {
+  let saved;
+  try {
+    saved = await botSaveRecipe(db, {}, { reportId: report.id, recipe });
+  } catch (err) {
+    if (err && err.code === "bad_recipe") return { refusal: badRecipeResult(err) };
+    return { refusal: refusalFor(err) };
+  }
+  await rememberThread(db, report.id, ctx.claims);
+  return { saved };
+}
+
+/**
+ * What a bot is told about a saved revision: the revision, whether it waits for the owner's Apply and
+ * whether a fresh go-live is needed. Four closed fields, and the fixed sentence that says what next.
+ */
+function savedRecipeBody(saved) {
+  return {
+    rev: saved.rev,
+    pendingFreeChange: saved.pendingFreeChange === true,
+    needsGoLive: saved.needsGoLive === true,
+    next: NEXT_TEXT.recipe,
+  };
+}
+
+/**
+ * The status words a `crow_dashboard_list` entry may carry: the same three words `crow_report_status`
+ * answers in its `status` field (the store owns them). A word this build does not know reads `draft`,
+ * so nothing a report row holds ever travels out of the list as it is.
+ */
+const DASHBOARD_LIST_STATUS = Object.freeze({
+  draft: "draft",
+  live: "live",
+  paused: "paused",
+});
+
+/**
+ * The characters a listed title may never carry: the store's own control class (`approvals.updateSettings`
+ * strips C0, DEL, C1 and the two Unicode separators from a title) PLUS the bidi embedding, override and
+ * isolate controls, which that rule does not name. A dashboard tile is read out of a bot's context as
+ * plain text, so a title a direct row write planted must be able neither to escape a line nor to reverse
+ * what follows it.
+ */
+const TITLE_CONTROL_CHARS =
+  /[\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029\u200e\u200f\u202a-\u202e\u2066-\u2069]+/g;
+
+/**
+ * A title as the list may show it: every character in `TITLE_CONTROL_CHARS` collapsed to a space, and the
+ * answer bounded. A title is text a caller sent and the owner may have edited (and `createReport` only
+ * trims it), shown as a label and never trusted.
+ */
+function plainTitle(value) {
+  return text(value).replace(TITLE_CONTROL_CHARS, " ").replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
 /**
@@ -502,25 +599,17 @@ const HANDLERS = {
   async crow_report_set_recipe(db, ctx, args) {
     const report = await reportInProject(db, ctx.projectId, args.reportId);
     if (!report) return failed("not_found");
-    let saved;
-    try {
-      saved = await botSaveRecipe(db, {}, { reportId: report.id, recipe: args.recipe });
-    } catch (err) {
-      if (err && err.code === "bad_recipe") return badRecipeResult(err);
-      return refusalFor(err);
-    }
-    await rememberThread(db, report.id, ctx.claims);
-    return ok({
-      rev: saved.rev,
-      pendingFreeChange: saved.pendingFreeChange === true,
-      needsGoLive: saved.needsGoLive === true,
-      next: NEXT_TEXT.recipe,
-    });
+    const { saved, refusal } = await saveRecipeForBot(db, ctx, report, args.recipe);
+    return refusal || ok(savedRecipeBody(saved));
   },
 
   async crow_report_set_schedule(db, ctx, args) {
     const report = await reportInProject(db, ctx.projectId, args.reportId);
     if (!report) return failed("not_found");
+    // A dashboard is opened by hand, so a schedule for it is not a proposal the owner could ever accept:
+    // the report page's own write refuses one (`setReportSchedule`), and this door refuses the proposal
+    // with the same fixed sentence rather than leaving it in the report's state.
+    if (isDashboard(report)) return failed("dashboard_no_schedule");
     const tz = validTimeZone(args.tz);
     if (!tz) return failed("bad_schedule");
     const cron = typeof args.cron === "string" ? args.cron.trim() : "";
@@ -631,6 +720,85 @@ const HANDLERS = {
     const report = await reportInProject(db, ctx.projectId, args.reportId);
     if (!report) return failed("not_found");
     return ok(await statusOf(db, report));
+  },
+
+  /* ------------------------------------------------------------------ the dashboards */
+
+  async crow_dashboard_create(db, ctx, args) {
+    const title = typeof args.title === "string" ? args.title.trim() : "";
+    if (!title || title.length > 200) return failed("bad_input");
+    // The SAME cap `crow_report_create` keeps: a dashboard is a report, and a bot's ten a day is the
+    // whole budget for both. A refused create spends nothing.
+    if (await createRateLimited(db, ctx.claims.botId)) return failed("rate_limited");
+    const { id } = await createReport(db, {
+      projectId: ctx.projectId,
+      owner: "owner",
+      botId: ctx.claims.botId,
+      title,
+    });
+    await rememberThread(db, id, ctx.claims);
+    // THE DELIVERY MODE goes through the store's own column writer (`store.updateReportColumns`, whose
+    // writable set names `delivery_mode`), never through a second writer invented here and never through
+    // a literal UPDATE. The owner-only settings path (`approvals.updateSettings`) is the other writer and
+    // is deliberately out of a bot's reach; nothing it enforces has anything to refuse here, because this
+    // row was made a moment ago by `createReport`, which sets no schedule, no recipient and no sender —
+    // the three things that would stop a report becoming a dashboard. A mode write that fails leaves an
+    // ordinary draft report behind and answers the store's refusal.
+    let report;
+    try {
+      report = await updateReportColumns(db, id, { delivery_mode: DASHBOARD_DELIVERY_MODE });
+    } catch (err) {
+      return refusalFor(err);
+    }
+    const base = { reportId: id, status: "draft", deliveryMode: DASHBOARD_DELIVERY_MODE };
+    if (args.recipe === undefined) return ok(base);
+    // A recipe given with the create is saved by `crow_report_set_recipe`'s own path: a draft revision the
+    // owner approves, never a second way to write one. A refused recipe writes no revision, so the
+    // dashboard stays the empty draft it was just made as.
+    const { saved, refusal } = await saveRecipeForBot(db, ctx, report, args.recipe);
+    if (refusal) return refusal;
+    return ok({ ...base, ...savedRecipeBody(saved) });
+  },
+
+  async crow_dashboard_update(db, ctx, args) {
+    const report = await reportInProject(db, ctx.projectId, args.reportId);
+    if (!report) return failed("not_found");
+    if (!isDashboard(report)) return failed("not_a_dashboard");
+    // The set_recipe path, whole: this tool adds the mode check and nothing else.
+    return HANDLERS.crow_report_set_recipe(db, ctx, { reportId: report.id, recipe: args.recipe });
+  },
+
+  async crow_dashboard_run(db, ctx, args) {
+    const report = await reportInProject(db, ctx.projectId, args.reportId);
+    if (!report) return failed("not_found");
+    if (!isDashboard(report)) return failed("not_a_dashboard");
+    // The preview path, whole: the same per-report window (three waiting requests, twenty a day) and the
+    // same answer words, so a dashboard cannot be previewed more often than a report can.
+    return HANDLERS.crow_report_preview(db, ctx, { reportId: report.id });
+  },
+
+  async crow_dashboard_list(db, ctx) {
+    let rows;
+    try {
+      // The list read of this bot's own project (`store.listReports`), whose columns carry no recipe body.
+      rows = await listReports(db, { projectId: ctx.projectId });
+    } catch (err) {
+      return refusalFor(err);
+    }
+    const dashboards = [];
+    for (const row of rows) {
+      if (!isDashboard(row)) continue;
+      // Only an id of the shape `reports/store.js` mints is answered (the same rule `reportInProject`
+      // applies on the way IN), so a row planted with a crafted id cannot put text in this answer.
+      const reportId = text(row.id);
+      if (!REPORT_ID_RE.test(reportId)) continue;
+      dashboards.push({
+        reportId,
+        title: plainTitle(row.title),
+        status: DASHBOARD_LIST_STATUS[text(row.status)] || "draft",
+      });
+    }
+    return ok({ dashboards });
   },
 };
 
@@ -913,6 +1081,26 @@ export function createReportsMcpServer(options = {}) {
     description: "The report's status and counts: whether it is live or paused, its recipe revision, its pending proposal, how many recipients are in each state, its steps, hosts, credentials and sources, and its newest runs. It carries no content, no addresses and no secrets.",
     inputSchema: REPORT_ONLY,
   }, (args, extra) => handle("crow_report_status", args, extra));
+
+  server.registerTool("crow_dashboard_create", {
+    description: "Create a draft DASHBOARD in this bot's own project: a report the owner opens and refreshes by hand, which is never scheduled and goes to nobody. An optional recipe is saved as a draft revision the owner approves, exactly as crow_report_set_recipe saves one.",
+    inputSchema: CREATE_DASHBOARD,
+  }, (args, extra) => handle("crow_dashboard_create", args, extra));
+
+  server.registerTool("crow_dashboard_update", {
+    description: "Save a draft revision of a DASHBOARD's recipe, by the same path crow_report_set_recipe takes. Your save never approves anything and never re-stamps a live report: the owner approves the newer revision from the report card. A report that is not a dashboard is refused.",
+    inputSchema: SET_RECIPE,
+  }, (args, extra) => handle("crow_dashboard_update", args, extra));
+
+  server.registerTool("crow_dashboard_run", {
+    description: "Ask for a preview run of a DASHBOARD. It is queued for the owner's instance and answered as a queued flag and a run id, exactly like crow_report_preview; read what happened with crow_report_status. A report that is not a dashboard is refused.",
+    inputSchema: REPORT_ONLY,
+  }, (args, extra) => handle("crow_dashboard_run", args, extra));
+
+  server.registerTool("crow_dashboard_list", {
+    description: "List this bot's own project's dashboards: for each one its id, its title and whether it is live, paused or a draft. It carries no recipe, no data, no address and no secret.",
+    inputSchema: NO_ARGUMENTS,
+  }, (args, extra) => handle("crow_dashboard_list", args, extra));
 
   return server;
 }

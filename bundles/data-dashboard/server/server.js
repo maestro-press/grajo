@@ -1,9 +1,14 @@
 /**
  * Data Dashboard — MCP Server Factory
  *
- * 10 MCP tools for data exploration, query execution, visualization,
- * and case study management. Operates on user-owned secondary databases,
- * never the core crow.db.
+ * MCP tools for data exploration, query execution and visualization, operating on user-owned secondary
+ * databases, never the core crow.db.
+ *
+ * THE CASE-STUDY TOOLS ARE POINTERS (plan 64/T6): case studies moved to Crow's own dashboards, whose tools
+ * live on the reports door (`crow_dashboard_create`, `crow_dashboard_update`, `crow_dashboard_run`,
+ * `crow_dashboard_list`). `crow_data_case_study_create`/`_publish`/`_rerender_figures` keep their names and
+ * argument shapes so an old caller gets a plain sentence instead of "unknown tool", and they write nothing.
+ * `crow_data_write` stays disabled for the reason it always was.
  */
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -83,6 +88,14 @@ export async function useInstanceStorage(db, { now = Date.now } = {}) {
 const { figuresBucket, figureGatewayUrl } = await appImport("servers/blog/figures-bucket.js");
 
 let _tablesInitialized = false;
+
+/**
+ * The one sentence the three retired case-study tools answer (plan 64/T6). Case studies moved to Crow's
+ * own dashboards, whose tools live on the reports door; these tools keep their names so an old caller is
+ * answered in plain words instead of "unknown tool", and they write nothing.
+ */
+const CASE_STUDY_MOVED = "Case studies moved to dashboards: use crow_dashboard_create, "
+  + "crow_dashboard_update, crow_dashboard_run and crow_dashboard_list.";
 
 export async function createDataDashboardServer(dbPath, options = {}) {
   const db = createDbClient(dbPath);
@@ -352,220 +365,54 @@ export async function createDataDashboardServer(dbPath, options = {}) {
     }
   );
 
-  // --- Tool: crow_data_case_study_create ---
+  // --- Tool: crow_data_case_study_create (retired → dashboards) ---
+  // Case studies moved to Crow's own dashboards (plan 64/T6): the tools live on the reports door
+  // (crow_dashboard_create, crow_dashboard_update, crow_dashboard_run, crow_dashboard_list). The three
+  // case-study tools stay REGISTERED, with the argument shapes they always had, so a bot definition or a
+  // skill that still names one gets a plain sentence instead of "unknown tool" — and they WRITE NOTHING:
+  // no data_case_studies row, no section, no blog post and no figure.
   server.tool(
     "crow_data_case_study_create",
-    "Create a case study with text, chart, or map sections. Case studies can be published to the Crow blog.",
+    "Retired: case studies moved to Crow's dashboards. Use crow_dashboard_create. This tool writes nothing and answers one fixed sentence.",
     {
-      project_id: z.number().optional().describe("Associated project ID"),
-      title: z.string().max(500).describe("Case study title"),
-      description: z.string().max(2000).optional().describe("Brief description"),
+      project_id: z.number().optional().describe("Ignored"),
+      title: z.string().max(500).describe("Ignored"),
+      description: z.string().max(2000).optional().describe("Ignored"),
       sections: z.array(z.object({
         section_type: z.enum(["text", "chart", "map"]),
         title: z.string().max(500).optional(),
-        content: z.string().max(50000).optional().describe("Markdown content (text sections)"),
-        sql: z.string().max(10000).optional().describe("SQL query (chart/map sections)"),
-        config: z.string().max(10000).optional().describe("JSON config (chart type, axes, map settings)"),
-      })).optional().describe("Sections to add"),
+        content: z.string().max(50000).optional(),
+        sql: z.string().max(10000).optional(),
+        config: z.string().max(10000).optional(),
+      })).optional().describe("Ignored"),
     },
-    async ({ project_id, title, description, sections }) => {
-      const result = await db.execute({
-        sql: "INSERT INTO data_case_studies (project_id, title, description) VALUES (?, ?, ?)",
-        args: [project_id ?? null, title, description ?? null],
-      });
-      const caseStudyId = Number(result.lastInsertRowid);
-
-      // Add sections
-      if (sections && sections.length > 0) {
-        for (let i = 0; i < sections.length; i++) {
-          const s = sections[i];
-          await db.execute({
-            sql: "INSERT INTO data_case_study_sections (case_study_id, section_type, sort_order, title, content, sql, config) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            args: [caseStudyId, s.section_type, i, s.title ?? null, s.content ?? null, s.sql ?? null, s.config ?? null],
-          });
-        }
-      }
-
-      return {
-        content: [{
-          type: "text",
-          text: `Case study created: "${title}" (id: ${caseStudyId})${sections ? ` with ${sections.length} section(s)` : ""}`,
-        }],
-      };
-    }
+    async () => ({ content: [{ type: "text", text: CASE_STUDY_MOVED }] })
   );
 
-  // --- Tool: crow_data_case_study_publish ---
+  // --- Tool: crow_data_case_study_publish (retired → dashboards) ---
   server.tool(
     "crow_data_case_study_publish",
-    "Publish a case study as a Crow blog post. Emits <figure> HTML with static PNG fallbacks for charts and maps; the interactive hydration layer (blog-hydrate) swaps in live widgets client-side.",
+    "Retired: case studies moved to Crow's dashboards. Use crow_dashboard_run. This tool writes nothing (no blog post, no figure) and answers one fixed sentence.",
     {
-      case_study_id: z.number().describe("Case study ID to publish"),
-      overwrite: z.boolean().optional().describe(
-        "Re-emit content for an already-published post. If false (default) and blog_post_id is set, returns early without changes. If true and blog_post_id is set, UPDATE the existing row (content + updated_at); blog_post_id stays stable. If true and blog_post_id is NULL, INSERT as usual (idempotent)."
-      ),
+      case_study_id: z.number().describe("Ignored"),
+      overwrite: z.boolean().optional().describe("Ignored"),
     },
-    async ({ case_study_id, overwrite }) => {
-      const { rows: studies } = await db.execute({
-        sql: "SELECT * FROM data_case_studies WHERE id = ?",
-        args: [case_study_id],
-      });
-      if (studies.length === 0) {
-        return { content: [{ type: "text", text: `Case study #${case_study_id} not found.` }], isError: true };
-      }
-
-      const study = studies[0];
-      const alreadyPublished = study.blog_post_id != null;
-      if (alreadyPublished && !overwrite) {
-        return { content: [{ type: "text", text: `Already published as blog post #${study.blog_post_id}. Pass overwrite=true to re-emit content.` }] };
-      }
-
-      const { rows: sections } = await db.execute({
-        sql: "SELECT * FROM data_case_study_sections WHERE case_study_id = ? ORDER BY sort_order",
-        args: [case_study_id],
-      });
-
-      const articleParts = [`<article itemscope itemtype="https://schema.org/Article">`];
-      articleParts.push(`<h1 itemprop="headline">${escapeHtml(study.title)}</h1>`);
-      if (study.description) {
-        articleParts.push(`<p itemprop="description">${escapeHtml(study.description)}</p>`);
-      }
-
-      let figuresRendered = 0;
-      const failures = [];
-
-      for (const s of sections) {
-        const titleHtml = s.title ? `<h2>${escapeHtml(s.title)}</h2>` : "";
-        articleParts.push(titleHtml);
-
-        if (s.section_type === "text") {
-          if (s.content) articleParts.push(s.content);
-        } else if (s.section_type === "chart" || s.section_type === "map") {
-          try {
-            const result = await renderSectionFigure(s, study, { skipIfCached: true });
-            articleParts.push(result.html);
-            figuresRendered += 1;
-          } catch (err) {
-            failures.push(`section #${s.id} (${s.section_type}): ${err.message}`);
-            articleParts.push(`<figure class="crow-${s.section_type}"><figcaption>${escapeHtml(s.title || s.section_type)} — render failed</figcaption></figure>`);
-          }
-        }
-      }
-
-      articleParts.push(`</article>`);
-
-      if (failures.length > 0) {
-        return {
-          content: [{
-            type: "text",
-            text: `Publish aborted — ${failures.length} figure(s) failed to render:\n${failures.join("\n")}`,
-          }],
-          isError: true,
-        };
-      }
-
-      const content = articleParts.join("\n\n");
-      const slug = study.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-
-      let postId;
-      let action;
-      if (alreadyPublished && overwrite) {
-        await db.execute({
-          sql: "UPDATE blog_posts SET title = ?, slug = ?, content = ?, updated_at = datetime('now') WHERE id = ?",
-          args: [study.title, slug, content, study.blog_post_id],
-        });
-        postId = study.blog_post_id;
-        action = "updated";
-      } else {
-        const postResult = await db.execute({
-          sql: "INSERT INTO blog_posts (title, slug, content, status, visibility, tags) VALUES (?, ?, ?, 'draft', 'public', 'case-study')",
-          args: [study.title, slug, content],
-        });
-        postId = Number(postResult.lastInsertRowid);
-        await db.execute({
-          sql: "UPDATE data_case_studies SET blog_post_id = ?, updated_at = datetime('now') WHERE id = ?",
-          args: [postId, case_study_id],
-        });
-        action = "inserted";
-      }
-
-      return {
-        content: [{
-          type: "text",
-          text: `Blog post #${postId} (draft) ${action}.\n\nTitle: ${study.title}\nSlug: ${slug}\nSections: ${sections.length}\nFigures rendered: ${figuresRendered}\n\nStatus stays 'draft' until crow_publish_post flips it. Visibility stays 'public' by default.`,
-        }],
-      };
-    }
+    async () => ({ content: [{ type: "text", text: CASE_STUDY_MOVED }] })
   );
 
-  // --- Tool: crow_data_case_study_rerender_figures ---
-  // Re-renders the PNG fallbacks for a case study without touching the
-  // blog post's markdown content. Used when tea_data.db is refreshed and
-  // the static images need to reflect new data.
+  // --- Tool: crow_data_case_study_rerender_figures (retired → dashboards) ---
+  // The figure transform at the bottom of this factory (`renderSectionFigure` and its helpers) is kept but
+  // UNREACHED: its only callers were these two retired tools. It answers the pointer BEFORE any lookup, so
+  // a retired tool can neither render a figure nor read Shared Storage, and the transform stays the one
+  // the bundle's figure path is reviewed as (`tests/blog-figures-bucket.test.js`).
   server.tool(
     "crow_data_case_study_rerender_figures",
-    "Re-render PNG fallbacks for a case study's chart and map sections. Does not modify the published markdown (which carries stable /blog/figures/... URLs); the next page load reflects new PNGs via cache-busted filenames. Honors figure_cache_key so unchanged data skips by default.",
+    "Retired: case studies moved to Crow's dashboards. Use crow_dashboard_run. This tool writes nothing (no figure, no storage read) and answers one fixed sentence.",
     {
-      case_study_id: z.number().int().positive().describe("data_case_studies.id"),
-      force: z.boolean().optional().describe(
-        "Force re-render even when the cache key matches an existing MinIO object. Default false."
-      ),
+      case_study_id: z.number().int().positive().describe("Ignored"),
+      force: z.boolean().optional().describe("Ignored"),
     },
-    async ({ case_study_id, force }) => {
-      const { rows: studies } = await db.execute({
-        sql: "SELECT * FROM data_case_studies WHERE id = ?",
-        args: [case_study_id],
-      });
-      if (studies.length === 0) {
-        return { content: [{ type: "text", text: `Case study #${case_study_id} not found.` }], isError: true };
-      }
-      const study = studies[0];
-
-      const { rows: sections } = await db.execute({
-        sql: "SELECT * FROM data_case_study_sections WHERE case_study_id = ? AND section_type IN ('chart','map') ORDER BY sort_order",
-        args: [case_study_id],
-      });
-
-      let rendered = 0, cached = 0;
-      const failures = [];
-      const details = [];
-
-      for (const s of sections) {
-        try {
-          const outcome = await renderSectionFigure(s, study, { skipIfCached: !force });
-          if (outcome.cached) {
-            cached += 1;
-            details.push(`#${s.id} (${s.section_type}) cached → ${outcome.s3Key}`);
-          } else {
-            rendered += 1;
-            details.push(`#${s.id} (${s.section_type}) rendered → ${outcome.s3Key}`);
-          }
-        } catch (err) {
-          failures.push(`#${s.id} (${s.section_type}): ${err.message}`);
-        }
-      }
-
-      // Bump updated_at on the linked post so RSS readers re-fetch.
-      if (rendered > 0 && study.blog_post_id) {
-        await db.execute({
-          sql: "UPDATE blog_posts SET updated_at = datetime('now') WHERE id = ?",
-          args: [study.blog_post_id],
-        });
-      }
-
-      const summary = [
-        `Case study #${case_study_id}: ${study.title}`,
-        `Chart/map sections: ${sections.length}`,
-        `Rendered: ${rendered} · Cached (unchanged): ${cached} · Failed: ${failures.length}`,
-        failures.length > 0 ? `\nFailures:\n${failures.join("\n")}` : "",
-        `\n${details.join("\n")}`,
-      ].filter(Boolean).join("\n");
-
-      return {
-        content: [{ type: "text", text: summary }],
-        isError: failures.length > 0,
-      };
-    }
+    async () => ({ content: [{ type: "text", text: CASE_STUDY_MOVED }] })
   );
 
   return server;

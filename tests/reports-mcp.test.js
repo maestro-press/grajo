@@ -356,7 +356,7 @@ test("tool names avoid the mail send pattern", () => {
   for (const name of door.REPORTS_TOOL_NAMES) {
     assert.ok(!pattern.test(name), name);
   }
-  assert.equal(door.REPORTS_TOOL_NAMES.length, 9);
+  assert.equal(door.REPORTS_TOOL_NAMES.length, 13);
 });
 
 /* ------------------------------------------------------------- proposals */
