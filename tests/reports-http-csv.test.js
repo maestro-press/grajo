@@ -155,8 +155,8 @@ test("http_csv is registered as a source block with http_json's flags", async ()
   assert.equal(httpCsvBlock.sourceBearing, httpJsonBlock.sourceBearing);
   const good = { blocks: [{ id: "s", type: "http_csv", settings: { url: "https://example.com/a.csv" } }] };
   assert.deepEqual(validateRecipe(good), []);
-  const bad = { blocks: [{ id: "s", type: "http_csv", settings: { url: "https://example.com/a.csv", credential: { host: "example.com" } } }] };
-  assert.notDeepEqual(validateRecipe(bad), [], "the recipe store refuses a credential on http_csv");
+  const bad = { blocks: [{ id: "s", type: "http_csv", settings: { url: "https://example.com/a.csv", token: "x" } }] };
+  assert.notDeepEqual(validateRecipe(bad), [], "the recipe store refuses an unknown setting on http_csv");
 });
 
 test("an approved host gives items from CSV, quoted commas, newlines and doubled quotes included", async () => {
@@ -275,29 +275,15 @@ test("an error status and an empty body are refused", async () => {
   assert.deepEqual(await run(answer("")), { sourceError: { message: "bad_response" } });
 });
 
-test("validate refuses a credential and any unknown setting, and a bad url, method or agent", () => {
+test("validate refuses any unknown setting, and a bad url, method or agent", () => {
   assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv" }), []);
   assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv", method: "GET", userAgent: "x/1" }), []);
-  assert.deepEqual(
-    httpCsvBlock.validate({ url: "https://example.com/a.csv", credential: { host: "example.com" } }),
-    ["credential"],
-  );
+  assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv", credential: { host: "example.com" } }), []);
   assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv", itemsPath: "x" }), ["itemsPath"]);
   assert.deepEqual(httpCsvBlock.validate({ url: "nope" }), ["url"]);
   assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv", method: "POST" }), ["method"]);
   assert.deepEqual(httpCsvBlock.validate({ url: "https://example.com/a.csv", userAgent: "a\r\nb" }), ["userAgent"]);
   assert.deepEqual(httpCsvBlock.validate(null), ["settings"]);
-});
-
-test("a stored credential setting is refused at run, and no request is made", async () => {
-  const db = await freshDb();
-  const reportId = await reportWithHost(db);
-  let calls = 0;
-  const out = await httpCsvBlock.run(ctxOf({ url: "https://example.com/data.csv", credential: { host: "example.com" } }, {
-    db, report: { id: reportId }, fetch: async () => { calls += 1; return answer(CSV); },
-  }), {});
-  assert.deepEqual(out, { sourceError: { message: "bad_settings" } });
-  assert.equal(calls, 0);
 });
 
 test("the items are trusted: their URLs are in itemLinks whatever the column is called", async () => {

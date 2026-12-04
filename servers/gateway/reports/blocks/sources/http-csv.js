@@ -3,7 +3,16 @@
  * row names the fields). It is `http_json` for a site that serves CSV, and every guard is that block's
  * own, imported and not copied: the host is checked before the request and on every redirect hop, the
  * host the response really came from is checked again, a private address is refused, and the body is
- * capped. It has NO credential setting: an unknown key is refused at validate.
+ * capped.
+ *
+ * CREDENTIAL (optional `credential: {host}`, the same setting and the same code as `http_json`: the
+ * validation, the host/port/path/method rule, the secret read at call time, the user-agent conflict, the
+ * day's extra-step claim, the narrowed redirect chain and the echo check are all imported from
+ * http-json.js). The secret goes to the approved host only: on the first hop, never on a cross-origin
+ * redirect, and a body (raw text or parsed rows) that carries it in any spelling is `credential_echoed`
+ * with no items. Every answer is scrubbed of it, so it is never in an error, a log or a row. `credential`
+ * together with `tiles` is a settings error (`credential.tiles`) in v1: a tile URL rewrites the query a
+ * query-style secret rides on. The setting is inside the owner's sealed source hash like every other.
  *
  * A response whose content type says JSON or HTML is `bad_response` (a login page or an error page that
  * happens to parse as a one-column CSV must not become items). CSV, plain text, octet-stream or no type
@@ -31,11 +40,17 @@ import { itemsOfCsv } from "./csv.js";
 import {
   approvedHostRule,
   bodyTextOf,
+  carriesSecret,
+  carriesSecretIn,
+  credentialErrors,
+  credentialHopRule,
+  echoFormsOf,
   fetchErrorCode,
   fetchSourceBytes,
   httpUrlOf,
   isPlainObject,
   MAX_RESPONSE_BYTES,
+  prepareCredential,
   REQUEST_TIMEOUT_MS,
   redactWith,
   sourceHostApproved,
@@ -43,7 +58,7 @@ import {
   userAgentOk,
 } from "./http-json.js";
 
-const SETTING_KEYS = new Set(["url", "method", "userAgent", "tiles", "dedupeColumn"]);
+const SETTING_KEYS = new Set(["url", "method", "userAgent", "credential", "tiles", "dedupeColumn"]);
 
 export const MAX_TILES = 64;
 export const TILE_GAP_MS = 1000;
@@ -142,13 +157,18 @@ function validate(settings) {
   if (!httpUrlOf(settings.url)) errors.push("url");
   if (settings.method !== undefined && settings.method !== "GET") errors.push("method");
   if (settings.userAgent !== undefined && !userAgentOk(settings.userAgent)) errors.push("userAgent");
+  if (settings.credential !== undefined) {
+    errors.push(...credentialErrors(settings.credential));
+    if (settings.tiles !== undefined) errors.push("credential.tiles");
+  }
   for (const key of tileErrors(settings, httpUrlOf(settings.url))) if (!errors.includes(key)) errors.push(key);
   return errors;
 }
 
 async function run(ctx, input) {
   const settings = isPlainObject(ctx.block?.settings) ? ctx.block.settings : {};
-  const refuse = (code) => ({ sourceError: { message: redactWith(code, []) } });
+  const secrets = [];
+  const refuse = (code) => ({ sourceError: { message: redactWith(code, secrets) } });
 
   const url = httpUrlOf(settings.url);
   if (!url) return refuse("bad_settings");
@@ -163,6 +183,7 @@ async function run(ctx, input) {
   if (settings.userAgent !== undefined && !userAgentOk(settings.userAgent)) return refuse("bad_settings");
 
   if (tileErrors(settings, url).length) return refuse("bad_settings");
+  if (settings.credential !== undefined && settings.tiles !== undefined) return refuse("bad_settings");
 
   const tiles = settings.tiles;
   const tileUrls = tiles === undefined ? [url] : tiles.map((tile) => tileUrlOf(url, tile));
@@ -170,6 +191,21 @@ async function run(ctx, input) {
     return refuse("bad_settings");
   }
   for (const tileUrl of tileUrls) if (!hostOk(tileUrl)) return refuse("host_unapproved");
+
+  // The credential, resolved once and on the first request only (no tiles can follow it, see above).
+  let requestUrl = null;
+  let headers = null;
+  let credential = null;
+  if (settings.credential !== undefined) {
+    const prepared = await prepareCredential(ctx, settings, url, userAgent, secrets, hostOk);
+    if (prepared.code) return refuse(prepared.code);
+    // A credential rides exactly one request: the one URL, never a tile URL (fail closed).
+    if (tiles !== undefined || tileUrls.length !== 1) return refuse("bad_settings");
+    ({ credential, headers, requestUrl } = prepared);
+  }
+  if (userAgent) headers = { ...(headers || {}), "User-Agent": userAgent };
+  const echoed = echoFormsOf(credential);
+  const onHop = credentialHopRule(hostOk, url, credential);
 
   // A test's fake clock counts only under the run engine's `testSeams` flag, like `testFetch`.
   const seam = ctx.deps?.testSeams === true ? ctx.deps.tileClock : null;
@@ -193,10 +229,10 @@ async function run(ctx, input) {
 
     let response;
     try {
-      response = await fetchSourceBytes(ctx, tileUrls[index].href, {
+      response = await fetchSourceBytes(ctx, tiles === undefined && requestUrl ? String(requestUrl.href ?? requestUrl) : tileUrls[index].href, {
         accept: "text/csv, text/plain;q=0.9, */*;q=0.5",
-        ...(userAgent ? { headers: { "User-Agent": userAgent } } : {}),
-        onHop: hostOk,
+        ...(headers ? { headers } : {}),
+        onHop,
         ...(tiles !== undefined ? { timeoutMs: Math.min(REQUEST_TIMEOUT_MS, deadline - clock.now()) } : {}),
       });
     } catch (err) {
@@ -219,6 +255,7 @@ async function run(ctx, input) {
 
     const body = bodyTextOf(response);
     if (!body) return refuse("bad_response");
+    if (carriesSecret(body, echoed)) return refuse("credential_echoed");
 
     let rows;
     try {
@@ -226,6 +263,8 @@ async function run(ctx, input) {
     } catch (err) {
       return refuse(err && typeof err.code === "string" ? err.code : "bad_csv");
     }
+    // The same check against what the CSV parses to: a quoted cell unescapes `""`, which the raw text does not show.
+    if (echoed.length && carriesSecretIn(rows, echoed)) return refuse("credential_echoed");
     if (tiles === undefined) return { items: rows };
 
     if (rows.length >= TILE_CAP_ROWS) warnings.push({ code: `tile_capped:${index}` });

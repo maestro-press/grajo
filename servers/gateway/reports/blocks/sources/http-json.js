@@ -477,6 +477,17 @@ function zipColumns(document, columns) {
   return { rows, truncated: length > MAX_ITEMS };
 }
 
+/** The settings errors of a `credential: {host}` value, shared by every source that takes one. */
+export function credentialErrors(credential) {
+  if (!isPlainObject(credential)) return ["credential"];
+  const errors = [];
+  for (const key of Object.keys(credential)) {
+    if (key !== "host") errors.push(`credential.${key}`);
+  }
+  if (typeof credential.host !== "string" || !HOST_RE.test(credential.host)) errors.push("credential.host");
+  return errors;
+}
+
 function validate(settings) {
   if (!isPlainObject(settings)) return ["settings"];
   const errors = [];
@@ -493,19 +504,7 @@ function validate(settings) {
   if (settings.userAgent !== undefined) {
     if (!userAgentOk(settings.userAgent)) errors.push("userAgent");
   }
-  if (settings.credential !== undefined) {
-    const credential = settings.credential;
-    if (!isPlainObject(credential)) {
-      errors.push("credential");
-    } else {
-      for (const key of Object.keys(credential)) {
-        if (key !== "host") errors.push(`credential.${key}`);
-      }
-      if (typeof credential.host !== "string" || !HOST_RE.test(credential.host)) {
-        errors.push("credential.host");
-      }
-    }
-  }
+  if (settings.credential !== undefined) errors.push(...credentialErrors(settings.credential));
   return errors;
 }
 
@@ -560,6 +559,57 @@ function credentialSendsAgent(credential) {
     && Object.keys(credential.headers).some((name) => name.toLowerCase() === "user-agent");
 }
 
+/**
+ * The whole credential step of a source block's run, shared by `http_json` and `http_csv`: the settings'
+ * credential must name this URL's host, the rule must allow the request (`credentialFor`), the owner's
+ * own agent may not collide with a secret that rides `user-agent`, and only then is the run's extra-step
+ * claim taken (so a refused credential spends nothing). The secret's forms are pushed onto `secrets` so
+ * the caller's `redactWith` scrubs them from every answer. `hostOk` is the report's approved-host rule
+ * (`approvedHostRule`): an unapproved host answers `host_unapproved` here, before any secret is read.
+ *
+ * @returns {Promise<{code: string}|{credential: object, headers: object|null, requestUrl: URL|string}>}
+ */
+export async function prepareCredential(ctx, settings, url, userAgent, secrets, hostOk) {
+  // Fails closed: the URL's host must be on the report's approved list, checked here and not left to the caller.
+  if (typeof hostOk !== "function" || !hostOk(url)) return { code: "host_unapproved" };
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (!isPlainObject(settings.credential) || settings.credential.host !== host) {
+    return { code: "credential_not_allowed" };
+  }
+  const credential = await credentialFor(ctx, url, host, rawPathOf(settings.url));
+  if (credential.code) return { code: credential.code };
+  // The owner's own agent and a credential whose secret rides the `user-agent` header (in any case)
+  // cannot both be sent: one of the two would silently replace the other, so neither is. Refused here,
+  // before the claim, so a refused request spends nothing.
+  if (userAgent && credentialSendsAgent(credential)) return { code: "user_agent_conflict" };
+  // The rule is resolved and allowed, so this request really is one of the day's extra step runs: the
+  // run's claim is taken here and nowhere earlier, so a refused credential spends nothing. A claim
+  // that finds the cap used up throws `cap_reached`, which the executor records against this block.
+  if (typeof ctx?.extraStepClaim === "function") await ctx.extraStepClaim();
+  if (credential.secret) secrets.push(...secretForms(credential.secret));
+  return {
+    credential,
+    headers: credential.headers ? { ...credential.headers } : null,
+    requestUrl: credential.url ? credential.url : url,
+  };
+}
+
+/** Every spelling of the secret the response may not carry back (empty with no credential). */
+export function echoFormsOf(credential) {
+  return credential && credential.secret
+    ? echoForms(credential.secret, credential.headerValue || "")
+    : [];
+}
+
+/**
+ * The guarded request's synchronous hop rule: the report's approved hosts on every hop, and a
+ * credentialed request kept inside its origin and the rule's path prefixes on top of that.
+ */
+export function credentialHopRule(hostOk, url, credential) {
+  return (hop) => hostOk(hop) && (!credential || !credential.secret
+    || (hop.origin === url.origin && credentialPathAllowed(hop.pathname, credential.pathPrefixes)));
+}
+
 async function run(ctx, input) {
   const settings = isPlainObject(ctx.block?.settings) ? ctx.block.settings : {};
   const secrets = [];
@@ -577,28 +627,14 @@ async function run(ctx, input) {
   const hostOk = await approvedHostRule(ctx);
   if (!hostOk(url)) return refuse("host_unapproved");
 
-  const host = url.hostname.replace(/^\[|\]$/g, "");
   const userAgent = typeof settings.userAgent === "string" ? settings.userAgent : "";
   let requestUrl = url;
   let headers = null;
   let credential = null;
   if (settings.credential !== undefined) {
-    if (!isPlainObject(settings.credential) || settings.credential.host !== host) {
-      return refuse("credential_not_allowed");
-    }
-    credential = await credentialFor(ctx, url, host, rawPathOf(settings.url));
-    if (credential.code) return refuse(credential.code);
-    // The owner's own agent and a credential whose secret rides the `user-agent` header (in any case)
-    // cannot both be sent: one of the two would silently replace the other, so neither is. Refused here,
-    // before the claim, so a refused request spends nothing.
-    if (userAgent && credentialSendsAgent(credential)) return refuse("user_agent_conflict");
-    // The rule is resolved and allowed, so this request really is one of the day's extra step runs: the
-    // run's claim is taken here and nowhere earlier, so a refused credential spends nothing. A claim
-    // that finds the cap used up throws `cap_reached`, which the executor records against this block.
-    if (typeof ctx?.extraStepClaim === "function") await ctx.extraStepClaim();
-    if (credential.secret) secrets.push(...secretForms(credential.secret));
-    if (credential.headers) headers = { ...credential.headers };
-    if (credential.url) requestUrl = credential.url;
+    const prepared = await prepareCredential(ctx, settings, url, userAgent, secrets, hostOk);
+    if (prepared.code) return refuse(prepared.code);
+    ({ credential, headers, requestUrl } = prepared);
   }
 
   // The owner's own agent, when the owner set one, on every request this block makes. It is applied
@@ -607,13 +643,8 @@ async function run(ctx, input) {
   if (userAgent) headers = { ...(headers || {}), "User-Agent": userAgent };
 
   // What the credential sent may not come back: every spelling of it, and the header value itself.
-  const echoed = credential && credential.secret
-    ? echoForms(credential.secret, credential.headerValue || "")
-    : [];
-  // A redirect may not walk a request out of the approved hosts: the host is checked on every hop, and
-  // a credentialed request is kept inside its origin and its path prefixes on top of that.
-  const onHop = (hop) => hostOk(hop) && (!credential || !credential.secret
-    || (hop.origin === url.origin && credentialPathAllowed(hop.pathname, credential.pathPrefixes)));
+  const echoed = echoFormsOf(credential);
+  const onHop = credentialHopRule(hostOk, url, credential);
 
   let response;
   try {
