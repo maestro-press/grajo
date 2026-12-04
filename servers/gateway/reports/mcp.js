@@ -25,9 +25,10 @@
  * nobody. These four tools therefore only name a mode and narrow two existing paths — `crow_dashboard_update`
  * IS `crow_report_set_recipe` and `crow_dashboard_run` IS `crow_report_preview`, called through the same
  * handlers, so the validation, the bot author, the never-re-stamp rule, the preview window and the answer
- * words are one implementation and cannot drift. They add no authority: the mode is written through the
- * store's own column writer, an approval is still the owner's, and `crow_dashboard_list` answers an id, a
- * title and a status word — never a recipe, a source, an address or a secret.
+ * words are one implementation and cannot drift. They add no authority: the mode is written in the ONE
+ * INSERT that creates the row (`store.createReport`'s `deliveryMode`), an approval is still the owner's,
+ * and `crow_dashboard_list` answers an id, a title and a status word — never a recipe, a source, an
+ * address or a secret.
  *
  * There is no approve, no go live, no apply, no add recipient, no credential read and no project id:
  * every tool's input is a closed object (`z.object({...}).strict()`), and a caller that names a project
@@ -75,7 +76,7 @@
  */
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createDbClient } from "../../db.js";
+import { auditLog, createDbClient } from "../../db.js";
 import { REPORTS_TOKEN, localOperatorAuth } from "../local-token.js";
 import { verifyReportsActorSig } from "../../../scripts/pi-bots/actor-sig.mjs";
 import {
@@ -85,7 +86,7 @@ import { DASHBOARD_DELIVERY_MODE } from "./delivery-mode.js";
 import {
   credentialSpecLabel, hostApproved, listCredentials, listHosts, listSteps, proposeHost, proposeStep,
 } from "./steps.js";
-import { createReport, getReport, getState, listReports, setState, updateReportColumns } from "./store.js";
+import { createReport, getReport, getState, listReports, setState } from "./store.js";
 import { requestRun } from "./run-requests.js";
 import { listDraftSources } from "./source-approvals.js";
 import { cronNext } from "../../shared/schedule-core.js";
@@ -435,6 +436,25 @@ async function writeState(db, reportId, key, value) {
   return setState(db, reportId, key, value);
 }
 
+/**
+ * Record a dashboard a bot created on the gateway's OWN audit trail (`audit_log`), the trail the owner's
+ * report delete writes to (`routes/reports-api.js`) — never `report_approvals_audit`, which is the
+ * owner's trail of decisions, and a create is not a decision.
+ *
+ * Only ids and one closed word travel: a title is text a caller sent, a recipe is what the dashboard will
+ * read, and neither belongs in a log line the owner reads later. The create itself is already written
+ * when this runs, so a trail that cannot be written never fails the call (one line, no values).
+ */
+async function auditDashboardCreated(db, reportId, botId) {
+  try {
+    await auditLog(db, "report_created", {
+      details: { reportId, deliveryMode: DASHBOARD_DELIVERY_MODE, botId },
+    });
+  } catch {
+    console.warn("[reports] a created dashboard could not be recorded on the audit trail");
+  }
+}
+
 /** Remember the thread a report was made in, when the signed actor carried one. Never fails a call. */
 async function rememberThread(db, reportId, claims) {
   if (!claims || !claims.threadId) return;
@@ -730,32 +750,37 @@ const HANDLERS = {
     // The SAME cap `crow_report_create` keeps: a dashboard is a report, and a bot's ten a day is the
     // whole budget for both. A refused create spends nothing.
     if (await createRateLimited(db, ctx.claims.botId)) return failed("rate_limited");
-    const { id } = await createReport(db, {
-      projectId: ctx.projectId,
-      owner: "owner",
-      botId: ctx.claims.botId,
-      title,
-    });
-    await rememberThread(db, id, ctx.claims);
-    // THE DELIVERY MODE goes through the store's own column writer (`store.updateReportColumns`, whose
-    // writable set names `delivery_mode`), never through a second writer invented here and never through
-    // a literal UPDATE. The owner-only settings path (`approvals.updateSettings`) is the other writer and
-    // is deliberately out of a bot's reach; nothing it enforces has anything to refuse here, because this
-    // row was made a moment ago by `createReport`, which sets no schedule, no recipient and no sender —
-    // the three things that would stop a report becoming a dashboard. A mode write that fails leaves an
-    // ordinary draft report behind and answers the store's refusal.
-    let report;
+    // THE DELIVERY MODE IS WRITTEN IN THE SAME INSERT AS THE ROW (`store.createReport`'s optional
+    // `deliveryMode`), never by a second write afterwards. That is the whole rule: a create is one
+    // statement, so it either makes a dashboard in this bot's project or makes nothing at all. A mode
+    // written by a later statement could fail after the report already existed, leaving an ordinary
+    // draft behind — and a draft is not free, because the cap above counts this bot's report rows: the
+    // leftover would quietly spend one of its ten a day on a dashboard nobody asked for. The store
+    // validates the mode against its own list (`REPORT_DELIVERY_MODES`), so the word this door passes is
+    // the word the owner's settings path accepts, and a mode value a caller sends cannot reach it: the
+    // input schema is strict and carries no mode at all.
+    let created;
     try {
-      report = await updateReportColumns(db, id, { delivery_mode: DASHBOARD_DELIVERY_MODE });
+      created = await createReport(db, {
+        projectId: ctx.projectId,
+        owner: "owner",
+        botId: ctx.claims.botId,
+        title,
+        deliveryMode: DASHBOARD_DELIVERY_MODE,
+      });
     } catch (err) {
       return refusalFor(err);
     }
-    const base = { reportId: id, status: "draft", deliveryMode: DASHBOARD_DELIVERY_MODE };
+    // The row exists, so the create happened: it is recorded on the gateway's audit trail now, before
+    // anything else can fail. A recipe refusal below does not undo the create, so it does not undo this.
+    await auditDashboardCreated(db, created.id, ctx.claims.botId);
+    await rememberThread(db, created.id, ctx.claims);
+    const base = { reportId: created.id, status: "draft", deliveryMode: DASHBOARD_DELIVERY_MODE };
     if (args.recipe === undefined) return ok(base);
     // A recipe given with the create is saved by `crow_report_set_recipe`'s own path: a draft revision the
     // owner approves, never a second way to write one. A refused recipe writes no revision, so the
     // dashboard stays the empty draft it was just made as.
-    const { saved, refusal } = await saveRecipeForBot(db, ctx, report, args.recipe);
+    const { saved, refusal } = await saveRecipeForBot(db, ctx, created, args.recipe);
     if (refusal) return refusal;
     return ok({ ...base, ...savedRecipeBody(saved) });
   },

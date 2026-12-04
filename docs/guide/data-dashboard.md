@@ -1,22 +1,21 @@
 ---
 title: Data Dashboard
-description: Explore databases, run queries, build charts, and publish case studies — all from the Crow's Nest.
+description: Explore datasets, run read-only queries, and build dashboards — all from the Crow's Nest.
 ---
 
 # Data Dashboard
 
-The Data Dashboard is an add-on bundle that turns Crow into a lightweight data exploration platform. Browse database schemas, write SQL queries, visualize results with charts, and publish findings as blog posts.
+The Data Dashboard is an add-on bundle that turns Crow into a lightweight data exploration platform. Browse a dataset's tables, run read-only SQL, and build dashboards that Crow renders as one page you open and refresh when you need it.
 
 ## Overview
 
-Install the Data Dashboard bundle to get a new panel in the Crow's Nest with four tabs:
+Install the Data Dashboard bundle to get a new panel in the Crow's Nest with three tabs:
 
 | Tab | Purpose |
 |---|---|
-| **Schema Explorer** | Browse tables, columns, types, and relationships across connected databases |
-| **SQL Editor** | Write and run queries with syntax highlighting and result tables |
-| **Charts** | Build visualizations from query results (bar, line, pie, scatter) |
-| **Case Studies** | Combine queries, charts, and narrative into publishable case studies |
+| **Data** | Pick a dataset, see its tables and row counts, and run a read-only query behind the SQL toggle |
+| **New dashboard** | Build a dashboard from a source, a table and a few blocks, then save it |
+| **My dashboards** | Open, edit, refresh, approve or delete your dashboards |
 
 ## Getting Started
 
@@ -35,20 +34,17 @@ crow bundle start data-dashboard
 
 The Data Dashboard panel appears in the Nest sidebar after installation.
 
-## Schema Explorer
+## Data
 
-The Schema Explorer shows every database registered as a [data backend](./data-backends). Select a database from the dropdown to see its tables, columns, data types, and foreign key relationships.
+The Data tab lists every database registered as a [data backend](./data-backends). Pick one with the **Dataset** menu.
 
-Use it to understand unfamiliar datasets before writing queries. The explorer reads schema metadata only — it never touches your data.
+The tab then shows the dataset's **Tables** with their row counts. Select a table name to run `SELECT * FROM … LIMIT 100` against it, or open **Show the SQL** and write your own statement.
 
-## SQL Editor
+A query is read-only, one statement, and stops after 10 seconds. The result table shows the first 100 rows. Three answers cover everything that can go wrong:
 
-Write SQL queries against any registered database. Features:
-
-- **Syntax highlighting** and basic autocompletion
-- **Result table** with sortable columns and row counts
-- **Save queries** with a name and description for reuse
-- **Export** results as CSV or JSON
+- the statement is refused (more than one statement, or anything that would change the data);
+- the query took longer than 10 seconds and was stopped;
+- the query could not run at all — check the table and column names.
 
 ```sql
 SELECT county, COUNT(*) as filings
@@ -59,59 +55,36 @@ ORDER BY filings DESC
 LIMIT 20;
 ```
 
-Run the query with the Execute button or `Ctrl+Enter`.
+## New dashboard
 
-### Saved Queries
+A dashboard is a page built from one source and the blocks you place on it. It is never mailed and never scheduled: you open it and refresh it when you want the numbers.
 
-Saved queries persist in the Crow database. Access them from the SQL Editor's sidebar. Each saved query records:
+1. Give the dashboard a **Dashboard name**.
+2. Choose **Where the data comes from**: a dataset, a file in the project's workspace (CSV or JSON), a CSV file on the web, JSON from a web address, a news feed (RSS), or alerts from your mail.
+3. For a dataset, pick its **Table** and **Columns**, add a filter if you need one, choose a **Sort by** column and the row limit. **Show the SQL** shows the statement your choices make.
+4. Add blocks: **Add a chart** (bar, grouped bar, line, scatter or pie), **Add a table**, **Add a shaded map**, **Add text**. Use **Move up**, **Move down** and **Remove** to arrange them.
+5. **Preview** saves a draft and shows the dashboard as it will look. **Save dashboard** writes it.
 
-- Name and description
-- The SQL text
-- Which database it targets
-- When it was last run
+A dashboard can hold at most 40 charts and maps. Once the blocks are saved, the dashboard is a draft: it shows as **Waiting for your OK** on the **My dashboards** tab until you approve it.
 
-## Charts
+## My dashboards
 
-Select a saved query or run an ad-hoc query, then switch to the Charts tab to visualize the results.
+The My dashboards tab lists the dashboards you own, each with its status in words.
 
-Supported chart types:
-
-- **Bar** — Compare categories (e.g., filings by county)
-- **Line** — Show trends over time (e.g., monthly submissions)
-- **Pie** — Show proportions (e.g., credit type distribution)
-- **Scatter** — Explore relationships between two numeric columns
-
-Charts are rendered with Chart.js. Configure axis labels, colors, and titles in the chart editor. Save charts alongside their source queries.
-
-## Case Studies
-
-A case study combines multiple queries, charts, and written analysis into a single document. Use case studies to tell a data story.
-
-### Creating a Case Study
-
-1. Run your queries and build your charts
-2. Open the Case Studies tab and click **New Case Study**
-3. Add sections — each section can be narrative text (Markdown), a saved query with its result table, or a chart
-4. Arrange sections by dragging them into order
-5. Preview the rendered case study
-
-### Publishing to Blog
-
-Case studies can be published directly to your Crow blog:
-
-```
-"Publish my tax analysis case study to the blog"
-```
-
-The AI converts the case study into a blog post, embedding charts as images and query results as formatted tables. The original case study remains editable — republish after updates.
+- **Open** opens the dashboard's newest rendered page.
+- **Edit** reopens the builder on that dashboard; saving writes a new version.
+- **Refresh now** runs the dashboard again and renders a new version.
+- **Waiting for your OK** and **Approve and go live** take the dashboard live after a preview of the current version.
+- **Delete** removes the dashboard and its saved versions, after asking.
 
 ## Safety Model
 
 The Data Dashboard enforces strict safety boundaries:
 
-- **Read-only** — Datasets are opened read-only: one statement per query (`SELECT`, `WITH`, `EXPLAIN`, `PRAGMA`, `VALUES`), and SQLite itself refuses any change. Crow does not write to datasets; `crow_data_write` is disabled while the Data Dashboard is being retired. Load data with your own tools.
+- **Read-only** — Datasets are opened read-only: one statement per query (`SELECT`, `WITH`, `EXPLAIN`, `PRAGMA`, `VALUES`), and SQLite itself refuses any change. Crow does not write to datasets; `crow_data_write` is disabled. Load data with your own tools.
 - **Path restrictions** — A dataset must live in the data folder's `datasets/` folder or a project's `databases/` folder. Crow's own databases (`crow.db`, `tasks.db`) are refused, including through symbolic or hard links.
 - **Row, size and time caps** — At most 5,000 rows (8 MB) come back from a query, counted as rows are read, and a query is stopped after 10 seconds.
+- **A saved dashboard reads only what you approved** — a dashboard's source, its query and the blocks that read it are part of what Crow seals when you approve it. Changing any of them means approving it again.
 
 ## Next Steps
 

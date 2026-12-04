@@ -18,8 +18,8 @@ bundles/data-dashboard/
   server.js               — createDataDashboardServer() factory → McpServer
   index.js                — stdio transport entry point
   panel/
-    data-dashboard.js     — Nest panel: 4-tab UI (schema, editor, charts, case studies)
-    chart-renderer.js     — Server-side Chart.js rendering
+    data-dashboard.js     — Nest panel: 3-tab UI (data, new, mine) + the approved strings table
+    strings.js            — Every visible sentence, EN and ES (owner-approved)
   skills/
     data-exploration.md   — AI workflow for exploring and querying databases
     case-study.md         — AI workflow for building case studies
@@ -27,7 +27,7 @@ bundles/data-dashboard/
 
 The bundle registers:
 - An MCP server with 10 tools
-- A Crow's Nest panel with 4 tabs
+- A Crow's Nest panel with 3 tabs
 - Two skill files for AI-guided workflows
 
 ## Query Engine
@@ -88,14 +88,13 @@ The original case study is preserved. Republishing regenerates the blog post wit
 
 ## Panel Architecture
 
-The Nest panel follows the standard [panel pattern](../developers/creating-panels). It registers four tabs as sub-routes:
+The Nest panel follows the standard [panel pattern](../developers/creating-panels). It registers three tabs as sub-routes of one page:
 
-- `/dashboard/data-dashboard` — Schema Explorer (default)
-- `/dashboard/data-dashboard?tab=editor` — SQL Editor
-- `/dashboard/data-dashboard?tab=charts` — Charts
-- `/dashboard/data-dashboard?tab=cases` — Case Studies
+- `/dashboard/data-dashboard` (`tab=data`, the default) — the dataset list, its tables with row counts, and the read-only SQL box behind the SQL toggle
+- `/dashboard/data-dashboard?tab=new` — the dashboard builder: source, table and columns, blocks, preview and save
+- `/dashboard/data-dashboard?tab=mine` — the owner's dashboards: open, edit, refresh, approve, delete
 
-Charts are rendered client-side using Chart.js loaded from CDN. The editor uses a `<textarea>` with basic syntax highlighting via CSS — no heavy editor dependency.
+The builder turns the menu choices into the same recipe shape a report uses (the `dataset` source block plus the `chart`, `table`, `choropleth` and `text` present blocks) and saves it through the owner's report routes (`/dashboard/api/reports`) from the page's own client script — the panel adds no route and writes no report row itself. Every visible string is an approved key in `panel/strings.js` (EN and ES).
 
 ## Next Steps
 

@@ -125,7 +125,7 @@ import { sealAuthorRevision } from "./revision-author.js";
 import { SENDER_SEAL_KEY, sealSender, senderSealVerifies } from "./sender-seal.js";
 import { getReport, getRevision, recordAudit, saveRecipe, setState, updateReportColumns } from "./store.js";
 import { linkFor, revokeLinkTokens } from "./links.js";
-import { DASHBOARD_DELIVERY_MODE, isDashboardMode } from "./delivery-mode.js";
+import { REPORT_DELIVERY_MODES, isDashboardMode } from "./delivery-mode.js";
 import { loadKeychainKey } from "../keychain/key.js";
 import { resolveProviderConfig } from "../ai/resolve-profile.js";
 import { getSecretValues } from "../../shared/secret-values.js";
@@ -148,10 +148,12 @@ export const REPORT_PAUSED = "paused";
 /**
  * The delivery rules a report may carry. `dashboard` is the one that is not a delivery at all: the owner
  * opens it by hand, nothing is scheduled and nothing is mailed (see THE DASHBOARD in the header).
+ *
+ * The list itself lives in delivery-mode.js (`REPORT_DELIVERY_MODES`), the import-free module `store.js`
+ * can read too: this module and the store must accept the SAME modes, and the store may not import this
+ * one. The name here is the one every other caller already uses.
  */
-export const DELIVERY_MODES = Object.freeze([
-  "email_full", "email_link", "both", "crow_only", DASHBOARD_DELIVERY_MODE,
-]);
+export const DELIVERY_MODES = REPORT_DELIVERY_MODES;
 
 /**
  * Is this report a dashboard? Read from the row (or from a verified live set, whose field is camelCase),

@@ -3,7 +3,8 @@
  *
  * A dashboard is a report the owner opens and refreshes by hand: it is never scheduled, never mailed and
  * has no recipients, so `"dashboard"` is a value of `reports.delivery_mode` and not a new column
- * (`approvals.js` owns the enum: DELIVERY_MODES is built from DASHBOARD_DELIVERY_MODE).
+ * (the enum itself is `REPORT_DELIVERY_MODES` below: `approvals.js` exports it as `DELIVERY_MODES`, and
+ * `store.js` validates a create's mode against it).
  *
  * WHY A MODULE OF ITS OWN, and not a constant in `approvals.js`: two modules must agree about this word
  * and cannot import each other. `approvals.js` imports the block registry (`blocks/index.js`), which
@@ -24,6 +25,18 @@
 
 /** The delivery rule a dashboard carries. */
 export const DASHBOARD_DELIVERY_MODE = "dashboard";
+
+/**
+ * Every delivery rule a report row may carry, in the order the owner's page lists them. This is the ONE
+ * list: `approvals.js` exports it as `DELIVERY_MODES` (the enum its settings save validates against) and
+ * `store.js` validates the mode a caller hands `createReport` against the same array, because neither of
+ * those two modules may import the other (`store.js` is imported BY `approvals.js`). Before this list
+ * lived here, the store had no way to name a mode at all, which is why a create could only be born in
+ * the schema's default and had to be moved into `dashboard` by a second write.
+ */
+export const REPORT_DELIVERY_MODES = Object.freeze([
+  "email_full", "email_link", "both", "crow_only", DASHBOARD_DELIVERY_MODE,
+]);
 
 /**
  * How many chart/diagram fences a DASHBOARD's document may carry: a dashboard is one page the owner

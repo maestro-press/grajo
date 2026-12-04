@@ -29,6 +29,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { BLOCKS, blockRegistry, validateRecipe } from "./blocks/index.js";
+import { REPORT_DELIVERY_MODES } from "./delivery-mode.js";
 import { canonicalJson, recipeHash, sourcesHash } from "./recipe-hash.js";
 
 /** The two writers of a recipe revision: the owner, or a bot acting in the report's project. */
@@ -39,6 +40,18 @@ export const MAX_RECIPE_BLOCKS = 60;
 
 /** The decision words `report_approvals_audit` may hold. */
 export const APPROVAL_DECISIONS = Object.freeze(["approved", "refused", "revoked"]);
+
+/**
+ * The delivery modes this store will write into `reports.delivery_mode`, re-exported from the import-free
+ * lexicon `approvals.js` takes its own `DELIVERY_MODES` from (see `createReport`): the store validates a
+ * create's mode and the owner's settings save validates the same list, so the two cannot disagree.
+ */
+export { REPORT_DELIVERY_MODES };
+
+/** The columns a new report row is inserted with, in the order `createReport` binds them. */
+const CREATE_COLUMNS = Object.freeze([
+  "id", "project_id", "owner", "bot_id", "title", "recipe_json", "created_at", "updated_at",
+]);
 
 /** The recipe a brand-new report starts from: no blocks, nothing read, nothing sent. */
 export const EMPTY_RECIPE_JSON = '{"blocks":[]}';
@@ -200,22 +213,47 @@ export function stampAuthoredBy(recipe, previous, authorKind) {
  * An empty `botId` is stored as NULL: "no bot" is null in this column, and the go-live seal reads both
  * spellings as "", so a row that carried the empty string would be indistinguishable to a reader.
  *
+ * THE DELIVERY MODE, when the caller names one (`deliveryMode`), is written by the SAME INSERT that makes
+ * the row, never by a second write: a caller that needs the report born in a particular mode (the bot
+ * reports door making a DASHBOARD) gets either the whole report in that mode or no report at all, so a
+ * failed mode write can never leave an ordinary draft behind — and, for a bot, an ordinary draft is not
+ * free: the create cap counts the bot's report rows, so a leftover would quietly spend one of its ten a
+ * day for a report nobody has. The value is validated against `REPORT_DELIVERY_MODES` (the list the
+ * approvals module's own settings save uses), and anything else — including a lookalike such as
+ * `"Dashboard"` or a padded string — is `bad_input` with nothing written. A caller that names no mode
+ * leaves the column to the schema's own default (`email_link`), which this module does not restate.
+ *
  * @param {object} db a libsql-shaped client
- * @param {{projectId: number, owner: string, botId?: string|null, title: string}} fields
+ * @param {{projectId: number, owner: string, botId?: string|null, title: string,
+ *   deliveryMode?: string}} fields
  * @returns {Promise<{id: string}>}
+ * @throws {Error} `bad_input` (including an unknown `deliveryMode`)
  */
-export async function createReport(db, { projectId, owner, botId = null, title } = {}) {
+export async function createReport(
+  db, { projectId, owner, botId = null, title, deliveryMode } = {},
+) {
   if (!Number.isInteger(projectId)) throw fail("bad_input", "projectId");
   if (typeof owner !== "string" || !owner.trim()) throw fail("bad_input", "owner");
   if (typeof title !== "string" || !title.trim()) throw fail("bad_input", "title");
   if (botId != null && typeof botId !== "string") throw fail("bad_input", "botId");
+  const mode = deliveryMode == null ? null : deliveryMode;
+  if (mode != null && !REPORT_DELIVERY_MODES.includes(mode)) throw fail("bad_input", "deliveryMode");
   const bot = botId ? botId : null;
   const id = "rpt-" + randomBytes(8).toString("hex");
   const at = clockOf(undefined);
+  const columns = [...CREATE_COLUMNS];
+  const args = [id, projectId, owner.trim(), bot, title.trim(), EMPTY_RECIPE_JSON, at, at];
+  if (mode != null) {
+    // The mode rides the one INSERT: its column and its placeholder go in ahead of the recipe body, so
+    // the row is created in that mode or not at all. There is no second statement that could fail after
+    // the report already exists.
+    const modeIndex = columns.indexOf("recipe_json");
+    columns.splice(modeIndex, 0, "delivery_mode");
+    args.splice(modeIndex, 0, mode);
+  }
   await db.execute({
-    sql: `INSERT INTO reports (id, project_id, owner, bot_id, title, recipe_json, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    args: [id, projectId, owner.trim(), bot, title.trim(), EMPTY_RECIPE_JSON, at, at],
+    sql: `INSERT INTO reports (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})`,
+    args,
   });
   return { id };
 }

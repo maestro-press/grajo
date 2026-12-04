@@ -18,8 +18,8 @@ bundles/data-dashboard/
   server.js               — Fábrica createDataDashboardServer() → McpServer
   index.js                — Punto de entrada del transporte stdio
   panel/
-    data-dashboard.js     — Panel del Nest: UI de 4 pestañas (esquema, editor, gráficos, estudios de caso)
-    chart-renderer.js     — Renderizado de Chart.js del lado del servidor
+    data-dashboard.js     — Panel del Nest: UI de 3 pestañas (datos, nuevo, mis tableros) + la tabla de textos aprobados
+    strings.js            — Cada frase visible, EN y ES (aprobada por el propietario)
   skills/
     data-exploration.md   — Flujo de trabajo de IA para explorar y consultar bases de datos
     case-study.md         — Flujo de trabajo de IA para construir estudios de caso
@@ -27,7 +27,7 @@ bundles/data-dashboard/
 
 El bundle registra:
 - Un servidor MCP con 10 herramientas
-- Un panel del Crow's Nest con 4 pestañas
+- Un panel del Crow's Nest con 3 pestañas
 - Dos archivos de skill para flujos de trabajo guiados por IA
 
 ## Motor de consultas
@@ -88,14 +88,13 @@ El estudio de caso original se conserva. Volver a publicar regenera la entrada d
 
 ## Arquitectura del panel
 
-El panel del Nest sigue el [patrón de paneles](/es/developers/creating-panels) estándar. Registra cuatro pestañas como sub-rutas:
+El panel del Nest sigue el [patrón de paneles](/es/developers/creating-panels) estándar. Registra tres pestañas como sub-rutas de una misma página:
 
-- `/dashboard/data-dashboard` — Explorador de Esquemas (predeterminado)
-- `/dashboard/data-dashboard?tab=editor` — Editor SQL
-- `/dashboard/data-dashboard?tab=charts` — Gráficos
-- `/dashboard/data-dashboard?tab=cases` — Estudios de Caso
+- `/dashboard/data-dashboard` (`tab=data`, la predeterminada) — la lista de conjuntos de datos, sus tablas con recuentos de filas, y el cuadro de SQL de solo lectura tras el interruptor del SQL
+- `/dashboard/data-dashboard?tab=new` — el constructor de tableros: origen, tabla y columnas, bloques, vista previa y guardar
+- `/dashboard/data-dashboard?tab=mine` — los tableros del propietario: abrir, editar, actualizar, aprobar, eliminar
 
-Los gráficos se renderizan del lado del cliente usando Chart.js cargado desde un CDN. El editor usa un `<textarea>` con resaltado de sintaxis básico vía CSS — sin dependencias pesadas de editores.
+El constructor convierte las elecciones de los menús en la misma forma de receta que usa un informe (el bloque de origen `dataset` más los bloques de presentación `chart`, `table`, `choropleth` y `text`) y la guarda a través de las rutas de informes del propietario (`/dashboard/api/reports`) desde el script de la propia página — el panel no añade ninguna ruta ni escribe ninguna fila de informe por sí mismo. Cada cadena visible es una clave aprobada en `panel/strings.js` (EN y ES).
 
 ## Próximos pasos
 
