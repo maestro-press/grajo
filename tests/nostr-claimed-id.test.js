@@ -38,7 +38,7 @@ const applyBindingAdvert = (...a) => peerProfile.applyBindingAdvert(...a);
 const advertiseBindingToContacts = (...a) => peerProfile.advertiseBindingToContacts(...a);
 const HS_CB_ADVERT_PREFIX = peerProfile.HS_CB_ADVERT_PREFIX ?? "contact_hs_cb_adv:";
 
-const PT3_BASE_SHA = "697d5d07ba915994b3d591d55dbce820c2274b14";
+const PT3_BASE_SHA = "94cdd4be1eee66a775def6dda96b487426667245"; // 697d5d07b before the 2026-12-03 history rewrite (same tree)
 const T = { timeout: 60_000 };
 const MISMATCH = "Crow ID does not match its public key";
 

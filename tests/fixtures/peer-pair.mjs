@@ -315,7 +315,7 @@ async function startRelay(port, clientIp) {
 }
 
 /** The pre-PT-2a main (PT-3, #594): the old tree of the pair-binding gate. */
-export const PT3_SHA = "d733b582bbbc977a377c60bf95893cf2d5902635";
+export const PT3_SHA = "9bfa7caaf4b640fbacdc1c46d10270f2ee4cc168"; // d733b582b before the 2026-12-03 history rewrite (same tree)
 const LOCAL_DHT = new URL("./gateway-local-dht.mjs", import.meta.url).href;
 const OLD_TREE_TIMING = new URL("./old-tree-timing.mjs", import.meta.url).href;
 /**

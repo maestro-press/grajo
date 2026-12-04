@@ -35,7 +35,7 @@ import {
 } from "./fixtures/peer-pair.mjs";
 
 /** PT-2a (#608): bound handshakes, but no session MACs and no Noise binding. */
-const PT2A_SHA = "b3d9de16e8e3db826f3d6685c5dcf0b44243a49d";
+const PT2A_SHA = "c06e424915478cc19839313318b5070d73d28e9c"; // b3d9de16e before the 2026-12-03 history rewrite (same tree)
 import { oldTree } from "./fixtures/old-tree.mjs";
 import { makeRealDb, addPeerRow, writeAndEmit } from "./fixtures/sync-fleet.mjs";
 import { startGateway } from "./fixtures/sync-gateway.mjs";

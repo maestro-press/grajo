@@ -36,7 +36,7 @@ import readline from "node:readline";
 
 export const REPO = new URL("../..", import.meta.url).pathname.replace(/\/$/, "");
 /** The main sha PT-3 is cut from (a literal, never a merge-base). */
-export const PT3_BASE_SHA = "697d5d07ba915994b3d591d55dbce820c2274b14";
+export const PT3_BASE_SHA = "94cdd4be1eee66a775def6dda96b487426667245"; // 697d5d07b before the 2026-12-03 history rewrite (same tree)
 const CHILD = new URL("./contact-node-child.mjs", import.meta.url).pathname;
 const GUARD = "[contact-node-guard]";
 

@@ -65,9 +65,9 @@ import { getPeerTrustHealth, _resetPeerTrustHealth } from "../servers/shared/pee
 import { _setAllowLoopbackAddressesForTest } from "../servers/sharing/tailnet-sync.js";
 import { _dbKeepers, _walTripwires } from "../servers/db.js";
 
-const PRE_PT3_SHA = "8afbabaf5cacc1b1c590451218d46eff43692072"; // PT-2.0: bare signature
-const PT3_SHA = "d733b582bbbc977a377c60bf95893cf2d5902635";     // PT-3: channel-bound, pre-PT-2a
-const PT2A_SHA = "b3d9de16e8e3db826f3d6685c5dcf0b44243a49d";     // PT-2a: pair-bound, pre-PT-2b
+const PRE_PT3_SHA = "2711855e2757c7260660998a6e3747c8d5c6b1e9"; // PT-2.0: bare signature; 8afbabaf5 before the 2026-12-03 history rewrite (same tree)
+const PT3_SHA = "9bfa7caaf4b640fbacdc1c46d10270f2ee4cc168";     // PT-3: channel-bound, pre-PT-2a; d733b582b before the 2026-12-03 history rewrite (same tree)
+const PT2A_SHA = "c06e424915478cc19839313318b5070d73d28e9c";     // PT-2a: pair-bound, pre-PT-2b; b3d9de16e before the 2026-12-03 history rewrite (same tree)
 const T = { timeout: 180_000 };
 
 // ---------------------------------------------------------------- logs

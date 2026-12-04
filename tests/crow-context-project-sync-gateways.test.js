@@ -19,7 +19,7 @@ import { bootPair, until, useLoopbackSync, callMemoryTool, outboxAuditRows, watc
 import { oldTree } from "./fixtures/old-tree.mjs";
 
 /** The tree before the fix (receiver applied the wire project_id verbatim). */
-const PRE_FIX_SHA = "7ffbb3e68783be93ea3e4914bac70a6f70fe34b0";
+const PRE_FIX_SHA = "a585e7d4ca45278af548d4ae71e40cde6232064c"; // 7ffbb3e68 before the 2026-12-03 history rewrite (same tree)
 const T = { timeout: 900_000 };
 // One drain tick plus, for an old-tree child, production's dial backoff (capped at 60 s).
 const FLOW_MS = 180_000;

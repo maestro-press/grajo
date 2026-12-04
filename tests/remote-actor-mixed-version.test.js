@@ -19,7 +19,7 @@ import { oldTree } from "./fixtures/old-tree.mjs";
 import { startFakeNextcloud } from "./helpers/workspace-fake-nextcloud.js";
 
 /** Pre-PR-A main (#599). */
-const PRE_PR_A_SHA = "c8923fa21ba43d98a510e34ab19c1e1bd9f5bb3d";
+const PRE_PR_A_SHA = "b0195b86c7ddc8c09258d1e70bb65c98fc6cd304"; // c8923fa21 before the 2026-12-03 history rewrite (same tree)
 const FIX = join(import.meta.dirname, "fixtures", "workspace");
 const OWNER_IP = { ip: "100.64.20.250" };
 let A, B, old, fake;
