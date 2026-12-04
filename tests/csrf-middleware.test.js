@@ -22,6 +22,9 @@ const {
   csrfMiddleware, csrfInput, csrfRefusal, csrfTokenAccepted, csrfTokenForSession,
   csrfTokenForRequest, csrfTokenMatches, REFUSAL_HEADER,
 } = await import("../servers/gateway/dashboard/shared/csrf.js");
+// The plain → `__Host-` migration window is measured on a clock the tests can
+// pin, so the migration half below does not depend on the day it runs.
+const { _setNowFn, PLAIN_SESSION_GRACE_END } = await import("../servers/gateway/dashboard/auth.js");
 
 let savedStrict;
 beforeEach(() => { savedStrict = process.env.CROW_CSRF_STRICT; });
@@ -164,8 +167,23 @@ test("over HTTPS only __Host-crow_session is read; a plain crow_session is ignor
     csrfTokenForRequest(mkReq({ secure: true, cookies: { "__Host-crow_session": "host-tok", crow_session: "tossed" } })),
     csrfTokenForSession("host-tok"),
   );
-  // Migration: no __Host- yet, the plain cookie from an older release is accepted once.
-  assert.equal(csrfTokenForRequest(mkReq({ secure: true, cookies: { crow_session: "legacy" } })), csrfTokenForSession("legacy"));
+  // Migration: no __Host- yet, the plain cookie from an older release is
+  // accepted once — inside the grace period (a fixed clock one minute before
+  // its end).
+  try {
+    _setNowFn(() => Date.parse(PLAIN_SESSION_GRACE_END) - 60_000);
+    assert.equal(csrfTokenForRequest(mkReq({ secure: true, cookies: { crow_session: "legacy" } })), csrfTokenForSession("legacy"));
+  } finally {
+    _setNowFn();
+  }
+  // After the grace end the same request carries no session at all, so the
+  // token is the empty string (csrfTokenForSession's no-session answer).
+  try {
+    _setNowFn(() => Date.parse(PLAIN_SESSION_GRACE_END) + 60_000);
+    assert.equal(csrfTokenForRequest(mkReq({ secure: true, cookies: { crow_session: "legacy" } })), "");
+  } finally {
+    _setNowFn();
+  }
   // Plain HTTP keeps the plain name and never reads a __Host- one.
   assert.equal(csrfTokenForRequest(mkReq({ cookies: { crow_session: "lan" } })), csrfTokenForSession("lan"));
 });

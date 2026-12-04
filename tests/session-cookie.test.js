@@ -121,10 +121,13 @@ test("HTTPS reads only __Host-crow_session, and ignores a plain crow_session onc
 });
 
 test("HTTPS accepts a lone plain crow_session as a migration CANDIDATE", () => {
-  // Within the grace period it is a candidate; the session row's own created_at
-  // is what finally decides (plainSessionMigrationAllowed, below).
+  // Within the grace period (a fixed clock one minute before the grace end) it
+  // is a candidate; the session row's own created_at is what finally decides
+  // (plainSessionMigrationAllowed, below).
   assert.deepEqual(
-    sessionFromCookies(cookieReq("crow_session=legacy", { secure: true })),
+    sessionFromCookies(cookieReq("crow_session=legacy", { secure: true }), {
+      now: Date.parse(PLAIN_SESSION_GRACE_END) - 60_000,
+    }),
     { token: "legacy", migrate: true, clearPlain: false },
   );
 });
