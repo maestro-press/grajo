@@ -20,8 +20,10 @@
  * fence as code under `RENDERER_DOWN_NOTE` (the artifact renderer's own note), which is why a refused
  * spec is a present-block warning rather than a run that never happened.
  */
-const SPEC_MAX_BYTES = 64 * 1024;
-const VALUES_MAX = 2000;
+/** The inline-data cap, exported so a caller that reasons about a chart's rows uses THIS number. */
+export const SPEC_MAX_BYTES = 64 * 1024;
+/** The most rows one chart carries, exported beside the byte cap for the same reason. */
+export const VALUES_MAX = 2000;
 const EXTERNAL_KEYS = new Set(["url", "href", "datasets"]);
 
 /** The spec keys that name the data fields a chart reads. */
@@ -166,6 +168,18 @@ function run(ctx, input) {
   // Never silently: a chart drawn from fewer rows than the run carries says so in the run's warnings.
   if (rows < items.length) out.warnings = [{ message: "chart_rows_dropped" }];
   return out;
+}
+
+/**
+ * The block's own inline-data step, for a caller that has rows in hand (the case-study conversion script):
+ * the narrowest possible answer to "would this chart drop rows?" is the block's own, never a reimplementation.
+ *
+ * @param {object} spec
+ * @param {object[]} items
+ * @returns {{chart: object, rows: number}}
+ */
+export function chartInlineData(spec, items) {
+  return withInlineData(spec, Array.isArray(items) ? items : []);
 }
 
 export const chartBlock = Object.freeze({

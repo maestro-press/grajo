@@ -44,7 +44,8 @@ const DESC_KEYS = new Set([
   "yLabels",
 ]);
 
-const MAX_COLUMN = 200;
+/** A column name's longest accepted spelling; exported so the case-study converter reports the same bound. */
+export const MAX_COLUMN = 200;
 const MAX_TEXT = 200;
 const MAX_SHORT_TEXT = 20;
 const MAX_COLOR_MAP = 50;
