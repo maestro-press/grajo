@@ -82,7 +82,7 @@ names below and nothing else.
 | `rss` | source | `url` | One RSS 2.0 or Atom feed from an approved site, at most 500 items. |
 | `mail_alerts` | source | `accountId`, `label` or `folder`, `sinceDays` | Messages from one folder of the report's own mail account, newest first, at most 100. Exactly one of `label` and `folder`; `sinceDays` is 1 to 60. An account with no read path answers its own sentence. |
 | `workspace_file` | source | `path` | A CSV or JSON file inside the project workspace. The path is relative, with no `..` and no leading `/`. At most 5 MB and 5000 items. |
-| `filter` | shape | `field`, `op`, `value`, or `all: [...]` | Keeps the items a condition set matches. Ops: `eq`, `ne`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`. `exists` takes no `value`. |
+| `filter` | shape | `field`, `op`, `value`, or `all: [...]` | Keeps the items a condition set matches. Ops: `eq`, `ne`, `in`, `not_in`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`. `exists` takes no `value`. `in` / `not_in` take `value` as a list of 1 to 50 strings or numbers (each text at most 200 characters); `in` keeps an item whose field equals any of them (compared like `eq`), and `not_in` keeps an item whose field equals none of them. |
 | `sort` | shape | `field`, `direction` | Orders the items. `direction` is `asc` or `desc`. Numbers compare as numbers, and an item with no value sorts last. |
 | `dedupe_seen` | shape | `keyField`, `refreshFields` | Drops the items an earlier run already showed, and re-surfaces one whose `refreshFields` changed. It remembers at most 5000 keys. |
 | `diff_last` | shape | `keyField` | Marks each item `_diff` as `new`, `changed`, `same` or `gone` against the last run. |

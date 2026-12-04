@@ -93,6 +93,105 @@ test("filter walks a dotted field path", async () => {
   assert.deepEqual((await runFilter({ field: "attributes.rooms", op: "exists" }, items)).length, 2);
 });
 
+test("filter accepts an in/not_in list of strings and numbers", () => {
+  assert.deepEqual(filterBlock.validate({ field: "form", op: "in", value: ["8-K"] }), []);
+  assert.deepEqual(filterBlock.validate({ field: "form", op: "in", value: ["8-K", 4] }), []);
+  assert.deepEqual(filterBlock.validate({ field: "price", op: "in", value: [100, "250"] }), []);
+  assert.deepEqual(filterBlock.validate({ field: "price", op: "not_in", value: [100] }), []);
+  assert.deepEqual(filterBlock.validate(
+    { field: "form", op: "in", value: Array.from({ length: 50 }, (_, i) => `f${i}`) }), []);
+  assert.deepEqual(filterBlock.validate({ all: [
+    { field: "title", op: "contains", value: "flat" },
+    { field: "price", op: "in", value: [100, 250] },
+  ] }), []);
+});
+
+test("filter refuses an in/not_in value that is not a short list of strings and numbers", () => {
+  for (const op of ["in", "not_in"]) {
+    const bad = [
+      undefined,
+      "8-K",
+      [],
+      Array.from({ length: 51 }, (_, i) => `f${i}`),
+      [{ a: 1 }],
+      [null],
+      [true],
+      [NaN],
+      [Infinity],
+      ["x".repeat(201)],
+    ];
+    for (const value of bad) {
+      const settings = value === undefined
+        ? { field: "form", op }
+        : { field: "form", op, value };
+      assert.deepEqual(filterBlock.validate(settings), ["value"],
+        `${op} ${JSON.stringify(value)}`);
+    }
+    assert.deepEqual(filterBlock.validate({ field: "form", op, value: ["x".repeat(200)] }), [],
+      "200 characters is still a text entry");
+  }
+  assert.deepEqual(filterBlock.validate({ all: [
+    { field: "title", op: "contains", value: "flat" },
+    { field: "price", op: "in", value: [] },
+  ] }), ["all[1].value"]);
+});
+
+test("filter in matches any listed value, compared as eq compares", async () => {
+  assert.deepEqual((await runFilter({ field: "price", op: "in", value: [100, "250"] })).map((i) => i.id),
+    ["a", "b", "c"], "each listed value keeps what eq would keep");
+  assert.deepEqual((await runFilter({ field: "price", op: "in", value: ["100"] })).map((i) => i.id), ["a"]);
+  assert.deepEqual((await runFilter({ field: "price", op: "in", value: [250] })).map((i) => i.id), ["b", "c"]);
+  assert.deepEqual((await runFilter({ field: "price", op: "not_in", value: [250] })).map((i) => i.id),
+    ["a", "d"], "not_in is the exact negation");
+  const items = [{ id: "x", title: "flat" }, { id: "y", title: "Flat" }];
+  assert.deepEqual((await runFilter({ field: "title", op: "in", value: ["flat"] }, items)).map((i) => i.id),
+    ["x"], "the comparison is case-sensitive, like eq");
+  assert.deepEqual((await runFilter({ field: "title", op: "in", value: ["FLAT"] }, items)).map((i) => i.id),
+    [], "and a different case keeps nothing");
+});
+
+test("filter in sits beside another condition under all", async () => {
+  const kept = await runFilter({
+    all: [
+      { field: "price", op: "gt", value: 90 },
+      { field: "id", op: "in", value: ["a", "b", "d"] },
+    ],
+  });
+  assert.deepEqual(kept.map((i) => i.id), ["a", "b"], "an item must match both conditions");
+});
+
+test("filter in never matches a missing field, and not_in does", async () => {
+  const items = [{ id: "x" }, { id: "y", tag: "t" }, { id: "z", tag: null }];
+  assert.deepEqual((await runFilter({ field: "tag", op: "in", value: ["t"] }, items)).map((i) => i.id),
+    ["y"]);
+  assert.deepEqual((await runFilter({ field: "tag", op: "not_in", value: ["t"] }, items)).map((i) => i.id),
+    ["x", "z"]);
+});
+
+test("filter in takes a list of up to 50 entries, and runs with one", async () => {
+  const fifty = Array.from({ length: 50 }, (_, i) => 90 + i);
+  assert.deepEqual(filterBlock.validate({ field: "price", op: "in", value: fifty }), []);
+  assert.deepEqual(filterBlock.validate({ field: "price", op: "in", value: [...fifty, 140] }), ["value"]);
+  assert.deepEqual((await runFilter({ field: "price", op: "in", value: fifty })).map((i) => i.id),
+    ["a", "d"], "only the two items' values are in the list");
+});
+
+test("filter in keeps exactly the listed forms", async () => {
+  const filings = ["8-K", "10-Q", "10-K", "4", "S-1", "8-K/A", "144"].map((form, i) => ({
+    id: `f${i}`,
+    form,
+  }));
+  const settings = { field: "form", op: "in", value: ["8-K", "10-Q", "10-K", "4"] };
+  assert.deepEqual((await runFilter(settings, filings)).map((i) => i.form),
+    ["8-K", "10-Q", "10-K", "4"]);
+  assert.deepEqual((await runFilter({ ...settings, op: "not_in" }, filings)).map((i) => i.form),
+    ["S-1", "8-K/A", "144"]);
+});
+
+test("filter is free", () => {
+  assert.equal(filterBlock.sourceBearing, false);
+});
+
 /* --------------------------------------------------------------------------- sort */
 
 test("sort is numeric and stable", async () => {
@@ -247,6 +346,13 @@ test("each shape block rejects settings it cannot run", () => {
     [filterBlock, { field: "x", op: "matches", value: 1 }, ["op"]],
     [filterBlock, { field: "x", op: "eq" }, ["value"]],
     [filterBlock, { field: "x", op: "exists" }, []],
+    [filterBlock, { field: "x", op: "in" }, ["value"]],
+    [filterBlock, { field: "x", op: "in", value: [] }, ["value"]],
+    [filterBlock, { field: "x", op: "not_in", value: [true] }, ["value"]],
+    [filterBlock, { all: [
+      { field: "x", op: "eq", value: 1 },
+      { field: "x", op: "in", value: [null] },
+    ] }, ["all[1].value"]],
     [filterBlock, { all: [] }, ["all"]],
     [filterBlock, { all: [{ field: "", op: "nope" }] }, ["all[0].field", "all[0].op"]],
     [filterBlock, "nope", ["settings"]],

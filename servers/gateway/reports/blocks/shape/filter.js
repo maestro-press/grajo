@@ -3,14 +3,20 @@
  * settings change applies with an automatic preview, and never moves `sourcesHash`).
  *
  * Settings: `{field, op, value?}` for one condition, or `{all: [{field, op, value?}, ...]}` for several
- * (every one must match). Ops: `eq`, `ne`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`. `exists` needs
- * no `value`; every other op does. Ordering ops compare numbers as numbers and anything else as text;
- * `contains` is case-insensitive.
+ * (every one must match). Ops: `eq`, `ne`, `in`, `not_in`, `contains`, `gt`, `gte`, `lt`, `lte`, `exists`.
+ * `exists` needs no `value`; every other op does. `in` and `not_in` take a list of 1 to 50 strings or
+ * numbers (each text at most 200 characters). Ordering ops compare numbers as numbers and anything else
+ * as text; `contains` is case-insensitive; `in` compares each entry the way `eq` does.
  *
  * `field` is the item's own key, and a dotted path walks nested objects (`attributes.title`).
  */
 
-const OPS = Object.freeze(["eq", "ne", "contains", "gt", "gte", "lt", "lte", "exists"]);
+const OPS = Object.freeze([
+  "eq", "ne", "in", "not_in", "contains", "gt", "gte", "lt", "lte", "exists",
+]);
+const LIST_OPS = Object.freeze(["in", "not_in"]);
+const LIST_MAX = 50;
+const LIST_ENTRY_MAX = 200;
 
 function isPlainObject(value) {
   return value != null && typeof value === "object" && !Array.isArray(value);
@@ -39,6 +45,17 @@ function isNumeric(value) {
 
 function bothNumbers(a, b) {
   return isNumeric(a) && isNumeric(b);
+}
+
+/** One `in`/`not_in` entry: a string of at most 200 characters, or a finite number. */
+function isListEntry(entry) {
+  if (typeof entry === "string") return entry.length <= LIST_ENTRY_MAX;
+  return typeof entry === "number" && Number.isFinite(entry);
+}
+
+function isListValue(value) {
+  return Array.isArray(value) && value.length >= 1 && value.length <= LIST_MAX
+    && value.every(isListEntry);
 }
 
 function same(actual, expected) {
@@ -77,6 +94,8 @@ function matches(item, condition) {
     case "exists": return !isMissing(actual) && actual !== "";
     case "eq": return same(actual, expected);
     case "ne": return !same(actual, expected);
+    case "in": return Array.isArray(expected) && expected.some((entry) => same(actual, entry));
+    case "not_in": return !(Array.isArray(expected) && expected.some((entry) => same(actual, entry)));
     case "contains": return contains(actual, expected);
     case "gt": { const c = compare(actual, expected); return c !== null && c > 0; }
     case "gte": { const c = compare(actual, expected); return c !== null && c >= 0; }
@@ -97,6 +116,7 @@ function validateCondition(condition) {
   if (typeof condition.field !== "string" || !condition.field) errors.push("field");
   if (typeof condition.op !== "string" || !OPS.includes(condition.op)) errors.push("op");
   else if (condition.op !== "exists" && condition.value === undefined) errors.push("value");
+  else if (LIST_OPS.includes(condition.op) && !isListValue(condition.value)) errors.push("value");
   return errors;
 }
 
