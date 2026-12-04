@@ -176,7 +176,12 @@ export async function showHeld({ dbFile, id } = {}) {
   }
 }
 
-/** The seal must exist in THIS process before a send: it is written by the gateway's boot. */
+/**
+ * The seal must exist in THIS process before any verb that judges an id, reads the deploy-window
+ * snapshot or writes the ledger: it is written by the gateway's boot, and `main()` installs it once
+ * from the derived key. `--send` and the verbs below keep their own call, because they are also
+ * reachable in-process (a test, an embedding) where `main()` never ran.
+ */
 async function ensureSeal() {
   const installed = await maybeInstallHostOutboxSeal();
   return installed
@@ -261,6 +266,8 @@ export async function discardGroupHeld({ dbFile, group } = {}) {
 
 /** `--close-window`: the deploy step (§2.5). */
 export async function closeHeldWindow({ dbFile } = {}) {
+  const missing = await ensureSeal();
+  if (missing) return { ok: false, message: `not closed: ${missing}` };
   const db = createDbClient(dbFile);
   try {
     const r = await review.closeWindow(db);
@@ -284,6 +291,8 @@ export async function closeHeldWindow({ dbFile } = {}) {
 
 /** `--raise-hw <table> <n>`. */
 export async function raiseHighWater({ dbFile, table, value } = {}) {
+  const missing = await ensureSeal();
+  if (missing) return { ok: false, message: `not raised: ${missing}` };
   const db = createDbClient(dbFile);
   try {
     const r = await review.raiseHighWater(db, { table, value });
@@ -353,6 +362,13 @@ export async function main(argv, io = {}) {
   if (!existsSync(dbFile)) return refuse("crow.db not found for this instance (set CROW_HOME / CROW_DB_PATH)");
   const mismatch = dbBelongsToHome(dbFile, crowHome);
   if (mismatch) return refuse(mismatch);
+
+  // EVERY verb judges or writes through the seal when this Crow home holds the derived key: the
+  // deploy step `--close-window` (which answered `not closed: no-seal` on a real box, because
+  // nothing here installed it), `--show`/`--list` (with no seal an id inside its window reads as
+  // OUT of range and the deploy-window class as unreadable), `--raise-hw` and `--send`. One install,
+  // before the switch; a home with no usable key keeps failing closed, verb by verb.
+  await maybeInstallHostOutboxSeal();
 
   switch (verb) {
     case "--list": {
