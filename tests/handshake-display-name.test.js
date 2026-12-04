@@ -30,6 +30,11 @@ import { handleInviteAccepted, handleHandshakeComplete } from "../servers/sharin
 import { buildHandshakeComplete, HANDSHAKE_COMPLETE_SUBTYPE } from "../servers/sharing/retry-queue.js";
 import { registerContactsTools } from "../servers/sharing/tools/contacts.js";
 import { deriveInstanceIdentity, generateInviteCode } from "../servers/sharing/identity.js";
+import { LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER } from "../servers/sharing/invite-legacy.js";
+
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), "handshake-name-"));
@@ -81,7 +86,7 @@ test("buildHandshakeComplete(ids, name) includes the displayName; a null/empty n
 test("invite_accepted with NO displayName → contact named crowId (byte-identical to today)", async () => {
   const { db, cleanup } = freshDb();
   try {
-    await handleInviteAccepted(db, stubMgrs(), invitePayload(), PK, { id: "no-name" });
+    await handleInviteAccepted(db, stubMgrs(), invitePayload(), PK, { id: "no-name" }, BEFORE_CUTOFF);
     const row = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [REAL_CROW] })).rows[0];
     assert.ok(row, "contact created");
     assert.equal(row.display_name, REAL_CROW, "falls back to crowId when no name is on the wire");
@@ -91,7 +96,7 @@ test("invite_accepted with NO displayName → contact named crowId (byte-identic
 test("invite_accepted with a displayName → the contact takes it", async () => {
   const { db, cleanup } = freshDb();
   try {
-    await handleInviteAccepted(db, stubMgrs(), invitePayload({ displayName: "Alex" }), PK, { id: "named" });
+    await handleInviteAccepted(db, stubMgrs(), invitePayload({ displayName: "Alex" }), PK, { id: "named" }, BEFORE_CUTOFF);
     const row = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [REAL_CROW] })).rows[0];
     assert.equal(row.display_name, "Alex");
   } finally { cleanup(); }
@@ -113,7 +118,7 @@ test("invite_accepted with a hostile displayName arrives sanitized, or falls bac
       const ident = peerIdent(1 + i);
       const crowId = ident.crowId;
       const p = { type: "invite_accepted", crowId, ed25519Pub: ident.ed25519Pubkey, secp256k1Pub: pk, displayName: cases[i].name };
-      await handleInviteAccepted(db, stubMgrs(), p, pk, { id: "hostile-" + i });
+      await handleInviteAccepted(db, stubMgrs(), p, pk, { id: "hostile-" + i }, BEFORE_CUTOFF);
       const row = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [crowId] })).rows[0];
       assert.ok(row, `contact ${crowId} created`);
       cases[i].check(row.display_name, crowId);
@@ -262,7 +267,7 @@ test("invite_accepted with displayName + avatar: peer fields stored; a bad avata
   try {
     const acks = [];
     const mgrs = ackingMgrs(acks);
-    await handleInviteAccepted(db, mgrs, invitePayload({ displayName: "Alex", avatar: PNG_AV }), PK, { id: "av-1" });
+    await handleInviteAccepted(db, mgrs, invitePayload({ displayName: "Alex", avatar: PNG_AV }), PK, { id: "av-1" }, BEFORE_CUTOFF);
     let row = await peerOf(db, REAL_CROW);
     assert.equal(row.display_name, "Alex", "a brand-new row still takes the handshake name (today's behaviour)");
     assert.equal(row.peer_display_name, "Alex");
@@ -271,7 +276,7 @@ test("invite_accepted with displayName + avatar: peer fields stored; a bad avata
 
     const two = peerIdent(9);
     const p2 = { type: "invite_accepted", crowId: two.crowId, ed25519Pub: two.ed25519Pubkey, secp256k1Pub: OTHER_PK, displayName: "Two", avatar: "https://example.com/not-inline.png" };
-    await handleInviteAccepted(db, mgrs, p2, OTHER_PK, { id: "av-2" });
+    await handleInviteAccepted(db, mgrs, p2, OTHER_PK, { id: "av-2" }, BEFORE_CUTOFF);
     row = await peerOf(db, two.crowId);
     assert.equal(row.peer_display_name, "Two");
     assert.equal(row.peer_avatar, null, "a URL avatar is ignored — never fails the handshake");
@@ -303,7 +308,7 @@ test("the inviter's ack carries its own avatar when profile_avatar_url holds a v
   try {
     await db.execute({ sql: "INSERT INTO dashboard_settings (key, value, updated_at) VALUES ('profile_display_name', 'Inviter', datetime('now')), ('profile_avatar_url', ?, datetime('now'))", args: [PNG_AV] });
     const acks = [];
-    await handleInviteAccepted(db, ackingMgrs(acks), invitePayload(), PK, { id: "ack-av" });
+    await handleInviteAccepted(db, ackingMgrs(acks), invitePayload(), PK, { id: "ack-av" }, BEFORE_CUTOFF);
     assert.equal(acks.length, 1);
     assert.equal(acks[0].subtype, HANDSHAKE_COMPLETE_SUBTYPE);
     assert.equal(acks[0].payload.displayName, "Inviter");

@@ -40,6 +40,11 @@ import { NostrManager } from "../servers/sharing/nostr.js";
 import { handleInviteAccepted, handleHandshakeComplete } from "../servers/sharing/boot.js";
 import { deriveInstanceIdentity } from "../servers/sharing/identity.js";
 import { recordShortInvite, consumeShortInvite } from "../servers/sharing/shortcode-ledger.js";
+import { LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER } from "../servers/sharing/invite-legacy.js";
+
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), "handshake-complete-"));
@@ -197,7 +202,7 @@ test("B: handleInviteAccepted emits the handshake_complete ack on promote-succes
     const payload = { type: "invite_accepted", crowId: REAL_CROW, ed25519Pub: REAL.ed25519Pubkey, secp256k1Pub: PK };
     const event = { id: "invacc-evt-1" };
 
-    await handleInviteAccepted(db, mgrs, payload, PK, event);
+    await handleInviteAccepted(db, mgrs, payload, PK, event, BEFORE_CUTOFF);
 
     const { rows } = await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [REAL_CROW] });
     assert.equal(rows.length, 1, "promote happened");
@@ -227,7 +232,7 @@ test("C (I4): handleInviteAccepted acks on the replayed verdict too, WITHOUT re-
     };
     const event = { id: "invacc-evt-replayed" };
 
-    await handleInviteAccepted(db, mgrs, payload, PK, event);
+    await handleInviteAccepted(db, mgrs, payload, PK, event, BEFORE_CUTOFF);
 
     const { rows } = await db.execute({ sql: "SELECT COUNT(*) c FROM contacts", args: [] });
     assert.equal(Number(rows[0].c), 0, "no promotion on a replayed verdict");
@@ -291,7 +296,7 @@ test("H: handleInviteAccepted still promotes with a missing event, but sends NO 
     const { mgrs, sendControlCalls } = stubMgrsWithAck();
     const payload = { type: "invite_accepted", crowId: REAL_CROW, ed25519Pub: REAL.ed25519Pubkey, secp256k1Pub: PK };
 
-    await handleInviteAccepted(db, mgrs, payload, PK); // no event arg at all
+    await handleInviteAccepted(db, mgrs, payload, PK, undefined, BEFORE_CUTOFF); // no event arg at all
 
     const { rows } = await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [REAL_CROW] });
     assert.equal(rows.length, 1, "promote still happens without an event");

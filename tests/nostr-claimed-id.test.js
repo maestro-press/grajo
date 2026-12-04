@@ -19,6 +19,7 @@ import NoiseSecretStream from "@hyperswarm/secret-stream";
 import { makeRealDb, socketPair, until, sleep } from "./fixtures/sync-fleet.mjs";
 import { oldTree } from "./fixtures/old-tree.mjs";
 import { deriveInstanceIdentity, sign } from "../servers/sharing/identity.js";
+import { LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER } from "../servers/sharing/invite-legacy.js";
 import { upsertFullContact } from "../servers/sharing/contact-promote.js";
 import { CB_PIN_PREFIX, wireContactBinding } from "../servers/sharing/contact-binding.js";
 import {
@@ -37,6 +38,10 @@ const { handleProfileMessage, buildProfileMessage, PROFILE_SUBTYPE } = peerProfi
 const applyBindingAdvert = (...a) => peerProfile.applyBindingAdvert(...a);
 const advertiseBindingToContacts = (...a) => peerProfile.advertiseBindingToContacts(...a);
 const HS_CB_ADVERT_PREFIX = peerProfile.HS_CB_ADVERT_PREFIX ?? "contact_hs_cb_adv:";
+
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
 
 const PT3_BASE_SHA = "94cdd4be1eee66a775def6dda96b487426667245"; // 697d5d07b before the 2026-12-03 history rewrite (same tree)
 const T = { timeout: 60_000 };
@@ -165,9 +170,9 @@ test("N-1d group_message: a stranger claiming X is not stored; its notification 
 test("N-2a/b invite_accepted: a real identity creates a row; a mismatched ed25519Pub creates none", T, async (t) => {
   const db = await freshDb(t, "n2ab");
   const A = id(), B = id(), M = id();
-  await handleInviteAccepted(db, {}, { crowId: A.crowId, ed25519Pub: A.ed25519Pubkey, secp256k1Pub: A.secp256k1Pubkey, displayName: "Ann" }, xo(A));
+  await handleInviteAccepted(db, {}, { crowId: A.crowId, ed25519Pub: A.ed25519Pubkey, secp256k1Pub: A.secp256k1Pubkey, displayName: "Ann" }, xo(A), undefined, BEFORE_CUTOFF);
   assert.ok(await one(db, "SELECT id FROM contacts WHERE crow_id = ?", [A.crowId]), "control: created");
-  await handleInviteAccepted(db, {}, { crowId: B.crowId, ed25519Pub: M.ed25519Pubkey, secp256k1Pub: B.secp256k1Pubkey, displayName: "Bob" }, xo(B));
+  await handleInviteAccepted(db, {}, { crowId: B.crowId, ed25519Pub: M.ed25519Pubkey, secp256k1Pub: B.secp256k1Pubkey, displayName: "Bob" }, xo(B), undefined, BEFORE_CUTOFF);
   assert.equal(await one(db, "SELECT id FROM contacts WHERE crow_id = ?", [B.crowId]), null, "no row for a mismatched key");
   assert.ok(linesWith(MISMATCH).length >= 1, "the refusal is logged");
 });

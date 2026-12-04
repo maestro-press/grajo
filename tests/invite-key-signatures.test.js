@@ -35,6 +35,7 @@ import {
 } from "../servers/sharing/identity.js";
 import {
   LEGACY_UNSIGNED_INVITES_REFUSED_AFTER,
+  LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER,
   legacyUnsignedInviteAllowed,
 } from "../servers/sharing/invite-legacy.js";
 import { handleInviteAccepted } from "../servers/sharing/boot.js";
@@ -46,6 +47,10 @@ const SIGNATURE_REFUSED = { message: "Invite code signature is missing or invali
 
 const SECP = "02" + "c".repeat(64);
 const OTHER_SECP = "02" + "e".repeat(64);
+
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), "invite-sig-"));
@@ -337,7 +342,7 @@ test("handleInviteAccepted promotes an unsigned (older Crow) acceptance exactly 
       secp256k1Pub: SECP,
     };
     const acks = [];
-    await handleInviteAccepted(db, stubManagers(acks), payload, SECP, { id: "legacy-accept" });
+    await handleInviteAccepted(db, stubManagers(acks), payload, SECP, { id: "legacy-accept" }, BEFORE_CUTOFF);
 
     const row = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [acceptor.crowId] })).rows[0];
     assert.ok(row, "contact created");
@@ -354,13 +359,14 @@ test("handleInviteAccepted promotes a valid signed acceptance (with and without 
     const two = deriveInstanceIdentity(randomBytes(32));
     const acks = [];
 
-    await handleInviteAccepted(db, stubManagers(acks, { crowId: ownCrowId }), signedAcceptance(one, ownCrowId), SECP, { id: "signed-1" });
+    await handleInviteAccepted(db, stubManagers(acks, { crowId: ownCrowId }), signedAcceptance(one, ownCrowId), SECP, { id: "signed-1" }, BEFORE_CUTOFF);
     await handleInviteAccepted(
       db,
       stubManagers(acks, { crowId: ownCrowId }),
       signedAcceptance(two, ownCrowId, { inviteId: "signed-invite-1", secp256k1Pub: OTHER_SECP }),
       OTHER_SECP,
       { id: "signed-2" },
+      BEFORE_CUTOFF,
     );
 
     for (const who of [one, two]) {

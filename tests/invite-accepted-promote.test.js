@@ -13,10 +13,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleInviteAccepted } from "../servers/sharing/boot.js";
+import { LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER } from "../servers/sharing/invite-legacy.js";
 import { deriveInstanceIdentity } from "../servers/sharing/identity.js";
 import { recordShortInvite, consumeShortInvite } from "../servers/sharing/shortcode-ledger.js";
 import { wasProcessed, recordProcessedEvent } from "../servers/sharing/processed-events.js";
 import { writeTombstone, readTombstone } from "../servers/sharing/contact-delete.js";
+
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
 
 function freshDb() {
   const dir = mkdtempSync(join(tmpdir(), "invacc-"));
@@ -72,7 +77,7 @@ test("promotes an accepted request in place (no duplicate)", async () => {
             VALUES (?, '', ?, 'crow', 'accepted')`,
       args: ["req:" + PK_XONLY, PK],
     });
-    await handleInviteAccepted(db, stubMgrs(), payload, PK);
+    await handleInviteAccepted(db, stubMgrs(), payload, PK, undefined, BEFORE_CUTOFF);
     const { rows } = await db.execute({
       sql: "SELECT * FROM contacts WHERE lower(substr(secp256k1_pubkey,-64)) = ?", args: [PK_XONLY],
     });
@@ -85,7 +90,7 @@ test("promotes an accepted request in place (no duplicate)", async () => {
 test("adds a fresh full contact when no prior row exists", async () => {
   const { db, cleanup } = freshDb();
   try {
-    await handleInviteAccepted(db, stubMgrs(), payload, PK);
+    await handleInviteAccepted(db, stubMgrs(), payload, PK, undefined, BEFORE_CUTOFF);
     const { rows } = await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [REAL_CROW] });
     assert.equal(rows.length, 1);
     assert.equal(rows[0].request_status, null);
@@ -95,7 +100,7 @@ test("adds a fresh full contact when no prior row exists", async () => {
 test("ignores an incomplete payload and never throws", async () => {
   const { db, cleanup } = freshDb();
   try {
-    await handleInviteAccepted(db, stubMgrs(), { type: "invite_accepted", crowId: "crow:x" }, PK); // no keys
+    await handleInviteAccepted(db, stubMgrs(), { type: "invite_accepted", crowId: "crow:x" }, PK, undefined, BEFORE_CUTOFF); // no keys
     const { rows } = await db.execute({ sql: "SELECT COUNT(*) c FROM contacts", args: [] });
     assert.equal(Number(rows[0].c), 0);
   } finally { cleanup(); }
@@ -200,7 +205,7 @@ test("D4 replay hygiene: a recorded event.id is skipped (no resurrection) but ST
     const ev2 = { id: "invacc-evt-B", created_at: 500 }; // created_at OLDER than the tombstone
 
     // #1 → contact created, id recorded.
-    await handleInviteAccepted(db, mgrs, payload, PK, ev1);
+    await handleInviteAccepted(db, mgrs, payload, PK, ev1, BEFORE_CUTOFF);
     let rows = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [crowId] })).rows;
     assert.equal(rows.length, 1, "first acceptance creates the contact");
     assert.equal(await wasProcessed(db, ev1.id), true, "the handled event.id is recorded");
@@ -215,7 +220,7 @@ test("D4 replay hygiene: a recorded event.id is skipped (no resurrection) but ST
 
     // Replay event #1 (same event.id) — the R5 retry loop re-publishing the
     // EXACT stored signed event. Must NOT re-create the contact, but MUST ack.
-    await handleInviteAccepted(db, mgrs, payload, PK, ev1);
+    await handleInviteAccepted(db, mgrs, payload, PK, ev1, BEFORE_CUTOFF);
     rows = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [crowId] })).rows;
     assert.equal(rows.length, 0, "a stale replay must NOT resurrect the deleted contact");
     assert.equal(sendControlCalls.length, acksBefore + 1, "the ack still fires on a recorded replay (stops the peer's 60h retry)");
@@ -224,7 +229,7 @@ test("D4 replay hygiene: a recorded event.id is skipped (no resurrection) but ST
     // tombstone's deleted_at, and it is STILL accepted: pins §D4 against anyone
     // reintroducing a created_at <= deleted_at clock comparison.
     assert.ok(Number(ev2.created_at) < Number(tomb.deleted_at), "event #2 predates the tombstone (skew case)");
-    await handleInviteAccepted(db, mgrs, payload, PK, ev2);
+    await handleInviteAccepted(db, mgrs, payload, PK, ev2, BEFORE_CUTOFF);
     rows = (await db.execute({ sql: "SELECT * FROM contacts WHERE crow_id = ?", args: [crowId] })).rows;
     assert.equal(rows.length, 1, "a fresh acceptance re-adds the contact even with an older created_at");
     assert.equal(await readTombstone(db, crowId), null, "the fresh re-add clears the tombstone (upsertFullContact, Task 7)");

@@ -63,6 +63,10 @@ const OLD_INVITER_SHA = "eab58e22793fae92c0e0cf6ab5e7d8c894b6d970";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SECP = "02" + "c".repeat(64);
 
+// These tests exercise behaviour before the legacy-acceptance cutoff, so they
+// pin the acceptance clock one minute before it instead of the real clock.
+const BEFORE_CUTOFF = { now: Date.parse(LEGACY_INVITE_ACCEPTANCE_REFUSED_AFTER) - 60_000 };
+
 const REFUSAL_PREFIX = "[sharing] invite_accepted refused: ";
 const refusalLines = (lines) => lines.filter((l) => l.startsWith(REFUSAL_PREFIX));
 
@@ -496,7 +500,7 @@ test("an unreadable pin file never blocks pairing, and a pin that cannot be writ
     try {
       await handleInviteAccepted(
         db, stubManagers(acks, own), unsignedAcceptance(unsigned), unsigned.secp256k1Pubkey,
-        { id: "unsafe-pin-read" },
+        { id: "unsafe-pin-read" }, BEFORE_CUTOFF,
       );
     } finally { cap.restore(); }
 
