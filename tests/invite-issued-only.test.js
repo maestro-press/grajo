@@ -57,9 +57,9 @@ import {
 import { oldTree } from "./fixtures/old-tree.mjs";
 
 const REPO = join(import.meta.dirname, "..");
-// The pre-invite-id main an older Crow ships (the sha named in
-// tests/invite-key-signatures.test.js). Expanded to a full sha in before().
-const OLD_INVITER_SHA = "7e997710b";
+// The pre-invite-id main an older Crow ships, pinned by its full id; the same
+// tree tests/invite-key-signatures.test.js names by its pre-rewrite id.
+const OLD_INVITER_SHA = "eab58e22793fae92c0e0cf6ab5e7d8c894b6d970";
 const DAY_MS = 24 * 60 * 60 * 1000;
 const SECP = "02" + "c".repeat(64);
 
