@@ -29,6 +29,14 @@
  * comment form AFTER the pass (so reader-authored text and the form never travel through the same path
  * as document HTML). A tag, an attribute or a scheme the allow-list does not name is gone.
  *
+ * WHY THE LAYER SWITCHES ARE INLINED MARKUP AND STILL SAFE: a layered map's drawing is inlined as real
+ * `<svg>` markup with one CSS-only layer switch per layer (`./layered-map-inline.js`), because its PNG can
+ * toggle no layer and a recipient page carries no script at all. That markup is inserted AFTER the
+ * defensive pass, so nothing stored travels through that door: the switch block is built by this repo's
+ * own code from an SVG that cleared a forbidden-construct list first (and refused any `<style>` at all,
+ * because an inline SVG's sheet applies to the whole page), and every label it writes is escaped. A
+ * drawing that does not clear the list keeps today's `<img>` behaviour.
+ *
  * WHY NO STORED STYLESHEET SURVIVES: keeping the CSS the renderer wrote into the version's head would
  * keep the page looking as the owner approved it, and an earlier version of this module did keep it
  * after filtering out `@import`, `url(` and `expression(`. That filter was a raw-text parser
@@ -36,8 +44,10 @@
  * sheet can slip past a regex filter that a browser's CSS and HTML parsers read differently, and a
  * stored `style` attribute is a URL a reader's browser would fetch. Nothing stored is passed through
  * now: every `style` element and every `style` attribute in a stored page is dropped by the defensive
- * pass, and the only sheets a recipient page carries are constants in this repo's own code
- * (`RECIPIENT_DOC_CSS`, `SPEC_FIGURE_CSS`, `VIEW_CSS`).
+ * pass, and the only sheets a recipient page carries are this repo's own code: the constants
+ * `RECIPIENT_DOC_CSS`, `SPEC_FIGURE_CSS` and `VIEW_CSS`, plus the layer-switch rules
+ * `./layered-map-inline.js` generates from its own template (and layer indexes it read out of a drawing
+ * that cleared its own check).
  *
  * WHY THE CHART HAS A CEILING: a recipient page is one HTTP response, and an instance must not turn a
  * large rendered chart into a multi-megabyte reply a mail client will choke on. One asset over 1 MB, or
@@ -50,6 +60,7 @@
 import { createHash } from "node:crypto";
 import sanitize from "sanitize-html";
 import { loadArtifactsRuntime } from "./artifact-bridge.js";
+import { applyLayeredMapSlots, inlineLayeredMaps, versionPathOf } from "./layered-map-inline.js";
 import { createNotification } from "../../shared/notifications.js";
 import { BLOB_MISMATCH_BODY, BLOB_MISMATCH_TITLE } from "./email/copy.js";
 import { copyFor, RECIPIENT_COPY } from "./recipient-copy.js";
@@ -341,13 +352,14 @@ function restoreLinks(html, allowed) {
  * image box and never a request to another host.
  *
  * @param {string} html the transformed body
- * @param {{readAsset: Function, note: string}} input
+ * @param {{readAsset: Function, note: string, startBytes?: number}} input `startBytes` is what an earlier
+ *   pass on this same page already inlined (the layered map's drawings), so the 6 MB view cap counts it
  * @returns {Promise<string>}
  */
-async function inlineImages(html, { readAsset, note }) {
+async function inlineImages(html, { readAsset, note, startBytes = 0 }) {
   let out = "";
   let i = 0;
-  let total = 0;
+  let total = Number.isFinite(startBytes) && startBytes > 0 ? startBytes : 0;
   const lower = html.toLowerCase();
   const noteHtml = `<p class="chart-note">${escText(note)}</p>`;
   for (;;) {
@@ -394,25 +406,7 @@ async function inlineImages(html, { readAsset, note }) {
   return out;
 }
 
-/**
- * The path inside the version an image's relative `src` names, or null when it cannot name one.
- *
- * A query or a fragment is not part of a stored path, `..` is never followed, and a percent-encoded
- * segment is decoded (the renderer writes a path as-is, but a version may hold a name an older renderer
- * escaped).
- */
-function versionPathOf(src) {
-  let path = src.split("#")[0].split("?")[0];
-  while (path.startsWith("./")) path = path.slice(2);
-  if (!path || path.startsWith("/")) return null;
-  if (path.split("/").some((segment) => segment === ".." || segment === ".")) return null;
-  try {
-    path = decodeURIComponent(path);
-  } catch {
-    return null;
-  }
-  return path || null;
-}
+/* `versionPathOf` lives in `./layered-map-inline.js` (the two readers must agree on what an asset path is). */
 
 /** The `<head>` of a stored page, or "". */
 function headOf(html) {
@@ -615,8 +609,16 @@ export async function buildRecipientView({
   }
 
   const restored = restoreLinks(bodyOf(html), allowed);
-  const inlined = await inlineImages(restored, { readAsset: read, note: table.chartTooLarge });
-  const safeBody = keepSafeHtml(inlined, allowed);
+  // The layered map's switches first: a drawing it can inline becomes a placeholder, and an image it must
+  // not touch is left for the image pass below (today's behaviour).
+  const maps = await inlineLayeredMaps(restored, { readAsset: read, lang: language });
+  const inlined = await inlineImages(maps.html, {
+    readAsset: read, note: table.chartTooLarge, startBytes: maps.bytes,
+  });
+  const safe = keepSafeHtml(inlined, allowed);
+  // The switch blocks are this repo's own markup and go in after the pass (see the header); everything
+  // stored has already been through it.
+  const safeBody = applyLayeredMapSlots(safe, maps.slots);
   const comments = commentsSection({ table, threads, commentForm });
   // Only this module's own constants are ever written as a stylesheet: the document sheet, the spec
   // figure rule when a chart survived the pass, then this module's chrome. Nothing from the stored page

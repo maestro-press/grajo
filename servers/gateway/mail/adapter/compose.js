@@ -38,6 +38,25 @@ function contentBytes(content) {
 }
 
 /**
+ * One attachment as the composer takes it: its bytes, its filename, its media type — plus, for the ONE
+ * inline picture part the report delivery path may add, the `cid` the html refers to and the `inline`
+ * disposition. Those two keys exist on a validated attachment only when `validateOutgoing` admitted them
+ * (the caller's `inlineImage` option), so nothing else can be mapped through here.
+ */
+function composerAttachment(attachment) {
+  const part = {
+    filename: attachment.filename,
+    contentType: attachment.contentType,
+    content: contentBytes(attachment.content),
+  };
+  if (attachment.cid) {
+    part.cid = attachment.cid;
+    if (attachment.contentDisposition) part.contentDisposition = attachment.contentDisposition;
+  }
+  return part;
+}
+
+/**
  * The message handed to the composer, built from `validateOutgoing`'s output field by field. Every key
  * below is one of those fields; there is no way for a header map, a file or URL source, an envelope or
  * a raw body to arrive from the caller.
@@ -60,11 +79,7 @@ function composerMessage(outgoing) {
   // Absent, the composer writes one of its own; present, the caller's id is the one composed.
   if (outgoing.messageId) message.messageId = outgoing.messageId;
   if (outgoing.attachments.length) {
-    message.attachments = outgoing.attachments.map((attachment) => ({
-      filename: attachment.filename,
-      contentType: attachment.contentType,
-      content: contentBytes(attachment.content),
-    }));
+    message.attachments = outgoing.attachments.map(composerAttachment);
   }
   return message;
 }
@@ -77,12 +92,15 @@ function composerMessage(outgoing) {
  * attachment naming a file or a URL is refused with `BAD_INPUT` before a composer exists.
  *
  * @param {import("./interface.js").OutgoingMessage} message
- * @param {{keepBcc?: boolean}} [options] `keepBcc: true` writes the Bcc header — for a Sent copy only
+ * @param {{keepBcc?: boolean, inlineImage?: boolean}} [options] `keepBcc: true` writes the Bcc header —
+ *   for a Sent copy only; `inlineImage: true` is the one inline picture part (see `validateOutgoing`'s
+ *   option), and it is the same option the caller had to pass to build such a message at all
  * @returns {Promise<Buffer>} the message as bytes
  */
 export async function composeRaw(message, options = {}) {
-  const outgoing = validateOutgoing(message);
-  const keepBcc = options != null && options.keepBcc === true;
+  const given = options == null ? {} : options;
+  const outgoing = validateOutgoing(message, { inlineImage: given.inlineImage === true });
+  const keepBcc = given.keepBcc === true;
 
   const compiled = new MailComposer(composerMessage(outgoing)).compile();
   // Set before the stream is created: the headers are written as the message is streamed.

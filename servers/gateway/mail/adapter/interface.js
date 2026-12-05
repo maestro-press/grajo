@@ -45,6 +45,18 @@
  * Crow has no other flag of its own — and both calls take at most 100 UIDs, so one action is one
  * command line.
  *
+ * THE ONE INLINE IMAGE. A mail client strips a `data:` image, so the report email's map picture travels as
+ * one inline part that the html refers to by `cid:` — nodemailer builds `multipart/related` for it. Two
+ * attachment fields exist for it and for nothing else: `cid` and `contentDisposition`. They are accepted
+ * ONLY when the caller passes the explicit option (`validateOutgoing(message, { inlineImage: true })`),
+ * and on the report delivery path the reports send door is the one caller that does. Without it the
+ * attachment key set is exactly what it always was, so the generic send service, a draft, a staged send
+ * and every bot-reachable path refuse both fields. With it: at most ONE such part per mail, its media
+ * type exactly `image/png`, its content bytes rather than text, its `cid` the fixed report shape
+ * (`INLINE_IMAGE_CID_RE`), and `contentDisposition` only ever the word `inline` and only beside a `cid`.
+ * The PNG's own magic bytes are the send door's check, not this one: this gate decides the shape of the
+ * part, not which picture is worth mailing.
+ *
  * The two appends are the contract's writes that create a message rather than change one. `saveDraft`
  * files the caller's bytes as a `\Draft` in the `\Drafts` folder; `appendToSent` files a copy of a
  * message that has already gone out as `\Seen` in the `\Sent` folder. Both take their folder from the
@@ -73,7 +85,8 @@
  *            bcc?: AdapterAddress[], subject: string, text: string, html?: string|null,
  *            inReplyTo?: string|null, references?: string[], messageId?: string|null,
  *            attachments?: {filename: string, contentType: string,
- *                           content: Buffer|Uint8Array|string}[]}} OutgoingMessage
+ *                           content: Buffer|Uint8Array|string,
+ *                           cid?: string, contentDisposition?: "inline"}[]}} OutgoingMessage
  */
 import { MailError } from "../errors.js";
 import { parseAddressListDetailed } from "../../staged/canonical.js";
@@ -100,7 +113,25 @@ const OUTGOING_KEYS = new Set([
   "attachments",
 ]);
 const ATTACHMENT_KEYS = new Set(["filename", "contentType", "content"]);
+/** The same fields, plus the two only an inline image part may carry (see validateOutgoing's option). */
+const INLINE_ATTACHMENT_KEYS = new Set([...ATTACHMENT_KEYS, "cid", "contentDisposition"]);
 const RECIPIENT_KEYS = new Set(["name", "address"]);
+
+/**
+ * The one Content-ID an inline report image may carry: `map-` and 16 hex characters (the first 16 of the
+ * picture's own sha256), under the reserved `.invalid` domain. A report mail's picture is made by Crow,
+ * never named by a caller, and this is the shape it has.
+ */
+export const INLINE_IMAGE_CID_RE = /^map-[a-f0-9]{16}@crow\.invalid$/;
+
+/** The one media type an inline image part may declare. */
+const INLINE_IMAGE_TYPE = "image/png";
+
+/** The one disposition an inline image part may carry. */
+const INLINE_IMAGE_DISPOSITION = "inline";
+
+/** How many inline image parts one mail may carry: one picture, one part. */
+export const MAX_INLINE_IMAGES = 1;
 
 /** A message id header entry: one angle-bracketed token, no whitespace and no second bracket. */
 const MESSAGE_ID_RE = /^<[^<>\s]{1,250}>$/;
@@ -244,13 +275,23 @@ function bodyPart(value, detail) {
   return value;
 }
 
-function attachmentList(value) {
+/**
+ * The attachments, each reduced to the fields it may carry. Without `inlineImage` the key set is the one
+ * it has always been and a `cid` or a `contentDisposition` is an unknown field. With it, ONE part may be
+ * the report's inline picture: a png, bytes, the fixed Content-ID shape, and no disposition but `inline`.
+ *
+ * @param {*} value
+ * @param {{inlineImage?: boolean}} [options]
+ */
+function attachmentList(value, { inlineImage = false } = {}) {
   if (value == null) return [];
   if (!Array.isArray(value)) fail("attachments");
+  const keys = inlineImage ? INLINE_ATTACHMENT_KEYS : ATTACHMENT_KEYS;
+  let inlineParts = 0;
   return value.map((entry) => {
     if (entry == null || typeof entry !== "object") fail("attachments");
     for (const key of Object.keys(entry)) {
-      if (!ATTACHMENT_KEYS.has(key)) fail("attachments");
+      if (!keys.has(key)) fail("attachments");
     }
     if (typeof entry.filename !== "string") fail("attachments");
     const filename = entry.filename.replace(CONTROL_CHARS_ALL, "");
@@ -263,7 +304,23 @@ function attachmentList(value) {
     if (!(typeof content === "string" || content instanceof Uint8Array || content instanceof ArrayBuffer)) {
       fail("attachments");
     }
-    return { filename, contentType, content };
+    const validated = { filename, contentType, content };
+    const carriesCid = Object.hasOwn(entry, "cid");
+    const carriesDisposition = Object.hasOwn(entry, "contentDisposition");
+    if (!carriesCid && !carriesDisposition) return validated;
+    // The inline picture, and nothing else, may carry either field: never without the caller's own
+    // option (the report delivery path's), never on a second part, never as a type but a png, never as
+    // text, and never as a disposition but the one word.
+    if (!inlineImage) fail("attachments");
+    if (typeof entry.cid !== "string" || !INLINE_IMAGE_CID_RE.test(entry.cid)) fail("attachments");
+    if (contentType !== INLINE_IMAGE_TYPE) fail("attachments");
+    if (typeof content === "string") fail("attachments");
+    if (carriesDisposition && entry.contentDisposition !== INLINE_IMAGE_DISPOSITION) fail("attachments");
+    inlineParts += 1;
+    if (inlineParts > MAX_INLINE_IMAGES) fail("attachments");
+    validated.cid = entry.cid;
+    if (carriesDisposition) validated.contentDisposition = INLINE_IMAGE_DISPOSITION;
+    return validated;
   });
 }
 
@@ -273,9 +330,13 @@ function attachmentList(value) {
  * it is the specific mistake the gate exists for; any other unknown key is a plain field refusal.
  *
  * @param {OutgoingMessage} message
+ * @param {{inlineImage?: boolean}} [options] `inlineImage: true` (the report delivery path's own, set by
+ *   the report delivery path's own send door alone) admits the one inline picture part; without it `cid` and
+ *   `contentDisposition` are unknown fields and are refused
  * @returns {OutgoingMessage}
  */
-export function validateOutgoing(message) {
+export function validateOutgoing(message, options = {}) {
+  const inlineImage = options != null && options.inlineImage === true;
   if (message == null || typeof message !== "object" || Array.isArray(message)) fail("message");
   for (const key of Object.keys(message)) {
     if (!OUTGOING_KEYS.has(key)) fail(key === "envelope" ? "envelope" : "field");
@@ -299,7 +360,7 @@ export function validateOutgoing(message) {
     references: idList(message.references, "references", MAX_REFERENCES),
     // Absent leaves the implementation's own id in place, which is what a first message wants.
     messageId: message.messageId == null ? null : oneMessageId(message.messageId, "messageId"),
-    attachments: attachmentList(message.attachments),
+    attachments: attachmentList(message.attachments, { inlineImage }),
   };
   if (!validated.text && !validated.html) fail("body");
   return validated;

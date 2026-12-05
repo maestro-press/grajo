@@ -1,8 +1,8 @@
 /**
  * The `custom` block: a report's own approved step, run through `custom-step.js`.
  *
- * The block carries `{step: <step key>, params?: object}` and hands the flow's `{items, sections}` to the
- * step as its input. The step's answer decides what this block adds to the flow:
+ * The block carries `{step: <step key>, params?: object, marksKeyField?: string}` and hands the flow's
+ * `{items, sections}` to the step as its input. The step's answer decides what this block adds to the flow:
  *   - `{ok: true, output}`: `items` (when present) replaces the flow's items, `sections` is appended, and
  *     `email` (when present) is carried as the run's own mail BODY, narrowed to `{html, text}` (see
  *     A STEP'S SECTIONS, AND ITS `email`). Output items must be an array of plain objects, capped so one
@@ -33,6 +33,25 @@
  *     neutraliser as any outgoing body, against the run's own items, and the fixed footer goes on after
  *     that. A body that is not that shape is not carried at all: the block answers the advisory note
  *     `custom_email_invalid`, and the run goes on without it.
+ *
+ * A STEP'S MARKS, AND THE LAYERED MAP'S OWN FIELDS (`output.marks`): a step may paint the run's items
+ * with the pins a layered map draws, and this block is the one place it may. `marks` is a list of
+ * `{key, shape, label}`:
+ *   - `key` is a string of at most `MAX_MARK_KEY_BYTES` (2048) bytes, matched against the item field the
+ *     block's `marksKeyField` setting names (default `URL`) — the item's value must equal it exactly;
+ *   - `shape` is one of `new`, `cut`, `removed` or `other`, and `label` matches
+ *     `^[A-Z]{1,3}[0-9]{1,4}$` (a layer letter and a pin number);
+ *   - an entry that is not that shape is DROPPED and counted in one `marks_refused:<n>` note, and only
+ *     the first `MAX_MARKS` (300) entries are read at all (a longer list also gets `marks_capped`);
+ *   - a mark that matches no item is counted in one `marks_unmatched:<n>` note, and a later mark for a
+ *     key already marked wins.
+ * A match writes the two marker fields (`_map_shape`, `_map_label`) onto a CLONE of that item and
+ * changes nothing else: marks never add an item, never rename a field and never touch another field. The
+ * flow's items are handed on with any INCOMING marker fields removed, so a layer is replaced rather than
+ * accumulated, and each clone carries the source item's untrusted mark (`carryUntrusted`,
+ * untrusted-items.js): a layer never makes an allow-list trust a URL it would not trust without one.
+ * `output.items` REPLACES the flow's items, so a step that answers both leaves marks nothing to mark:
+ * the marks are ignored and the block says so in `marks_ignored_items_replaced`.
  *
  * THE TRIGGER IS THE RUN ROW'S (M8, security): `custom-step.js` spends the day's `extra_step_runs` on
  * anything that is not the schedule, so a caller that could name the trigger could spend nothing. The
@@ -74,9 +93,9 @@
  * `custom-step.js` is imported on first use, not at module load: the sandbox runner and the steps
  * module sit behind it, and the registry is loaded by the store on every recipe save of every server.
  */
-import { itemLinks } from "../document.js";
+import { MAP_LABEL_FIELD, MAP_SHAPE_FIELD, itemLinks, readItemField } from "../document.js";
 import { neutralizeLinks } from "../email/neutralize-links.js";
-import { markUntrusted } from "../untrusted-items.js";
+import { carryUntrusted, markUntrusted } from "../untrusted-items.js";
 import { checkedStateJson, stepStateKey } from "../step-state.js";
 
 const STEP_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -92,6 +111,20 @@ export const MAX_SECTION_BYTES = 64 * 1024;
  *  cut: a cut tag is worse than none. */
 export const MAX_EMAIL_HTML_BYTES = 64 * 1024;
 export const MAX_EMAIL_TEXT_BYTES = 64 * 1024;
+
+/** The item field a mark's `key` is matched against when the block's settings name none. */
+export const DEFAULT_MARKS_KEY_FIELD = "URL";
+
+/** How long the block's `marksKeyField` setting may be, in characters. */
+export const MAX_MARKS_KEY_FIELD = 200;
+
+/** How many marks one step may apply, how many bytes a mark's `key` may carry, and what a label is. */
+export const MAX_MARKS = 300;
+export const MAX_MARK_KEY_BYTES = 2048;
+export const MARK_LABEL_RE = /^[A-Z]{1,3}[0-9]{1,4}$/;
+
+/** The shapes a mark may name: a pin the run found, one it cut, one that went, and anything else. */
+export const MARK_SHAPES = Object.freeze(["new", "cut", "removed", "other"]);
 
 function isPlainObject(value) {
   return value != null && typeof value === "object" && !Array.isArray(value);
@@ -110,12 +143,19 @@ function loadCustomStep() {
   return customStepModule;
 }
 
-/** `{step, params?}`; a `trigger` key in settings is ignored on purpose (see the header). */
+/** `{step, params?, marksKeyField?}`; a `trigger` key in settings is ignored on purpose (see the header). */
 function validate(settings) {
   if (!isPlainObject(settings)) return ["settings"];
   const errors = [];
   if (typeof settings.step !== "string" || !STEP_KEY_RE.test(settings.step)) errors.push("step");
   if (settings.params !== undefined && !isPlainObject(settings.params)) errors.push("params");
+  // The field a mark's `key` is matched against: an item field name, so a non-empty string within its cap.
+  if (Object.hasOwn(settings, "marksKeyField")) {
+    const field = settings.marksKeyField;
+    if (typeof field !== "string" || field.trim() === "" || field.length > MAX_MARKS_KEY_FIELD) {
+      errors.push("marksKeyField");
+    }
+  }
   return errors;
 }
 
@@ -146,6 +186,76 @@ function emailOf(value) {
   const carries = (out.html !== undefined && out.html !== "")
     || (out.text !== undefined && out.text !== "");
   return carries ? out : null;
+}
+
+/** The field a mark's `key` is matched against: the setting when it names one, else `URL`. */
+function marksKeyFieldOf(settings) {
+  const field = settings.marksKeyField;
+  return typeof field === "string" && field.trim() !== "" ? field : DEFAULT_MARKS_KEY_FIELD;
+}
+
+/**
+ * One item as the layer hands it on: a CLONE without either marker field, and never a clone the source's
+ * untrusted mark is missing (untrusted-items.js). An item carrying neither marker is handed on as it is.
+ */
+function withoutMapMarkers(item) {
+  if (!isPlainObject(item)) return item;
+  if (!Object.hasOwn(item, MAP_SHAPE_FIELD) && !Object.hasOwn(item, MAP_LABEL_FIELD)) return item;
+  const clone = { ...item };
+  delete clone[MAP_SHAPE_FIELD];
+  delete clone[MAP_LABEL_FIELD];
+  return carryUntrusted(item, clone);
+}
+
+/**
+ * A step's `marks` as the flow may carry them: the carried items with the layer the marks paint.
+ *
+ * Every carried item has any INCOMING marker fields removed first, so the layer is exactly what this
+ * answer names; a matching item then gets `_map_shape` and `_map_label` on a clone, and nothing else
+ * about it changes. Marks never add an item and never alter another field. See the header's A STEP'S
+ * MARKS for what is dropped, capped and counted.
+ *
+ * The block's `run` is its one production caller; it is exported so the transformation itself can be
+ * pinned without an approved step (tests/reports-custom-marks.test.js).
+ *
+ * @param {*[]} carried the items the flow carried INTO this block
+ * @param {*[]} marks the step's own list
+ * @param {string} keyField the item field a mark's `key` is matched against
+ * @returns {{items: object[], notes: {message: string}[]}}
+ */
+export function applyMarks(carried, marks, keyField) {
+  const notes = [];
+  if (marks.length > MAX_MARKS) notes.push({ message: "marks_capped" });
+  const byKey = new Map();
+  let refused = 0;
+  for (const mark of marks.slice(0, MAX_MARKS)) {
+    if (!isPlainObject(mark)) { refused += 1; continue; }
+    const { key, shape, label } = mark;
+    if (typeof key !== "string" || !withinBytes(key, MAX_MARK_KEY_BYTES)) { refused += 1; continue; }
+    if (typeof shape !== "string" || !MARK_SHAPES.includes(shape)) { refused += 1; continue; }
+    if (typeof label !== "string" || !MARK_LABEL_RE.test(label)) { refused += 1; continue; }
+    // A later mark for the same key wins: the layer is one shape and one label per item.
+    byKey.set(key, { shape, label });
+  }
+  if (refused > 0) notes.push({ message: `marks_refused:${refused}` });
+
+  const matched = new Set();
+  const items = [];
+  for (const item of carried) {
+    const base = withoutMapMarkers(item);
+    const key = readItemField(item, keyField);
+    const mark = typeof key === "string" ? byKey.get(key) : undefined;
+    if (mark === undefined) { items.push(base); continue; }
+    matched.add(key);
+    const clone = base === item ? { ...item } : base;
+    clone[MAP_SHAPE_FIELD] = mark.shape;
+    clone[MAP_LABEL_FIELD] = mark.label;
+    items.push(carryUntrusted(item, clone));
+  }
+  let unmatched = 0;
+  for (const key of byKey.keys()) if (!matched.has(key)) unmatched += 1;
+  if (unmatched > 0) notes.push({ message: `marks_unmatched:${unmatched}` });
+  return { items, notes };
 }
 
 /** A string cut to at most `max` utf8 bytes, never in the middle of a character. */
@@ -209,19 +319,31 @@ async function run(ctx, input) {
     return { sourceError: { message } };
   }
   const output = isPlainObject(answer.output) ? answer.output : {};
+  const carried = Array.isArray(input?.items) ? input.items : [];
   const out = {};
+  const notes = [];
   if (output.items !== undefined) {
     if (!Array.isArray(output.items) || !output.items.every(isPlainObject)) throw fail("bad_output");
     out.items = output.items.slice(0, MAX_CUSTOM_ITEMS);
     // A step's own items are marked BEFORE they leave this block: no allow-list in this run is built
     // from their URLs, including one a later block builds (untrusted-items.js).
     markUntrusted(out.items);
+    // Items REPLACE the flow's, so marks would have nothing of the run's to paint: they are ignored.
+    if (output.marks !== undefined) notes.push({ message: "marks_ignored_items_replaced" });
+  } else if (output.marks !== undefined) {
+    // The layer rides on the flow's OWN items, never on a replace: a mark adds no item, and each clone
+    // carries the item's untrusted mark (see the header's A STEP'S MARKS). Marked items are NOT marked
+    // untrusted here: they are the items the flow already carried, and distrusting them would drop every
+    // URL the report's allow-lists (and so its links) rest on.
+    if (!Array.isArray(output.marks)) throw fail("bad_output");
+    const marked = applyMarks(carried, output.marks, marksKeyFieldOf(settings));
+    out.items = marked.items;
+    notes.push(...marked.notes);
   }
   if (output.sections !== undefined) {
     if (!Array.isArray(output.sections)) throw fail("bad_output");
     // Only what the flow carried INTO this block may approve a link: an item this step produced is its
     // own claim about itself, so it is never part of this list.
-    const carried = Array.isArray(input?.items) ? input.items : [];
     out.sections = sanitizeSections(output.sections, carried, ctx.blockId);
   }
   if (output.email !== undefined) {
@@ -229,7 +351,7 @@ async function run(ctx, input) {
     // is not a failed run: the block says so in one advisory note and the run goes on without it.
     const email = emailOf(output.email);
     if (email) out.email = email;
-    else out.warnings = [{ message: "custom_email_invalid" }];
+    else notes.push({ message: "custom_email_invalid" });
   }
   // A step's own state, stored last so nothing above (a bad section throws) can leave a half-answer
   // behind. See the header's A STEP'S OWN STATE for when it is written.
@@ -237,11 +359,12 @@ async function run(ctx, input) {
   const scheduled = ctx.run != null && ctx.run.trigger === "schedule";
   if (output.state !== undefined) {
     if (checkedStateJson(output.state) === null) {
-      out.warnings = [...(out.warnings ?? []), { message: "custom_state_invalid" }];
+      notes.push({ message: "custom_state_invalid" });
     } else if (scheduled && typeof ctx.writeStepState === "function") {
       ctx.writeStepState(output.state);
     }
   }
+  if (notes.length) out.warnings = notes;
   return out;
 }
 

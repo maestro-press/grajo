@@ -92,6 +92,7 @@ names below and nothing else.
 | `cards` | present | `fields`, `maxRows`, `heading` | The items as a list of cards; the first field is the card's bold line. `maxRows` defaults to 200. |
 | `chart` | present | `spec`, `dataFrom: "items"` | A Vega-Lite chart drawn from the run's own items as inline data. The spec is at most 64 KB and may not name `url`, `href` or `datasets`. At most 2000 rows. |
 | `map` | present | `latField`, `lonField`, `labelField` | A static map image with numbered points, at most 200. It has no basemap and no links, and a run with no placeable point adds no map. |
+| `layered_map` | present, source-bearing | `points: {latField, lonField, addressField?}`, `layers`, `attribution` | A static layered map of the pins a `custom` step marked (`output.marks`), at most 300. Each pin's shape is its status (`new`, `cut`, `removed`, `other`) and its fill is its layer's mark; a pin is labelled with its own mark label (`A1`), and its layer is that label's letter (`A`). `layers` maps a letter to your own name for that layer; a letter it does not name is shown by itself. A layer that draws more than one pattern can name each pattern's key line with `styleLabels` (see below). `attribution` is drawn small in the image and repeated as the last key line. The image has a key and a text list of every pin under it, no basemap and no links, and the email copy is a PNG drawn from the same SVG. A pin with no usable label is left out and counted. |
 | `text` | present | `content`, `heading` | Your own words, with `{{count}}`, `{{newCount}}` and `{{date}}` filled in. Every other `{{...}}` stays as written. Links and headings in bot-written text are neutralised. |
 | `ai_commentary` | present, source-bearing | `modelRole` | A short AI summary, at most 400 words, only when the report's AI switch is on. |
 | `annotate` | present, source-bearing | `modelRole` | The same model block, under the same switch. |
@@ -114,6 +115,40 @@ Notes on the table:
   `A-Z a-z 0-9 . : -` written as `_` and two hex digits (an underscore is always such an escape; an id
   past 120 characters is cut and ends in a short digest). A row with no `id` gets no link, and a public
   recipient (comment or view tiers) never gets one.
+
+## Layered maps
+
+A `layered_map` draws a map from the pins your report's own approved step marked; it reads nothing itself,
+but a change to it still needs go-live, because what it draws is the step's. The step answers
+`output.marks: [{key, shape, label}]` (see the `custom` block), and each mark writes two item fields:
+`_map_shape` and `_map_label`.
+
+- `_map_shape` is `new`, `cut`, `removed` or `other` — the pin's shape. Anything else is drawn as `other`.
+- `_map_label` is a layer letter and a pin number, such as `A1`, `B2` or `AB7`. It is the pin's whole
+  text. An item whose label is missing or malformed is not drawn, and the run counts it in
+  `points_dropped:<n>`.
+
+The pins are drawn in layers, one per label letter, in letter order. Each layer gets one mark, in this
+order: hatched, cross-hatched, dashed outline, outline. Name your layers with `layers` —
+`{"layers": {"A": "Still listed", "B": "Price went down"}}` — and each layer's key line reads its mark
+and then your name. The key under the image also names the four shapes, and every drawn pin is listed in
+text as `<label> <shape> <address> (<lat>, <lon>)`, so the map is readable without the picture.
+
+`attribution` is your own credit line: it is drawn small in the image and repeated as the key's last
+line, and it is never translated. A pin's address is listed only when `points.addressField` names the
+item field that carries one.
+
+**One pattern, one name.** A layer drawn in more than one pattern can name each pattern's line in the
+key: `styleLabels` maps one of the four style names (`hatch`, `crosshatch`, `outline`, `dashed`) to your
+own text of 1–120 characters, and that line reads the pattern's word and then your name. A style you do
+not name keeps the layer's own `label`. So a FEMA layer labelled `FEMA 100-year floodplain` whose
+`styleMap` draws the floodway cross-hatched, with `"styleLabels": {"crosshatch": "Floodway"}`, reads
+`hatched: FEMA 100-year floodplain` and `cross-hatched: Floodway` — the cross-hatching means the floodway
+and nothing else. A `styleLabels` key that is not one of the four styles, or a label that is empty or
+past 120 characters, is refused when the recipe is saved.
+
+A run with nothing to draw does not fail: the document carries one line saying the map could not be
+drawn this time, and the run records why.
 
 ## Sites and credentials
 

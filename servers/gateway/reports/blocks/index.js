@@ -24,6 +24,9 @@
  *     `sourceBearing: true`, and their own gates (the report's `ai_commentary` column, and the model the
  *     live seal names) are in the block. `choropleth` reads a boundary set out of the report's own project
  *     folder, so it is `sourceBearing: true` too: what it draws is something the owner approved.
+ *     `layered_map` reads up to eight boundary sets out of that same folder, so it is `sourceBearing: true`
+ *     for the same reason; its pins come from the report's own approved `custom` step (`_map_shape`,
+ *     `_map_label`), which is one of the things it draws rather than a source it adds.
  *   - `custom`: runs the report's own approved step. `sourceBearing: true`.
  *
  * `validate(settings)` answers a list of error tokens (field names, never prose), and `validateRecipe`
@@ -44,6 +47,7 @@ import { aiCommentaryBlock, annotateBlock, modelRoleOfBlock } from "./present/ai
 import { cardsBlock } from "./present/cards.js";
 import { chartBlock } from "./present/chart.js";
 import { choroplethBlock } from "./present/choropleth.js";
+import { layeredMapBlock } from "./present/layered-map.js";
 import { mapBlock } from "./present/map.js";
 import { tableBlock } from "./present/table.js";
 import { textBlock } from "./present/text.js";
@@ -116,6 +120,7 @@ const REGISTERED = [
   cardsBlock,
   chartBlock,
   choroplethBlock,
+  layeredMapBlock,
   mapBlock,
   textBlock,
   ...MODEL_BLOCKS,

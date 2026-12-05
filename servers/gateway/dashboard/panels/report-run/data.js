@@ -18,12 +18,28 @@
  * EVERY ERROR TEXT IS REDACTED HERE, before it leaves this module: `report_runs.error_text` is written by
  * the run engine already redacted, and a stored row is re-checked against this instance's secret values
  * because it is shown on a page.
+ *
+ * THE LAYERED MAP'S SWITCHES ARE BUILT HERE, never in the markup module. A layered map's drawing is two
+ * assets (`layered-map-<blockId>.svg` and `.png`); the switch block is built from the SVG
+ * (`reports/layered-map-inline.js`, which rebuilds it from an allow-list) after its bytes are re-hashed
+ * against the version's own manifest key and the WHOLE manifest is checked against the digest this run's
+ * mail seal signed (`reports/mail-seal.js` `readSealedRun`): `artifact_versions.files_json` is bot-writable,
+ * so a manifest no seal names is never followed. Nothing is read when the Artifacts bundle is not installed,
+ * when the version has no such asset, when the run has no seal (a preview run) or when any check fails:
+ * `layeredMaps` is then null and the page renders exactly as it did before. Asset bytes are read from the
+ * store's own content addresses, never from a path a row names.
  */
+import { createHash } from "node:crypto";
 import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
 import { getSecretValues } from "../../../../shared/secret-values.js";
 import { redactSecrets } from "../../../../shared/redact-secrets.js";
 import { Marked } from "marked";
 import { readItemAnchors } from "../../../reports/item-anchors.js";
+import { loadArtifactsRuntime } from "../../../reports/artifact-bridge.js";
+import { readSealedRun } from "../../../reports/mail-seal.js";
+import {
+  LAYERED_MAP_SVG_ASSET_RE, MAX_INLINE_MAPS, MAX_INLINE_SVG_BYTES, buildLayeredMapBlock,
+} from "../../../reports/layered-map-inline.js";
 
 /**
  * The lexer the artifact renderer reads a report document with (`{gfm: true, breaks: true}`, the same
@@ -163,15 +179,136 @@ function errorLine(run, secrets) {
   return flat || null;
 }
 
+/** A manifest key: the blob store's content address, `sha256/<hex>` (as `reports/email/map-image.js` reads it). */
+const MANIFEST_KEY_RE = /^sha256\/([0-9a-f]{64})$/;
+
+/** A sha256 digest, lower-case hex, as `mail-seal.js` seals one. */
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+/**
+ * The `files_json` digest this run's own mail seal signed for exactly this artifact version, or null.
+ *
+ * THE ROW IS NOT THE AUTHORITY. `artifact_versions.files_json` names the blob keys a version's assets live
+ * at, and a contained bot has crow.db read-write, so a manifest read straight from the row could point a
+ * page at drawings the run never wrote. The run engine signs the digest of the exact manifest its own
+ * artifact write returned (`mail-seal.js`, `report:mail`), together with the version it names; a manifest
+ * that still hashes to that digest, in the version the seal names, is the run's own.
+ *
+ * Never throws: no seal (a preview run, or a run from before the seal existed), an unreadable one, a seal
+ * for another artifact version and a key that cannot be loaded all answer null — "no switches", never a
+ * failed page.
+ *
+ * @param {object} db a libsql-shaped client
+ * @param {{reportId?: string, runId?: string, artifactId?: string, n?: number}} input
+ * @returns {Promise<string|null>}
+ */
+async function sealedFilesDigest(db, { reportId = "", runId = "", artifactId = "", n = 0 } = {}) {
+  if (typeof reportId !== "string" || !reportId) return null;
+  if (typeof runId !== "string" || !runId) return null;
+  try {
+    const sealed = await readSealedRun(db, { reportId, runId });
+    if (!sealed.ok) return null;
+    const fields = sealed.fields;
+    // The seal is bound to ONE version: a manifest of another version is not this run's.
+    if (fields.artifactId !== artifactId || fields.n !== n) return null;
+    return SHA256_HEX_RE.test(String(fields.filesSha256 ?? "")) ? fields.filesSha256 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The layer-switch blocks a version's own manifest allows, or null when there are none.
+ *
+ * Each `layered-map-<blockId>.svg` entry is a candidate, and the block is built only when every rule
+ * holds: the RUN SEALED THIS MANIFEST (`sealedFilesDigest`), the entry names a content address, the stored
+ * bytes hash to that key, the SVG is inside the block's own budget, and `rebuildLayeredSvg` in
+ * `reports/layered-map-inline.js` accepts every byte of it (which is what makes the drawing safe to inline
+ * at all, `<style>` included). A blob that cannot be read, an artifacts runtime that cannot be loaded and a
+ * malformed manifest are all "no switches", never a failed page.
+ *
+ * @param {object} db a libsql-shaped client
+ * @param {{artifacts?: object}} deps the artifacts runtime seam (`{artifacts}` in a test)
+ * @param {{artifactId?: string, n?: number, lang?: string, markdown?: string, reportId?: string,
+ *   runId?: string}} input the run's version and the run itself; when the document names no layered map at
+ *   all, or the run sealed no manifest for this version, nothing is read
+ * @returns {Promise<Map<string, string>|null>} `<blockId>` → switch block
+ */
+export async function loadLayeredMapBlocks(db, deps = {}, {
+  artifactId = "", n = 0, lang = "en", markdown = null, reportId = "", runId = "",
+} = {}) {
+  if (typeof artifactId !== "string" || !artifactId || !Number.isInteger(n) || n < 1) return null;
+  // A document that names no layered map needs no blob read: the switch block has nothing to replace.
+  if (typeof markdown === "string" && !markdown.includes("layered-map-")) return null;
+  // The manifest this version is allowed to be read by: the one the run SEALED, never the row's word.
+  const sealedFiles = await sealedFilesDigest(db, { reportId, runId, artifactId, n });
+  if (sealedFiles == null) return null;
+  const given = deps != null && typeof deps === "object" ? deps : {};
+  let runtime;
+  try {
+    runtime = await loadArtifactsRuntime({ ...given, db });
+  } catch {
+    return null;
+  }
+  const store = runtime == null ? null : runtime.store;
+  const blobs = runtime == null ? null : runtime.blobs;
+  if (!store || typeof store.getVersion !== "function" || !blobs || typeof blobs.get !== "function") {
+    return null;
+  }
+  let row;
+  try {
+    row = await store.getVersion(db, artifactId, n);
+  } catch {
+    return null;
+  }
+  if (!row || typeof row.files_json !== "string") return null;
+  // The exact manifest text the seal signed, and nothing else: a bot can rewrite this row.
+  if (createHash("sha256").update(row.files_json, "utf8").digest("hex") !== sealedFiles) return null;
+  let files;
+  try {
+    files = JSON.parse(row.files_json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(files)) return null;
+
+  const maps = new Map();
+  for (const file of files) {
+    if (maps.size >= MAX_INLINE_MAPS) break;
+    if (file == null || typeof file.path !== "string" || typeof file.key !== "string") continue;
+    const asset = LAYERED_MAP_SVG_ASSET_RE.exec(file.path);
+    if (!asset) continue;
+    const id = asset[1];
+    if (maps.has(id)) continue;
+    if (!MANIFEST_KEY_RE.test(file.key)) continue;
+    let body;
+    try {
+      body = await blobs.get(file.key);
+    } catch {
+      continue;
+    }
+    if (!(body instanceof Uint8Array) || body.length === 0 || body.length > MAX_INLINE_SVG_BYTES) continue;
+    const bytes = Buffer.from(body);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    if (`sha256/${digest}` !== file.key) continue;
+    const block = buildLayeredMapBlock({ svg: bytes.toString("utf8"), id, lang });
+    if (block) maps.set(id, block);
+  }
+  return maps.size ? maps : null;
+}
+
 /**
  * Everything the run view shows, or null when the path does not name a run this instance has.
  *
  * @param {object} db a libsql-shaped client
- * @param {{slug?: string, reportId?: string, runId?: string}} path the route's own segments
+ * @param {{slug?: string, reportId?: string, runId?: string, lang?: string, deps?: object}} path the
+ *   route's own segments, the page's language and the artifacts runtime seam
  * @returns {Promise<null|{project: object, report: object, run: object, version: object|null,
  *   links: string[], moreLinks: number}>}
  */
-export async function loadReportRun(db, { slug = "", reportId = "", runId = "" } = {}) {
+export async function loadReportRun(db, {
+  slug = "", reportId = "", runId = "", lang = "en", deps = {},
+} = {}) {
   const project = await projectFor(db, slug);
   if (!project) return null;
   if (!reportId || !runId) return null;
@@ -209,6 +346,12 @@ export async function loadReportRun(db, { slug = "", reportId = "", runId = "" }
       n: Number.isInteger(n) ? n : null,
       markdown: source == null ? null : source.markdown,
       itemAnchors: source == null ? [] : source.itemAnchors,
+      // The layer switches the version's own assets allow, or null (the page's inert `<img>` stays).
+      layeredMaps: source == null
+        ? null
+        : await loadLayeredMapBlocks(db, deps, {
+          artifactId, n, lang, markdown: source.markdown, reportId: text(report.id), runId: text(run.id),
+        }),
     };
   }
 

@@ -47,7 +47,7 @@ export default {
   category: "tools",
   hidden: true,
 
-  async handler(req, res, { db, layout, ownerCheck = isLocalPasswordSessionOn }) {
+  async handler(req, res, { db, layout, lang = "en", deps = {}, ownerCheck = isLocalPasswordSessionOn }) {
     res.set("Cache-Control", "no-store");
     if ((await ownerCheck(db, req)) !== true) {
       res.status(404).type("text").send("Not found");
@@ -58,6 +58,8 @@ export default {
       slug: segment(params.slug),
       reportId: segment(params.id),
       runId: segment(params.runId),
+      lang,
+      deps,
     });
     if (!view) {
       res.status(404);

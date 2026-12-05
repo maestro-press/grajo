@@ -15,10 +15,14 @@
  * A row whose item carries an `id` is listed in the section's `anchors` (item-anchors.js), labelled by its
  * first column; the markdown itself is unchanged.
  *
+ * A column naming one of the layered map's own marker fields (`_map_shape`, `_map_label`) is never
+ * shown: the markers are the map's, not the run's data, whatever a bot-authored recipe asks for
+ * (`isMapMarkerField`, document.js). A table left with no column to show adds no section at all.
+ *
  * The block only arranges data the run already has: it reads nothing, so it is not source-bearing and a
  * failure is a warning, never a failed run.
  */
-import { cellMarkdown, escapeRecipeText, readItemField } from "../../document.js";
+import { cellMarkdown, escapeRecipeText, isMapMarkerField, readItemField } from "../../document.js";
 import { anchorsOfRows } from "../../item-anchors.js";
 
 /** How many rows a table shows when its settings name no `maxRows`. */
@@ -55,10 +59,12 @@ export function moreLine(hidden) {
 
 function run(ctx, input) {
   const settings = isPlainObject(ctx.block?.settings) ? ctx.block.settings : {};
-  const columns = isFieldList(settings.columns) ? settings.columns : [];
+  const columns = (isFieldList(settings.columns) ? settings.columns : [])
+    .filter((column) => !isMapMarkerField(column));
   const maxRows = rowCap(settings);
   const items = Array.isArray(input?.items) ? input.items : [];
   const sections = Array.isArray(input?.sections) ? input.sections : [];
+  if (!columns.length) return { items, sections };
   const shown = items.slice(0, maxRows);
 
   const lines = [];

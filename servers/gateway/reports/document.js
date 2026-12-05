@@ -379,6 +379,31 @@ export function newCountOf(items) {
   return items.filter((item) => isPlainObject(item) && item._diff === "new").length;
 }
 
+/**
+ * The layered map's own marker fields on an item: the layer shape a pin is drawn as, and the pin's label.
+ *
+ * A custom step writes them (`blocks/custom.js`, from its `output.marks`) and the map block draws them,
+ * and they are the MAP's, not the run's data: a `table` or `cards` block never shows one as a column or a
+ * card field, whatever a bot-authored recipe names (`isMapMarkerField` is the one test both use).
+ */
+export const MAP_MARKER_PREFIX = "_map_";
+export const MAP_SHAPE_FIELD = "_map_shape";
+export const MAP_LABEL_FIELD = "_map_label";
+
+/**
+ * Is this an item field name the layered map reserves?
+ *
+ * A field name that merely CONTAINS the prefix — the item's own key reached by a dotted path such as
+ * `attributes._map_shape` — is the item's own field and is not one of these: only a name that STARTS
+ * with it is reserved.
+ *
+ * @param {*} name
+ * @returns {boolean}
+ */
+export function isMapMarkerField(name) {
+  return typeof name === "string" && name.startsWith(MAP_MARKER_PREFIX);
+}
+
 /** Is this run one the engine recorded as late? The run row stores 1, the mapped row either. */
 function isLateRun(run) {
   if (run == null) return false;

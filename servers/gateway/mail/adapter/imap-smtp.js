@@ -458,6 +458,26 @@ function contentBytes(content) {
 }
 
 /**
+ * One attachment as nodemailer takes it: its bytes, its filename, its media type, and — for the ONE
+ * inline picture part a report mail may carry — the `cid` the html refers to and the `inline`
+ * disposition. Only a validated attachment carries those two keys, so nodemailer builds a
+ * `multipart/related` message only for a message `validateOutgoing` admitted with the caller's own
+ * `inlineImage` option.
+ */
+function smtpAttachment(attachment) {
+  const part = {
+    filename: attachment.filename,
+    contentType: attachment.contentType,
+    content: contentBytes(attachment.content),
+  };
+  if (attachment.cid) {
+    part.cid = attachment.cid;
+    if (attachment.contentDisposition) part.contentDisposition = attachment.contentDisposition;
+  }
+  return part;
+}
+
+/**
  * The message handed to nodemailer, built from `validateOutgoing`'s output field by field. Every key
  * below is one of those fields, plus the adapter's own `messageId` and the send's deadline `signal`;
  * there is no way for a header map, a recipient list off the headers, or any other transport option to
@@ -480,11 +500,7 @@ function smtpMessage(outgoing, messageId, signal) {
   if (outgoing.inReplyTo) message.inReplyTo = outgoing.inReplyTo;
   if (outgoing.references.length) message.references = [...outgoing.references];
   if (outgoing.attachments.length) {
-    message.attachments = outgoing.attachments.map((attachment) => ({
-      filename: attachment.filename,
-      contentType: attachment.contentType,
-      content: contentBytes(attachment.content),
-    }));
+    message.attachments = outgoing.attachments.map(smtpAttachment);
   }
   return message;
 }
@@ -1392,10 +1408,12 @@ export function createImapSmtpAdapter(options = {}) {
    * `transporter.close()` below only releases the transport's own listeners.
    *
    * @param {OutgoingMessage} message
+   * @param {{inlineImage?: boolean}} [options] `inlineImage: true` is the one inline picture part's own
+   *   option (`validateOutgoing`), set by the report delivery path's send door and by nothing else
    * @returns {Promise<AdapterSendResult>}
    */
-  async function send(message) {
-    const outgoing = validateOutgoing(message);
+  async function send(message, options = {}) {
+    const outgoing = validateOutgoing(message, { inlineImage: options != null && options.inlineImage === true });
     const endpoint = endpointFor(account, "smtp");
     const messageId = outgoing.messageId ?? messageIdFor(outgoing.from.address);
     const deadline = AbortSignal.timeout(timeouts.sendMs);

@@ -40,6 +40,20 @@ export const FALLBACK_SUBJECT = "This report";
  */
 export const EMAIL_LINK_REMOVED = "[link removed]";
 
+/**
+ * The words that stand in for the report's map picture in a mail that cannot show it: the plain-text half
+ * carries this line where the html half carries the picture, and nothing else. Both columns ship complete
+ * (`MAP_IMAGE_COPY`), the shape `recipient-copy.js` and the layered map block's own table use; the mail
+ * writes the `en` column today, because no report mail carries a language field yet.
+ */
+export const MAP_IMAGE_COPY = Object.freeze({
+  en: Object.freeze({ map_line: "Map: open the report to see it." }),
+  es: Object.freeze({ map_line: "Mapa: abre el informe para verlo." }),
+});
+
+/** The one line the plain-text half of a mail with the map picture carries. */
+export const MAP_IMAGE_LINE = MAP_IMAGE_COPY.en.map_line;
+
 /* ------------------------------------------------------------------- owner notices */
 
 /**

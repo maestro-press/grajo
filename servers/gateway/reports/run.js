@@ -51,9 +51,12 @@
  *     block reaches `custom-step.js`. Warnings are recorded beside the source errors and NEVER as one
  *     (a shape block's own trouble, a model block's `ai_fallback`): the status rule below is about source
  *     errors, so an advisory note fails no run.
- *   - `deliver(db, {report, run, live, status, artifactVersion, result})`: required for `schedule` and
- *     `manual`. `result` is what `runBlocks` answered (`document`, `allowedLinks`, a custom step's own
- *     `email`), so the outgoing step builds the mail from the run's own content and not from a re-read.
+ *   - `deliver(db, {report, run, live, status, artifactVersion, result, filesJson})`: required for
+ *     `schedule` and `manual`. `result` is what `runBlocks` answered (`document`, `allowedLinks`, a custom
+ *     step's own `email`), so the outgoing step builds the mail from the run's own content and not from a
+ *     re-read. `filesJson` is the exact version manifest the artifacts store returned from its own
+ *     INSERT (the same text this run's mail seal covers), which is what the mail's one inline map picture
+ *     is verified against.
  *   - `writeVersion(db, {report, run, live, result})` -> `{artifactVersion, warnings?}`: optional; absent,
  *     the run keeps no artifact version. A `warnings` list is the version write's own advisory note (a
  *     chart that could not be drawn, so the version keeps its charts as code) and is recorded beside the
@@ -767,7 +770,11 @@ async function runClaimed(db, d, runId, processRunId, expected) {
     }
     try {
       await d.deliver(db, {
-        report, run: finished, live, status, artifactVersion, result, ...(sealed ? {} : { sealFailed: true }),
+        report, run: finished, live, status, artifactVersion, result,
+        // The version's manifest, as the artifacts store returned it from its own INSERT (never a re-read
+        // of the row): the mail's map picture is checked against it, and the mail seal covers the same text.
+        filesJson: artifactVersion != null && typeof written?.filesJson === "string" ? written.filesJson : null,
+        ...(sealed ? {} : { sealFailed: true }),
       });
     } catch (err) {
       deliveryThrew = true;

@@ -23,6 +23,17 @@
  * the default body, so an empty template can never empty the email. A FAILED run's body is the honest
  * line and nothing else, so neither the override nor the document replaces it there.
  *
+ * THE MAP PICTURE. A mail that carries the document may carry one inline image (`image: {cid, alt}`,
+ * approved by `reports/email/map-image.js`). It is written HERE, after the body has been sanitised and
+ * before the footer, as `<p><img src="cid:…" alt="…" width="640"></p>` — after sanitising because the
+ * sanitiser keeps no `cid:` source and no `alt`, and before the footer because the footer is Crow's own
+ * and stays last. The picture goes only where the document itself goes (a run in `email_full` or `both`
+ * mode that did not fail and left a body): a failed run, an `email_link` mail and a private-only mail
+ * carry no picture, and the caller then adds no MIME part for one. The plain-text half carries one fixed
+ * line in its place (`MAP_IMAGE_LINE`), on its own, after the body and before the footer; both are Crow's
+ * own words, so neither is judged as body text. A cid that is not exactly the report shape
+ * (`INLINE_IMAGE_CID_RE`) is no image at all.
+ *
  * THE FOOTER IS ADDED AFTER SANITISING and is never removable: "Open this report: <link>", on its own
  * line, then the one comment line the recipient's tier earns. The link is Crow's own, made for this one
  * recipient, so it is written into the footer directly and is not run through the link judge. That is
@@ -49,12 +60,14 @@ import {
   FALLBACK_SUBJECT,
   ITEMS_IN_RUN_HEADING,
   LINK_MODE_OK_LINE,
+  MAP_IMAGE_LINE,
   OPEN_IN_DASHBOARD_LINE,
   OPEN_REPORT_PREFIX,
   REPLY_TO_COMMENT_LINE,
   RUN_FAILED_FALLBACK_LINE,
   moreItemsLine,
 } from "./copy.js";
+import { INLINE_IMAGE_CID_RE } from "../../mail/adapter/interface.js";
 import { itemAnchorToken, readItemAnchors } from "../item-anchors.js";
 import { neutralizeTextRuns, sanitizeOutgoing } from "./sanitize-outgoing.js";
 
@@ -280,6 +293,28 @@ function footerText(link, tier) {
   return lines.join("\n");
 }
 
+/** The width the inline map picture is drawn at in a mail: the block's own 640 px rendering width. */
+export const MAP_IMAGE_WIDTH = 640;
+
+/**
+ * The one paragraph a mail's map picture is: the `cid:` the send door's inline part answers to, and the
+ * map's own title as its alt text. Written after `sanitizeOutgoing` (which keeps no `cid:` source and no
+ * `alt` at all), so the cid is checked first and the alt is escaped here.
+ */
+function mapImageHtml(cid, alt) {
+  return `<p><img src="cid:${cid}" alt="${escapeHtml(alt)}" width="${MAP_IMAGE_WIDTH}"></p>`;
+}
+
+/**
+ * The map picture this mail may carry, as `{cid, alt}`, or null when it carries none: a cid that is not
+ * exactly the report shape is no picture, and `alt` is one line (the map's own title, or nothing).
+ */
+function placedImage(image) {
+  if (image == null || typeof image !== "object") return null;
+  const cid = typeof image.cid === "string" && INLINE_IMAGE_CID_RE.test(image.cid) ? image.cid : "";
+  return cid ? { cid, alt: oneLine(image.alt) } : null;
+}
+
 /**
  * Build one report email.
  *
@@ -298,6 +333,9 @@ function footerText(link, tier) {
  * @param {{anchor: string, label: string}[]} [input.itemAnchors] the run's item anchors; listed as per-item
  *   links ONLY for a tier `c` reader (the owner's own dashboard run page) and a mail that carries the
  *   document. A public tier (`a`, `b`) never gets them: the anchor targets a page only the owner can open
+ * @param {{cid: string, alt?: string}|null} [input.image] the one inline map picture the mail may carry
+ *   (`reports/email/map-image.js`): written after the body, before the footer, and only on a mail that
+ *   carries the document. The caller adds the matching MIME part, and adds none when this is null
  * @returns {{subject: string, html: string, text: string}}
  * @throws {Error} `bad_input` when the link is empty (on a run that did not fail) or the delivery mode is
  *   not one this layout builds
@@ -307,7 +345,7 @@ export function defaultLayout(input) {
   const {
     report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [],
     override = null, private: privateOnly = false, privateItems = [], dashboardUnset = false,
-    itemAnchors = [],
+    itemAnchors = [], image = null,
   } = given;
   const status = run != null && typeof run.status === "string" ? run.status : "";
   const url = typeof link === "string" ? link.trim() : "";
@@ -360,6 +398,16 @@ export function defaultLayout(input) {
   // body half was, its text goes through the one rule; the footer lines below are Crow's own and are never
   // judged.
   bodyText = neutralizeTextRuns(bodyText, allowedLinks);
+  // The map picture, on a mail that carries the document and nowhere else: the image paragraph after the
+  // body (it is Crow's own, so it goes on after the body was judged, like the footer) and the one fixed
+  // line in its place in the text half. A failed run, an email_link mail, a private-only mail and a mail
+  // with no document body never carry either.
+  const picture = withDocument && !failed && markdown ? placedImage(image) : null;
+  if (picture) {
+    const figure = mapImageHtml(picture.cid, picture.alt);
+    bodyHtml = bodyHtml ? `${bodyHtml}\n${figure}` : figure;
+    bodyText = bodyText ? `${bodyText}\n\n${MAP_IMAGE_LINE}` : MAP_IMAGE_LINE;
+  }
   // The footer goes on after the body is sanitised, so nothing in the body can drop it or pass for it.
   // A linkless failed-run mail has no footer at all: no link line, and no comment line pointing at a page
   // that does not exist.

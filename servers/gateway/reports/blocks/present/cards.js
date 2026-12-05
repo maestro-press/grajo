@@ -11,8 +11,11 @@
  *
  * A card whose item carries an `id` is listed in the section's `anchors` (item-anchors.js), labelled by its
  * first field; the markdown itself is unchanged.
+ *
+ * A field naming one of the layered map's own marker fields (`_map_shape`, `_map_label`) is never shown,
+ * as in the table (`isMapMarkerField`, document.js). Cards left with no field to show add no section.
  */
-import { cellMarkdown, escapeRecipeText, readItemField } from "../../document.js";
+import { cellMarkdown, escapeRecipeText, isMapMarkerField, readItemField } from "../../document.js";
 import { anchorsOfRows } from "../../item-anchors.js";
 import { DEFAULT_MAX_ROWS, moreLine } from "./table.js";
 
@@ -37,12 +40,14 @@ function validate(settings) {
 
 function run(ctx, input) {
   const settings = isPlainObject(ctx.block?.settings) ? ctx.block.settings : {};
-  const fields = isFieldList(settings.fields) ? settings.fields : [];
+  const fields = (isFieldList(settings.fields) ? settings.fields : [])
+    .filter((field) => !isMapMarkerField(field));
   const maxRows = Number.isInteger(settings.maxRows) && settings.maxRows > 0
     ? settings.maxRows
     : DEFAULT_MAX_ROWS;
   const items = Array.isArray(input?.items) ? input.items : [];
   const sections = Array.isArray(input?.sections) ? input.sections : [];
+  if (!fields.length) return { items, sections };
   const shown = items.slice(0, maxRows);
 
   const lines = [];

@@ -10,12 +10,24 @@
  * carries (a target that is in `report_versions.allowed_links_json`, in document order) are listed
  * under the frame, on the page itself.
  *
+ * THE LAYERED MAP GETS ITS SWITCHES: a run's layered map writes a PNG (what a mail shows) and an SVG
+ * beside it. The document's `![…](layered-map-<blockId>.png)` image line is marked BEFORE the owner
+ * renderer sees it, because that renderer refuses a version-relative image and leaves only its alt text.
+ * The marked paragraph is replaced by the switch block `reports/layered-map-inline.js` built from that SVG
+ * (one CSS-only checkbox per layer, the layer's own label read out of the drawing), because the PNG cannot
+ * toggle a layer and this frame carries no script. The blocks arrive already built (`loadReportRun`'s
+ * `layeredMaps`) only when the run's own mail seal named the version's manifest and every byte of the SVG
+ * passed `reports/layered-map-inline.js`'s allow-list rebuild at load time, so this module never reads an
+ * asset and never trusts one: a version with no such map, or one that did not pass, renders exactly as it
+ * did before.
+ *
  * Every value that came from a row goes through `escapeHtml`, the document included: the whole srcdoc is
  * written as one escaped attribute value.
  */
 import sanitizeHtml from "sanitize-html";
 import { renderMarkdown } from "../../../../blog/renderer.js";
 import { escapeHtml } from "../../shared/components.js";
+import { applyLayeredMapTokens, markLayeredMapMarkdown } from "../../../reports/layered-map-inline.js";
 import {
   BACK_TO_PROJECT_LINE, ITEMS_IN_RUN_HEADING, LINKS_IN_RUN_HEADING, RUN_FRAME_TITLE, RUN_VIEW_MISSING_LINE,
   VERSION_NOT_AVAILABLE_LINE, moreLinksLine, runStatusLine, versionLine,
@@ -64,16 +76,27 @@ pre{overflow-x:auto;padding:.75rem;background:#f4f4f6;border-radius:6px}code{fon
 table{border-collapse:collapse}th,td{border:1px solid #d5d5dc;padding:.35rem .5rem;text-align:left}`;
 
 /**
- * One artifact version's markdown as the frame's document: rendered by the owner renderer, then every
- * href stripped, then wrapped in the CSP meta and the frame's own style.
+ * One artifact version's markdown as the frame's document: the layered map's image lines marked, the rest
+ * rendered by the owner renderer, then every href stripped, then the switch blocks put back, then wrapped
+ * in the CSP meta and the frame's own style.
+ *
+ * `layeredMaps` is a `Map` of `<blockId>` to an already-built switch block (`loadReportRun` builds them
+ * from the assets of a manifest the run's own mail seal named, each byte-checked and rebuilt under
+ * `reports/layered-map-inline.js`'s allow-list). The block goes in
+ * after the sanitizer because it is this repo's own markup (`style`, `svg`, `input`, `label`), and only in
+ * place of a token paragraph the same module wrote (see `markLayeredMapMarkdown`).
  *
  * @param {string} markdown
+ * @param {{layeredMaps?: Map<string, string>|null}} [options]
  * @returns {string} the srcdoc's HTML (not yet escaped for the attribute)
  */
-export function frameDocument(markdown) {
-  const rendered = renderMarkdown(typeof markdown === "string" ? markdown : "");
+export function frameDocument(markdown, { layeredMaps = null } = {}) {
+  const maps = layeredMaps instanceof Map ? layeredMaps : new Map();
+  const marked = markLayeredMapMarkdown(typeof markdown === "string" ? markdown : "", maps);
+  const rendered = renderMarkdown(marked.markdown);
   const inert = sanitizeHtml(rendered, { allowedTags: FRAME_TAGS, allowedAttributes: FRAME_ATTRS });
-  return `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}"><style>${FRAME_STYLE}</style>${inert}`;
+  const withMaps = applyLayeredMapTokens(inert, marked.slots);
+  return `<meta http-equiv="Content-Security-Policy" content="${FRAME_CSP}"><style>${FRAME_STYLE}</style>${withMaps}`;
 }
 
 /** The page's own style. */
@@ -141,7 +164,7 @@ function versionBlock(view) {
   const line = view.version.n == null ? "" : `<p class="rr-version">${escapeHtml(versionLine(view.version.n))}</p>`;
   const body = view.version.markdown == null
     ? `<p class="rr-line">${escapeHtml(VERSION_NOT_AVAILABLE_LINE)}</p>`
-    : `<iframe class="rr-frame" title="${escapeHtml(RUN_FRAME_TITLE)}" sandbox="${FRAME_SANDBOX}" srcdoc="${escapeHtml(frameDocument(view.version.markdown))}"></iframe>`;
+    : `<iframe class="rr-frame" title="${escapeHtml(RUN_FRAME_TITLE)}" sandbox="${FRAME_SANDBOX}" srcdoc="${escapeHtml(frameDocument(view.version.markdown, { layeredMaps: view.version.layeredMaps }))}"></iframe>`;
   return line + itemsSection(view) + body;
 }
 

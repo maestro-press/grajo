@@ -60,6 +60,15 @@
  * text). A fresh Message-ID of 128 random bits under the sender's own domain is made here and stored,
  * so a later matching pass can look for either it or the id the provider reports.
  *
+ * THE ONE INLINE PICTURE. `inlineImage` is the report email's map drawing (`reports/email/map-image.js`
+ * approved the bytes against the version's manifest): `{cid, png}`, with the cid exactly
+ * `INLINE_IMAGE_CID_RE` and the bytes a PNG under 300 KB. It becomes ONE attachment — `map.png`,
+ * `image/png`, `cid`, `contentDisposition: "inline"` — and this door is the one caller in Crow that
+ * passes `validateOutgoing`'s `inlineImage` option (and the adapters' own), which is what makes those two
+ * attachment fields legal at all: every other path keeps today's attachment keys and refuses them. The
+ * bytes are checked for the PNG magic before the claim, because `validateOutgoing` judges the shape of
+ * the part and not which picture is worth mailing.
+ *
  * Nothing here writes prose a person reads: `reason` is one of `SEND_REASONS`, and it is redacted
  * before it is stored. Adapter error text (which can quote a server reply or a username) is never read.
  */
@@ -67,7 +76,7 @@ import { randomBytes } from "node:crypto";
 import { MailError, toMailError } from "./errors.js";
 import { getAccount } from "./store/accounts.js";
 import { makeIsClaimedElsewhere } from "./claims.js";
-import { validateOutgoing } from "./adapter/interface.js";
+import { validateOutgoing, INLINE_IMAGE_CID_RE } from "./adapter/interface.js";
 import { claimEmailSlot, dayInTz, getCaps, getUsage } from "../reports/caps.js";
 import { isLive, verifyRecipient } from "../reports/approvals.js";
 import { getReport } from "../reports/store.js";
@@ -106,7 +115,9 @@ export const SEND_REASONS = Object.freeze([
 /** The only keys a caller may pass. Anything else is a caller trying to name its own message. */
 // `fromName` is the run's own title (the in-memory one on a first send, the sealed one on a resend):
 // the door never reads `reports.title` for the From name, because a contained bot can rewrite that row.
-const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers", "fromName"]);
+// `inlineImage` is the report email's one map picture (`{cid, png}`), and the one thing in Crow that makes
+// the adapter's `cid`/`contentDisposition` fields legal (see THE ONE INLINE PICTURE).
+const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers", "fromName", "inlineImage"]);
 
 /** The only headers a report mail may carry: the two a reply needs. */
 const HEADER_KEYS = new Set(["inReplyTo", "references"]);
@@ -139,6 +150,16 @@ const DISPLAY_NAME_MAX = 80;
 
 /** C0 controls, DEL, C1 controls and the Unicode line and paragraph separators. */
 const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029]+/g;
+
+/** The most bytes the one inline picture may carry: the plan's 300 KB, the block's own rendering cap. */
+export const INLINE_IMAGE_MAX_BYTES = 300_000;
+
+/** The eight bytes every PNG starts with: the door checks the picture itself, not only its part. */
+const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/** The one media type the inline part declares, and the one filename it carries. */
+const INLINE_IMAGE_TYPE = "image/png";
+const INLINE_IMAGE_FILENAME = "map.png";
 
 /** An account status that means its own credential cannot send right now. */
 const UNUSABLE_ACCOUNT_STATUSES = Object.freeze(["claimed_elsewhere", "auth_failed"]);
@@ -295,6 +316,34 @@ function displayNameFor(name) {
   return flat.length > DISPLAY_NAME_MAX ? flat.slice(0, DISPLAY_NAME_MAX) : flat;
 }
 
+/**
+ * The one inline picture a report mail may carry, or null. `{cid, png}` and nothing else: the cid in the
+ * one report shape, the bytes a PNG (`Uint8Array`) at most 300 KB long. A key other than those two, a cid
+ * of another shape, no bytes or bytes that are not a PNG is `bad_input`, before the row is even read:
+ * this is the CALLER's mistake, not the recipient's.
+ *
+ * @param {unknown} value
+ * @returns {{cid: string, png: Buffer}|null}
+ * @throws {Error} `bad_input`
+ */
+function inlineImageOf(value) {
+  if (value == null) return null;
+  if (typeof value !== "object" || Array.isArray(value)) throw fail("bad_input", "inlineImage");
+  for (const key of Object.keys(value)) {
+    if (key !== "cid" && key !== "png") throw fail("bad_input", "inlineImage");
+  }
+  if (typeof value.cid !== "string" || !INLINE_IMAGE_CID_RE.test(value.cid)) {
+    throw fail("bad_input", "inlineImage");
+  }
+  if (!(value.png instanceof Uint8Array)) throw fail("bad_input", "inlineImage");
+  const png = Buffer.from(value.png.buffer, value.png.byteOffset, value.png.byteLength);
+  if (!png.length || png.length > INLINE_IMAGE_MAX_BYTES) throw fail("bad_input", "inlineImage");
+  if (png.length < PNG_MAGIC.length || !png.subarray(0, PNG_MAGIC.length).equals(PNG_MAGIC)) {
+    throw fail("bad_input", "inlineImage");
+  }
+  return { cid: value.cid, png };
+}
+
 /** The headers the caller passed, refused unless both keys and their shapes are the two allowed. */
 function headersOf(input) {
   const headers = input == null ? null : input;
@@ -313,9 +362,12 @@ function headersOf(input) {
  * @param {object} deps the seam: `adapterFor` (required), `approvals`, `isClaimedElsewhere`, `getRun`,
  *   `getSecrets`, `now`, `localInstanceId`
  * @param {{sendId: string, subject: string, html?: string|null, text?: string|null, fromName?: string|null,
+ *   inlineImage?: {cid: string, png: Buffer|Uint8Array}|null,
  *   headers?: {inReplyTo?: string|null, references?: string[]|null}}} input `fromName` is the run's own
  *   title for the From display name (cleaned here: control characters out, one line, bounded); a
- *   missing one sends with no display name. The door never reads `reports.title` for it
+ *   missing one sends with no display name. The door never reads `reports.title` for it. `inlineImage`
+ *   is the one inline map picture (`{cid, png}`, at most 300 KB, PNG magic checked here), which becomes
+ *   one `multipart/related` part for the html's own `cid:` reference
  * @returns {Promise<{status: string, messageId?: string|null, reason?: string}>}
  * @throws {Error} `bad_input` for an unknown key, a bad `headers` shape or a missing `sendId`
  */
@@ -328,6 +380,7 @@ export async function sendReportMail(db, deps, input) {
   }
   if (typeof input.sendId !== "string" || !input.sendId) throw fail("bad_input", "sendId");
   const headers = headersOf(input.headers);
+  const inlineImage = inlineImageOf(input.inlineImage);
 
   const d = resolveDeps(db, deps);
   const now = Number(d.now());
@@ -436,6 +489,16 @@ export async function sendReportMail(db, deps, input) {
   /* ---- the message, built from the row and nothing a caller said about its addresses. */
   const messageId = `<${randomBytes(16).toString("hex")}@${domainOf(account.address)}>`;
   const subject = text(input.subject).slice(0, SUBJECT_MAX);
+  // The one inline picture: ONE attachment, `cid` and `inline`, which only this door's own `inlineImage`
+  // option makes legal in `validateOutgoing` and again in the adapter's own read of the message.
+  const attachments = inlineImage == null ? [] : [{
+    filename: INLINE_IMAGE_FILENAME,
+    contentType: INLINE_IMAGE_TYPE,
+    content: inlineImage.png,
+    cid: inlineImage.cid,
+    contentDisposition: "inline",
+  }];
+  const inlineOption = { inlineImage: inlineImage != null };
   let message;
   try {
     message = validateOutgoing({
@@ -447,7 +510,8 @@ export async function sendReportMail(db, deps, input) {
       inReplyTo: headers.inReplyTo,
       references: headers.references,
       messageId,
-    });
+      ...(attachments.length ? { attachments } : {}),
+    }, inlineOption);
   } catch (err) {
     const mailError = toMailError(err);
     const reason = redacted(FAILED_OUTCOMES[mailError.code] ?? "bad_input", d);
@@ -457,7 +521,7 @@ export async function sendReportMail(db, deps, input) {
 
   /* ---- the one way to an adapter, and the outcome mapping copied from the send service. */
   try {
-    const result = await d.adapterFor(account, (adapter) => adapter.send(message));
+    const result = await d.adapterFor(account, (adapter) => adapter.send(message, inlineOption));
     const accepted = Array.isArray(result?.accepted) ? result.accepted : null;
     if (accepted !== null && accepted.length === 0) {
       const reason = redacted("all_rejected", d);

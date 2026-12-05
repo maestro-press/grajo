@@ -19,8 +19,11 @@
  * read as approved. Every such site carries the mark with `carryUntrusted`: a clone is never more
  * trusted than what it was cloned from, and `enrich_lookup` carries it from BOTH sides (the item it
  * joined into and the retained row it joined from, which are a step's own items when the block it names
- * is a custom one). A new block that rebuilds items must carry the mark too, or compute its allow-list
- * from somewhere other than the current items: a lost mark is an allow-list that trusts a step's URL.
+ * is a custom one). The `custom` block's marks are one more such site: every item it hands on is a clone
+ * with the layered map's marker fields stripped (`blocks/custom.js`), so each one carries the mark of the
+ * item it was rebuilt from. A new block that rebuilds items must carry the mark too, or compute its
+ * allow-list from somewhere other than the current items: a lost mark is an allow-list that trusts a
+ * step's URL.
  *
  * TWO CONSEQUENCES THIS MODULE DOES NOT HIDE:
  *   - `enrich_lookup` joining a row out of a CUSTOM block's own output distrusts the WHOLE joined item,

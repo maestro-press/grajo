@@ -50,14 +50,10 @@
  * its first-child `<title>`, and used as the markdown image's alt text: a bare count told a reader who cannot
  * see the picture nothing. No fixed words are invented for either; the title is the owner's own.
  *
- * NUMBERS: a value and a band's edges keep their own digits. At or above 1 the number is written to at most
- * two decimal places with trailing zeros dropped, so 123456.7 stays `123456.7` (never `123000`, which would
- * be wrong for money or an enrolment figure), 12.345 is `12.35` and 5 is `5`; a non-zero number below 1 keeps
- * three significant digits, so 0.004 stays `0.004` and never rounds to `0`; zero is `0`, and the sign is kept
- * (`-0.5`). A value at or above 1e15 keeps an exponent instead of overflowing to `0`, and below that no
- * exponent is written at all. No thousands separator is written: the value list and the colour key are
- * locale-free. A band's two edges are joined by an en dash with a space on each side (`-5 – -1`), so two
- * negative edges can never read as one number.
+ * NUMBERS: a value and a band's edges keep their own digits, through `svg-common.js`'s `valueText` and
+ * `numberOf` (shared with `layered_map`, so a number reads the same in both drawings). A band's two edges
+ * are joined by an en dash with a space on each side (`-5 – -1`), so two negative edges can never read as
+ * one number.
  *
  * SIZE: one asset must stay well under a recipient view's 1 MB ceiling, so the drawing is budgeted at
  * `MAX_SVG_BYTES`. `MAX_REGIONS` is a HARD cap on the regions one map draws (over it the regions whose keys
@@ -79,6 +75,7 @@ import {
   BOUNDARY_SET_ID_RE, loadBoundarySet, simplifyGeometry,
 } from "../../../../shared/boundary-sets.js";
 import { escapeRecipeText, readItemField } from "../../document.js";
+import { escXml, n2, numberOf, valueText } from "./svg-common.js";
 
 /** The plot's own box, the same size `map.js` draws in. */
 const WIDTH = 640;
@@ -102,15 +99,6 @@ const MAX_RESIMPLIFY = 4;
  * so a run's drawing time has a stated ceiling: one first draw plus at most this many redraws.
  */
 const MAX_DRAW_PASSES = 64;
-
-/** A written number's most significant digits, for a non-zero magnitude below 1. */
-const MAX_SIGNIFICANT_DIGITS = 3;
-
-/** A written number's most decimal places, for a magnitude at or above 1. */
-const MAX_DECIMALS = 2;
-
-/** At or above this magnitude a number is written in exponent form rather than overflowing to `0`. */
-const EXPONENT_AT = 1e15;
 
 /** Labels are drawn into the drawing only while the map is small enough for them to be readable. */
 const MAX_LABELLED_REGIONS = 40;
@@ -201,80 +189,6 @@ function validate(settings) {
     errors.push("valueSuffix");
   }
   return [...new Set(errors)];
-}
-
-/** XML text escaping: everything drawn into the SVG goes through this. */
-function escXml(value) {
-  return String(value == null ? "" : value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-/** A coordinate or a number as SVG text: at most two decimals, no trailing zeros, never an exponent. */
-function n2(value) {
-  const rounded = Math.round(value * 100) / 100;
-  if (!Number.isFinite(rounded)) return "0";
-  const text = String(rounded);
-  return text.includes("e") ? rounded.toFixed(2) : text;
-}
-
-/**
- * Exponent notation expanded into plain decimal digits (`1e-7` → `0.0000001`), so no number below
- * `EXPONENT_AT` is ever written with an exponent. Anything already plain is returned as it is.
- */
-function plainNumber(value) {
-  const text = String(value);
-  const match = /^(-?)(\d+)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
-  if (!match) return text;
-  const sign = match[1];
-  const digits = match[2] + (match[3] ?? "");
-  const pointAt = match[2].length + Number(match[4]);
-  if (pointAt <= 0) return `${sign}0.${"0".repeat(-pointAt)}${digits}`;
-  if (pointAt >= digits.length) return `${sign}${digits}${"0".repeat(pointAt - digits.length)}`;
-  return `${sign}${digits.slice(0, pointAt)}.${digits.slice(pointAt)}`;
-}
-
-/**
- * A number at or above 1 in magnitude, written to at most `MAX_DECIMALS` decimal places with trailing zeros
- * dropped: the value keeps its own whole digits, so a large money or enrolment figure is never rounded to
- * `123000`. `Math.round` on the scaled value is exact while the scaled value is a safe integer; past that a
- * fixed-point text is cut and trimmed instead.
- */
-function decimalsText(value) {
-  const scaled = value * (10 ** MAX_DECIMALS);
-  const rounded = Math.round(scaled);
-  if (Number.isSafeInteger(rounded)) return String(rounded / (10 ** MAX_DECIMALS));
-  const fixed = value.toFixed(MAX_DECIMALS);
-  return fixed.includes(".") ? fixed.replace(/0+$/, "").replace(/\.$/, "") : fixed;
-}
-
-/**
- * A value's own text, and a band edge's. At or above 1 the number keeps at most `MAX_DECIMALS` decimal
- * places (123456.7 is `123456.7`, 12.345 is `12.35`, 5 is `5`); a non-zero number below 1 keeps
- * `MAX_SIGNIFICANT_DIGITS` significant digits, so 0.004 is `0.004` and never `0`; zero is `0`, and the sign
- * is kept (-0.5 is `-0.5`). A huge number is not lost to `Math.round` overflow (1e308 is `1e+308`, never
- * `0`). Below `EXPONENT_AT` the answer is always plain decimal, and no thousands separator is ever written.
- */
-function valueText(value) {
-  if (!Number.isFinite(value)) return "0";
-  const magnitude = Math.abs(value);
-  if (magnitude === 0) return "0";
-  if (magnitude >= EXPONENT_AT) return String(Number(value.toPrecision(MAX_SIGNIFICANT_DIGITS)));
-  if (magnitude >= 1) return plainNumber(decimalsText(value));
-  return plainNumber(Number(value.toPrecision(MAX_SIGNIFICANT_DIGITS)));
-}
-
-/** A field's value as a finite number, or null. A blank string is not a number. */
-function numberOf(value) {
-  if (typeof value === "number") return Number.isFinite(value) ? value : null;
-  if (typeof value === "string" && value.trim() !== "") {
-    const parsed = Number(value);
-    return Number.isFinite(parsed) ? parsed : null;
-  }
-  return null;
 }
 
 /** A feature's join key as the map compares it: a trimmed string, never a number. */
