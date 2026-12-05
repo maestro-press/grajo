@@ -620,6 +620,9 @@
     "tax": {
       "CROW_TAX_DB_PATH": [
         ""
+      ],
+      "CROW_TAX_LEDGER_BACKUP_DIR": [
+        ""
       ]
     },
     "trilium": {

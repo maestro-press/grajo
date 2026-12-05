@@ -345,7 +345,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        bundle: [pm-workspace, reader]
+        bundle: [pm-workspace, reader, tax]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

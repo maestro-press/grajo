@@ -6,12 +6,18 @@
 
 import { mapForm1040, requiredForms } from "./f1040.js";
 import { mapSchedule1 } from "./schedule1.js";
+import { mapSchedule1A } from "./schedule1a.js";
 import { mapScheduleC } from "./scheduleC.js";
 import { mapScheduleD } from "./scheduleD.js";
+import { mapSchedule2 } from "./schedule2.js";
+import { mapScheduleB } from "./scheduleB.js";
 import { mapScheduleSE } from "./scheduleSE.js";
 import { mapForm8889 } from "./f8889.js";
 import { mapForm8812 } from "./f8812.js";
 import { mapForm8863 } from "./f8863.js";
+import { mapForm8960 } from "./f8960.js";
+import { mapForm8959 } from "./f8959.js";
+import { mapForm8949 } from "./f8949.js";
 
 export const FORM_REGISTRY = {
   f1040: {
@@ -26,6 +32,13 @@ export const FORM_REGISTRY = {
     mapper: mapSchedule1,
     pdfTemplate: "f1040s1.pdf",
   },
+  schedule1a: {
+    name: "Schedule 1-A",
+    title: "Additional Deductions",
+    mapper: mapSchedule1A,
+    fillByHand: true,
+    fillByHandNote: "No fillable PDF map yet: copy these lines onto the official Schedule 1-A by hand",
+  },
   scheduleC: {
     name: "Schedule C",
     title: "Profit or Loss From Business",
@@ -37,6 +50,25 @@ export const FORM_REGISTRY = {
     title: "Capital Gains and Losses",
     mapper: mapScheduleD,
     pdfTemplate: "f1040sd.pdf",
+  },
+  f8949: {
+    name: "Form 8949",
+    title: "Sales and Other Dispositions of Capital Assets",
+    mapper: mapForm8949,
+    fillByHand: true,
+    fillByHandNote: "No fillable PDF map yet: enter these rows onto the official Form 8949, one box per page",
+  },
+  schedule2: {
+    name: "Schedule 2",
+    title: "Additional Taxes",
+    mapper: mapSchedule2,
+    pdfTemplate: "f1040s2.pdf",
+  },
+  scheduleB: {
+    name: "Schedule B",
+    title: "Interest and Ordinary Dividends",
+    mapper: mapScheduleB,
+    pdfTemplate: "f1040sb.pdf",
   },
   scheduleSE: {
     name: "Schedule SE",
@@ -61,6 +93,18 @@ export const FORM_REGISTRY = {
     title: "Education Credits (AOTC / Lifetime Learning)",
     mapper: mapForm8863,
     pdfTemplate: "f8863.pdf",
+  },
+  f8960: {
+    name: "Form 8960",
+    title: "Net Investment Income Tax",
+    mapper: mapForm8960,
+    pdfTemplate: "f8960.pdf",
+  },
+  f8959: {
+    name: "Form 8959",
+    title: "Additional Medicare Tax",
+    mapper: mapForm8959,
+    pdfTemplate: "f8959.pdf",
   },
 };
 

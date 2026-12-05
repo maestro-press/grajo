@@ -1,8 +1,8 @@
 {
   "id": "tax",
   "name": "Tax Filing Assistant",
-  "version": "2.1.1",
-  "description": "Prepare federal income taxes — PDF document ingestion, calculation, form generation, and guided filing. Federal returns only (no state). Supports 1040, Schedules 1/C/D/SE, Form 8889, Form 8863, and common credits. 2024 + 2025 tax years.",
+  "version": "2.2.39",
+  "description": "Prepare federal income taxes: PDF document ingestion, calculation, form generation, and guided filing. Federal returns only (no state). Supports 1040, Schedules 1/C/D/SE, Form 8889, Form 8863, and common credits. 2024 and 2025 tax years, plus 2026 tables for wage, interest, dividend and capital-gain returns. Adds Schedule 1-A deductions (senior, tips, overtime, car-loan interest) and W-2 owner, box 12 and box 14 details. An Investments section uploads a Coinbase file or a 1099, shows what it found, and saves only when you confirm.",
   "type": "mcp-server",
   "author": "Crow",
   "category": "finance",
@@ -27,6 +27,13 @@
       "default": ""
     },
     {
+      "name": "CROW_TAX_LEDGER_BACKUP_DIR",
+      "required": false,
+      "secret": false,
+      "default": "",
+      "description": "Folder for the safety copy of the tax database made before the investment ledger is set up. Leave empty to keep it next to the database."
+    },
+    {
       "name": "CROW_TAX_ENCRYPTION_KEY",
       "description": "Key that encrypts your saved returns and uploaded documents at rest. Crow generates it at install and saves it in Settings → Passwords (this machine only). Export the keychain to keep a copy: without the key, saved returns and documents can't be read on another machine. A reinstall takes it back from the keychain.",
       "required": true,
@@ -45,5 +52,5 @@
     }
   ],
   "webUI": null,
-  "notes": "Federal returns only — no state income tax support. Supports MFJ, Single, HoH filing. 2025 tax year. Generates filled IRS PDFs ready to mail and step-by-step guided filing instructions. Saved returns and uploaded documents are encrypted at rest with a key Crow generates and keeps in Settings → Passwords; the figures read from documents (shown on the Documents tab) are stored unencrypted in Crow's database. Documents uploaded before tax 2.1.0 are encrypted when the dashboard next starts; plain copies may remain in earlier backups or on the disk until overwritten. Not a substitute for professional tax advice."
+  "notes": "Federal returns only: no state income tax support. Supports MFJ, Single, HoH filing. 2025 tax year. Generates filled IRS PDFs ready to mail and step-by-step guided filing instructions. Saved returns and uploaded documents are encrypted at rest with a key Crow generates and keeps in Settings → Passwords; the figures read from documents (shown on the Documents tab) are sealed with that same key, the warnings shown there are sealed too, and the generated forms are stored encrypted too; download them from the Returns tab. A downgrade is one-way: an older release cannot read what this release stores. The database table tax_meta holds the salt and the sealed index key, and it must be included in any backup: without those rows nothing in the database can be read. A tax_returns row now also keeps a status_v counter and a tax_documents row a doc_mac seal, both in those same tables, and a saved result says which sealed data it was worked out from: a restore of an older tax_returns or tax_documents row from a backup that predates this release is refused rather than shown. A small protection record beside it, in this instance's secrets folder (tax-era.json), records whether the one-time encryption upgrade has run and whether the row seals are enforced; keep it with your backups too, because a database whose protection record is gone is not opened. Documents uploaded before tax 2.1.0 are encrypted when the dashboard next starts; plain copies may remain in earlier backups or on the disk until overwritten. Generated forms an earlier release saved into pdf/output are deleted when the tax server starts; if you saved forms to any other folder (output_dir), delete those plain copies yourself. The first start of this release adds the investment-ledger tables and first saves a dated copy of the tax database next to it (named like crow.db.pre-ledger-YYYYMMDD-HHMMSS.bak, readable only by you, and including the key rows in tax_meta); if that copy cannot be made the database is left untouched. Not a substitute for professional tax advice."
 }

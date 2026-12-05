@@ -1,0 +1,164 @@
+{
+  "year": 2026,
+  "brackets": {
+    "single": [
+      { "min": 0, "max": 12400, "rate": 0.10 },
+      { "min": 12400, "max": 50400, "rate": 0.12 },
+      { "min": 50400, "max": 105700, "rate": 0.22 },
+      { "min": 105700, "max": 201775, "rate": 0.24 },
+      { "min": 201775, "max": 256225, "rate": 0.32 },
+      { "min": 256225, "max": 640600, "rate": 0.35 },
+      { "min": 640600, "max": null, "rate": 0.37 }
+    ],
+    "mfj": [
+      { "min": 0, "max": 24800, "rate": 0.10 },
+      { "min": 24800, "max": 100800, "rate": 0.12 },
+      { "min": 100800, "max": 211400, "rate": 0.22 },
+      { "min": 211400, "max": 403550, "rate": 0.24 },
+      { "min": 403550, "max": 512450, "rate": 0.32 },
+      { "min": 512450, "max": 768700, "rate": 0.35 },
+      { "min": 768700, "max": null, "rate": 0.37 }
+    ],
+    "mfs": [
+      { "min": 0, "max": 12400, "rate": 0.10 },
+      { "min": 12400, "max": 50400, "rate": 0.12 },
+      { "min": 50400, "max": 105700, "rate": 0.22 },
+      { "min": 105700, "max": 201775, "rate": 0.24 },
+      { "min": 201775, "max": 256225, "rate": 0.32 },
+      { "min": 256225, "max": 384350, "rate": 0.35 },
+      { "min": 384350, "max": null, "rate": 0.37 }
+    ],
+    "hoh": [
+      { "min": 0, "max": 17700, "rate": 0.10 },
+      { "min": 17700, "max": 67450, "rate": 0.12 },
+      { "min": 67450, "max": 105700, "rate": 0.22 },
+      { "min": 105700, "max": 201750, "rate": 0.24 },
+      { "min": 201750, "max": 256200, "rate": 0.32 },
+      { "min": 256200, "max": 640600, "rate": 0.35 },
+      { "min": 640600, "max": null, "rate": 0.37 }
+    ],
+    "qw": [
+      { "min": 0, "max": 24800, "rate": 0.10 },
+      { "min": 24800, "max": 100800, "rate": 0.12 },
+      { "min": 100800, "max": 211400, "rate": 0.22 },
+      { "min": 211400, "max": 403550, "rate": 0.24 },
+      { "min": 403550, "max": 512450, "rate": 0.32 },
+      { "min": 512450, "max": 768700, "rate": 0.35 },
+      { "min": 768700, "max": null, "rate": 0.37 }
+    ]
+  },
+  "standardDeduction": {
+    "single": 16100,
+    "mfj": 32200,
+    "mfs": 16100,
+    "hoh": 24150,
+    "qw": 32200
+  },
+  "additionalStandardDeduction": {
+    "single": 2050,
+    "mfj": 1650,
+    "mfs": 1650,
+    "hoh": 2050,
+    "qw": 1650
+  },
+  "hsaLimits": {
+    "self": 4400,
+    "family": 8750,
+    "catchUp55": 1000
+  },
+  "educatorExpenseLimit": 350,
+  "studentLoanInterestMax": 2500,
+  "studentLoanPhaseout": {
+    "single": { "start": 85000, "end": 100000 },
+    "mfj": { "start": 175000, "end": 205000 },
+    "mfs": { "start": 0, "end": 0 },
+    "hoh": { "start": 85000, "end": 100000 },
+    "qw": { "start": 85000, "end": 100000 }
+  },
+  "medicareTaxRate": 0.0145,
+  "additionalMedicareRate": 0.009,
+  "additionalMedicareThreshold": {
+    "single": 200000,
+    "mfj": 250000,
+    "mfs": 125000,
+    "hoh": 200000,
+    "qw": 200000
+  },
+  "saltCap": {
+    "default": 40400,
+    "phaseoutStart": { "default": 505000 },
+    "phaseoutRate": 0.30,
+    "floor": { "default": 10000 }
+  },
+  "childTaxCredit": {
+    "amount": 2200,
+    "refundableMax": 1700,
+    "phaseoutStart": { "single": 200000, "mfj": 400000, "mfs": 200000, "hoh": 200000, "qw": 200000 },
+    "phaseoutRate": 50
+  },
+  "eitc": {
+    "maxChildren": 3,
+    "earnedIncomeAmount": { "0": 8680, "1": 13020, "2": 18290, "3": 18290 },
+    "amounts": { "0": 664, "1": 4427, "2": 7316, "3": 8231 },
+    "creditRate": { "0": 0.0765, "1": 0.34, "2": 0.40, "3": 0.45 },
+    "phaseoutRate": { "0": 0.0765, "1": 0.1598, "2": 0.2106, "3": 0.2106 },
+    "phaseoutStart": {
+      "single": { "0": 10860, "1": 23890, "2": 23890, "3": 23890 },
+      "mfj": { "0": 18140, "1": 31160, "2": 31160, "3": 31160 }
+    },
+    "incomeLimit": {
+      "single": { "0": 19540, "1": 51593, "2": 58629, "3": 62974 },
+      "mfj": { "0": 26820, "1": 58863, "2": 65899, "3": 70244 }
+    },
+    "investmentIncomeLimit": 12200
+  },
+  "netInvestmentIncomeTaxRate": 0.038,
+  "netInvestmentIncomeTaxThreshold": {
+    "single": 200000,
+    "mfj": 250000,
+    "mfs": 125000,
+    "hoh": 200000,
+    "qw": 250000
+  },
+  "capitalGainsRates": {
+    "rate0Threshold": { "single": 49450, "mfj": 98900, "mfs": 49450, "hoh": 66200, "qw": 98900 },
+    "rate15Threshold": { "single": 545500, "mfj": 613700, "mfs": 306850, "hoh": 579600, "qw": 613700 },
+    "rates": [0, 0.15, 0.20]
+  },
+  "capitalLossLimit": { "default": 3000, "mfs": 1500 },
+  "notPinned": [
+    "ssWageBase",
+    "ssTaxRate",
+    "selfEmploymentTaxRate",
+    "educationCredits",
+    "qualifiedBusinessIncomeDeduction",
+    "amtExemption"
+  ],
+  "schedule1A": {
+    "senior":   { "amount": 6000, "rate": 0.06, "threshold": { "default": 75000,  "mfj": 150000 } },
+    "tips":     { "cap": 25000, "reductionPerStep": 100, "step": 1000, "threshold": { "default": 150000, "mfj": 300000 } },
+    "overtime": { "cap": { "default": 12500, "mfj": 25000 }, "reductionPerStep": 100, "step": 1000, "threshold": { "default": 150000, "mfj": 300000 } },
+    "carLoan":  { "cap": 10000, "reductionPerStep": 200, "step": 1000, "threshold": { "default": 100000, "mfj": 200000 } }
+  },
+  "sources": {
+    "brackets": "Rev. Proc. 2025-32 sec. 4.01",
+    "standardDeduction": "Rev. Proc. 2025-32 sec. 4.14(1)",
+    "additionalStandardDeduction": "Rev. Proc. 2025-32 sec. 4.14(3); unmarried amount applies to single and head of household",
+    "hsaLimits": "Rev. Proc. 2025-19 sec. 2.01; 55+ catch-up is statutory (26 USC 223(b)(3))",
+    "educatorExpenseLimit": "Rev. Proc. 2025-32 sec. 4.12",
+    "studentLoanInterestMax": "26 USC 221(b)(1), not indexed",
+    "studentLoanPhaseout": "Rev. Proc. 2025-32 sec. 4.29; qualifying surviving spouse uses the single range (26 USC 221(b)(2)(B)); married filing separately is not allowed (26 USC 221(e)(2))",
+    "medicareTaxRate": "Form 8959 line 21 (1.45%)",
+    "additionalMedicareRate": "26 USC 3101(b)(2), not indexed",
+    "additionalMedicareThreshold": "26 USC 3101(b)(2), not indexed",
+    "saltCap": "26 USC 164(b)(7) as amended by Pub. L. 119-21 sec. 70120 (2026 amounts); married filing separately derives its cap in code as one half of the computed limitation, with the threshold halved (not listed as table values); floor 10,000 before halving",
+    "childTaxCredit": "Rev. Proc. 2025-32 sec. 4.05; phase-out start 26 USC 24(h)(3)",
+    "eitc": "Rev. Proc. 2025-32 sec. 4.06; credit and phaseout percentages 26 USC 32(b)(1), not indexed; investment income limit 26 USC 32(i)",
+    "netInvestmentIncomeTaxRate": "26 USC 1411, not indexed",
+    "schedule1A": "26 USC 151(d)(5)(C), 224, 225, 163(h)(4); Schedule 1-A 2025 instructions",
+    "netInvestmentIncomeTaxThreshold": "26 USC 1411(b), not indexed",
+    "capitalGainsRates": "Rev. Proc. 2025-32 sec. 4.03; rates 26 USC 1(h)",
+    "capitalLossLimit": "26 USC 1211(b), not indexed",
+    "notPinned": "Keys with no pinned 2026 value yet; each is a pre-season check"
+  }
+}

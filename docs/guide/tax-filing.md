@@ -134,10 +134,19 @@ The credit type is determined by the program type, not just Box 9 on the 1098-T.
 
 ## Security
 
-- **PII is encrypted at rest** using AES-256-GCM with a user-provided passphrase
+- **Saved returns and uploaded documents are encrypted at rest** using AES-256-GCM with a key Crow generates at install and keeps in Settings → Passwords
+- **Every stored figure carries its own label** — a return's data and result, the figures read from documents, the warnings shown on the Documents tab, and the generated forms. A value copied into another row or column does not open: it is reported as damage instead of being read
 - **SSNs are extracted from documents** and stored encrypted — never sent to the AI in plain text
-- **Document PDFs** are stored locally in `~/.crow/tax-documents/` (not uploaded to cloud)
+- **Document PDFs** are stored locally in the Crow home folder (not uploaded to cloud)
+- **Generated forms are never written as plain files** — the PDF writers only hand their bytes to the encrypted store, and the panel decrypts one in memory when you download it
 - **The AI never sees your SSN** — the compound tool auto-fills it from encrypted storage
+
+### Backups, downgrades, and old plain files
+
+- **Keep a copy of the encryption key** (Settings → Passwords). Without it, nothing can be read on another machine.
+- **Include the database table `tax_meta` in every backup.** It holds the salt and the sealed index key for the whole database, so a copy of the returns without those rows cannot be read at all — the panel says so in plain words instead of showing anything.
+- **A downgrade is one-way.** An older release cannot read what this release stores, so do not expect to roll back and keep reading the same database.
+- **Forms an earlier release saved as plain PDFs in `pdf/output` are deleted when the tax server starts.** If you saved forms to any other folder (the old `output_dir` option), delete those plain copies yourself: Crow does not know where they are.
 
 ## Limitations
 

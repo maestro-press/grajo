@@ -17,9 +17,7 @@ const yaml = readFileSync(join(ROOT, ".github/workflows/test.yml"), "utf8");
 
 // A bundle with Node tests that is not in the matrix yet, and why. An entry here
 // must be removed in the change that adds the bundle to the matrix.
-const PENDING = {
-  tax: "its suite has a failing filing-guide test on main; the tax change that fixes it adds tax to the matrix",
-};
+const PENDING = {};
 
 function bundlesWithNodeTests() {
   const dir = join(ROOT, "bundles");

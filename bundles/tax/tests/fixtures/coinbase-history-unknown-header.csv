@@ -1,0 +1,5 @@
+Transactions
+User,Sample Person,00000000-0000-0000-0000-000000000000
+
+Date,Kind,Coin,Amount,Value,Memo
+2026-01-01,Buy,BTC,0.1,4000,sample

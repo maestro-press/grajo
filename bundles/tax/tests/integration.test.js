@@ -21,15 +21,40 @@ import assert from "node:assert/strict";
 import { createTaxServer } from "../server/server.js";
 import { createDbClient } from "../server/db.js";
 import { initTaxTables } from "../server/init-tables.js";
-import { unlinkSync, existsSync } from "node:fs";
+import { readStoredReturn, readStoredResult } from "./helpers/at-rest.js";
+import { unlinkSync, existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // Use a temp DB for testing
 const TEST_DB = process.env.CROW_DB_PATH || "/tmp/crow-tax-integration-test.db";
 process.env.CROW_DB_PATH = TEST_DB;
 process.env.CROW_TAX_ENCRYPTION_KEY = process.env.CROW_TAX_ENCRYPTION_KEY || "test-integration-key-12345";
 
+// The bundle keeps its generated forms and documents under CROW_HOME: a run must
+// never touch the real home, so an unset CROW_HOME gets a scratch folder here.
+const OWN_HOME = !process.env.CROW_HOME;
+const TEST_HOME = process.env.CROW_HOME || mkdtempSync(join(tmpdir(), "crow-tax-integration-home-"));
+process.env.CROW_HOME = TEST_HOME;
+// The folder migrateAtRest sweeps for plain forms an earlier release wrote: a scratch
+// folder here, so a server start never looks inside the worktree's bundles/tax/pdf/output.
+after(() => {
+  if (!OWN_HOME) return;
+  try { rmSync(TEST_HOME, { recursive: true, force: true }); } catch { /* best effort */ }
+});
+
+// A leftover `-wal`/`-shm`/`-journal` beside a deleted database file is replayed
+// into the next fresh file, so every removal drops them together with the database.
+function removeDbFiles(dbPath) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    const path = `${dbPath}${suffix}`;
+    if (!existsSync(path)) continue;
+    try { unlinkSync(path); } catch { /* best effort */ }
+  }
+}
+
 // Clean up any previous test DB
-if (existsSync(TEST_DB)) unlinkSync(TEST_DB);
+removeDbFiles(TEST_DB);
 
 let server;
 let returnId;
@@ -49,9 +74,7 @@ describe("Integration: Full tax filing flow", () => {
   });
 
   after(() => {
-    if (existsSync(TEST_DB)) {
-      try { unlinkSync(TEST_DB); } catch {}
-    }
+    removeDbFiles(TEST_DB);
   });
 
   it("Step 1: Create a new return", async () => {
@@ -171,17 +194,21 @@ describe("Integration: Full tax filing flow", () => {
     assert.ok(text.includes("125450"), "Should show AGI");
     assert.ok(text.includes("31500"), "Should show standard deduction");
     assert.ok(text.includes("93950"), "Should show taxable income");
-    assert.ok(text.includes("10797"), "Should show bracket tax");
+    assert.ok(text.includes("10800"), "Should show bracket tax");
     assert.ok(text.includes("11600"), "Should show withholding");
-    assert.ok(text.includes("803"), "Should show refund");
+    // crow_tax_calculate pads the refund line to the amount column (server/server.js)
+    assert.ok(
+      text.includes(`REFUND:${' '.repeat(15)}$800.00`),
+      "Should show the exact refund line"
+    );
     assert.ok(text.includes("REFUND"), "Should indicate refund");
 
     console.log("\n  Calculation summary verified:");
     console.log("    Wages:    $127,000");
     console.log("    AGI:      $125,450");
-    console.log("    Tax:      $10,797");
+    console.log("    Tax:      $10,800");
     console.log("    Withheld: $11,600");
-    console.log("    Refund:   $803");
+    console.log("    Refund:   $800");
   });
 
   it("Step 10: Get Form 1040 lines", async () => {
@@ -226,7 +253,7 @@ describe("Integration: Full tax filing flow", () => {
     assert.ok(text.includes("Filing Guide"));
     assert.ok(text.includes("freefilefillableforms.com"));
     assert.ok(text.includes("Do the Math"));
-    assert.ok(text.includes("623"), "Should show refund amount");
+    assert.ok(text.includes("REFUND of $800.00"), "Should show refund amount");
   });
 
   it("Step 14: Purge return (preview)", async () => {
@@ -242,7 +269,7 @@ describe("Integration: Full tax filing flow", () => {
       return_id: returnId,
       confirm: true,
     });
-    assert.ok(result.content[0].text.includes("securely deleted"));
+    assert.ok(result.content[0].text.includes("deleted from the live database"));
   });
 
   it("Step 16: Verify purged return is gone", async () => {
@@ -251,5 +278,89 @@ describe("Integration: Full tax filing flow", () => {
     });
     assert.ok(result.isError);
     assert.ok(result.content[0].text.includes("not found"));
+  });
+});
+
+describe("Integration: W-2 details and Schedule 1-A", () => {
+  let db;
+  // A file of its own: the suite above drops its database, and a database file recreated at
+  // the same path under the same protection record is not opened again (a fresh file gets a
+  // fresh record).
+  const DETAILS_DB = `${TEST_DB.replace(/\.db$/, "")}-details.db`;
+
+  before(async () => {
+    removeDbFiles(DETAILS_DB);
+    db = createDbClient(DETAILS_DB);
+    await initTaxTables(db);
+    server = createTaxServer(DETAILS_DB);
+  });
+
+  after(() => {
+    removeDbFiles(DETAILS_DB);
+  });
+
+  it("test_add_w2_owner_box14", async () => {
+    const created = await callTool("crow_tax_new_return", {
+      tax_year: 2025,
+      filing_status: "mfj",
+      taxpayer_name: "A Sample",
+      taxpayer_ssn: "000000000",
+      spouse_name: "B Sample",
+      spouse_ssn: "000000001",
+    });
+    const match = created.content[0].text.match(/ID: (tr-\S+)/);
+    assert.ok(match, "Should contain return ID");
+    const detailReturnId = match[1];
+
+    // A spouse W-2 that also carries box 14 details and a box 12 code.
+    await callTool("crow_tax_add_w2", {
+      return_id: detailReturnId,
+      employer: "Sample Employer",
+      wages: 50000,
+      federal_withheld: 0,
+      ss_wages: 50000,
+      ss_tax: 3100,
+      medicare_wages: 50000,
+      medicare_tax: 725,
+      owner: "spouse",
+      box_14a: [{ description: "414(h)", amount: 3000 }],
+      box_14b: "TTOC-1",
+      code_12: [{ code: "BB", amount: 5000 }],
+    });
+
+    // Read the return back from the store the way the server says it is stored.
+    const stored = await readStoredReturn(db, detailReturnId);
+    const lastW2 = stored.w2s[stored.w2s.length - 1];
+    assert.equal(lastW2.owner, "spouse");
+    assert.deepEqual(lastW2.box14a, [{ description: "414(h)", amount: 3000 }]);
+    assert.equal(lastW2.box14b, "TTOC-1");
+
+    // Schedule 1-A: a 65+ taxpayer, tips, overtime premium and a qualifying
+    // car loan. MAGI 50,000 is under every threshold, so all four parts apply
+    // and the total is above zero.
+    const setResult = await callTool("crow_tax_set_schedule_1a", {
+      return_id: detailReturnId,
+      tips_qualified_occupation: true,
+      tips: 1000,
+      overtime_premium: 500,
+      car_loan: {
+        interest: 2000,
+        vin: "1HGBH41JXMN109186",
+        is_new: true,
+        us_final_assembly: true,
+        purchased_after_2024: true,
+      },
+      taxpayer_date_of_birth: "1950-05-05",
+    });
+    assert.ok(!setResult.isError, setResult.content[0].text);
+
+    const calculated = await callTool("crow_tax_calculate", {
+      return_id: detailReturnId,
+    });
+    assert.ok(!calculated.isError, calculated.content[0].text);
+
+    // The stored result of the existing calculate path carries the total.
+    const result = await readStoredResult(db, detailReturnId);
+    assert.ok(result.schedule1A.total > 0, `Schedule 1-A total: ${result.schedule1A.total}`);
   });
 });

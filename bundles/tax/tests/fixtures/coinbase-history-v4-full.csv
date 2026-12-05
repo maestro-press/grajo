@@ -1,0 +1,12 @@
+ID,Timestamp,Transaction Type,Asset,Quantity Transacted,Price Currency,Price at Transaction,Subtotal,Total (inclusive of fees and/or spread),Fees and/or Spread,Notes
+row-0001,2025-01-15 10:00:00 UTC,Buy,BTC,0.1,USD,,"$4,000.00","$4,040.00",$40.00,"Bought 0.1 BTC for $4,000.00 USD"
+row-0002,2026-02-20 10:00:00 UTC,Sell,BTC,0.04,USD,,"$2,400.00","$2,376.00",$24.00,"Sold 0.04 BTC for $2,400.00 USD"
+row-0003,2026-03-10 10:00:00 UTC,Convert,BTC,0.02,USD,,"$1,200.00","$1,200.00",$12.00,Converted 0.02 BTC to 0.5 ETH
+row-0004,2026-03-15 10:00:00 UTC,Send,ETH,0.1,USD,,-$300.00,-$300.00,$0.00,Sent 0.1 ETH to 0x1111111111111111111111111111111111111111
+row-0005,2026-03-16 10:00:00 UTC,Receive,SOL,2,USD,,$200.00,$200.00,$0.00,Received 2 SOL from 0x2222222222222222222222222222222222222222
+row-0006,2026-04-01 10:00:00 UTC,Staking Income,ETH,0.001,USD,,$3.00,$3.00,$0.00,Received 0.001 ETH from Coinbase Staking
+row-0007,2026-04-02 10:00:00 UTC,Coinbase Earn,XLM,10,USD,,$1.50,$1.50,$0.00,Received 10 XLM from Coinbase Earn
+row-0008,2026-04-03 10:00:00 UTC,Deposit,USD,500,USD,,$500.00,$500.00,$0.00,Deposited 500 USD
+row-0009,2026-04-04 10:00:00 UTC,Advanced Trade Buy,ETH,1,USD,,"$2,000.00","$2,010.00",$10.00,"Bought 1 ETH for 2,000 USDC on ETH-USDC at 2000 USDC/ETH"
+row-0010,2026-04-05 10:00:00 UTC,Donation,BTC,0.001,USD,,$60.00,$60.00,$0.00,Donated 0.001 BTC
+row-0011,2026-04-06 10:00:00 UTC,Admin Debit,USD,1,USD,,$1.00,$1.00,$0.00,Admin debit

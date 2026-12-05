@@ -11,10 +11,42 @@ import { z } from "zod";
 
 export const FilingStatus = z.enum(["single", "mfj", "mfs", "hoh", "qw"]);
 
+// A date is stored the way it is written on a form: four-digit year, month and day.
+const ISO_DATE_MESSAGE =
+  "Date must be written YYYY-MM-DD (for example 1985-12-31) and be a real calendar date";
+
+/**
+ * Whether an ISO-shaped date is a real day on the calendar (February 30 is not).
+ * The round trip goes through a leap year so that February 29 in a non-leap year
+ * is caught as well.
+ */
+function isRealCalendarDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(Date.UTC(2000, month - 1, day));
+  date.setUTCFullYear(year);
+  return date.getUTCFullYear() === year
+    && date.getUTCMonth() === month - 1
+    && date.getUTCDate() === day;
+}
+
+export const IsoDate = z.string()
+  .regex(/^\d{4}-\d{2}-\d{2}$/, ISO_DATE_MESSAGE)
+  .refine(isRealCalendarDate, { message: ISO_DATE_MESSAGE });
+
+// A VIN is 17 characters; an absent or empty one is allowed (the car-loan part
+// then reports the missing VIN itself).
+export const Vin = z.string().refine((value) => value === "" || value.length === 17, {
+  message: "VIN must be exactly 17 characters",
+});
+
 export const Person = z.object({
   name: z.string(),
   ssn: z.string().regex(/^\d{9}$/, "SSN must be 9 digits"),
-  dateOfBirth: z.string().optional(),
+  dateOfBirth: IsoDate.optional(),
 });
 
 export const Dependent = z.object({
@@ -44,6 +76,12 @@ export const W2 = z.object({
     code: z.string(),
     amount: z.number(),
   })).optional().describe("Box 12 entries (e.g., code W for HSA employer contributions)"),
+  box14a: z.array(z.object({
+    description: z.string(),
+    amount: z.number(),
+  })).optional().describe("Box 14 other entries (e.g. 414(h) pension contributions)"),
+  box14b: z.string().optional().describe("Box 14b: Treasury tipped occupation code"),
+  owner: z.enum(["taxpayer", "spouse"]).default("taxpayer").describe("Whose W-2 this is"),
   isStatutoryEmployee: z.boolean().default(false).describe("Box 13: Statutory employee"),
 });
 
@@ -70,6 +108,12 @@ export const Form1099DIV = z.object({
   ordinaryDividends: z.number().describe("Box 1a: Total ordinary dividends"),
   qualifiedDividends: z.number().optional().describe("Box 1b: Qualified dividends"),
   capitalGainDistributions: z.number().optional().describe("Box 2a: Capital gain distributions"),
+  unrecapturedSection1250Gain: z.number().optional().describe("Box 2b: Unrecaptured section 1250 gain"),
+  section1202Gain: z.number().optional().describe("Box 2c: Section 1202 gain"),
+  collectiblesGain: z.number().optional().describe("Box 2d: Collectibles (28%) gain"),
+  section897CapitalGain: z.number().optional().describe("Box 2f: Section 897 capital gain"),
+  section199ADividends: z.number().optional().describe("Box 5: Section 199A dividends"),
+  foreignTaxPaid: z.number().optional().describe("Box 7: Foreign tax paid"),
   federalWithheld: z.number().optional().describe("Box 4: Federal tax withheld"),
 });
 
@@ -104,6 +148,28 @@ export const EducatorExpense = z.object({
   amount: z.number().describe("Unreimbursed expenses"),
 });
 
+export const Schedule1A = z.object({
+  tipsQualifiedOccupation: z.boolean().default(false)
+    .describe("The tips were earned in an occupation Treasury lists as customarily tipped"),
+  tips: z.number().min(0).default(0).describe(
+    "Qualified tips entered by hand. Tips already on a W-2 (box 12 code TP) are counted " +
+    "automatically: do not enter them again by hand."
+  ),
+  overtimePremium: z.number().min(0).default(0).describe("Overtime premium (the half above the regular rate) entered by hand"),
+  carLoan: z.object({
+    interest: z.number().min(0),
+    vin: Vin.optional().describe("VIN of the vehicle (exactly 17 characters)"),
+    isNew: z.boolean().default(false),
+    usFinalAssembly: z.boolean().default(false),
+    purchasedAfter2024: z.boolean().default(false),
+    eligibilityConfirmed: z.boolean().default(false).describe(
+      "The person has confirmed the facts no document shows: first lien, personal use, " +
+      "a purchase (not a lease or refinance), and a car, minivan, van, SUV, pickup or " +
+      "motorcycle under 14,000 lb"
+    ),
+  }).optional(),
+});
+
 export const ScheduleCData = z.object({
   businessName: z.string().optional(),
   businessCode: z.string().optional(),
@@ -132,6 +198,7 @@ export const CapitalGainTransaction = z.object({
   proceeds: z.number(),
   costBasis: z.number(),
   isLongTerm: z.boolean(),
+  isCollectible: z.boolean().default(false).describe("Collectible (28% rate) gain"),
 });
 
 // --- Education Credits ---
@@ -209,6 +276,27 @@ export const TaxReturn = z.object({
 
   selfEmployment: ScheduleCData.optional(),
   capitalGains: z.array(CapitalGainTransaction).default([]),
+  // Where a year's capital gains come from when both sides carry some: the household's
+  // imported transactions, or the entries typed in on the return. Left unset, a year with
+  // both is refused and the person is asked to choose.
+  capitalGainsSource: z.enum(["ledger", "manual"]).optional(),
+
+  capitalLossCarryover: z.object({
+    shortTerm: z.number().min(0).default(0),
+    longTerm: z.number().min(0).default(0),
+  }).default({}),
+
+  otherInvestmentIncome: z.number().min(0).default(0),
+  foreignEarnedIncomeExclusion: z.number().min(0).default(0),
+
+  schedule1A: Schedule1A.default({}),
+
+  scheduleBAnswers: z.object({
+    foreignAccount: z.boolean().default(false),
+    fbarRequired: z.boolean().default(false),
+    foreignCountries: z.array(z.string()).default([]),
+    foreignTrust: z.boolean().default(false),
+  }).default({}),
 
   specialSituations: SpecialSituations.default({}),
 });

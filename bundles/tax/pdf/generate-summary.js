@@ -6,17 +6,21 @@
  */
 
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
-import { writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { resolve } from "node:path";
 import { getAllFormLines, FORM_REGISTRY } from "../engine/forms/index.js";
+
+/** A summary holds every figure on the return: it is only ever handed to an encrypted sink,
+ * never written as a plain file. */
+const SINK_REQUIRED =
+  "An encrypted write sink is required: generated forms are never written as plain files.";
 
 /**
  * Generate a summary PDF for the tax return.
+ *
+ * The bytes go to the `write` sink and nowhere else; the sink's answer is what the caller
+ * reports. A call without a sink is refused, so no plain copy can be left behind.
  */
-export async function generateSummary(result, taxReturn, outputDir) {
-  if (!existsSync(outputDir)) {
-    mkdirSync(outputDir, { recursive: true });
-  }
+export async function generateSummary(result, taxReturn, outputDir, { write } = {}) {
+  if (typeof write !== "function") throw new Error(SINK_REQUIRED);
 
   const pdfDoc = await PDFDocument.create();
   const font = await pdfDoc.embedFont(StandardFonts.Courier);
@@ -77,9 +81,13 @@ export async function generateSummary(result, taxReturn, outputDir) {
   // Form-by-form detail
   const allForms = getAllFormLines(result, taxReturn);
   for (const [formId, formData] of Object.entries(allForms)) {
+    const formInfo = FORM_REGISTRY[formId] || {};
     addText(`${formData.name} — ${formData.title}`, headingSize, true);
+    if (formInfo.fillByHand) {
+      addText(`  Fill by hand: ${formInfo.fillByHandNote || "no fillable PDF map yet"}`);
+    }
     const entries = Object.entries(formData.lines)
-      .filter(([_, v]) => v !== 0 && v !== "" && v != null);
+      .filter(([key, v]) => !key.startsWith("_") && v !== 0 && v !== "" && v != null);
     for (const [line, value] of entries) {
       const formatted = typeof value === "number" ? `$${value.toFixed(2)}` : String(value);
       addText(`  Line ${line.padEnd(12)} ${formatted}`);
@@ -100,11 +108,9 @@ export async function generateSummary(result, taxReturn, outputDir) {
   }
 
   // Save
-  const pdfBytes = await pdfDoc.save();
-  const outputPath = resolve(outputDir, `tax-summary-${result.taxYear}.pdf`);
-  writeFileSync(outputPath, pdfBytes);
-
-  return outputPath;
+  const pdfBytes = Buffer.from(await pdfDoc.save());
+  const name = `tax-summary-${result.taxYear}`;
+  return write(name, pdfBytes);
 }
 
 function wrapText(text, maxWidth) {

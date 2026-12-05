@@ -6,12 +6,17 @@
  */
 
 import { PDFDocument } from "pdf-lib";
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 import { resolve, dirname, basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getAllFormLines, FORM_REGISTRY, requiredForms } from "../engine/forms/index.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
+
+/** A generated form holds every figure on the return: it is only ever handed to an encrypted
+ * sink, never written as a plain file. */
+const SINK_REQUIRED =
+  "An encrypted write sink is required: generated forms are never written as plain files.";
 
 /**
  * Load PDF field mappings for a given tax year.
@@ -28,13 +33,18 @@ function loadFieldMappings(year) {
  *
  * @param {string} formId - Our form ID (e.g., "f1040")
  * @param {object} lineValues - { lineNumber: value }
- * @param {string} outputDir - Output directory
+ * @param {string} outputDir - Where the forms used to be written; nothing is written there now
  * @param {number} year - Tax year (for field mappings)
- * @returns {string|null} Output file path, or null if template not found
+ * @param {function} write - (name, bytes) => identifier; the only place the bytes go
+ * @returns {string|null} What to report: the write sink's answer
  */
-async function fillSingleForm(formId, lineValues, outputDir, year) {
+async function fillSingleForm(formId, lineValues, outputDir, year, write) {
+  if (typeof write !== "function") throw new Error(SINK_REQUIRED);
   const formInfo = FORM_REGISTRY[formId];
   if (!formInfo) return null;
+  // A form with no fillable PDF map is copied onto the official form by hand:
+  // there is no template to read and nothing to fill.
+  if (formInfo.fillByHand || !formInfo.pdfTemplate) return null;
 
   const templatePath = resolve(__dirname, "templates", formInfo.pdfTemplate);
   if (!existsSync(templatePath)) {
@@ -86,11 +96,9 @@ async function fillSingleForm(formId, lineValues, outputDir, year) {
   // Flatten to prevent further editing
   form.flatten();
 
-  const filledBytes = await pdfDoc.save();
-  const outputPath = resolve(outputDir, `${formId}-${year}-filled.pdf`);
-  writeFileSync(outputPath, filledBytes);
-
-  return outputPath;
+  const filledBytes = Buffer.from(await pdfDoc.save());
+  const name = `${formId}-${year}-filled`;
+  return write(name, filledBytes);
 }
 
 /**
@@ -109,19 +117,19 @@ function guessFieldName(formId, lineId) {
  *
  * @param {object} result - TaxResult from calculator
  * @param {object} taxReturn - Original TaxReturn data
- * @param {string} outputDir - Output directory
- * @returns {string[]} Array of output file paths
+ * @param {string} outputDir - Where the forms used to be written; nothing is written there now
+ * @param {object} options
+ * @param {function} options.write - (name, bytes) => identifier; the caller stores the bytes
+ * @returns {string[]} What to report per form
  */
-export async function fillForms(result, taxReturn, outputDir) {
-  if (!existsSync(outputDir)) {
-    mkdirSync(outputDir, { recursive: true });
-  }
+export async function fillForms(result, taxReturn, outputDir, { write } = {}) {
+  if (typeof write !== "function") throw new Error(SINK_REQUIRED);
 
   const allForms = getAllFormLines(result, taxReturn);
   const files = [];
 
   for (const [formId, formData] of Object.entries(allForms)) {
-    const path = await fillSingleForm(formId, formData.lines, outputDir, result.taxYear);
+    const path = await fillSingleForm(formId, formData.lines, outputDir, result.taxYear, write);
     if (path) files.push(path);
   }
 

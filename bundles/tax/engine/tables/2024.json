@@ -54,6 +54,13 @@
     "hoh": 21900,
     "qw": 29200
   },
+  "additionalStandardDeduction": {
+    "single": 1950,
+    "mfj": 1550,
+    "mfs": 1550,
+    "hoh": 1950,
+    "qw": 1550
+  },
   "saltCap": { "default": 10000, "mfs": 5000 },
   "hsaLimits": {
     "self": 4150,
@@ -89,15 +96,13 @@
   },
   "eitc": {
     "maxChildren": 3,
-    "amounts": {
-      "0": 632,
-      "1": 4213,
-      "2": 6960,
-      "3": 7830
-    },
+    "earnedIncomeAmount": { "0": 8260, "1": 12390, "2": 17400, "3": 17400 },
+    "amounts": { "0": 632, "1": 4213, "2": 6960, "3": 7830 },
+    "creditRate": { "0": 0.0765, "1": 0.34, "2": 0.4, "3": 0.45 },
+    "phaseoutRate": { "0": 0.0765, "1": 0.1598, "2": 0.2106, "3": 0.2106 },
     "phaseoutStart": {
-      "single": { "0": 10330, "1": 21560, "2": 21560, "3": 21560 },
-      "mfj": { "0": 16810, "1": 28120, "2": 28120, "3": 28120 }
+      "single": { "0": 10330, "1": 22720, "2": 22720, "3": 22720 },
+      "mfj": { "0": 17250, "1": 29640, "2": 29640, "3": 29640 }
     },
     "incomeLimit": {
       "single": { "0": 18591, "1": 49084, "2": 55768, "3": 59899 },
@@ -109,6 +114,8 @@
     "aotc": {
       "maxCredit": 2500,
       "maxExpenses": 4000,
+      "fullCreditExpenses": 2000,
+      "partialRate": 0.25,
       "refundableRate": 0.40,
       "maxYears": 4,
       "phaseout": {
@@ -146,11 +153,17 @@
     "rate15Threshold": { "single": 518900, "mfj": 583750, "mfs": 291850, "hoh": 551350, "qw": 583750 },
     "rates": [0, 0.15, 0.20]
   },
+  "capitalLossLimit": { "default": 3000, "mfs": 1500 },
   "amtExemption": {
     "single": 85700,
     "mfj": 133300,
     "mfs": 66650,
     "hoh": 85700,
     "qw": 133300
+  },
+  "sources": {
+    "additionalStandardDeduction": "Rev. Proc. 2023-34 sec. 3 (aged or blind, 26 USC 63(f)); unmarried amount applies to single and head of household; qualifying surviving spouse uses the married amount",
+    "capitalLossLimit": "26 USC 1211(b), not indexed",
+    "eitc": "Rev. Proc. 2023-34 sec. 3.06; credit and phaseout percentages 26 USC 32(b)(1), not indexed; investment income limit 26 USC 32(i)"
   }
 }

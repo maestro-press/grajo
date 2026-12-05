@@ -54,19 +54,26 @@
     "hoh": 23625,
     "qw": 31500
   },
+  "additionalStandardDeduction": {
+    "single": 2000,
+    "mfj": 1600,
+    "mfs": 1600,
+    "hoh": 2000,
+    "qw": 1600
+  },
   "hsaLimits": {
     "self": 4300,
-    "family": 8750,
+    "family": 8550,
     "catchUp55": 1000
   },
   "educatorExpenseLimit": 300,
   "studentLoanInterestMax": 2500,
   "studentLoanPhaseout": {
-    "single": { "start": 80000, "end": 95000 },
-    "mfj": { "start": 165000, "end": 195000 },
+    "single": { "start": 85000, "end": 100000 },
+    "mfj": { "start": 170000, "end": 200000 },
     "mfs": { "start": 0, "end": 0 },
-    "hoh": { "start": 80000, "end": 95000 },
-    "qw": { "start": 165000, "end": 195000 }
+    "hoh": { "start": 85000, "end": 100000 },
+    "qw": { "start": 85000, "end": 100000 }
   },
   "ssWageBase": 176100,
   "ssTaxRate": 0.062,
@@ -82,32 +89,29 @@
   },
   "saltCap": {
     "default": 40000,
-    "mfs": 20000,
-    "phaseoutStart": 500000,
-    "phaseoutEnd": 600000,
-    "phaseoutFloor": 10000
+    "phaseoutStart": { "default": 500000 },
+    "phaseoutRate": 0.30,
+    "floor": { "default": 10000 }
   },
   "childTaxCredit": {
     "amount": 2200,
     "refundableMax": 1700,
-    "phaseoutStart": { "single": 200000, "mfj": 400000, "mfs": 200000, "hoh": 200000, "qw": 400000 },
+    "phaseoutStart": { "single": 200000, "mfj": 400000, "mfs": 200000, "hoh": 200000, "qw": 200000 },
     "phaseoutRate": 50
   },
   "eitc": {
     "maxChildren": 3,
-    "amounts": {
-      "0": 649,
-      "1": 4328,
-      "2": 7152,
-      "3": 8046
-    },
+    "earnedIncomeAmount": { "0": 8490, "1": 12730, "2": 17880, "3": 17880 },
+    "amounts": { "0": 649, "1": 4328, "2": 7152, "3": 8046 },
+    "creditRate": { "0": 0.0765, "1": 0.34, "2": 0.4, "3": 0.45 },
+    "phaseoutRate": { "0": 0.0765, "1": 0.1598, "2": 0.2106, "3": 0.2106 },
     "phaseoutStart": {
-      "single": { "0": 10620, "1": 22120, "2": 22120, "3": 22120 },
-      "mfj": { "0": 17250, "1": 28820, "2": 28820, "3": 28820 }
+      "single": { "0": 10620, "1": 23350, "2": 23350, "3": 23350 },
+      "mfj": { "0": 17730, "1": 30470, "2": 30470, "3": 30470 }
     },
     "incomeLimit": {
-      "single": { "0": 19104, "1": 49084, "2": 55768, "3": 59899 },
-      "mfj": { "0": 25734, "1": 55768, "2": 62688, "3": 66819 }
+      "single": { "0": 19104, "1": 50434, "2": 57310, "3": 61555 },
+      "mfj": { "0": 26214, "1": 57554, "2": 64430, "3": 68675 }
     },
     "investmentIncomeLimit": 11950
   },
@@ -115,6 +119,8 @@
     "aotc": {
       "maxCredit": 2500,
       "maxExpenses": 4000,
+      "fullCreditExpenses": 2000,
+      "partialRate": 0.25,
       "refundableRate": 0.40,
       "maxYears": 4,
       "phaseout": {
@@ -149,14 +155,47 @@
   },
   "capitalGainsRates": {
     "rate0Threshold": { "single": 48350, "mfj": 96700, "mfs": 48350, "hoh": 64750, "qw": 96700 },
-    "rate15Threshold": { "single": 533400, "mfj": 600050, "mfs": 300025, "hoh": 566700, "qw": 600050 },
+    "rate15Threshold": { "single": 533400, "mfj": 600050, "mfs": 300000, "hoh": 566700, "qw": 600050 },
     "rates": [0, 0.15, 0.20]
   },
+  "capitalLossLimit": { "default": 3000, "mfs": 1500 },
   "amtExemption": {
     "single": 88100,
     "mfj": 137000,
     "mfs": 68500,
     "hoh": 88100,
     "qw": 137000
+  },
+  "schedule1A": {
+    "senior":   { "amount": 6000, "rate": 0.06, "threshold": { "default": 75000,  "mfj": 150000 } },
+    "tips":     { "cap": 25000, "reductionPerStep": 100, "step": 1000, "threshold": { "default": 150000, "mfj": 300000 } },
+    "overtime": { "cap": { "default": 12500, "mfj": 25000 }, "reductionPerStep": 100, "step": 1000, "threshold": { "default": 150000, "mfj": 300000 } },
+    "carLoan":  { "cap": 10000, "reductionPerStep": 200, "step": 1000, "threshold": { "default": 100000, "mfj": 200000 } }
+  },
+  "sources": {
+    "brackets": "Rev. Proc. 2024-40 sec. 3.01 (rates made permanent by Pub. L. 119-21)",
+    "standardDeduction": "Rev. Proc. 2025-32 sec. 3.01 (amended by Pub. L. 119-21 sec. 70102)",
+    "additionalStandardDeduction": "Rev. Proc. 2024-40 sec. 3.15(3); unmarried amount applies to single and head of household",
+    "hsaLimits": "Rev. Proc. 2024-25 sec. 2.01; 55+ catch-up is statutory (26 USC 223(b)(3))",
+    "educatorExpenseLimit": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "studentLoanInterestMax": "26 USC 221(b)(1), not indexed",
+    "studentLoanPhaseout": "Rev. Proc. 2024-40 sec. 3.30; qualifying surviving spouse uses the single range (26 USC 221(b)(2)(B)); married filing separately is not allowed (26 USC 221(e)(2))",
+    "ssWageBase": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "ssTaxRate": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "medicareTaxRate": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "selfEmploymentTaxRate": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "additionalMedicareRate": "26 USC 3101(b)(2), not indexed",
+    "additionalMedicareThreshold": "26 USC 3101(b)(2), not indexed",
+    "saltCap": "26 USC 164(b)(7) as amended by Pub. L. 119-21 sec. 70120; married filing separately derives its cap in code as one half of the computed limitation, with the threshold halved (not listed as table values); floor 10,000 before halving",
+    "childTaxCredit": "26 USC 24 as amended by Pub. L. 119-21 sec. 70104; Rev. Proc. 2024-40 sec. 3.05; phase-out start 26 USC 24(h)(3)",
+    "eitc": "Rev. Proc. 2024-40 sec. 3.06; credit and phaseout percentages 26 USC 32(b)(1), not indexed; investment income limit 26 USC 32(i)",
+    "educationCredits": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "qualifiedBusinessIncomeDeduction": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)",
+    "netInvestmentIncomeTaxRate": "26 USC 1411, not indexed",
+    "schedule1A": "26 USC 151(d)(5)(C), 224, 225, 163(h)(4); Schedule 1-A 2025 instructions",
+    "netInvestmentIncomeTaxThreshold": "26 USC 1411(b), not indexed",
+    "capitalGainsRates": "Rev. Proc. 2024-40 sec. 3.03; rates 26 USC 1(h)",
+    "capitalLossLimit": "26 USC 1211(b), not indexed",
+    "amtExemption": "Carried over from the earlier table file; not re-read in the T0 fact pass (pre-season check)"
   }
 }

@@ -82,7 +82,8 @@ describe("Form 1040 lines", () => {
   });
 
   it("should map bracket tax to line 16", () => {
-    assert.equal(lines["16"], 10797);
+    // Tax Table band midpoint tax for taxable income 93,950
+    assert.equal(lines["16"], 10800);
   });
 
   it("should map federal withholding to line 25a", () => {
@@ -90,7 +91,7 @@ describe("Form 1040 lines", () => {
   });
 
   it("should show refund on line 34", () => {
-    assert.equal(lines["34"], 803);
+    assert.equal(lines["34"], 800);
   });
 });
 
@@ -106,8 +107,22 @@ describe("Schedule 1 lines", () => {
     assert.equal(lines["13"], 0); // No personal contributions
   });
 
-  it("should map student loan interest to line 20", () => {
-    assert.equal(lines["20"], 1250);
+  it("test_sched1_student_loan_line_21", () => {
+    assert.equal(lines["21"], 1250);
+    assert.equal(lines["20"], 0);
+  });
+
+  it("test_sched1_ira_line_20", () => {
+    const withIra = {
+      ...fixture,
+      deductions: { ...fixture.deductions, iraContributions: 2000 },
+    };
+    const { result: iraResult } = processReturn(withIra);
+    const iraLines = getFormLines("schedule1", iraResult, withIra);
+    assert.equal(iraLines["20"], 2000);
+    assert.equal(iraLines["21"], 1250);
+    assert.equal(iraLines["19"], 0);
+    assert.equal(iraLines["26"], 3550);
   });
 
   it("should map total adjustments to line 26", () => {

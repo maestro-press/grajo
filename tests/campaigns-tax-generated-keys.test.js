@@ -52,8 +52,19 @@ test("both data keys are generated, saved to the keychain, and reach only their 
 test("the tax manifest says honestly what is and is not encrypted", () => {
   const notes = manifestOf("tax").notes;
   assert.match(notes, /returns and uploaded documents are encrypted at rest/);
-  assert.match(notes, /stored unencrypted/);
+  // The figures read from documents are sealed with the same key, and the generated
+  // forms are stored encrypted too: the notes must not say otherwise.
+  assert.doesNotMatch(notes, /stored unencrypted/);
+  assert.doesNotMatch(notes, /figures read from documents[^.]*unencrypted/i);
+  assert.match(notes, /(generated\b[^.]{0,120}\bencrypted|encrypted\b[^.]{0,120}\bgenerated)/i);
   assert.doesNotMatch(notes, /PII is encrypted at rest/);
+  // A downgrade is one-way: an older release cannot read what this release stores.
+  assert.match(notes, /one-way|cannot read/i);
+  // The key material and the folder plain forms used to land in are named, so a backup
+  // keeps the one and an old folder does not keep the other.
+  assert.match(notes, /tax_meta/);
+  assert.match(notes, /output_dir/);
+  assert.match(notes, /pdf\/output/);
 });
 
 test("an install still on the example key published in the repo gets a new key; the old one moves to the previous slot", () => {

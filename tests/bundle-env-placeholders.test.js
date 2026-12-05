@@ -214,35 +214,45 @@ test("tax: at start, returns only the previous key opens are re-encrypted to the
   const { createDbClient } = await import("../servers/db.js");
   const { initTaxTables } = await import("../bundles/tax/server/init-tables.js");
   const { reencryptToCurrentKey } = await import("../bundles/tax/server/server.js");
-  const { encrypt, decrypt } = await import("../bundles/tax/server/crypto.js");
+  const { encrypt } = await import("../bundles/tax/server/crypto.js");
+  const { aadFor, getKeyring } = await import("../bundles/tax/server/at-rest.js");
   const db = createDbClient(join(scratch(), "tax.db"));
   try {
     await initTaxTables(db);
     const ins = (id, data) => db.execute({ sql: "INSERT INTO tax_returns (id, tax_year, filing_status, data) VALUES (?, 2025, 'single', ?)", args: [id, data] });
     await ins("a", encrypt("on-old", "k1-old"));
     await ins("b", encrypt("on-new", "k2-new"));
-    await ins("c", encrypt("on-other", "k0-lost"));
-    assert.equal(await reencryptToCurrentKey(db, "k2-new", "k1-old"), 1);
-    const rows = Object.fromEntries((await db.execute("SELECT id, data FROM tax_returns")).rows.map((r) => [r.id, r.data]));
-    assert.equal(decrypt(rows.a, "k2-new"), "on-old");
-    assert.equal(decrypt(rows.b, "k2-new"), "on-new");
-    assert.throws(() => decrypt(rows.c, "k2-new"), undefined, "a row neither key opens is left alone");
-    assert.equal(await reencryptToCurrentKey(db, "k2-new", "k1-old"), 0, "idempotent");
-    // A save that lands between the read and the write is never overwritten.
+    // Neither key opens this one, so it must come back byte for byte as it was.
+    const untouchable = encrypt("on-other", "k0-lost");
+    await ins("c", untouchable);
+    // A save that lands between the pass's read and its write is never overwritten.
     await ins("d", encrypt("old-version", "k1-old"));
+    const userEdit = encrypt("user-edit", "k2-new");
     const realExecute = db.execute.bind(db);
     let raced = false;
     db.execute = async (q) => {
-      if (!raced && typeof q === "object" && /^UPDATE/.test(q.sql)) {
+      if (!raced && typeof q === "object" && /^UPDATE tax_returns/.test(q.sql)) {
         raced = true;
-        await realExecute({ sql: "UPDATE tax_returns SET data = ? WHERE id = 'd'", args: [encrypt("user-edit", "k2-new")] });
+        await realExecute({ sql: "UPDATE tax_returns SET data = ? WHERE id = 'd'", args: [userEdit] });
       }
       return realExecute(q);
     };
-    await reencryptToCurrentKey(db, "k2-new", "k1-old");
+    assert.equal(await reencryptToCurrentKey(db, "k2-new", "k1-old"), 1);
     db.execute = realExecute;
-    const d = (await db.execute("SELECT data FROM tax_returns WHERE id = 'd'")).rows[0].data;
-    assert.equal(decrypt(d, "k2-new"), "user-edit", "the newer save wins");
+    assert.equal(raced, true, "the save really landed mid-pass");
+    const rows = Object.fromEntries((await db.execute("SELECT id, data FROM tax_returns")).rows.map((r) => [r.id, r.data]));
+    // The moved rows are the current format now: open them through the keyring.
+    const keyring = await getKeyring(db, { key: "k2-new", previous: "k1-old" });
+    assert.ok(rows.a.startsWith("crowtax:v2:"), "the moved row is sealed in the current format");
+    assert.equal(keyring.open(rows.a, { aad: aadFor("tax_returns", "data", "a") }).plain, "on-old");
+    assert.equal(keyring.open(rows.b, { aad: aadFor("tax_returns", "data", "b") }).plain, "on-new");
+    assert.equal(rows.c, untouchable, "a row neither key opens is left exactly as it was");
+    assert.throws(() => keyring.open(rows.c, { aad: aadFor("tax_returns", "data", "c") }), /different encryption key|older format/, "a row neither key opens is refused rather than shown");
+    // The save that landed mid-pass stands as it was written, and a value in the older format is
+    // no longer read once the one-time window has closed.
+    assert.equal(rows.d, userEdit, "the save that landed mid-pass stands");
+    assert.throws(() => keyring.open(rows.d, { aad: aadFor("tax_returns", "data", "d") }), /different encryption key|older format/, "an older-format value is refused");
+    assert.equal(await reencryptToCurrentKey(db, "k2-new", "k1-old"), 0, "idempotent");
   } finally { db.close?.(); }
 });
 

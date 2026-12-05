@@ -49,11 +49,7 @@ export function mapForm1040(result, taxReturn) {
   lines["6b"] = 0;                                           // SS taxable amount
   lines["6c"] = 0;                                           // Election to exclude lump-sum
 
-  if (inc.netCapitalGain !== 0) {
-    lines["7"] = inc.netCapitalGain;                         // Capital gain or loss
-  } else {
-    lines["7"] = 0;
-  }
+  lines["7"] = inc.netCapitalGain;                          // Capital gain or loss (Schedule D line 21 or line 16)
 
   lines["8"] = inc.otherIncomeSchedule1;                     // Other income from Schedule 1
   lines["9"] = inc.totalIncome;                              // Total income
@@ -65,25 +61,26 @@ export function mapForm1040(result, taxReturn) {
   // --- Deductions ---
   lines["12"] = ded.chosen;                                  // Standard or itemized deduction
   lines["13"] = ded.qbiDeduction;                            // QBI deduction
-  lines["14"] = ded.chosen + ded.qbiDeduction;               // Total deductions
+  lines["13b"] = ded.schedule1A || 0;                         // Schedule 1-A additional deductions
+  lines["14"] = ded.chosen + ded.qbiDeduction + (ded.schedule1A || 0); // Total deductions
   lines["15"] = result.taxableIncome;                        // Taxable income
 
   // --- Tax ---
   lines["16"] = tx.bracketTax;                               // Tax (from Tax Table or Qualified Dividends worksheet)
-  lines["17"] = 0;                                           // Amount from Schedule 2, Part I, line 4
+  lines["17"] = 0;                                           // Amount from Schedule 2, Part I, line 4 (not supported)
   lines["18"] = tx.bracketTax;                               // Line 16 + 17
   lines["19"] = cr.childTaxCredit + (cr.lifetimeLearningCredit || 0) + (cr.americanOpportunityCredit || 0) - (cr.aotcRefundable || 0); // Nonrefundable credits (CTC + education)
   lines["20"] = 0;                                           // Amount from Schedule 3, line 8
   lines["21"] = cr.totalCredits;                             // Total credits (19 + 20)
   lines["22"] = Math.max(0, tx.bracketTax - cr.totalCredits); // Line 18 - 21
-  lines["23"] = tx.seTax + tx.additionalMedicareTax;         // Other taxes from Schedule 2
+  lines["23"] = (tx.seTax || 0) + (tx.additionalMedicareTax || 0) + (tx.niit || 0); // Other taxes from Schedule 2, line 21
   lines["24"] = res.totalTax;                                // Total tax
 
   // --- Payments ---
   lines["25a"] = pay.federalWithheld;                        // Federal tax withheld from W-2s
   lines["25b"] = 0;                                          // Tax withheld from 1099s
-  lines["25c"] = 0;                                          // Other forms
-  lines["25d"] = pay.federalWithheld;                        // Total (25a + 25b + 25c)
+  lines["25c"] = pay.additionalMedicareWithheld;              // Other withholding (Form 8959 line 24)
+  lines["25d"] = pay.federalWithheld + pay.additionalMedicareWithheld; // Total (25a + 25b + 25c)
   lines["26"] = 0;                                           // Estimated tax payments
   lines["27a"] = cr.eitc;                                    // Earned income credit
   lines["27b"] = 0;                                          // Nontaxable combat pay election
@@ -118,14 +115,52 @@ export function requiredForms(result, taxReturn) {
     result.income.otherIncomeSchedule1 > 0;
   if (needsSchedule1) forms.push("schedule1");
 
-  const needsSchedule2 = result.tax.seTax > 0 || result.tax.additionalMedicareTax > 0;
+  // The Schedule 1-A deductions are taken after AGI, so the form is needed
+  // whenever one of its parts gives an amount.
+  if ((result.schedule1A?.total || 0) > 0) forms.push("schedule1a");
+
+  const needsSchedule2 = result.tax.seTax > 0 || result.tax.additionalMedicareTax > 0 ||
+    (result.tax.niit || 0) > 0;
   if (needsSchedule2) forms.push("schedule2");
 
-  if (taxReturn.selfEmployment) forms.push("scheduleC");
+  // A business exists when the return carries Schedule C data (even at a net
+  // loss, where result.selfEmployment is null) or any 1099-NEC income.
+  const nec1099Total = (taxReturn.income1099?.nec ?? [])
+    .reduce((sum, f) => sum + (f.nonemployeeCompensation || 0), 0);
+  if (taxReturn.selfEmployment || nec1099Total > 0) forms.push("scheduleC");
 
   if ((taxReturn.capitalGains?.length > 0) ||
-    taxReturn.income1099?.div?.some(d => d.capitalGainDistributions > 0)) {
+    taxReturn.income1099?.div?.some(d => d.capitalGainDistributions > 0) ||
+    (taxReturn.capitalLossCarryover?.shortTerm ?? 0) > 0 ||
+    (taxReturn.capitalLossCarryover?.longTerm ?? 0) > 0) {
     forms.push("scheduleD");
+  }
+
+  // A year worked out from the household's ledger carries Schedule D's own lines: an
+  // Exception-1 year puts its figures on lines 1a and 8a with no page of Form 8949 at all,
+  // so Schedule D is the form that year needs whichever way its rows were placed.
+  if (result.scheduleD?.ledgerLines && !forms.includes("scheduleD")) forms.push("scheduleD");
+
+  // A year worked out from the household's ledger carries its Form 8949: the rows sit on
+  // the form's pages, so the form goes on the return whenever a page holds one.
+  if ((result.form8949?.pages ?? []).length > 0) forms.push("f8949");
+
+  // Net investment income tax (Form 8960) and Additional Medicare Tax (Form 8959)
+  if (result.niit?.required) forms.push("f8960");
+  if (result.tax.additionalMedicareTax > 0 || (result.payments?.additionalMedicareWithheld || 0) > 0) {
+    forms.push("f8959");
+  }
+
+  // Schedule B is needed when either part exceeds its threshold, or when a
+  // Part III question is answered yes.
+  const interestTotal = (taxReturn.income1099?.int ?? [])
+    .reduce((sum, f) => sum + (f.interest || 0) + (f.usSavingsBondInterest || 0), 0);
+  const dividendTotal = (taxReturn.income1099?.div ?? [])
+    .reduce((sum, f) => sum + (f.ordinaryDividends || 0), 0);
+  const answers = taxReturn.scheduleBAnswers;
+  if (interestTotal > 1500 || dividendTotal > 1500 ||
+    answers?.foreignAccount || answers?.foreignTrust) {
+    forms.push("scheduleB");
   }
 
   if (result.selfEmployment) forms.push("scheduleSE");

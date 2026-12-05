@@ -10,15 +10,17 @@ export function mapSchedule1(result, taxReturn) {
   // --- Part I: Additional Income ---
   lines["1"] = 0;                                  // Taxable refunds (state/local)
   lines["2a"] = 0;                                 // Alimony received
-  lines["3"] = inc.schedCNetProfit;                // Business income (Schedule C)
+  // Line 3 is Schedule C line 31, which already carries the 1099-NEC total.
+  lines["3"] = (inc.schedCNetProfit || 0) + (inc.nec1099Total || 0); // Business income (Schedule C)
   lines["4"] = 0;                                  // Other gains or losses
   lines["5"] = 0;                                  // Rental real estate, royalties, etc.
   lines["6"] = 0;                                  // Farm income
-  lines["7"] = inc.unemploymentComp;               // Unemployment compensation
-  lines["8a"] = inc.netCapitalGain;                // Net operating loss (using for other income)
-  lines["8z"] = inc.hsaTaxableDistributions + inc.miscIncome; // Other income
+  lines["7"] = inc.unemploymentComp;                // Unemployment compensation
+  lines["8a"] = 0;                                 // Net operating loss (not computed; a capital gain goes on 1040 line 7)
+  lines["8z"] = (inc.hsaTaxableDistributions || 0) + (inc.miscIncome || 0) +
+    (inc.otherInvestmentIncome || 0);              // Other income
   lines["9"] = inc.otherIncomeSchedule1;           // Total Part I
-  lines["10"] = inc.totalIncome;                   // Total income (line 9 + 1040 line 1z)
+  lines["10"] = inc.otherIncomeSchedule1;          // Additional income carried to 1040 line 8
 
   // --- Part II: Adjustments to Income ---
   lines["11"] = adj.educatorExpenseDeduction;      // Educator expenses
@@ -29,10 +31,10 @@ export function mapSchedule1(result, taxReturn) {
   lines["16"] = 0;                                 // SE SEP, SIMPLE, qualified plans
   lines["17"] = 0;                                 // SE health insurance
   lines["18"] = 0;                                 // Penalty on early withdrawal
-  lines["19"] = 0;                                 // IRA deduction
-  lines["20"] = adj.studentLoanDeduction;          // Student loan interest
-  lines["21"] = 0;                                 // Reserved
-  lines["22"] = 0;                                 // Deduction for EP contributions
+  lines["19"] = 0;                                 // Alimony paid (not supported)
+  lines["20"] = adj.iraDeduction;                  // IRA deduction
+  lines["21"] = adj.studentLoanDeduction;          // Student loan interest deduction
+  lines["22"] = 0;                                 // Reserved
   lines["23"] = 0;                                 // Additional adjustments
   lines["24z"] = 0;                                // Other adjustments
   lines["25"] = 0;                                 // Total other adjustments
