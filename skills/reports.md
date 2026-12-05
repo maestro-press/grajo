@@ -87,6 +87,7 @@ names below and nothing else.
 | `dedupe_seen` | shape | `keyField`, `refreshFields` | Drops the items an earlier run already showed, and re-surfaces one whose `refreshFields` changed. It remembers at most 5000 keys. |
 | `diff_last` | shape | `keyField` | Marks each item `_diff` as `new`, `changed`, `same` or `gone` against the last run. |
 | `enrich_lookup` | shape, source-bearing | `source`, `joinField`, `lookupKey`, `fields`, `prefix` | Adds fields from an earlier source block, which `source` names by its block id. |
+| `link_template` | shape, source-bearing | `field`, `template` | Builds one link per item into the item field `field`. `template` is an `https://` URL with a literal host (an exact lower-case name: no port, userinfo or IP) and `{name}` placeholders after the host, at most 8; `{name\|nodash}` drops dashes (an EDGAR accession number). Each value is URL-encoded; the host must be one the report has approved (else `link_host_unapproved` and no links). An item missing a value gets no link (`link_value_missing`), at most 500 links per block (`links_capped`). The template is part of what the owner approves. |
 | `table` | present | `columns`, `maxRows`, `heading` | The items as one markdown table. `maxRows` defaults to 200. |
 | `cards` | present | `fields`, `maxRows`, `heading` | The items as a list of cards; the first field is the card's bold line. `maxRows` defaults to 200. |
 | `chart` | present | `spec`, `dataFrom: "items"` | A Vega-Lite chart drawn from the run's own items as inline data. The spec is at most 64 KB and may not name `url`, `href` or `datasets`. At most 2000 rows. |
@@ -104,6 +105,7 @@ Notes on the table:
   that cannot read is a failed run. The two exceptions that stop a run are a model block that resolves a
   model other than the sealed one, and a document over the limit named on the next line.
 - One document holds at most 256 KB of text and 12 charts.
+- **Seal guarantees:** the `link_template` template is sealed by `sourcesHash` and the host by the host seal. The links it produces land in `allowed_links_json`, which #201 digests into the mail seal.
 
 ## Sites and credentials
 

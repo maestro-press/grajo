@@ -527,9 +527,10 @@ function changeNoteFor(run) {
  * (and dropped silently: nothing counts or reports the ones left out).
  *
  * @param {*} links
+ * @param {() => void} [onTruncated] called once if a further valid distinct link was cut at the cap
  * @returns {string[]}
  */
-export function normalizeAllowedLinks(links) {
+export function normalizeAllowedLinks(links, onTruncated) {
   const out = [];
   if (!Array.isArray(links)) return out;
   const seen = new Set();
@@ -544,9 +545,13 @@ export function normalizeAllowedLinks(links) {
     }
     if (url.protocol !== "http:" && url.protocol !== "https:") continue;
     if (seen.has(raw)) continue;
+    if (out.length >= MAX_ALLOWED_LINKS) {
+      // A further valid, distinct link exists: the list is cut here, and the caller may say so.
+      if (typeof onTruncated === "function") onTruncated();
+      break;
+    }
     seen.add(raw);
     out.push(raw);
-    if (out.length >= MAX_ALLOWED_LINKS) break;
   }
   return out;
 }
@@ -662,7 +667,9 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
   // The one path where go-live can still overtake this write: a preview of a report that was unsealed a
   // moment ago writes into the artifact a go-live will seal (see the guard in `extraStatements`).
   const previewOnPrimary = trigger === "preview" && !sealed;
-  const links = normalizeAllowedLinks(allowedLinks);
+  const links = normalizeAllowedLinks(allowedLinks, () => {
+    if (deps != null && typeof deps.log === "function") deps.log("allowed_links_truncated", { runId: run.id, max: MAX_ALLOWED_LINKS });
+  });
   const design = rt.design ?? null;
   // The chart cap, from the mode the run's own document check was judged by (`documentLimitsFor`,
   // `blocks/run-recipe.js`): the verified live set's word when there is one, else the row being written.

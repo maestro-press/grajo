@@ -57,6 +57,7 @@ import { dedupeSeenBlock } from "./shape/dedupe-seen.js";
 import { diffLastBlock } from "./shape/diff-last.js";
 import { enrichLookupBlock } from "./shape/enrich-lookup.js";
 import { filterBlock } from "./shape/filter.js";
+import { linkTemplateBlock } from "./shape/link-template.js";
 import { sortBlock } from "./shape/sort.js";
 
 /** A block id: lower case, starts with a letter, short enough to sit in a `report_state` key. */
@@ -107,6 +108,7 @@ const REGISTERED = [
   dedupeSeenBlock,
   diffLastBlock,
   enrichLookupBlock,
+  linkTemplateBlock,
   // The report's own approved step.
   customBlock,
   // Present blocks: the document assembly that calls them is blocks/run-recipe.js and reports/document.js.
@@ -213,6 +215,23 @@ export function validateRecipe(recipe, registry = BLOCKS) {
     }
   });
   errors.push(...modelRoleConflicts(blocks));
+  errors.push(...linkTemplateLimit(blocks));
+  return errors;
+}
+
+/**
+ * At most `MAX_LINK_TEMPLATE_BLOCKS` link_template blocks per recipe: each adds at most 500 links, and the
+ * allowed-links list truncates silently at 2000 (artifact-bridge.js), so two blocks leave room for the rest.
+ */
+export const MAX_LINK_TEMPLATE_BLOCKS = 2;
+function linkTemplateLimit(blocks) {
+  const errors = [];
+  let seen = 0;
+  blocks.forEach((block, index) => {
+    if (!isPlainObject(block) || block.type !== "link_template") return;
+    seen += 1;
+    if (seen > MAX_LINK_TEMPLATE_BLOCKS) errors.push(`blocks[${index}].link_template_limit`);
+  });
   return errors;
 }
 
