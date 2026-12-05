@@ -78,6 +78,26 @@ async function expired(db, row) {
   return (await expireRow(db, row)) ? { state: "expired" } : SKIPPED;
 }
 
+/**
+ * Fail one row this process can never apply, from the state it is in — the same terminal transition
+ * (`cas` from that state), the same `result_json` shape and the same notification every other failure
+ * raises. Exported for the close-time worker: an ATTACHED instance has no editor secret, so its queued
+ * changes are settled now instead of waiting out the 7-day expiry (M5). Every other state is left alone.
+ * The transition is `fail` → `cas`, so the STOPGAP still decides: the row must verify (queue/seal.js
+ * `verifyRow`) and its id is recorded terminal before it moves, or store.js refuses it (`failed: unsealed`)
+ * and this returns `skipped` — never an applied or moved row. The gates `applyQueued` runs before ANY
+ * transition are re-run here first (`untrusted`: `verifyRow` and the terminal record), so a row Crow cannot confirm is
+ * refused as `unsealed` by the queue itself and an over-age row takes the ordinary `expired` end state — this path
+ * never invents a reason for a row it is not allowed to move, and never weakens a stopgap check.
+ */
+export async function failQueued(db, row, reason, extra = {}) {
+  const from = row?.state;
+  if (from !== "pending" && from !== "unknown_after_claim") return SKIPPED;
+  const gate = untrusted(row);
+  if (gate) return gate.aged ? expired(db, row) : unsealed(db, row, from, gate.why);
+  return fail(db, row, from, reason, extra);
+}
+
 /** Run the claimed change (state applying_close, owned by this applier). `pre` already passed. */
 async function runClaimed(ctx, db, row) {
   // ROUND 6: read the row as the CLAIM left it. Every key-holder write bumps the row's generation (queue/generations.js)

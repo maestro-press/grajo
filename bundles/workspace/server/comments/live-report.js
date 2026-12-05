@@ -79,7 +79,7 @@ export async function handleLiveReport({ db, getConfig, clock, live, body }) {
   const r = body;
   const flat = flatten(fromLive(r.thread, r.occ));
   const hit = await subjectOf(r, flat, db);
-  if (!hit || isBotAuthor(hit.c.author, null)) return { state: "shadow" };
+  if (!hit || isBotAuthor(hit.c.author, null, cfg.knownBotUsers)) return { state: "shadow" };
   const { c, bot } = hit;
   const fileId = live.fileId;
   const fp = fingerprint(c);

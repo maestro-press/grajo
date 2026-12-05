@@ -79,7 +79,16 @@
       "properties": {
         "composefile": { "type": "string", "minLength": 1 },
         "precreate": { "type": "array", "items": { "type": "string", "minLength": 1 } },
-        "pull_timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600 }
+        "pull_timeout_s": { "type": "integer", "minimum": 1, "maximum": 3600 },
+        "attach": {
+          "description": "This bundle's containers can also be run by ANOTHER Crow instance on the same machine (its own compose project, its own published ports). An install with `attach: true` then copies the files and registers the tools, but runs no compose, no image pull and no post-install hook, generates no secret, and never writes the bundle .env — that file was written by the operator's attach script instead. Only an `envMarker` naming a plain env key (`/^[A-Z][A-Z0-9_]{1,63}$/`, set to `1` in that .env) makes a bundle attachable.",
+          "type": "object",
+          "required": ["envMarker"],
+          "additionalProperties": false,
+          "properties": {
+            "envMarker": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{1,63}$" }
+          }
+        }
       }
     },
     "server": {

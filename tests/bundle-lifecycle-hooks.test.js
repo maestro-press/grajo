@@ -130,13 +130,16 @@ test("classifyProjectOwners: only another Crow install OF THIS BUNDLE is an owne
   mkdirSync(join(notInstalledHome, "bundles", "ws"), { recursive: true });
   const mk = (stdout) => async () => ({ stdout, stderr: "" });
   const args = (stdout) => ({ project: "p", projectDir: mine, bundleId: "ws", crowHome: join(mine, ".."), runner: mk(stdout) });
-  assert.deepEqual(await L.classifyProjectOwners(args(`${otherHome}/bundles/ws\n`)), { owner: `${otherHome}/bundles/ws`, unrelated: [] });
-  assert.deepEqual(await L.classifyProjectOwners(args("/home/k/crow-addons/llamacpp-vulkan-qwen36-35b-a3b\n")), { owner: null, unrelated: ["/home/k/crow-addons/llamacpp-vulkan-qwen36-35b-a3b"] });
-  assert.deepEqual(await L.classifyProjectOwners(args("/home/k/crow/bundles/ws\n")), { owner: null, unrelated: ["/home/k/crow/bundles/ws"] }, "a repo checkout path has no installed.json listing → legacy");
-  assert.deepEqual(await L.classifyProjectOwners(args(`${notInstalledHome}/bundles/ws\n`)), { owner: null, unrelated: [`${notInstalledHome}/bundles/ws`] });
-  assert.deepEqual(await L.classifyProjectOwners(args(`${otherHome}/bundles/other-id\n`)), { owner: null, unrelated: [`${otherHome}/bundles/other-id`] });
-  assert.deepEqual(await L.classifyProjectOwners(args(`${mine}\n${mine}\n`)), { owner: null, unrelated: [] });
-  assert.deepEqual(await L.classifyProjectOwners({ ...args(""), runner: async () => { throw new Error("no docker"); } }), { owner: null, unrelated: [] });
+  // `self` (ws-attach-p2) names a container started from THIS install's own project dir: it is
+  // neither an `owner` (another install) nor `unrelated` (a legacy path). An attach install
+  // refuses on it; every pre-existing answer below is unchanged.
+  assert.deepEqual(await L.classifyProjectOwners(args(`${otherHome}/bundles/ws\n`)), { owner: `${otherHome}/bundles/ws`, unrelated: [], self: null });
+  assert.deepEqual(await L.classifyProjectOwners(args("/home/k/crow-addons/llamacpp-vulkan-qwen36-35b-a3b\n")), { owner: null, unrelated: ["/home/k/crow-addons/llamacpp-vulkan-qwen36-35b-a3b"], self: null });
+  assert.deepEqual(await L.classifyProjectOwners(args("/home/k/crow/bundles/ws\n")), { owner: null, unrelated: ["/home/k/crow/bundles/ws"], self: null }, "a repo checkout path has no installed.json listing → legacy");
+  assert.deepEqual(await L.classifyProjectOwners(args(`${notInstalledHome}/bundles/ws\n`)), { owner: null, unrelated: [`${notInstalledHome}/bundles/ws`], self: null });
+  assert.deepEqual(await L.classifyProjectOwners(args(`${otherHome}/bundles/other-id\n`)), { owner: null, unrelated: [`${otherHome}/bundles/other-id`], self: null });
+  assert.deepEqual(await L.classifyProjectOwners(args(`${mine}\n${mine}\n`)), { owner: null, unrelated: [], self: mine }, "our own project dir is a self, never an owner or a legacy path");
+  assert.deepEqual(await L.classifyProjectOwners({ ...args(""), runner: async () => { throw new Error("no docker"); } }), { owner: null, unrelated: [], self: null });
 });
 
 test("install: precreate, pull/up with opt-in long timeout, hook AFTER installed.json, minimal env", async () => {

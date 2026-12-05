@@ -172,7 +172,33 @@ step "groups and sharing policy"
 occ group:add household >/dev/null 2>&1 || true
 occ group:adduser household "$ADMIN_USER" >/dev/null 2>&1 || true
 occ group:add crow-bots >/dev/null 2>&1 || true
-occ config:app:set core shareapi_allow_links_exclude_groups --value='["crow-bots"]' >/dev/null
+# The public-link exclusion list is READ, merged and written back: ops/attach.sh adds an attached instance's own
+# `<user>-group` to it, and setting the value outright would drop that group and let the attached bot make public
+# links again. crow-bots is always present; an empty or unparsable value falls back to it (the same python3 parsing
+# attach.sh uses, so the two scripts can never disagree about the shape).
+LINKS_EXCLUDED="$(occ config:app:get core shareapi_allow_links_exclude_groups 2>/dev/null || true)"
+NEW_EXCLUDED="$(printf '%s' "$LINKS_EXCLUDED" | python3 -c '
+import json, sys
+raw = sys.stdin.read().strip()
+groups = []
+if raw:
+    try:
+        v = json.loads(raw)
+    except Exception:
+        v = None
+    if isinstance(v, list):
+        groups = [g for g in v if isinstance(g, str) and g]
+if not groups:
+    groups = ["crow-bots"]
+if "crow-bots" not in groups:
+    groups.append("crow-bots")
+seen = []
+for g in groups:
+    if g not in seen:
+        seen.append(g)
+print(json.dumps(seen, separators=(",", ":")))')" || die "could not read or build shareapi_allow_links_exclude_groups (python3 failed)"
+occ config:app:set core shareapi_allow_links_exclude_groups --value="$NEW_EXCLUDED" >/dev/null
+log "no public links: excluded groups $NEW_EXCLUDED"
 occ config:app:set core shareapi_restrict_user_enumeration_to_group --value=yes >/dev/null
 occ config:app:set core shareapi_restrict_user_enumeration_full_match --value=yes >/dev/null
 # Display names identify the document owner in comments, so nobody may rename themselves to match one.

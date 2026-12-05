@@ -945,7 +945,11 @@ export const BUILD_CONTEXT_SKIP = new Set([".venv", "__pycache__", ".pytest_cach
  *
  * @returns {Promise<"copied"|"current"|"edited"|"unknown"|"needs-config"|"image-change"|"none">}
  */
-async function catchUpInstalledCompose({ id, appSrc, destDir, repoRoot, repoManifest, installedManifest, runner, log = (m) => console.log(m) }) {
+async function catchUpInstalledCompose({ id, appSrc, destDir, repoRoot, repoManifest, installedManifest, runner, log = (m) => console.log(m), attached = false }) {
+  // An ATTACHED install (installed.json `attached: true`) runs no compose of its own: the
+  // project belongs to another Crow instance on this machine. There is nothing to catch up —
+  // copying the repo compose into its folder would only invite a start that must not happen.
+  if (attached) return "none";
   if (installedManifest?.refresh === false) return "none";
   const composeRel = manifestComposeFile(repoManifest);
   if (!composeRel) return "none";
@@ -1148,7 +1152,7 @@ function bundleNeedsNpmInstall(appSrc, destDir) {
  * either manifest is unreadable/missing or the versions are equal. Otherwise
  * returns { oldVersion, newVersion, touched }.
  */
-async function refreshVersionedBundle({ id, appSrc, destDir, runner, log = (m) => console.log(m) }) {
+async function refreshVersionedBundle({ id, appSrc, destDir, runner, log = (m) => console.log(m), attached = false }) {
   const repoManifest = readJsonSafe(join(appSrc, "manifest.json"), null);
   const installedManifest = readJsonSafe(join(destDir, "manifest.json"), null);
   if (!repoManifest || !installedManifest) return null;
@@ -1242,6 +1246,10 @@ async function refreshVersionedBundle({ id, appSrc, destDir, runner, log = (m) =
   // .git), and a declared DIRECTORY is pruned to the repo's own contents so a
   // module deleted upstream does not keep living in the installed copy.
   const opted = manifestRefreshFiles(repoManifest, appSrc, destDir)
+    // An ATTACHED install's compose file is not refreshed: this instance runs no compose of
+    // its own, so the copy is not code it will ever apply (`catchUpInstalledCompose` skips it
+    // too, and .env is never in this list).
+    .filter((rel) => !(attached && COMPOSE_FILE_NAME.test(basename(rel))))
     .filter((rel) => copyBundleRefreshItem(appSrc, destDir, rel, {
       prune: true,
       skip: (name) => BUILD_CONTEXT_SKIP.has(name),
@@ -1683,6 +1691,11 @@ export async function repairInstalledBundleAssets({ appBundles = APP_BUNDLES, ru
 
     const destDir = join(BUNDLES_DIR, id);
     const touched = [];
+    // An ATTACHED install (installed.json `attached: true`): the containers belong to another
+    // Crow instance on this machine. Its files may still be refreshed on a version change (they
+    // are the code this instance's own MCP child runs), but nothing in this pass may write its
+    // `.env` (the attach script's file), generate a key into it, or touch a compose project.
+    const attached = !!entry && typeof entry === "object" && entry.attached === true;
     try {
       mkdirSync(destDir, { recursive: true });
 
@@ -1710,11 +1723,11 @@ export async function repairInstalledBundleAssets({ appBundles = APP_BUNDLES, ru
       // reads it is copied in. A failed mint leaves the installed version stale and skips the
       // refresh, so the next boot retries the whole thing instead of shipping half of it.
       const repoManifest = readJsonSafe(join(appSrc, "manifest.json"), null);
-      if (mintMissingFlaggedKeys(id, repoManifest, { destDir, crowHome: CROW_HOME, log }) === null) {
+      if (!attached && mintMissingFlaggedKeys(id, repoManifest, { destDir, crowHome: CROW_HOME, log }) === null) {
         errors.push({ id, error: "could not generate a missing key — refresh skipped, retried on the next boot" });
         continue;
       }
-      const refreshed = await refreshVersionedBundle({ id, appSrc, destDir, runner, log });
+      const refreshed = await refreshVersionedBundle({ id, appSrc, destDir, runner, log, attached });
 
       // N8-1: the compose catch-up runs at ANY version, on EVERY boot. The release
       // that tightens a bind is a commit to the compose file, not necessarily a
@@ -1722,12 +1735,13 @@ export async function repairInstalledBundleAssets({ appBundles = APP_BUNDLES, ru
       // still be running an old file (the live case this exists for). Runs after the
       // version refresh, whose manifest copy is what the installed `refresh` flag is
       // read from. Its own catch: a compose problem never blocks the code repair.
+      // An ATTACHED install is skipped outright: it has no compose of its own.
       try {
-        if (repoManifest?.docker) {
+        if (repoManifest?.docker && !attached) {
           const composeOutcome = await catchUpInstalledCompose({
             id, appSrc, destDir, repoRoot, repoManifest,
             installedManifest: readJsonSafe(join(destDir, "manifest.json"), null),
-            runner, log,
+            runner, log, attached,
           });
           if (composeOutcome === "copied") {
             repaired.push(`${id}: compose updated (restart the bundle to apply its network settings)`);
@@ -1859,6 +1873,27 @@ function rebindDriftCheck(bundleId) {
 
 function getInstalled() { return readInstalled(INSTALLED_PATH); }
 
+/**
+ * Whether this instance's installed record for `bundleId` is an ATTACH install
+ * (installed.json `attached: true`): the bundle's containers belong to ANOTHER Crow instance
+ * on this machine (see validateInstall's `attach` and bundles/workspace/ops/attach.sh).
+ *
+ * An attached record has no compose of its own, so every path that would start, stop or
+ * `catch up` a compose project asks this first. A list that cannot be read answers false
+ * (the caller's existing behaviour, never a new refusal).
+ * @param {string} bundleId
+ * @returns {boolean}
+ */
+export function attachedRecord(bundleId) {
+  if (typeof bundleId !== "string" || !bundleId) return false;
+  try {
+    const entry = getInstalled().find((i) => i && i.id === bundleId);
+    return !!entry && typeof entry === "object" && entry.attached === true;
+  } catch {
+    return false;
+  }
+}
+
 /** Write installed.json: temp file + rename (bundle-core writeInstalled), so a reader never sees a
  *  torn file (a torn read parses as "nothing installed", and the next save would then write that
  *  back, wiping every entry). */
@@ -1968,20 +2003,22 @@ function apiKeySaveDeps() {
 /**
  * Ownership of this bundle's compose project. refusal: another Crow install of the SAME
  * bundle on this host owns it (callers refuse). warning: containers from a legacy path
- * share the project (callers log and proceed, as before this guard existed).
+ * share the project (callers log and proceed, as before this guard existed). self: this
+ * install's own directory already runs the project (an attach install refuses on it).
  */
-async function composeOwnership(bundleId, bundleDir, manifest) {
+async function composeOwnership(bundleId, bundleDir, manifest, { composeFrom = null } = {}) {
   const rel = manifestComposeFile(manifest) || "docker-compose.yml";
   let text = "";
-  try { text = readFileSync(join(bundleDir, rel), "utf8"); } catch { return { project: null, refusal: null, warning: null }; }
+  try { text = readFileSync(join(composeFrom || bundleDir, rel), "utf8"); } catch { return { project: null, refusal: null, warning: null, self: null }; }
   const projectDir = join(bundleDir, dirname(rel));
   let envVars = {};
   try { envVars = parseEnvText(readFileSync(join(projectDir, ".env"), "utf8")); } catch { /* no .env */ }
   const runner = dockerRunner();
   const project = await resolveComposeProject({ projectDir, composeText: text, envVars, runner, env: composeEnv() });
-  const { owner, unrelated } = await classifyProjectOwners({ project, projectDir, bundleId, crowHome: CROW_HOME, runner });
+  const { owner, unrelated, self } = await classifyProjectOwners({ project, projectDir, bundleId, crowHome: CROW_HOME, runner });
   return {
     project,
+    self: self || null,
     refusal: owner ? `This extension's containers (compose project "${project}") belong to another Crow install on this host (${owner}): manage them from there.` : null,
     warning: unrelated.length ? `compose project "${project}" also has containers started from ${unrelated.join(", ")} (legacy path) — continuing` : null,
   };
@@ -1989,6 +2026,27 @@ async function composeOwnership(bundleId, bundleDir, manifest) {
 /** Read-only, for operators and the pre-merge smoke: the guard's verdict for an installed bundle. */
 export async function composeOwnershipCheck(bundleId) {
   return composeOwnership(bundleId, join(BUNDLES_DIR, bundleId), getInstalledFirstManifest(bundleId));
+}
+
+/**
+ * The compose project THIS instance's own install of `bundleId` would run, if it already runs
+ * it (else null) — the attach install's `attach_own_compose` check.
+ *
+ * It is the SAME ownership query every start/uninstall uses — `composeOwnership`, i.e.
+ * `resolveComposeProject` (the compose `name:` / COMPOSE_PROJECT_NAME compose itself would use)
+ * plus `classifyProjectOwners` — asked about this instance's own bundle dir, and read for the
+ * `self` answer only. `composeFrom` is the REPO copy of the compose file: an attach has no
+ * compose of its own yet (its destination dir holds only the .env the attach script wrote),
+ * and the project name is the one that same file declares.
+ *
+ * The `refusal` answer is deliberately NOT used here: for an attach the project IS owned by the
+ * other Crow install, which is the normal, expected state — only "this instance runs it" is a
+ * refusal.
+ * @returns {Promise<string|null>} the project name this instance already runs, or null
+ */
+async function attachOwnComposeProject(bundleId, manifest) {
+  const own = await composeOwnership(bundleId, join(BUNDLES_DIR, bundleId), manifest, { composeFrom: join(APP_BUNDLES, bundleId) });
+  return own.self ? own.project : null;
 }
 
 // runCompose / runComposeTeardown / composeServiceRunning: ../bundle-core.js, bound here to
@@ -2120,6 +2178,62 @@ export function mcpAddonEntryFor(manifest, reqEnv = null, { bundleDir = null, ed
   const pin = bundleDir ? launcherPin(manifest.server.command, bundleDir) : null;
   return { command: manifest.server.command, args: manifest.server.args || [], ...(Object.keys(env).length > 0 ? { env } : {}),
     ...(pin ? { command_sha256: pin } : {}), ownerSet };
+}
+
+/**
+ * An ATTACH install's MCP entry: the entry `pinnedMcpEntry` built, plus the values the owner
+ * typed into the install form that it did not carry.
+ *
+ * A normal install writes typed values into the bundle's `.env` (and `mcpAddonEntryFor` carries
+ * only `server.envKeys` ones into the entry). An attach never writes that `.env` — it is the
+ * attach script's file — so the entry is the ONE place this instance's MCP child can read a
+ * value the owner typed (e.g. the internal URL of a service moved off its published port).
+ * The merge follows Configure's own rule for this key set (`mcpForwardableKeys`):
+ *
+ *  - only a key the manifest DECLARES in `env_vars`, never an undeclared request key;
+ *  - never a loader/injection name (`NODE_OPTIONS`, `LD_PRELOAD`, …);
+ *  - never a `secret: true` / `generate` value: those would land in the entry as PLAINTEXT
+ *    (this runs after the keychain seal), and the secret of an attached service belongs to the
+ *    instance that runs it — attach.sh writes this instance's own credential to the .env;
+ *  - never a blank value (that would shadow a working default in the child).
+ *
+ * Provenance is the install writer's own (`ownerSetFor`): a value equal to a manifest default,
+ * or one any version has shipped, is NOT the owner's — the wall's host/bind rules read only
+ * real owner claims.
+ *
+ * @param {object} entry the entry `pinnedMcpEntry` built
+ * @param {object} o
+ * @param {object} o.manifest the bundle's manifest
+ * @param {object|null} o.typed the request's env values
+ * @param {string[]|null} [o.edited] the form's edited keys
+ * @param {boolean} [o.owner] the caller's proof that this is the local owner's own request —
+ *   WITHOUT it no `ownerSet` claim is written (the same rule `mcpAddonEntryFor` follows: a value
+ *   a non-owner wrote proves nothing to the wall's host/bind rules)
+ * @returns {object} the entry (unchanged when nothing was added)
+ */
+function withAttachOwnerEnv(entry, { manifest, typed = null, edited = null, owner = false } = {}) {
+  if (!entry || typeof entry !== "object" || !typed || typeof typed !== "object") return entry;
+  const declared = new Set((manifest?.env_vars || [])
+    .filter((v) => v && typeof v.name === "string" && !isLoaderEnvName(v.name) && v.secret !== true && !v.generate)
+    .map((v) => v.name));
+  const allowed = mcpForwardableKeys(manifest);
+  const env = { ...(entry.env || {}) };
+  const added = [];
+  for (const [k, v] of Object.entries(typed)) {
+    if (!declared.has(k) || isLoaderEnvName(k)) continue;
+    if (allowed && !allowed(k)) continue;
+    if (v === undefined || v === null || String(v) === "") continue;
+    if (Object.prototype.hasOwnProperty.call(env, k) && String(env[k]) === String(v)) continue;
+    env[k] = v;
+    added.push(k);
+  }
+  if (added.length === 0) return entry;
+  const claimable = owner === true;
+  const claimed = claimable
+    ? ownerSetFor({ env: Object.fromEntries(added.map((k) => [k, env[k]])), fromRequest: new Set(added), edited, manifest, priorEnv: null, bundleId: null })
+    : [];
+  const ownerSet = [...new Set([...(Array.isArray(entry.ownerSet) ? entry.ownerSet : []), ...claimed])].sort();
+  return { ...entry, env, ownerSet };
 }
 
 /**
@@ -2617,6 +2731,12 @@ function recreateRefusal(bundleId) {
   if (isSatelliteEntry(entry)) {
     return { code: "satellite", reason: `Bundle '${bundleId}' runs on another instance, so this one cannot restart it` };
   }
+  // An ATTACHED record has no containers of this instance's own (another Crow on this machine runs
+  // them): a recreate would run `up -d --force-recreate` against THAT project from this folder.
+  if (attachedRecord(bundleId)) {
+    console.warn(`[bundles] ${bundleId} recreate: refused — the record is attached to another Crow instance`);
+    return { code: "attached_bundle", status: 409, reason: ATTACH_REFUSALS.attached_bundle };
+  }
   const orchRefusal = bundleOrchestrationRefusal(bundleId);
   if (orchRefusal) return { code: orchRefusal.code || "orchestration_refused", reason: orchRefusal.error };
   return null;
@@ -2791,6 +2911,14 @@ export async function startBundleLocal(bundleId, opts = {}) {
 async function startBundleLocalInner(bundleId, { recreate = false, crossHost = false } = {}) {
   const orchRefusal = bundleOrchestrationRefusal(bundleId);
   if (orchRefusal) return { ok: false, status: orchRefusal.status, code: orchRefusal.code, error: orchRefusal.error };
+
+  // An ATTACHED install has no containers of its OWN: the compose project belongs to another
+  // Crow instance on this machine. A start here would bring THAT project up from this folder
+  // (or collide with it), so it is refused rather than attempted.
+  if (attachedRecord(bundleId)) {
+    console.warn(`[bundles] ${bundleId} start: refused — the record is attached to another Crow instance`);
+    return { ok: false, status: 409, code: "attached_bundle", error: ATTACH_REFUSALS.attached_bundle };
+  }
 
   const bundleDir = join(BUNDLES_DIR, bundleId);
   const composePath = join(bundleDir, "docker-compose.yml");
@@ -3848,9 +3976,114 @@ export function repairMissingAddonDataDirs({ installed, appBundles = APP_BUNDLES
  * when an installBlockingEnvKeys() key would install blank — `docker compose up`
  * would then fail on `${VAR:?...}` and leave a half-installed bundle. Collection installs
  * deliberately do NOT pass it: they install members blank and surface the gap
- * via NEEDS_CONFIG + the Configure flow.
+ * via NEEDS_CONFIG + the Configure flow. An ATTACH install passes no `requireEnv` either:
+ * it runs no compose, so a blank `${VAR:?}` breaks nothing, and the admin password it would
+ * ask for belongs to the OTHER instance (it must never be typed here).
  */
-export async function validateInstall(bundleId, { envVars = {}, consentToken = null, forceInstall = false, requireEnv = false } = {}) {
+
+// -----------------------------------------------------------------------
+// Attach installs
+// -----------------------------------------------------------------------
+// A bundle whose containers ANOTHER Crow instance on this machine runs (the Workspace bundle:
+// bundles/workspace/ops/attach.sh writes this instance's `.env` with its own least-privilege
+// bot account, then `POST /bundles/api/install { attach: true }` installs the FILES and the MCP
+// entry here). The four things a normal install must never do for it — start a second compose
+// project on the same ports, run the bundle's post-install hook against the other instance's
+// app, mint the manifest's secrets into a .env that already exists, and "catch up" that project
+// on every later boot — are listed on `runInstallJob` and in the boot pass below.
+
+/** The marker's shape: one plain upper-case env name. */
+const ATTACH_ENV_MARKER_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+/**
+ * The bundles allowed to install in ATTACH mode at all, held in CODE (never read from a manifest).
+ * A manifest can say `docker.attach` and still not be reviewed for it — an installed manifest is
+ * operator-writable and a store add-on is not reviewed code — so a declared attach block is a
+ * REQUEST: only an id on this list is honoured, and every other id answers `attach_unsupported`.
+ */
+export const ATTACH_ALLOWED_BUNDLES = Object.freeze(["workspace"]);
+
+// Test seam: the attach tests install fixture bundles under ids of their own. It can only ADD ids
+// inside this process (the reviewable list stays `ATTACH_ALLOWED_BUNDLES`), never remove one.
+let _attachAllowedExtra = null;
+export function _setAttachAllowedForTest(ids) { _attachAllowedExtra = Array.isArray(ids) ? ids : null; }
+function attachAllowed(bundleId) {
+  return ATTACH_ALLOWED_BUNDLES.includes(bundleId) || !!(_attachAllowedExtra || []).includes(bundleId);
+}
+
+/**
+ * The OWNER-APPROVED sentences for the attach refusals — verbatim, not assembled from parts. Every
+ * technical detail (the bundle id, the compose project, the `.env` path and why it was refused)
+ * travels in `extra` and in one log line instead, so `error` is always safe to show a person.
+ */
+const ATTACH_REFUSALS = Object.freeze({
+  attached_bundle: "This add-on runs on another Crow on this machine. Start and stop it from that Crow's Extensions page.",
+  attach_unsupported: "This add-on can't be attached to another Crow's service.",
+  attach_not_ready: "This Crow isn't set up to attach to this add-on yet. Ask Claude to run the attach setup for this Crow on the Crow host, then install again.",
+  attach_own_compose: "This Crow already runs this add-on itself, so there's nothing to attach to. Manage it from this Crow's Extensions page.",
+  attached_env_key: "This setting belongs to the Crow that runs this add-on.",
+});
+
+/**
+ * The keys ops/attach.sh writes into an attached instance's `.env` (the attach script's file).
+ * `POST /bundles/api/env` never writes one of them on an attached record: the instance that RUNS
+ * the add-on owns them, and a Configure form has no business moving this instance's account.
+ */
+const ATTACH_MANAGED_KEYS = Object.freeze([
+  "WORKSPACE_ATTACHED",
+  "WORKSPACE_BOT_USER",
+  "WORKSPACE_BOT_APP_PASSWORD",
+  "WORKSPACE_PUBLIC_HOST",
+  "WORKSPACE_NC_SERVE_PORT",
+  "WORKSPACE_NC_INSTANCE_ID",
+  "WORKSPACE_BOOTSTRAP_DONE",
+]);
+
+/**
+ * The bundle's attach marker (`manifest.docker.attach.envMarker`), or null when the bundle
+ * does not support attach at all. Only the exact shape counts: anything else is "not
+ * supported" — a value of another type is never coerced into an env name.
+ */
+export function attachEnvMarker(manifest) {
+  const marker = manifest?.docker?.attach?.envMarker;
+  return typeof marker === "string" && ATTACH_ENV_MARKER_RE.test(marker) ? marker : null;
+}
+
+/**
+ * The keys an attach `.env` must already hold (besides the marker itself): the attach script
+ * sets them LAST, so their presence means the first instance's side of the ceremony finished.
+ * A constant rather than a manifest field on purpose — the manifest only names the marker.
+ */
+export const ATTACH_READY_KEYS = Object.freeze(["WORKSPACE_BOOTSTRAP_DONE"]);
+
+/**
+ * The attach `.env` verdict for one bundle: `{ok: true, values}` or `{ok: false, why}`.
+ *
+ * The file must be a REGULAR file this instance owns — `lstat`, so a symlink (or a dangling
+ * one, or a directory) is refused rather than followed: an attach points this instance's tools
+ * at a service it does not run, so the credential in that file decides where they talk. It is
+ * parsed with the installer's own codec (`parseEnvText`), so a quoted or escaped value reads
+ * here exactly as it will in the bundle's own server. `why` is a fixed phrase: callers put it
+ * in an operator-facing refusal, never a value from the file.
+ *
+ * @param {string} bundleId
+ * @param {string} envMarker   from attachEnvMarker(manifest)
+ * @param {{bundlesDir?: string}} [o]  bundlesDir is a test seam
+ */
+export function attachEnvState(bundleId, envMarker, { bundlesDir = BUNDLES_DIR } = {}) {
+  const envPath = join(bundlesDir, bundleId, ".env");
+  let st;
+  try { st = lstatSync(envPath); } catch { return { ok: false, why: `there is no ${envPath}` }; }
+  if (!st.isFile()) return { ok: false, why: `${envPath} is not a regular file` };
+  let text;
+  try { text = readFileSync(envPath, "utf8"); } catch { return { ok: false, why: `${envPath} could not be read` }; }
+  const values = parseEnvText(text);
+  const missing = [envMarker, ...ATTACH_READY_KEYS].filter((k) => String(values[k] ?? "").trim() !== "1");
+  if (missing.length > 0) return { ok: false, why: `${envPath} does not set ${missing.join(", ")}=1` };
+  return { ok: true, values };
+}
+
+export async function validateInstall(bundleId, { envVars = {}, consentToken = null, forceInstall = false, requireEnv = false, attach = false } = {}) {
   if (!bundleId || !isValidBundleId(bundleId)) {
     return { ok: false, status: 400, code: "invalid_id", error: "Invalid bundle ID" };
   }
@@ -3898,6 +4131,46 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
   // PR 0: dependency check — refuse install if any required bundle is missing
   const manifest = getManifest(bundleId);
 
+  // Attach (workspace attach mode): the containers are ANOTHER Crow instance's. Everything
+  // below that only exists to START this bundle's containers is skipped, and the three things
+  // attach cannot do without are checked HERE, before anything is copied:
+  //   - the bundle declares an attach marker (400 attach_unsupported);
+  //   - the operator's attach script has already written this instance's .env, with the marker
+  //     and the first instance's setup finished (412 attach_not_ready);
+  //   - THIS instance does not already run that compose project (409 attach_own_compose).
+  let attachMarker = null;
+  if (attach) {
+    // The code-held allow-list first: a manifest that declares `docker.attach` for an id nobody
+    // reviewed for attach is not an attachable bundle.
+    attachMarker = attachAllowed(bundleId) ? attachEnvMarker(manifest) : null;
+    if (!attachMarker) {
+      console.warn(`[bundles] ${bundleId} attach: refused — ${attachAllowed(bundleId) ? "its manifest declares no docker.attach" : "its id is not on the reviewed attach allow-list"}`);
+      return {
+        ok: false, status: 400, code: "attach_unsupported",
+        error: ATTACH_REFUSALS.attach_unsupported,
+        extra: { code: "attach_unsupported", detail: `'${bundleId}' ${attachAllowed(bundleId) ? "does not declare docker.attach" : "is not on the attach allow-list"}` },
+      };
+    }
+    const envState = attachEnvState(bundleId, attachMarker);
+    if (!envState.ok) {
+      console.warn(`[bundles] ${bundleId} attach: refused — ${envState.why}`);
+      return {
+        ok: false, status: 412, code: "attach_not_ready",
+        error: ATTACH_REFUSALS.attach_not_ready,
+        extra: { code: "attach_not_ready", detail: envState.why },
+      };
+    }
+    const ownProject = await attachOwnComposeProject(bundleId, manifest);
+    if (ownProject) {
+      console.warn(`[bundles] ${bundleId} attach: refused — this instance already runs the compose project "${ownProject}"`);
+      return {
+        ok: false, status: 409, code: "attach_own_compose",
+        error: ATTACH_REFUSALS.attach_own_compose,
+        extra: { code: "attach_own_compose", project: ownProject },
+      };
+    }
+  }
+
   // requires-bins gate: a bin the add-on launches bare (uvx) must resolve as
   // trusted (root-owned, system dirs) or the installed entry is refused at
   // spawn. Not bypassed by force_install — the install would never start.
@@ -3924,8 +4197,10 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
   }
 
   // Compose-blocking env present? Before the docker/consent gates so a doomed
-  // install never consumes a single-use consent token.
-  if (requireEnv) {
+  // install never consumes a single-use consent token. NOT asked of an attach install:
+  // no compose runs here, and the key it would demand (the admin password) belongs to the
+  // OTHER instance — typing it on this one is exactly what attach mode prevents.
+  if (requireEnv && !attach) {
     const missingEnv = missingInstallEnv(bundleId, envVars, manifest);
     if (missingEnv.length > 0) {
       return {
@@ -4007,7 +4282,10 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
   // connects/builtin add-ons (mcp-server/skill/panel, or no compose file)
   // never hit this gate. The install-set runner shares this guard via its
   // per-member validateInstall call (member skips with this reason).
-  {
+  // SKIPPED for an attach install: it runs no compose and pulls no image — the
+  // containers are the other instance's, so a host with no Docker daemon here is
+  // exactly the case attach exists for.
+  if (!attach) {
     const composePath = join(sourceDir, "docker-compose.yml");
     if ((manifest?.type || "bundle") === "bundle" && existsSync(composePath) && !(await dockerAvailable())) {
       return {
@@ -4021,7 +4299,9 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
   // Block bundles with network_mode: host on managed hosting (security risk on shared
   // infrastructure). Checked BEFORE consent, so a host-network bundle (they are all
   // privileged) is refused without spending the user's consent token first.
-  if (process.env.CROW_HOSTED) {
+  // SKIPPED for an attach install: the gate exists because THIS instance would create a
+  // host-networked container, and an attach creates none (it also needs no Docker here).
+  if (!attach && process.env.CROW_HOSTED) {
     const composePath = join(sourceDir, "docker-compose.yml");
     if (existsSync(composePath)) {
       const composeContent = readFileSync(composePath, "utf8");
@@ -4041,9 +4321,13 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
     }
   }
 
-  // PR 0: consent token check — required for privileged or consent_required bundles
+  // PR 0: consent token check — required for privileged or consent_required bundles.
+  // SKIPPED for an attach install: the consent ceremony is about what Crow will DO on this
+  // machine (privileged containers, host mounts, images to pull, and the compose security
+  // check it unlocks). An attach runs no compose, pulls nothing and starts nothing, so there
+  // is nothing to consent to — and no compose check consumes the answer.
   let consentVerified = false;
-  if (manifestRequiresConsent(manifest)) {
+  if (!attach && manifestRequiresConsent(manifest)) {
     if (!consentToken) {
       return {
         ok: false, status: 403, code: "consent_required",
@@ -4066,7 +4350,7 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
     }
   }
 
-  return { ok: true, manifest, installed, consentVerified, ...(hardwareWarning ? { hardwareWarning } : {}) };
+  return { ok: true, manifest, installed, consentVerified, ...(attach ? { attach: true, attachMarker } : {}), ...(hardwareWarning ? { hardwareWarning } : {}) };
 }
 
 /**
@@ -4083,11 +4367,18 @@ export async function validateInstall(bundleId, { envVars = {}, consentToken = n
  * @param {Array}  opts.installedSnapshot  getInstalled() as of validation (the body pushes onto it)
  * @param {boolean} opts.consentVerified  from validateInstall — gates validateComposeFile
  * @param {object} opts.manifest          the on-disk manifest
+ * @param {boolean} [opts.attach]         an ATTACH install (validateInstall's `attach: true`): the
+ *   containers are another Crow instance's. It copies the bundle's files and registers its MCP
+ *   entry + panel exactly as a normal install does, and does NONE of the following: no `docker
+ *   compose pull/up`, no image pull, no `postInstall` hook, no env value generated or written
+ *   (the .env the attach script wrote is copied around, never opened for writing), no
+ *   first-admin/API-token step, no firewall/Serve mapping, and `attached: true` on its
+ *   installed.json record so every later boot pass treats it as having no compose of its own.
  * @returns {Promise<{ok:true, needsRestart:boolean}|{ok:false, reason:string}>}
  */
 // writeInstallEnv, crowHomeDefaultRel, scrubPlaceholderLines: ../bundle-core.js (re-exported above).
 
-export async function runInstallJob(bundleId, envVars, { job, installedSnapshot, consentVerified, manifest, keychain = null, ownerEnv = null, editedEnv = null }) {
+export async function runInstallJob(bundleId, envVars, { job, installedSnapshot, consentVerified, manifest, keychain = null, ownerEnv = null, editedEnv = null, attach = false }) {
   let needsRestart = false;
   // Set when `docker compose up` fails. The install does NOT stop there: the
   // non-container steps (gateway env, MCP registration, panel + routes,
@@ -4131,11 +4422,19 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     }
     installSnap = snapshotInstallDir(sourceDir, destDir, { backupRoot: join(CROW_HOME, ".install-rollback") });
     mkdirSync(destDir, { recursive: true });
-    cpSync(sourceDir, destDir, { recursive: true });
+    // An attach install never writes the .env the operator's attach script put there: a source
+    // tree that ships its own .env (a dev checkout) must not replace it. Only that one file is
+    // filtered out — everything else copies as a normal install copies it.
+    cpSync(sourceDir, destDir, {
+      recursive: true,
+      ...(attach ? { filter: (src) => src !== join(sourceDir, ".env") } : {}),
+    });
     // N8-1: remember the compose bytes as installed, so a later version change can
     // tell an unmodified compose from an owner edit (catchUpInstalledCompose).
-    recordInstalledCompose(destDir, manifest);
-    appendLog(job, "Copied bundle files");
+    // Not for an attach: this instance runs no compose of its own, so it has no
+    // installed compose to record (and no boot catch-up may act on one).
+    if (!attach) recordInstalledCompose(destDir, manifest);
+    appendLog(job, attach ? "Copied the add-on files. Its settings file was left as the attach setup wrote it." : "Copied bundle files");
 
     // 1.5 If the bundle ships its own package.json (typically because it
     // brings an MCP server using @modelcontextprotocol/sdk), install
@@ -4214,6 +4513,18 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     // never shown, never sent to the gateway .env. reqEnv is the request env with
     // generated keys stripped, and is the only request env used below.
     const reqEnv = stripGeneratedKeys(manifest, envVars);
+    // An attach install mints nothing: `generated` stays empty, so every step below that writes
+    // a value (the .env, the keychain, the retained copy) is skipped for it.
+    let generated = {};
+    let retainedForPaths = null;
+    if (attach) {
+      // The .env is the operator's attach script's file: it holds THIS instance's own account
+      // on the other instance's service, and validateInstall refused unless it is there. So an
+      // attach never writes it, never generates a secret into it, never restores or retains a
+      // key, and saves nothing to the keychain — those secrets belong to the instance that
+      // runs the containers. The values the owner DID type reach the bundle through its MCP
+      // entry below (the one place this instance's child reads them).
+    } else {
     let composeTextForEnv = null;
     try { const cp = join(destDir, "docker-compose.yml"); if (existsSync(cp)) composeTextForEnv = readFileSync(cp, "utf8"); } catch { /* no fallbacks */ }
     // A rebuilt machine (crow.db restored + keychain Export imported) has no .env and no
@@ -4238,7 +4549,7 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     if (plan.restored.length > 0) appendLog(job, `Restored ${plan.restored.length} key(s) from Crow keychain (Settings → Security & passwords → Saved passwords & keys): ${plan.restored.join(", ")}`);
     if (plan.replaced.length > 0) appendLog(job, `${plan.replaced.join(", ")} was the example value once published in Crow's repository: a new key was generated, and the old one kept in its previous-key slot so data saved with it still opens`);
     if (plan.replaceSkipped?.length > 0) appendLog(job, `${plan.replaceSkipped.join(", ")} is still the example value once published in Crow's repository, but its previous-key slot already holds another key, so it was left as it is. Open that data, clear the previous-key slot in Configure, then reinstall.`);
-    const generated = plan.env;
+    generated = plan.env;
     const writeEnv = { ...(reqEnv || {}), ...generated };
     let installEnv = writeEnv;
     let baseText = null;
@@ -4269,18 +4580,19 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
       return { ok: false, reason: "could not save the generated password to Crow keychain; nothing was written — retry the install" };
     }
     plan.persist();
-    let retainedForPaths = null;
     try { retainedForPaths = parseEnvText(readFileSync(retainedEnvPath(CROW_HOME, bundleId), "utf8")); } catch { /* none kept */ }
     writeInstallEnv(destDir, writeEnv, manifest, (msg) => appendLog(job, msg), { baseText, baseIsExample, crowHome: CROW_HOME, retained: retainedForPaths, clear: clearedEnv });
     if (clearedEnv.length > 0) appendLog(job, `Cleared ${clearedEnv.join(", ")} (emptied in the form)`);
     if (Object.keys(generated).length > 0) {
       appendLog(job, `Generated ${Object.keys(generated).length} internal secret(s) — stored at mode 600, never shown`);
     }
+    }
 
     // 2.5 Inject shared-storage vars if bundle declares a translator.
     // Gateway owns the translation in-process (configure-storage.mjs is not
     // invoked by the install flow — it's a manual-recovery tool only).
-    if (manifest?.storage?.translator) {
+    // Not for an attach: the translator writes the bundle's .env, which an attach never writes.
+    if (manifest?.storage?.translator && !attach) {
       try {
         const injected = await injectSharedStorage({
           destDir,
@@ -4298,14 +4610,19 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
       }
     }
 
-    // No compose check ahead: the copy stands from here.
-    if (!(addonType === "bundle" && existsSync(join(destDir, "docker-compose.yml")))) installSnap.commit();
+    // No compose check ahead: the copy stands from here (always true for an attach, which
+    // runs no compose at all — its .env and its copied files are what it needs).
+    if (attach || !(addonType === "bundle" && existsSync(join(destDir, "docker-compose.yml")))) installSnap.commit();
 
     // 3. Type-specific install steps
     if (addonType === "bundle") {
-      // Docker bundle — pull images and start containers
+      // Docker bundle — pull images and start containers.
+      // AN ATTACH INSTALL RUNS NONE OF THIS BLOCK: no compose check, no folder grants, no
+      // image pull, no `up`, and so no post-install hook either (runHook stays false). The
+      // containers belong to the other Crow instance — a second `up` here would collide with
+      // its project and its published ports.
       const composePath = join(destDir, "docker-compose.yml");
-      if (existsSync(composePath)) {
+      if (!attach && existsSync(composePath)) {
         // PR 0: validate compose for ALL bundles (first-party + community).
         // First-party bundles with privileged/host-network must declare manifest.privileged
         // and the install request must include a verified consent token.
@@ -4409,7 +4726,9 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
       // Generated keys reach it only where the manifest says `propagate: true` (gateway-side
       // code reads them from process.env: phone's runner secret, coturn, MinIO root).
       // propagate_as renames on the way (Garage's default key id → S3_ACCESS_KEY).
-      const gatewayEnv = { ...declaredEnvSubset(manifest, reqEnv || {}), ...gatewayGeneratedEnv(manifest, generated) };
+      // Not for an attach: this instance runs none of the containers those values configure,
+      // and the values it needs reach its own add-on through the MCP entry below.
+      const gatewayEnv = attach ? {} : { ...declaredEnvSubset(manifest, reqEnv || {}), ...gatewayGeneratedEnv(manifest, generated) };
       // S3_* outranks MINIO_* in the storage client: on a host whose storage already works
       // (Shared Storage rows, a MINIO_*/S3_* gateway env, or MinIO installed), installing a
       // new engine must not repoint storage at its empty buckets on the next restart. The
@@ -4455,7 +4774,9 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
             job,
           });
           const fresh = rereadMcpAddons();
-          fresh[bundleId] = entry;
+          // An attach writes the values its owner typed into the entry itself: the .env it would
+          // normally write is the attach script's file and is never touched.
+          fresh[bundleId] = attach ? withAttachOwnerEnv(entry, { manifest, typed: reqEnv, edited: ownerEnv !== null ? editedEnv : null, owner: ownerEnv !== null }) : entry;
           writeJsonSafe(MCP_ADDONS_PATH, fresh);
         });
         appendLog(job, `Registered MCP server '${bundleId}'`);
@@ -4652,6 +4973,10 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
       version: manifest?.version || "1.0.0",
       installedAt: installedStamp,
       ...consentRecord(manifest, consentVerified),
+      // The one field every later boot pass reads: this install has NO compose of its own (the
+      // containers belong to another Crow instance on this machine). See catchUpInstalledCompose,
+      // the first-admin/API-token catch-ups and the uninstall below.
+      ...(attach ? { attached: true } : {}),
     });
     // Written from a FRESH read (SAT-5 review M3): the snapshot is as of validation, and anything
     // recorded since (a satellite install, another bundle) must survive. Only this bundle's own
@@ -4697,7 +5022,13 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     // What the manifest's own follow-up step did for THIS install ({ok, outcome}), or null
     // when it did not run: a failure here has to reach the owner, not only the job log.
     let firstAdminAfter = null;
-    if (!composeFailure && firstAdminVia(manifest) === "setup") {
+    // An ATTACH install skips every first-admin/API-token step: the app (and its admin account)
+    // belongs to the OTHER Crow instance, whose own install already ran them. Nothing here may
+    // touch that app's setup, so both `via: "setup"` and `via: "env"` are skipped.
+    if (attach && (firstAdminVia(manifest) === "setup" || firstAdminVia(manifest) === "env")) {
+      appendLog(job, "This add-on's admin account belongs to the Crow that runs it, so there's nothing to set up here.");
+    }
+    if (!attach && !composeFailure && firstAdminVia(manifest) === "setup") {
       const reviewed = getManifest(bundleId);
       const plan = firstAdminSetupPlan(reviewed);
       if (!plan) {
@@ -4771,7 +5102,7 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
           if (token?.needsRestart) needsRestart = true;
         }
       }
-    } else if (!composeFailure && firstAdminVia(manifest) === "env") {
+    } else if (!attach && !composeFailure && firstAdminVia(manifest) === "env") {
       // `via: "env"`: the app made its own admin from the password Crow generated at install
       // (saved in the keychain BEFORE compose up — an install whose save failed aborts before
       // this point), so the admin exists as soon as the app answers. An app that mints an API
@@ -4798,7 +5129,7 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     // filled the email in; the REVIEWED manifest decides, and the step never throws
     // into the install (one plain job-log sentence per result).
     let inviteOutcome = null;
-    if (!composeFailure) {
+    if (!attach && !composeFailure) {
       inviteOutcome = await inviteFirstAdminOnInstall({
         bundleId,
         manifest: getManifest(bundleId),
@@ -4810,7 +5141,8 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
 
     // ntfy autowire (spec 2026-10-03): Crow creates its own login + private topic on the
     // server it just started. Non-fatal — Settings › Notifications can re-run it.
-    if (manifest?.autowire === AUTOWIRE_KIND && !composeFailure) {
+    // Not for an attach: that server is the other instance's, and its topic is that install's.
+    if (manifest?.autowire === AUTOWIRE_KIND && !composeFailure && !attach) {
       if (process.env.NTFY_TOPIC) {
         appendLog(job, "Phone notifications: NTFY_TOPIC is set in this gateway's environment, so it keeps using that configuration");
       } else {
@@ -4821,8 +5153,10 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
       }
     }
 
-    // Open firewall ports and set up Tailscale HTTPS for direct-mode web UIs
-    if (manifest?.ports && Array.isArray(manifest.ports)) {
+    // Open firewall ports and set up Tailscale HTTPS for direct-mode web UIs.
+    // Not for an attach: it starts no container here, so it opens no port and claims no Serve
+    // mapping — the other instance's install already did that for the service itself.
+    if (!attach && manifest?.ports && Array.isArray(manifest.ports)) {
       const { execFileSync: efs } = await import("node:child_process");
       // Only ports a tailnet peer could actually reach get a rule: no Tailscale here, or a
       // port published on loopback only, needs none (bundle-firewall.js decides, and says so
@@ -4917,7 +5251,10 @@ export async function runInstallJob(bundleId, envVars, { job, installedSnapshot,
     // BEFORE the half-failure returns below: a compose/hook failure still leaves
     // an app that can start (the owner fixes Configure + Start), so its setup
     // page is just as claimable — the notice must not be skipped (review S3).
-    await reportFirstAdminNotice({
+    //
+    // NOT for an attach: the app (and the question of who set it up) is the OTHER Crow
+    // instance's — this bell would ask this owner to claim an app they do not run.
+    if (!attach) await reportFirstAdminNotice({
       bundleId,
       manifest,
       bundleName: manifest?.name || bundleId,
@@ -5101,6 +5438,21 @@ export async function saveBundleEnv(bundleId, envVars, { owner = false, keychain
 
     if (!envVars || typeof envVars !== "object") {
       return { status: 400, body: { error: "env_vars must be an object" } };
+    }
+    // An ATTACHED record's `.env` is the attach script's file, and the service itself belongs to the
+    // instance that RUNS it: a Configure save must never write a secret/generated key (above all the
+    // editor secret) or a key the attach ceremony manages, so the refusal comes BEFORE anything is
+    // stripped, sealed or written — the .env stays byte-identical.
+    if (attachedRecord(bundleId)) {
+      const refusable = new Set(ATTACH_MANAGED_KEYS);
+      for (const v of getInstalledFirstManifest(bundleId)?.env_vars || []) {
+        if (v && typeof v.name === "string" && (v.secret === true || v.generate)) refusable.add(v.name);
+      }
+      const refusedKey = Object.keys(envVars).find((k) => refusable.has(k));
+      if (refusedKey) {
+        console.warn(`[bundles] ${bundleId} env: refused — '${refusedKey}' belongs to the Crow that runs this add-on (the record is attached)`);
+        return { status: 403, body: { code: "attached_env_key", key: refusedKey, error: ATTACH_REFUSALS.attached_env_key } };
+      }
     }
     // Generated secrets are never operator input — a request cannot rotate a DB
     // password out from under its database.
@@ -5391,6 +5743,18 @@ export default function bundlesRouter() {
       const composePath = join(bundleDir, "docker-compose.yml");
       const manifest = getManifest(entry.id);
       const info = { ...entry, name: manifest?.name || entry.id, type: manifest?.type || entry.type || "unknown" };
+
+      // An ATTACHED install runs no containers of its own: the compose project belongs to
+      // another Crow instance on this machine, and `docker compose ps` from this folder would
+      // report THAT project's containers as if they were this instance's. Attached is its own
+      // state ("running" is not this instance's to report).
+      if (entry && typeof entry === "object" && entry.attached === true) {
+        info.attached = true;
+        info.containers = null;
+        info.running = null;
+        results.push(info);
+        continue;
+      }
 
       if (existsSync(composePath)) {
         try {
@@ -5799,8 +6163,12 @@ export default function bundlesRouter() {
   });
 
   // POST /bundles/api/install — Install a bundle
+  // `attach: true` installs a bundle whose CONTAINERS another Crow instance on this machine
+  // runs (manifest.docker.attach): files + MCP entry here, no compose, no hook, no secret, and
+  // the bundle's .env — which the operator's attach script wrote — is never touched.
   router.post("/bundles/api/install", async (req, res) => {
     const { bundle_id, env_vars, consent_token } = req.body;
+    const attach = req.body?.attach === true;
 
     // Before anything is copied or written: a bad key / multi-line value would
     // corrupt the bundle .env (and diverge from the gateway copy).
@@ -5814,6 +6182,7 @@ export default function bundlesRouter() {
       consentToken: consent_token,
       forceInstall: !!req.body.force_install,
       requireEnv: true,
+      attach,
     });
     if (!v.ok) {
       return res.status(v.status).json({ error: v.error, ...(v.extra || {}) });
@@ -5871,6 +6240,7 @@ export default function bundlesRouter() {
         keychain: keychainReq,
         ownerEnv: owner ? env_vars : null,
         editedEnv: Array.isArray(req.body.env_edited) ? req.body.env_edited.filter((k) => typeof k === "string") : null,
+        attach: v.attach === true,
       });
       if (!out.ok) {
         finishJob(job, "failed");
@@ -6012,10 +6382,16 @@ export default function bundlesRouter() {
     // the record goes and, for a bundle whose manifest is code-held (a retired one), the port
     // and Serve mapping the install opened are closed too. Only an id that is neither on disk
     // nor recorded is "not installed".
-    const recorded = getInstalled().some((i) => i && i.id === bundle_id);
+    const recorded = getInstalled().find((i) => i && i.id === bundle_id) || null;
     if (!existsSync(bundleDir) && !recorded) {
       return res.status(404).json({ error: `Bundle '${bundle_id}' is not installed` });
     }
+    // An ATTACHED record: its containers belong to another Crow instance on this machine, so
+    // this uninstall removes what THIS instance owns (its MCP entry, its panel, its record,
+    // its bundle folder INCLUDING the .env the attach script wrote) and runs no
+    // `docker compose down`, removes no volume and inspects no kept data of that project — the
+    // other instance's Workspace is not this one's to touch.
+    const attached = !!recorded && typeof recorded === "object" && recorded.attached === true;
 
     // PR 0: refuse to uninstall when other installed bundles depend on this one
     const dependents = findDependents(bundle_id);
@@ -6060,7 +6436,10 @@ export default function bundlesRouter() {
         // 1. Type-specific cleanup
         if (addonType === "bundle") {
           const composePath = join(bundleDir, "docker-compose.yml");
-          if (existsSync(composePath)) {
+          // An ATTACHED record is skipped entirely: no ownership query, no ntfy deprovision, no
+          // `docker compose down`, no volume removal. That project (with its data) belongs to the
+          // other Crow instance on this machine.
+          if (!attached && existsSync(composePath)) {
             const own = await composeOwnership(bundle_id, bundleDir, getInstalledFirstManifest(bundle_id));
             keptProject = own.project || null;
             if (own.warning) appendLog(job, `Note: ${own.warning}`);
@@ -6104,6 +6483,25 @@ export default function bundlesRouter() {
                 if (checkError !== null) appendLog(job, `Note: could not check: ${checkError}. Nothing marks the containers as running, so the uninstall continues`);
               }
             }
+          }
+          if (attached) {
+            // What this instance owns of an attached install IS its MCP entry and the running
+            // child: both go now, the same way an mcp-server add-on's do (the state lives in
+            // mcp-addons.json, not in the folder about to be removed).
+            await withAddonLock(bundle_id, async () => {
+              const mcpAddons = rereadMcpAddons();
+              if (mcpAddons[bundle_id]) {
+                delete mcpAddons[bundle_id];
+                writeJsonSafe(MCP_ADDONS_PATH, mcpAddons);
+                appendLog(job, "Removed MCP server registration");
+              }
+            });
+            try {
+              const { disconnectAddonServer } = await import("../proxy.js");
+              await disconnectAddonServer(bundle_id);
+              appendLog(job, "Disconnected addon server");
+            } catch { /* not connected */ }
+            appendLog(job, "The other Crow's containers and data were left untouched.");
           }
         } else if (addonType === "mcp-server") {
           // Remove from mcp-addons.json
@@ -6173,7 +6571,7 @@ export default function bundlesRouter() {
         }
 
         // 3. Re-comment env vars in gateway .env
-        if (addonType === "bundle" && manifest?.env_vars) {
+        if (!attached && addonType === "bundle" && manifest?.env_vars) {
           revertEnvInGateway(gatewayEnvNames(manifest));
           appendLog(job, "Reverted gateway configuration");
           needsRestart = true;
@@ -6208,19 +6606,26 @@ export default function bundlesRouter() {
 
         // 5. Remove bundle files — first keeping every generated secret's effective value
         // (incl. one an older install typed, or ran on as a compose fallback) for a reinstall.
+        // An ATTACHED record keeps nothing and inspects nothing: this Crow generated no secret
+        // for it (`retain` would write a retained file naming the OTHER instance's app), and
+        // `keptProject` is null because no project of ours was ever torn down.
         let composeTextForRetain = null;
-        try { const cp = join(bundleDir, "docker-compose.yml"); if (existsSync(cp)) composeTextForRetain = readFileSync(cp, "utf8"); } catch {}
+        if (!attached) {
+          try { const cp = join(bundleDir, "docker-compose.yml"); if (existsSync(cp)) composeTextForRetain = readFileSync(cp, "utf8"); } catch {}
+        }
         // The values compose interpolates into those image names live in the bundle's own
         // .env (an `image: app:${TAG}` is unnameable without them). Best effort, read-only.
         let bundleEnvForKept = {};
         try { bundleEnvForKept = parseEnvText(readFileSync(join(bundleDir, ".env"), "utf8")); } catch {}
-        const keptSecrets = retainGeneratedForReinstall(bundle_id, manifest, { destDir: bundleDir, crowHome: CROW_HOME, composeText: composeTextForRetain, includeFallbacks: !volumesRemoved });
+        const keptSecrets = attached ? 0 : retainGeneratedForReinstall(bundle_id, manifest, { destDir: bundleDir, crowHome: CROW_HOME, composeText: composeTextForRetain, includeFallbacks: !volumesRemoved });
         if (keptSecrets) appendLog(job, `Kept ${keptSecrets} generated secret(s) / library path(s) for a later reinstall (mode 600)`);
         // Tell, do not delete: an uninstall removes the bundle's folder but the owner's data
         // (named volumes, pulled images, the kept secrets file) stays. Read-only lookups, and
         // nothing here may fail the uninstall — a docker that will not answer is just noted.
         let keptBody;
-        try {
+        if (attached) {
+          keptBody = i18nT("extensions.kept.nothing", "en");
+        } else try {
           const kept = await inspectKept({
             bundleId: bundle_id, project: keptProject, composeText: composeTextForRetain,
             env: bundleEnvForKept, crowHome: CROW_HOME, runner: dockerRunner(),
@@ -6411,6 +6816,12 @@ export default function bundlesRouter() {
     // Local path
     const orchRefusal = bundleOrchestrationRefusal(bundleId);
     if (orchRefusal) return res.status(orchRefusal.status).json({ error: orchRefusal.error, code: orchRefusal.code });
+    // An ATTACHED install's containers are another Crow instance's: a stop must not tear that
+    // project down from this instance (see startBundleLocalInner for the same rule).
+    if (attachedRecord(bundleId)) {
+      console.warn(`[bundles] ${bundleId} ${action}: refused — the record is attached to another Crow instance`);
+      return res.status(409).json({ error: ATTACH_REFUSALS.attached_bundle, code: "attached_bundle" });
+    }
 
     // A start IS startBundleLocal — the one local start path, so an in-process caller
     // (restartBundleInProcess) runs exactly these checks, not a second copy of them.
@@ -6632,7 +7043,7 @@ export default function bundlesRouter() {
         if (rec.code === "already_running") {
           return res.status(409).json({ error: "already_running", code: "already_running", job_id: rec.jobId });
         }
-        const status = rec.code === "compose_project_foreign" ? 409 : rec.code === "compose_security_check" ? 403 : 500;
+        const status = Number.isInteger(rec.status) ? rec.status : rec.code === "compose_project_foreign" ? 409 : rec.code === "compose_security_check" ? 403 : 500;
         return res.status(status).json({ error: rec.reason, ...(rec.code ? { code: rec.code } : {}) });
       }
       res.json({ ok: true, version: injected.version, recreated: rec.recreated });

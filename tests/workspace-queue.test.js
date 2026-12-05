@@ -671,3 +671,37 @@ test("final I1: a queued rewrite_passages with expect_text is refused at close w
 test("final L1: the close-time applier lease is 30 minutes", () => {
   assert.equal(Q.APPLY_LEASE_MS, 30 * 60e3);
 });
+
+// ---- M5: an ATTACHED instance has no editor secret, so a queued change here can never apply --------------------
+
+test("attached: a tick that hits not_available fails the queued change with ONE line and the usual notification (never a 7-day wait)", async () => {
+  put("q-att.docx");
+  const key = fake.openInEditor("S/q-att.docx", ["admin"], { releaseAfterMs: 10 ** 9 });
+  const r = await call("ws_docs_find_replace", { path: "S/q-att.docx", find: "Tortillas", replace: "Totopos" });
+  const id = r.data.change_id;
+  assert.equal((await status(id)).state, "pending", "precondition: queued");
+  const bytes = fake.node("S/q-att.docx").bytes;
+
+  // This instance is ATTACHED to another Crow's Workspace: attach.sh gives it no editor secret, so the session
+  // check itself answers not_available — it must never be read as "a session is live, wait for it".
+  const attachedCfg = Object.freeze({ ...getConfig(), attached: true, jwtSecret: "" });
+  const warns = [];
+  const saved = console.warn;
+  console.warn = (m) => warns.push(String(m));
+  try {
+    const attachedTick = () => W.makeTick({ db, getConfig: () => attachedCfg, clock: { now: () => Date.now(), sleep: async () => {} } })();
+    await attachedTick();
+    await attachedTick(); // a second tick must not repeat the line: the row is settled
+  } finally { console.warn = saved; }
+
+  const s = await status(id);
+  assert.equal(s.state, "failed", JSON.stringify(s));
+  assert.equal(s.reason, "not_available");
+  assert.equal(fake.node("S/q-att.docx").bytes, bytes, "the file is untouched");
+  const lines = warns.filter((w) => w.includes(id));
+  assert.equal(lines.length, 1, `one line per row, not per tick: ${warns.join(" | ")}`);
+  assert.equal(lines[0], `[workspace] attached: queued change ${id} cannot apply here (no editor secret)`);
+  assert.ok((await notifs()).some((n) => /q-att\.docx could not be applied/.test(n.title)), "the owner is told, like any other failure");
+
+  closeSession("S/q-att.docx", key);
+});

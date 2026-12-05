@@ -8,7 +8,7 @@ const ref = (list, uid) => `cal:${list.id}/${uid}`;
 
 export const taskDefs = [
   { name: "ws_tasks_list_lists", description: "Task lists (Nextcloud Tasks) shared with Crow bot: id, name, owner, writable, and shared (false only for Crow bot's own).", schema: {},
-    run: async (_a, c) => ({ lists: (await C.listTaskLists(c.getConfig())).map(({ id, name, owner, owner_uid, writable }) => ({ id, name, owner, writable, shared: isShared(owner_uid) })) }) },
+    run: async (_a, c) => { const cfg = c.getConfig(); return { lists: (await C.listTaskLists(cfg)).map(({ id, name, owner, owner_uid, writable }) => ({ id, name, owner, writable, shared: isShared(owner_uid, cfg.user) })) }; } },
   { name: "ws_task_create", description: "Add a task to a task list. due: YYYY-MM-DD, or a date-time with an offset (e.g. 2026-10-22T18:00:00-05:00); optional. Undoable.",
     schema: { list: z.string().min(1).max(200), summary: z.string().min(1).max(500), due: z.string().max(40).optional(), description: z.string().max(20000).optional() },
     run: async (a, c) => {

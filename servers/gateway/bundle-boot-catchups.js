@@ -29,8 +29,21 @@
 export const BOOT_CATCHUP_CONCURRENCY = 4;
 
 /**
+ * The id of a record that runs its containers through ANOTHER Crow instance on this machine
+ * (installed.json `attached: true`): its first-admin setup and API token belong to that
+ * instance's install, and its app is not this one's to configure. The catch-ups skip it.
+ */
+export function isAttachedRecord(entry) {
+  return !!entry && typeof entry === "object" && entry.attached === true;
+}
+
+/**
  * The ids in installed.json — the same list the two passes themselves walk (bundle-core's
  * readInstalled over the configured home). An unreadable list is no ids, never a failure.
+ *
+ * An ATTACHED record is left out: it has no containers (and no admin setup) of its own, so
+ * there is nothing to catch up, and the two passes below refuse it a second time from the
+ * same rule.
  */
 async function installedIds() {
   try {
@@ -40,6 +53,7 @@ async function installedIds() {
     ]);
     const installed = core.readInstalled(core.installedPath(config.CROW_HOME));
     return (Array.isArray(installed) ? installed : [])
+      .filter((entry) => !isAttachedRecord(entry))
       .map((entry) => (entry && typeof entry.id === "string" ? entry.id : ""))
       .filter(Boolean);
   } catch {

@@ -31,6 +31,8 @@ const realClock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => set
  * One start attempt for the per-process workers; throws while Workspace is not set up (the caller retries). The queue
  * worker starts first and alone; the comment watcher is loaded and started after it in its own try, so a watcher
  * that fails to load or start only logs and never keeps the queue worker from running (nor restarts it).
+ * An ATTACHED instance (cfg.attached: it uses another instance's Workspace) never starts the comment watcher: the
+ * first instance's watcher owns that loop and its bot accounts, so a second one would double-answer every @mention.
  * `load` is a test seam (default: the bundle-dir import).
  */
 export async function startBackgroundWorkers({ clock = realClock, load = bundleImport } = {}) {
@@ -48,9 +50,10 @@ export async function startBackgroundWorkers({ clock = realClock, load = bundleI
   } catch (e) {
     console.warn(`[workspace-queue] could not create its key and records: ${/^[A-Z]+$/.test(String(e?.code)) ? e.code : "error"}`);
   }
-  getConfig();
+  const cfg = getConfig();
   const db = await openWorkspaceDb();
   startQueueWorker({ db, getConfig, clock }); // recovers rows stranded in applying_close first
+  if (cfg.attached) { console.log("[workspace] attached: comment watcher not started"); return; }
   try {
     const { startCommentWatcher } = await load("server/comments/watcher.js");
     startCommentWatcher({ db, getConfig, clock }); // comment loop (§3.6): idle in mode off (no Nextcloud call)

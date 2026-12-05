@@ -47,6 +47,7 @@
  * undo of a live change is derived server-side (live/derive-inverse.js) — the ack carries no inverse (fix A).
  */
 import { verifyEditorJwt, mintApplyToken, checkApplyToken } from "./jwt.js";
+import { isLiveAvailable, LIVE_UNAVAILABLE_MESSAGE } from "./availability.js";
 import { windowLimiter } from "./limits.js";
 import { userCanWrite } from "./permissions.js";
 import { deriveInverse } from "./derive-inverse.js";
@@ -185,6 +186,9 @@ export function liveRouter({ Router, json, db, getConfig, clock, limits = LIMITS
     if (req.headers["tailscale-funnel-request"]) return res.status(403).json({ error: "not available over Funnel" });
     let cfg;
     try { cfg = getConfig(); } catch { return res.status(503).json({ error: "Workspace is not set up" }); }
+    // An attached instance (or a first one whose .env lost the secret) has no editor: one fixed answer, before any
+    // rate-limit bucket and before a token is looked at, so the plugin never reads a signature failure as "reload".
+    if (!isLiveAvailable(cfg)) return res.status(503).json({ error: "not_available", message: LIVE_UNAVAILABLE_MESSAGE });
     try { req.liveToken = verifyEditorJwt(String(req.headers.authorization || "").replace(/^Bearer\s+/i, ""), cfg.jwtSecret, now()); }
     catch {
       if (!perIp.hit(clientIp(req)) || !global.hit("*")) return res.status(429).json({ error: "too many requests" });

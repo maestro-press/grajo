@@ -416,6 +416,11 @@ export default {
       // Every id reaches a `join`: an id that is not a bundle id is never joined.
       if (typeof id !== "string" || !BUNDLE_ID_RE.test(id)) continue;
       if (isSatelliteEntry(rec)) continue; // hosted on a satellite (SAT-5)
+      // An ATTACHED record (installed.json `attached: true`) has no containers of its own: the
+      // compose project belongs to ANOTHER Crow instance on this machine. Its binds are not this
+      // instance's to compare, and a "restart to apply" card here would ask the owner to restart
+      // a container this Crow must never touch.
+      if (rec && typeof rec === "object" && rec.attached === true) continue;
       if (only && !only.has(id)) continue;
 
       const dir = join(bundlesDir, id);

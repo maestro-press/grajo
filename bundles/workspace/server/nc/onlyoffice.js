@@ -2,13 +2,14 @@ import { createHmac } from "node:crypto";
 import { WsError } from "../result.js";
 import { ocsGet } from "./ocs.js";
 import { ncFetch, readCapped, httpFail } from "./http.js";
+import { requireLiveSecret } from "../live/availability.js";
 
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 export function signJwt(payload, secret) { const h = `${b64({ alg: "HS256", typ: "JWT" })}.${b64(payload)}`; return `${h}.${createHmac("sha256", secret).update(h).digest("base64url")}`; }
 
 export async function ooCommand(cfg, payload) {
-  if (!cfg.jwtSecret) throw new WsError("not_ready", "The document editor's secret is missing from Workspace setup");
-  const token = signJwt(payload, cfg.jwtSecret);
+  // No editor secret (an attached instance, or a broken first one): not_available, never an unsigned command.
+  const token = signJwt(payload, requireLiveSecret(cfg));
   let r;
   try { r = await fetch(`${cfg.ooUrl}/coauthoring/CommandService.ashx`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ ...payload, token }), signal: AbortSignal.timeout(15000) }); }
   catch { throw new WsError("editor_unreachable", "The document editor did not answer"); }

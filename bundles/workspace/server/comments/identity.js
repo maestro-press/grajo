@@ -6,6 +6,8 @@
 import { everNonOwner, soleOwnerWindowAt } from "./sessions.js";
 
 const SKEW_MS = 60_000;
+/** The bot account every Workspace instance has (the first instance's own); used when a caller passes no list. */
+const DEFAULT_BOT_USERS = Object.freeze(["crow-bot"]);
 
 /** Display-name comparison form: NFC, trimmed, lower-cased. */
 export const normName = (s) => String(s ?? "").normalize("NFC").trim().toLowerCase();
@@ -48,14 +50,23 @@ const VIA_PEER_RE = /^crow \(via .+\)$/s;
 /**
  * A bot's comment: "<name> (bot)" (actor.js authorFor), the bare "Crow" the gateway writes as authorFor(null), a
  * paired instance's "<bot> (bot from <instance>)" or "Crow (via <instance>)" (so the watcher never answers a peer's
- * machine comment, and two instances' bots cannot loop), or a people.xml uid of crow-bot. Over-matching only
+ * machine comment, and two instances' bots cannot loop), or a people.xml uid of a bot account. Over-matching only
  * suppresses a verdict, so this errs towards "bot".
+ *
+ * The bot accounts are the caller's config.knownBotUsers: crow-bot and THIS instance's own user always, plus every
+ * other instance's bot the first instance listed (WORKSPACE_KNOWN_BOT_USERS, written by ops/attach.sh). Each counts
+ * bare ("r4-bot") or with the instance prefix Nextcloud puts on a people.xml uid ("<instanceid>_r4-bot").
  */
-export function isBotAuthor(author, peopleUid) {
+export function isBotAuthor(author, peopleUid, knownBotUsers = DEFAULT_BOT_USERS) {
   const n = normName(author);
   if (n.endsWith(" (bot)") || n === "crow" || REMOTE_BOT_RE.test(n) || VIA_PEER_RE.test(n)) return true;
   const u = String(peopleUid ?? "");
-  return u.endsWith("_crow-bot") || u === "crow-bot";
+  if (!u) return false;
+  for (const name of knownBotUsers || DEFAULT_BOT_USERS) {
+    const bot = String(name ?? "");
+    if (bot && (u === bot || u.endsWith(`_${bot}`))) return true;
+  }
+  return false;
 }
 
 const toMs = (v) => {

@@ -1053,6 +1053,9 @@ export async function runApiTokenCatchUp({ deps = {}, onlyId = null } = {}) {
       const id = entry && typeof entry.id === "string" ? entry.id : "";
       if (!id) continue;
       if (only && id !== only) continue;
+      // An ATTACH install (installed.json `attached: true`) has no app of its own here: the
+      // service, its admin and its API token belong to the OTHER Crow instance running it.
+      if (entry && typeof entry === "object" && entry.attached === true) continue;
       summary.checked += 1;
       try {
         const result = await catchUpOne(id, entry, seam);

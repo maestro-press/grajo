@@ -26,9 +26,30 @@ case "$*" in
   *"occ dav:list-calendars "*) echo "+------+"; if [ -f "$S/cal-Menu" ]; then echo "| Menu | Menu | principals/users/admin | admin |  ✓  |"; fi ;;
   *"occ dav:create-calendar "*) touch "$S/cal-$last" ;;
   *"occ user:info admin"*) [ -f "$S/no-admin-user" ] && exit 1 ;;
+  *"occ user:info "*"--output=json"*)
+    u=""; p=""; for a; do [ "$p" = "user:info" ] && u="$a"; p="$a"; done
+    [ -f "$S/user-$u" ] || exit 1
+    g=""; [ -f "$S/members" ] && g="$(awk -v u="$u" '$2==u && !seen[$1]++ { printf "%s\"%s\"", n++ ? "," : "", $1 }' "$S/members")"
+    printf '{"id":"%s","groups":[%s]}\n' "$u" "$g" ;;
   *"occ user:info "*) [ -f "$S/user-$last" ] || exit 1 ;;
   *"user:add "*) touch "$S/user-$last" ;;
-  *"occ user:auth-tokens:list "*) if [ -f "$S/tokens" ]; then echo '[{"id":7,"name":"crow-workspace-tools"},{"id":8,"name":"phone"}]'; else echo '[]'; fi ;;
+  *"occ user:auth-tokens:list "*) if [ -f "$S/tokens" ]; then echo '[{"id":7,"name":"crow-workspace-tools"},{"id":8,"name":"phone"},{"id":9,"name":"crow-workspace-tools-attach"}]'; else echo '[]'; fi ;;
+  *"occ group:add "*) printf '%s\n' "$last" >> "$S/groups.log" ;;
+  *"occ group:adduser "*)
+    g=""; u=""; for a; do g="$u"; u="$a"; done
+    printf 'adduser %s %s\n' "$g" "$u" >> "$S/group-members.log"
+    [ -f "$S/members" ] || : > "$S/members"
+    grep -qxF "$g $u" "$S/members" || printf '%s %s\n' "$g" "$u" >> "$S/members" ;;
+  *"occ group:removeuser "*)
+    g=""; u=""; for a; do g="$u"; u="$a"; done
+    printf 'removeuser %s %s\n' "$g" "$u" >> "$S/group-members.log"
+    if [ -f "$S/members" ] && grep -qxF "$g $u" "$S/members"; then
+      grep -vxF "$g $u" "$S/members" > "$S/members.tmp" || true; mv "$S/members.tmp" "$S/members"
+    else
+      echo "Error: $u is not a member of $g" >&2; exit 1
+    fi ;;
+  *"occ config:app:get core shareapi_allow_links_exclude_groups"*) [ -f "$S/links-exclude" ] && cat "$S/links-exclude" ;;
+  *"occ config:app:set core shareapi_allow_links_exclude_groups --value="*) printf '%s\n' "$(printf '%s' "$last" | sed 's/^--value=//')" > "$S/links-exclude" ;;
   *"user:auth-tokens:add "*) n=$(( $(cat "$S/tokens" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/tokens"; printf 'app password:\n%s%s\n' "$(printf 'A%.0s' $(seq 1 71))" "$n" ;;
   *"occ user:list "*) if [ -f "$S/userlist" ]; then cat "$S/userlist"; elif [ -f "$S/userlist-fail" ]; then exit 1; elif [ -f "$S/userlist-json-exit1" ]; then echo '{"admin":"Casey","alex":"Alex"}'; exit 1; else echo '{"admin":"admin","crow-bot":"Crow bot"}'; fi ;;
   *"occ config:system:get instanceid"*) if [ -f "$S/instanceid" ]; then cat "$S/instanceid"; else echo ocabc123xyz; fi ;;
@@ -50,6 +71,8 @@ echo 10.89.70.1
 `;
 const TOKEN1 = "A".repeat(71) + "1";
 const TOKEN2 = "A".repeat(71) + "2";
+const TOKEN3 = "A".repeat(71) + "3";
+const TOKEN4 = "A".repeat(71) + "4";
 const SECRETS = {
   WORKSPACE_ADMIN_PASSWORD: "Admin-Secret-Value-123",
   WORKSPACE_FIRSTRUN_ADMIN_PASSWORD: "firstrun-SECRET-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
@@ -115,6 +138,32 @@ test("fresh run configures everything once", () => {
   assert.equal(envOf(ctx).WORKSPACE_PUBLIC_HOST, "box.tailnet-example.ts.net");
   assert.equal(statSync(join(ctx.bundle, ".env")).mode & 0o777, 0o600);
   assert.equal(envOf(ctx).WORKSPACE_BOOTSTRAP_DONE, "1", "completion marker written on success");
+});
+
+test("the no-public-links exclusion keeps every existing group (attach.sh's <user>-group survives a bootstrap run)", () => {
+  // attach.sh adds the attached instance's own group to this list so its bot cannot make public
+  // links either. bootstrap.sh used to SET the value outright, which dropped that group on the
+  // next run — the attached bot could then make public links again. It now reads, merges and
+  // writes back, so crow-bots is always present and nothing else is ever lost.
+  const kept = setup();
+  writeFileSync(join(kept.st, "links-exclude"), '["crow-bots","r4-bot-group"]\n');
+  const r = run("bootstrap.sh", kept);
+  assert.equal(r.status, 0, r.out);
+  assert.match(read(kept, "calls.log"), /occ config:app:get core shareapi_allow_links_exclude_groups/, "the current value is read first");
+  assert.deepEqual(JSON.parse(read(kept, "links-exclude").trim()), ["crow-bots", "r4-bot-group"], "an attached bot's group survives");
+  assert.match(r.out, /no public links: excluded groups \["crow-bots","r4-bot-group"\]/, r.out);
+
+  // crow-bots is ensured even when the stored list lost it.
+  const missing = setup();
+  writeFileSync(join(missing.st, "links-exclude"), '["household"]\n');
+  assert.equal(run("bootstrap.sh", missing).status, 0);
+  assert.deepEqual(JSON.parse(read(missing, "links-exclude").trim()), ["household", "crow-bots"]);
+
+  // An unparsable value falls back to crow-bots alone (never a crash, never an empty list).
+  const junk = setup();
+  writeFileSync(join(junk.st, "links-exclude"), 'not json\n');
+  assert.equal(run("bootstrap.sh", junk).status, 0);
+  assert.deepEqual(JSON.parse(read(junk, "links-exclude").trim()), ["crow-bots"]);
 });
 
 test("completion marker is absent when a later step dies", () => {
@@ -431,3 +480,411 @@ test("add-user refuses an owner-clashing display name (and one it cannot check)"
   assert.notEqual(r2.status, 0);
   assert.match(r2.out, /could not check/);
 });
+
+// ---- ops/attach.sh: a SECOND Crow instance attaches to the first instance's Workspace --------------------------
+
+/** Two instance homes: `first` (running Workspace) and `home` (the attaching CROW_HOME the runner exports). */
+function attachSetup({ first = {}, att = null } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "ws-attach-op-"));
+  const ctx = { root, first: join(root, "first"), st: join(root, "state"), bin: join(root, "bin"), home: join(root, "attaching") };
+  for (const d of [join(ctx.first, "bundles", "workspace"), ctx.st, ctx.bin, ctx.home]) mkdirSync(d, { recursive: true });
+  for (const [n, body] of [["dc", FAKE_DC], ["ts", FAKE_TS], ["docker", FAKE_DOCKER]]) { writeFileSync(join(ctx.bin, n), body); chmodSync(join(ctx.bin, n), 0o755); }
+  writeFileSync(join(ctx.st, "installed"), "");
+  writeFileSync(join(ctx.st, "tokens"), "2");
+  const vars = {
+    WORKSPACE_BOOTSTRAP_DONE: "1", WORKSPACE_ADMIN_USER: "admin", WORKSPACE_PUBLIC_HOST: "box.tailnet-example.ts.net",
+    WORKSPACE_NC_SERVE_PORT: "8456", WORKSPACE_OO_SERVE_PORT: "8457", WORKSPACE_NC_INSTANCE_ID: "ocabc123xyz",
+    WORKSPACE_BOT_APP_PASSWORD: TOKEN1, WORKSPACE_KNOWN_BOT_USERS: "", ...SECRETS, ...first,
+  };
+  writeFileSync(join(ctx.first, "bundles", "workspace", ".env"), Object.entries(vars).map(([k, v]) => `${k}=${v}`).join("\n") + "\n", { mode: 0o600 });
+  if (att !== null) {
+    mkdirSync(join(ctx.home, "bundles", "workspace"), { recursive: true });
+    writeFileSync(attEnvPath(ctx), att, { mode: 0o600 });
+  }
+  return ctx;
+}
+const attEnvPath = (ctx) => join(ctx.home, "bundles", "workspace", ".env");
+const firstEnvPath = (ctx) => join(ctx.first, "bundles", "workspace", ".env");
+const attEnvOf = (ctx) => (existsSync(attEnvPath(ctx)) ? parseEnv(attEnvPath(ctx)) : null);
+const attach = (ctx, args = [ctx.first, "r4-bot", "50 GB"], extra = {}) =>
+  run("attach.sh", ctx, args, { env: { CROW_BUNDLE_DIR: join(ctx.first, "bundles", "workspace"), ...extra } });
+
+test("attach.sh: the attaching .env is written from the first instance's, without the editor secret or any admin key", () => {
+  const ctx = attachSetup({ att: "# keep me\nKEEP_ME=1\nWORKSPACE_ATTACHED=0\nWORKSPACE_ONLYOFFICE_JWT_SECRET=stale-jwt\n" });
+  const r = attach(ctx);
+  assert.equal(r.status, 0, r.out);
+  const c = read(ctx, "calls.log");
+  // through the first instance's running compose project, as occ inside it
+  assert.match(c, /docker compose|exec -T -u www-data nextcloud php occ/, c);
+  assert.match(read(ctx, "groups.log"), /^r4-bot-group$/m);
+  assert.doesNotMatch(read(ctx, "groups.log"), /^crow-bots$/m, "the bot never joins the first instance's group");
+  assert.match(c, /user:add --password-from-env --display-name=r4-bot --group r4-bot-group r4-bot/);
+  assert.doesNotMatch(c, /--group crow-bots/);
+  assert.doesNotMatch(c, /--admin/);
+  assert.doesNotMatch(c, /--group admin\b/);
+  assert.match(c, /occ user:setting r4-bot files quota 50 GB/);
+  assert.match(c, /occ user:auth-tokens:delete r4-bot 9/, "the old attach token is revoked");
+  assert.doesNotMatch(c, /auth-tokens:delete r4-bot (7|8)/, "other tokens (and the first instance's) are left alone");
+  assert.equal((c.match(/auth-tokens:add/g) || []).length, 1);
+
+  const att = attEnvOf(ctx);
+  assert.equal(att.WORKSPACE_ATTACHED, "1");
+  assert.equal(att.WORKSPACE_BOT_USER, "r4-bot");
+  assert.equal(att.WORKSPACE_BOT_APP_PASSWORD, TOKEN3);
+  assert.equal(att.WORKSPACE_PUBLIC_HOST, "box.tailnet-example.ts.net");
+  assert.equal(att.WORKSPACE_NC_SERVE_PORT, "8456");
+  assert.equal(att.WORKSPACE_NC_INSTANCE_ID, "ocabc123xyz");
+  assert.equal(att.WORKSPACE_BOOTSTRAP_DONE, "1");
+  assert.equal(att.KEEP_ME, "1", "unrelated keys of the attaching instance are kept");
+  assert.equal(att.WORKSPACE_ONLYOFFICE_JWT_SECRET, undefined, "the editor secret is never copied (an old one is dropped)");
+  for (const k of ["WORKSPACE_ADMIN_PASSWORD", "WORKSPACE_FIRSTRUN_ADMIN_PASSWORD", "WORKSPACE_DB_PASSWORD", "WORKSPACE_DB_ROOT_PASSWORD", "WORKSPACE_REDIS_PASSWORD"]) assert.equal(att[k], undefined, k);
+  assert.equal(statSync(attEnvPath(ctx)).mode & 0o777, 0o600);
+
+  // the first instance's .env: the new bot is listed, everything else is untouched
+  const firstEnv = parseEnv(firstEnvPath(ctx));
+  assert.equal(firstEnv.WORKSPACE_KNOWN_BOT_USERS, "r4-bot");
+  for (const k of GENERATED) assert.equal(firstEnv[k], SECRETS[k], k);
+  assert.equal(firstEnv.WORKSPACE_BOT_APP_PASSWORD, TOKEN1);
+  assert.equal(firstEnv.WORKSPACE_ADMIN_USER, "admin");
+
+  // the token and the account password are never printed
+  assert.ok(!r.out.includes(TOKEN3), "the app password is never echoed");
+  const accountPw = (/user:add[^\]]*\] ([A-Za-z0-9]{40})/.exec(read(ctx, "stdin.log")) || [])[1];
+  assert.ok(accountPw, "the account password travelled on stdin");
+  assert.ok(!r.out.includes(accountPw), "nor the account password");
+  assert.ok(!r.out.includes(SECRETS.WORKSPACE_ONLYOFFICE_JWT_SECRET));
+});
+
+test("attach.sh is idempotent: one known-bot entry, the token replaced, an existing ATTACH-BOT account only re-passworded", () => {
+  const ctx = attachSetup({ first: { WORKSPACE_KNOWN_BOT_USERS: "s2-bot" } });
+  chmodSync(firstEnvPath(ctx), 0o640);
+  const r1 = attach(ctx);
+  assert.equal(r1.status, 0, r1.out);
+  assert.equal(attEnvOf(ctx).WORKSPACE_BOT_APP_PASSWORD, TOKEN3);
+  assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "s2-bot,r4-bot");
+  assert.equal(statSync(firstEnvPath(ctx)).mode & 0o777, 0o640, "the first instance's .env keeps its mode");
+
+  writeFileSync(join(ctx.st, "calls.log"), "");
+  const r2 = attach(ctx);
+  assert.equal(r2.status, 0, r2.out);
+  const c = read(ctx, "calls.log");
+  assert.doesNotMatch(c, /user:add /, "the account already exists");
+  assert.equal((c.match(/user:resetpassword --password-from-env r4-bot/g) || []).length, 1, "the existing account is reset");
+  assert.match(c, /occ user:auth-tokens:delete r4-bot 9/);
+  assert.equal((c.match(/auth-tokens:add/g) || []).length, 1);
+  assert.equal(attEnvOf(ctx).WORKSPACE_BOT_APP_PASSWORD, TOKEN4, "the app password is replaced");
+  assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "s2-bot,r4-bot", "exactly one entry for the new bot");
+
+  // The account it re-passwords is provably ITS bot: its only group is <user>-group (the check reads the
+  // account's groups through occ before touching it).
+  assert.match(read(ctx, "calls.log"), /occ user:info r4-bot --output=json/, "the groups are read before the write");
+  assert.match(read(ctx, "members"), /^r4-bot-group r4-bot$/m);
+});
+
+test("attach.sh: a fresh attach puts the bot in its own group only — never in the first instance's crow-bots", () => {
+  const ctx = attachSetup();
+  const r = attach(ctx);
+  assert.equal(r.status, 0, r.out);
+  const c = read(ctx, "calls.log");
+  assert.doesNotMatch(c, /--group crow-bots/, "user:add must not name crow-bots");
+  assert.doesNotMatch(c, /group:adduser crow-bots/, "never made a member of the first instance's group");
+  assert.match(read(ctx, "group-members.log"), /^adduser r4-bot-group r4-bot$/m);
+  const members = read(ctx, "members");
+  assert.match(members, /^r4-bot-group r4-bot$/m);
+  assert.doesNotMatch(members, /^crow-bots /m, "no shared group with crow-bot (enumeration is per group)");
+  assert.doesNotMatch(read(ctx, "groups.log"), /^crow-bots$/m, "the first instance's group is not even created here");
+});
+
+test("attach.sh: a re-run over an account that WAS in crow-bots removes that membership, keeping its own group", () => {
+  const ctx = attachSetup();
+  writeFileSync(join(ctx.st, "user-r4-bot"), "");
+  // The legacy pair ops/attach.sh used to leave behind: the bot's own group AND crow-bots.
+  writeFileSync(join(ctx.st, "members"), "r4-bot-group r4-bot\ncrow-bots r4-bot\ncrow-bots crow-bot\n");
+  const r = attach(ctx);
+  assert.equal(r.status, 0, r.out);
+  assert.doesNotMatch(read(ctx, "calls.log"), /user:add /, "the account already existed");
+  assert.match(read(ctx, "group-members.log"), /^removeuser crow-bots r4-bot$/m);
+  const members = read(ctx, "members");
+  assert.doesNotMatch(members, /^crow-bots r4-bot$/m, "the stale crow-bots membership is gone");
+  assert.match(members, /^crow-bots crow-bot$/m, "the first instance's own bot is untouched");
+  assert.match(members, /^r4-bot-group r4-bot$/m, "its own group is (re)asserted");
+});
+
+test("attach.sh: the no-public-links exclusion keeps crow-bots and gains r4-bot-group exactly once, over two runs", () => {
+  const ctx = attachSetup();
+  writeFileSync(join(ctx.st, "links-exclude"), '["crow-bots"]\n');
+  const r1 = attach(ctx);
+  assert.equal(r1.status, 0, r1.out);
+  assert.match(read(ctx, "calls.log"), /occ config:app:set core shareapi_allow_links_exclude_groups --value=\["crow-bots","r4-bot-group"\]/);
+  assert.deepEqual(JSON.parse(read(ctx, "links-exclude").trim()), ["crow-bots", "r4-bot-group"]);
+  const r2 = attach(ctx);
+  assert.equal(r2.status, 0, r2.out);
+  const stored = read(ctx, "links-exclude").trim();
+  assert.deepEqual(JSON.parse(stored), ["crow-bots", "r4-bot-group"], "a second run leaves one entry per group");
+  assert.equal((stored.match(/crow-bots/g) || []).length, 1);
+  assert.equal((stored.match(/r4-bot-group/g) || []).length, 1);
+  const gets = read(ctx, "calls.log").split("\n").filter((l) => /config:app:get core shareapi_allow_links_exclude_groups/.test(l));
+  assert.equal(gets.length, 2, "the current value is read on every run");
+});
+
+test("attach.sh: the exclusion list keeps existing entries; an empty/unparsable value still names crow-bots", () => {
+  const keeps = attachSetup();
+  writeFileSync(join(keeps.st, "links-exclude"), '["household","crow-bots"]\n');
+  assert.equal(attach(keeps).status, 0);
+  assert.deepEqual(JSON.parse(read(keeps, "links-exclude").trim()), ["household", "crow-bots", "r4-bot-group"]);
+
+  for (const junk of [null, "not json", '{"a":1}', "[]"]) {
+    const ctx = attachSetup();
+    if (junk !== null) writeFileSync(join(ctx.st, "links-exclude"), `${junk}\n`);
+    const r = attach(ctx);
+    assert.equal(r.status, 0, r.out);
+    const stored = read(ctx, "links-exclude").trim();
+    assert.deepEqual(JSON.parse(stored), ["crow-bots", "r4-bot-group"], `${junk}: crow-bots is never dropped, one entry each`);
+    assert.equal((stored.match(/r4-bot-group/g) || []).length, 1, `${junk}: no duplicate`);
+  }
+
+  // a stored duplicate collapses to one entry; the bot's group is not added twice
+  const dupe = attachSetup();
+  writeFileSync(join(dupe.st, "links-exclude"), '["crow-bots","crow-bots","household"]\n');
+  assert.equal(attach(dupe).status, 0);
+  assert.deepEqual(JSON.parse(read(dupe, "links-exclude").trim()), ["crow-bots", "household", "r4-bot-group"]);
+});
+
+test("attach.sh refuses: a first instance that is not set up, its own home, a bad or reserved user, a bad quota", () => {
+  const notReady = attachSetup({ first: { WORKSPACE_BOOTSTRAP_DONE: "" } });
+  let r = attach(notReady);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /has not finished/);
+  assert.equal(attEnvOf(notReady), null, "nothing written");
+
+  const same = attachSetup();
+  r = attach(same, [same.first, "r4-bot", "50 GB"], { CROW_HOME: same.first });
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /same directory as the first instance/);
+  assert.equal(attEnvOf(same), null);
+
+  for (const why of [["R4-bot", /not a valid Nextcloud user name/], ["a", /not a valid Nextcloud user name/], ["crow-bot", /crow-bot is the first instance's bot/], ["admin", /first instance's admin login/]]) {
+    const ctx = attachSetup();
+    r = attach(ctx, [ctx.first, why[0], "50 GB"]);
+    assert.notEqual(r.status, 0, why[0]);
+    assert.match(r.out, why[1], why[0]);
+    assert.equal(attEnvOf(ctx), null, `${why[0]}: nothing written`);
+    assert.equal(read(ctx, "calls.log"), "", `${why[0]}: Nextcloud was never touched`);
+  }
+
+  const noQuota = attachSetup();
+  r = attach(noQuota, [noQuota.first, "r4-bot", "50 GB; rm -rf /"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /is not a quota/);
+
+  const fresh = attachSetup();
+  r = attach(fresh, []);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /usage:/);
+});
+
+test("attach.sh (text): no admin flag or admin group, no editor secret written, secrets never echoed", () => {
+  const src = readFileSync(join(OPS, "attach.sh"), "utf8");
+  assert.match(src, /^set -euo pipefail$/m);
+  assert.match(src, /^umask 077$/m);
+  assert.doesNotMatch(src, /user:add[^\n]*--admin/);
+  assert.doesNotMatch(src, /--group +admin\b/);
+  assert.doesNotMatch(src, /group:add crow-bots/, "crow-bots is never set up or joined here (bootstrap owns that group)");
+  assert.match(src, /occ group:removeuser crow-bots "\$BOT_USER"/);
+  assert.match(src, /occ group:adduser "\$BOT_GROUP" "\$BOT_USER"/);
+  assert.doesNotMatch(src, /WORKSPACE_ONLYOFFICE_JWT_SECRET=/, "the editor secret is never assigned or copied");
+  assert.doesNotMatch(src, /^\s*(echo|log)\b[^\n]*\$(TOKEN|BOT_PW)\b/m, "never echoed");
+  assert.doesNotMatch(src, /printf[^\n]*>&2[^\n]*\$(TOKEN|BOT_PW)\b/);
+  // I2 is deliberately NOT changed here: with full_match enumeration the attached bot can still share with an
+  // account whose exact uid it knows. The script says so at the top, so nobody reads the comment above as a promise.
+  assert.match(src, /Known limit/, "the sharing limit is documented in the script itself");
+});
+
+// ---- I1: attach.sh never takes over an account that is not an attach bot ---------------------------------------
+
+/** Every call that WRITES to the first instance's Nextcloud, and every local file write this script makes. */
+const MUTATIONS = /group:add|group:adduser|group:removeuser|config:app:set|user:add|user:resetpassword|auth-tokens:add|auth-tokens:delete|user:setting|user:disable|user:enable|user:delete/;
+
+function refusesExistingAccount({ groups, first = {}, user = "r4-bot" }) {
+  const ctx = attachSetup({ first });
+  writeFileSync(join(ctx.st, `user-${user}`), ""); // the account already exists on the first instance
+  writeFileSync(join(ctx.st, "members"), groups.map((g) => `${g} ${user}\n`).join(""));
+  return { ctx, r: attach(ctx, [ctx.first, user, "50 GB"]) };
+}
+
+test("attach.sh refuses an existing account that is a PERSON (group household): no reset, no token, no .env", () => {
+  const { ctx, r } = refusesExistingAccount({ groups: ["household"] });
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /not an attach bot/);
+  assert.doesNotMatch(read(ctx, "calls.log"), MUTATIONS, "nothing was written to the first instance");
+  assert.equal(attEnvOf(ctx), null, "and no attaching .env was written");
+  assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "", "the bot was not listed either");
+});
+
+test("attach.sh refuses an existing ADMIN account, whatever else it is in", () => {
+  for (const groups of [["admin"], ["admin", "r4-bot-group"]]) {
+    const { ctx, r } = refusesExistingAccount({ groups });
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /administrator/, groups.join(","));
+    assert.doesNotMatch(read(ctx, "calls.log"), MUTATIONS, "nothing was written to the first instance");
+    assert.equal(attEnvOf(ctx), null);
+  }
+});
+
+test("attach.sh refuses a name that is one of the first instance's owners (WORKSPACE_OWNER_UIDS), before it even looks for it", () => {
+  const ctx = attachSetup({ first: { WORKSPACE_OWNER_UIDS: "alex,casey" } });
+  const r = attach(ctx, [ctx.first, "casey", "50 GB"]);
+  assert.notEqual(r.status, 0, r.out);
+  assert.match(r.out, /owner account/);
+  assert.equal(read(ctx, "calls.log"), "", "refused before any occ call (the account need not exist)");
+  assert.equal(attEnvOf(ctx), null);
+});
+
+test("attach.sh refuses an existing account in its own group AND a person's group", () => {
+  for (const groups of [["r4-bot-group", "household"], ["r4-bot-group", "crow-bots", "household"]]) {
+    const { ctx, r } = refusesExistingAccount({ groups });
+    assert.notEqual(r.status, 0, r.out);
+    assert.match(r.out, /not an attach bot/, groups.join(","));
+    assert.doesNotMatch(read(ctx, "calls.log"), MUTATIONS, "nothing was written");
+    assert.equal(attEnvOf(ctx), null);
+  }
+});
+
+test("attach.sh accepts an existing account whose groups are exactly its own (or the legacy pair with crow-bots)", () => {
+  for (const groups of [["r4-bot-group"], ["r4-bot-group", "crow-bots"]]) {
+    const ctx = attachSetup();
+    writeFileSync(join(ctx.st, "user-r4-bot"), "");
+    writeFileSync(join(ctx.st, "members"), groups.map((g) => `${g} r4-bot\n`).join(""));
+    const r = attach(ctx);
+    assert.equal(r.status, 0, `${groups.join(",")}: ${r.out}`);
+    assert.match(read(ctx, "calls.log"), /user:resetpassword --password-from-env r4-bot/);
+    assert.equal(attEnvOf(ctx).WORKSPACE_BOT_USER, "r4-bot");
+  }
+});
+
+// ---- M6: the first instance is told about the bot BEFORE the attaching .env exists -----------------------------
+
+test("attach.sh writes the first instance's known-bots list BEFORE the attaching .env (a crash between them is safe)", () => {
+  const src = readFileSync(join(OPS, "attach.sh"), "utf8");
+  const known = src.indexOf("WORKSPACE_KNOWN_BOT_USERS=%s");
+  const attEnv = src.indexOf('rewrite_env "$ATT_ENV"');
+  assert.ok(known > 0, "the known-bots write is in the script");
+  assert.ok(attEnv > 0, "the attaching .env write is in the script");
+  assert.ok(known < attEnv, "the listing comes first: a crash between them can never leave a bot that posts as a person");
+});
+
+test("attach.sh: when the first instance's list cannot be written, the attaching .env is NOT written", (t) => {
+  if (typeof process.getuid === "function" && process.getuid() === 0) {
+    t.skip("running as root: a read-only directory is still writable");
+    return;
+  }
+  const ctx = attachSetup();
+  const firstBundle = join(ctx.first, "bundles", "workspace");
+  chmodSync(firstBundle, 0o500); // mktemp in it fails: the known-bots rewrite cannot land
+  let r;
+  try { r = attach(ctx); } finally { chmodSync(firstBundle, 0o700); }
+  assert.notEqual(r.status, 0, r.out);
+  assert.equal(attEnvOf(ctx), null, "no attaching .env while the first instance has not been told");
+  assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "", "nothing was listed either");
+});
+
+// ---- M7: values copied from the first .env are validated before any write --------------------------------------
+
+test("attach.sh refuses a bad or missing WORKSPACE_PUBLIC_HOST / NC_INSTANCE_ID and a bad NC_SERVE_PORT (nothing written)", () => {
+  for (const [key, value] of [
+    ["WORKSPACE_PUBLIC_HOST", ""],
+    ["WORKSPACE_PUBLIC_HOST", "x;rm -rf /"],
+    ["WORKSPACE_PUBLIC_HOST", "UPPER.example"],
+    ["WORKSPACE_NC_SERVE_PORT", "80;rm -rf /"],
+    ["WORKSPACE_NC_SERVE_PORT", "123456"],
+    ["WORKSPACE_NC_INSTANCE_ID", ""],
+    ["WORKSPACE_NC_INSTANCE_ID", "oc;rm -rf"],
+    ["WORKSPACE_NC_INSTANCE_ID", "x".repeat(65)],
+  ]) {
+    const ctx = attachSetup({ first: { [key]: value } });
+    const r = attach(ctx);
+    assert.notEqual(r.status, 0, `${key}=${value.slice(0, 12)}: ${r.out}`);
+    assert.match(r.out, new RegExp(`${key}`), `${key}=${value.slice(0, 12)}: the refusal names the key`);
+    assert.equal(read(ctx, "calls.log"), "", `${key}: nothing was written to Nextcloud`);
+    assert.equal(attEnvOf(ctx), null, `${key}: no attaching .env`);
+    assert.equal(parseEnv(firstEnvPath(ctx))[key] ?? "", value, `${key}: the first instance's .env is untouched`);
+  }
+});
+
+test("attach.sh: a first .env with no WORKSPACE_NC_SERVE_PORT uses 8456, the default bootstrap.sh and config.js use", () => {
+  const ctx = attachSetup({ first: { WORKSPACE_NC_SERVE_PORT: "" } });
+  const r = attach(ctx);
+  assert.equal(r.status, 0, r.out);
+  assert.equal(attEnvOf(ctx).WORKSPACE_NC_SERVE_PORT, "8456");
+});
+
+// ---- M1: ops/detach.sh — stop using the first instance's Workspace ---------------------------------------------
+
+const detach = (ctx, args, extra = {}) =>
+  run("detach.sh", ctx, args ?? [ctx.first, "r4-bot"], { env: { CROW_BUNDLE_DIR: join(ctx.first, "bundles", "workspace"), ...extra } });
+
+test("detach.sh disables the attach bot, revokes its attach token and unlists it (the account is NOT deleted)", () => {
+  const ctx = attachSetup({ first: { WORKSPACE_KNOWN_BOT_USERS: "s2-bot,r4-bot" } });
+  writeFileSync(join(ctx.st, "user-r4-bot"), "");
+  writeFileSync(join(ctx.st, "members"), "r4-bot-group r4-bot\n");
+  chmodSync(firstEnvPath(ctx), 0o640);
+  const r = detach(ctx);
+  assert.equal(r.status, 0, r.out);
+  const c = read(ctx, "calls.log");
+  assert.match(c, /occ user:auth-tokens:delete r4-bot 9/, "its own attach tokens are revoked");
+  assert.doesNotMatch(c, /auth-tokens:delete r4-bot (7|8)/, "nothing else of the first instance's is touched");
+  assert.match(c, /occ user:disable r4-bot/, "the account is disabled");
+  assert.doesNotMatch(c, /user:delete/, "never deleted: its files stay until the owner decides");
+  const first = parseEnv(firstEnvPath(ctx));
+  assert.equal(first.WORKSPACE_KNOWN_BOT_USERS, "s2-bot", "the name is gone from the comment loop's bot list");
+  assert.equal(statSync(firstEnvPath(ctx)).mode & 0o777, 0o640, "the first instance's .env keeps its mode");
+  assert.equal(first.WORKSPACE_BOT_APP_PASSWORD, TOKEN1, "the first instance's own bot is untouched");
+  assert.ok(!r.out.includes(TOKEN1), "nothing secret is printed");
+});
+
+test("detach.sh is idempotent: an already-unlisted name, and an account that is already disabled", () => {
+  const ctx = attachSetup();
+  writeFileSync(join(ctx.st, "user-r4-bot"), "");
+  writeFileSync(join(ctx.st, "members"), "r4-bot-group r4-bot\n");
+  assert.equal(detach(ctx).status, 0);
+  const r2 = detach(ctx);
+  assert.equal(r2.status, 0, r2.out);
+  assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "", "still no entry");
+  assert.doesNotMatch(read(ctx, "calls.log"), /config:app:set/, "a list that is already clean is not rewritten");
+});
+
+test("detach.sh refuses anything that is not an attach bot: a person, an admin, an owner, a missing account", () => {
+  for (const groups of [["household"], ["admin"], ["r4-bot-group", "household"]]) {
+    const ctx = attachSetup({ first: { WORKSPACE_KNOWN_BOT_USERS: "r4-bot" } });
+    writeFileSync(join(ctx.st, "user-r4-bot"), "");
+    writeFileSync(join(ctx.st, "members"), groups.map((g) => `${g} r4-bot\n`).join(""));
+    const r = detach(ctx);
+    assert.notEqual(r.status, 0, `${groups.join(",")}: ${r.out}`);
+    assert.doesNotMatch(read(ctx, "calls.log"), MUTATIONS, `${groups.join(",")}: nothing was disabled, revoked or unlisted`);
+    assert.equal(parseEnv(firstEnvPath(ctx)).WORKSPACE_KNOWN_BOT_USERS, "r4-bot", `${groups.join(",")}: still listed`);
+  }
+
+  const owner = attachSetup({ first: { WORKSPACE_OWNER_UIDS: "casey" } });
+  const r = detach(owner, [owner.first, "casey"]);
+  assert.notEqual(r.status, 0);
+  assert.match(r.out, /owner account/);
+  assert.equal(read(owner, "calls.log"), "");
+
+  const missing = attachSetup();
+  const r2 = detach(missing);
+  assert.notEqual(r2.status, 0);
+  assert.match(r2.out, /no account/);
+  assert.doesNotMatch(read(missing, "calls.log"), MUTATIONS);
+});
+
+test("detach.sh (text): same safety as attach.sh — no secret in argv, no user deletion, no admin flag", () => {
+  const src = readFileSync(join(OPS, "detach.sh"), "utf8");
+  assert.match(src, /^set -euo pipefail$/m);
+  assert.match(src, /^umask 077$/m);
+  assert.doesNotMatch(src, /user:delete/);
+  assert.doesNotMatch(src, /user:add[^\n]*--admin/);
+  assert.match(src, /occ user:auth-tokens:delete/, "revokes the attach tokens");
+  assert.match(src, /user:disable/, "disables, never deletes");
+  assert.match(src, /WORKSPACE_KNOWN_BOT_USERS=%s/, "unlists through the same atomic rewrite");
+});
+

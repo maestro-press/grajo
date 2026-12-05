@@ -19,7 +19,7 @@ import { splitPath } from "../nc/paths.js";
 import { docSession } from "../nc/onlyoffice.js";
 import { MAX_EDIT_BYTES } from "../write-protocol.js";
 import { filesWithWork, nextApplicable, releaseExpiredLeases, expireOld, recoverStranded, get, setPath } from "./store.js";
-import { applyQueued, verifyLive } from "./apply.js";
+import { applyQueued, verifyLive, failQueued } from "./apply.js";
 import { notifyChange } from "./notify.js";
 import { repackOnClose, beginRepackTick } from "./word-repack.js";
 
@@ -53,6 +53,45 @@ function noteSeenOpen(fileId, etag) {
   seenOpen.delete(k); seenOpen.set(k, etag);
   for (const old of seenOpen.keys()) { if (seenOpen.size <= SEEN_OPEN_MAX) break; seenOpen.delete(old); }
 }
+
+/**
+ * M5 — an ATTACHED instance has no editor secret (ops/attach.sh keeps live co-editing on the first
+ * instance), so the session check itself answers `not_available` and a queued change here can never be
+ * applied: reading that answer as "a session is live" left the row waiting out the 7-day expiry, and the
+ * owner was never told. Each row is failed once, through the same failure path every other failure takes
+ * (state `failed`, one line per row, the usual notification), and the file is not touched.
+ * Under the stopgap that path is the sealed one (queue/store.js `cas` via queue/apply.js `failQueued`): the same
+ * gates `applyQueued` runs (verifyRow, the terminal record) decide first, a row that does not verify is refused by the
+ * queue itself (`failed: unsealed`, its own line and notice) and this loop leaves it alone, and an over-age row takes
+ * the queue's ordinary EXPIRED end state — noticed here like every other expiry, never as "cannot apply here".
+ */
+async function failUnapplicable(db, fileId) {
+  const rows = (await db.execute({ sql: "SELECT * FROM workspace_pending_changes WHERE file_id=? AND state IN ('pending','unknown_after_claim') ORDER BY seq", args: [fileId] })).rows;
+  for (const row of rows) {
+    const out = await failQueued(db, row, "not_available", { message_for_user: "live co-editing is not available on this Crow, so the change cannot be applied here" });
+    if (out.state === "expired") { await notifyChange(db, await get(db, row.id), "expired"); continue; } // over-age: the queue's own 7-day end state
+    if (out.state !== "failed") continue; // another applier settled it meanwhile: its winner reports it
+    console.warn(`[workspace] attached: queued change ${row.id} cannot apply here (no editor secret)`);
+    await notifyChange(db, await get(db, row.id), "failed", out);
+  }
+}
+
+/**
+ * One file's editor session, with "this attached instance has no editor secret" reported as what it is
+ * (`not_available`) instead of being swallowed by the callers' `catch`. Every other error still reaches
+ * them unchanged, so the lock/session handling below is exactly as it was.
+ */
+async function sessionOf(cfg, db, fileId) {
+  try { return await docSession(cfg, fileId); }
+  catch (err) {
+    if (cfg.attached && err && err.code === "not_available") {
+      await failUnapplicable(db, fileId);
+      return { live: true, known: true, unavailable: true };
+    }
+    throw err;
+  }
+}
+
 async function notifyStaleOnce(db, fileId) {
   if (staleNotified.has(fileId)) return; staleNotified.add(fileId);
   const r = (await db.execute({ sql: "SELECT * FROM workspace_pending_changes WHERE file_id=? AND state='pending' ORDER BY seq LIMIT 1", args: [fileId] })).rows[0];
@@ -93,7 +132,7 @@ export function makeTick({ db, getConfig, clock }) {
           // an editor lock is a session in progress: when it ends, its saved file may need the Word-compatibility repack
           if (e.lockType === 1) noteSeenOpen(f.file_id, e.etag);
           // stale = the document server forgot the key (`known`); a cached key with no users is the post-close save
-          if (e.lockType === 1) { const s = await docSession(cfg, e.fileId).catch(() => ({ known: true })); if (!s.known) await notifyStaleOnce(db, f.file_id); }
+          if (e.lockType === 1) { const s = await sessionOf(cfg, db, e.fileId).catch(() => ({ known: true })); if (!s.known) await notifyStaleOnce(db, f.file_id); }
           continue; // any lock: wait (a person's lock, a live session — also a phone viewing it — or a stale one)
         }
         staleNotified.delete(f.file_id);
@@ -102,7 +141,7 @@ export function makeTick({ db, getConfig, clock }) {
         // but only once that same picture (same key, same etag, still no users) was seen on an earlier tick at least
         // EMPTY_CONFIRM_MS ago. An editor whose connection blipped (users [] for a moment, edits not yet saved) is
         // back in `users` or has saved (new etag) by then; the connector's lock is not the only safeguard.
-        const s = await docSession(cfg, e.fileId).catch(() => ({ live: true }));
+        const s = await sessionOf(cfg, db, e.fileId).catch(() => ({ live: true }));
         if (s.live) { emptySeen.delete(f.file_id); noteSeenOpen(f.file_id, e.etag); continue; }
         if (s.known) {
           noteSeenOpen(f.file_id, e.etag); // a session exists (cached key, nobody in it): it ended here

@@ -401,6 +401,10 @@ export async function runFirstAdminCatchUp({ deps = {}, onlyId = null } = {}) {
       const id = entry && typeof entry.id === "string" ? entry.id : "";
       if (!id) continue;
       if (only && id !== only) continue;
+      // An ATTACH install (installed.json `attached: true`) runs its containers through ANOTHER
+      // Crow instance on this machine: it made no app of its own here, so there is no admin
+      // login for this instance to create (and its .env is never written by this path).
+      if (entry && typeof entry === "object" && entry.attached === true) continue;
       summary.checked += 1;
       try {
         const result = await catchUpOne(id, entry, seam);

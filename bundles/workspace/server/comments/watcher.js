@@ -177,7 +177,7 @@ async function scanFile(ctx, e, st) {
     const c = byFp.get(x.fp);
     if (!c) continue;
     const peopleUid = people.get(c.author) ?? null;
-    if (isBotAuthor(c.author, peopleUid)) continue;
+    if (isBotAuthor(c.author, peopleUid, cfg.knownBotUsers)) continue;
     let bot = null;
     for (const t of tokens) { bot = await resolveMentionedBot(db, t); if (bot) break; }
     if (bot) cands.push({ kind, x, c, peopleUid, bot });

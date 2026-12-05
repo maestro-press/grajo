@@ -54,6 +54,27 @@ random_pw() {
   printf '%s' "${raw:0:$1}"
 }
 
+# attach_account_kind <group>: may this script take over an EXISTING account? The account's
+# `occ user:info <uid> --output=json` goes in on stdin; nothing is printed and no value echoes.
+# Exit 0 = this instance's own attach bot (its groups are exactly {<group>}, or the legacy
+# {<group>, crow-bots} attach.sh removes afterwards); 3 = it is an ADMIN (never touched);
+# 1 = anything else (a person, an owner, another kind of bot: never taken over);
+# 2 = could not tell (occ failed, python3 failed, or the answer is not the shape expected): fail closed.
+attach_account_kind() {
+  python3 -c '
+import json, sys
+try:
+    info = json.load(sys.stdin)
+    groups = info.get("groups")
+    assert isinstance(groups, list) and all(isinstance(g, str) and g for g in groups)
+except Exception:
+    sys.exit(2)
+g = set(groups)
+if "admin" in g:
+    sys.exit(3)
+sys.exit(0 if g in ({sys.argv[1]}, {sys.argv[1], "crow-bots"}) else 1)' "$1"
+}
+
 # owner_name_clash [--all | "<Display Name>"]: do display names collide with an owner's? Compares NFC + trim + casefold
 # (python3; the user list arrives on stdin, the names as argv, never in the source). Owners: WORKSPACE_OWNER_UIDS, else
 # the admin login. Exit 0 = clash (--all: a non-owner account has an owner's name; <name>: that name equals an

@@ -12,6 +12,8 @@ import { WsError } from "./result.js";
 const { parseEnvText } = await appImport("servers/gateway/bundle-env-codec.js");
 
 export const BOT_USER = "crow-bot";
+/** A Nextcloud user name: 2-32 chars, lowercase, starting with a letter (the manifest's WORKSPACE_ADMIN_USER rule). */
+export const USER_RE = /^[a-z][a-z0-9._-]{1,31}$/;
 const HOST_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/;
 const crowHome = () => process.env.CROW_HOME || join(homedir(), ".crow");
 export const envPath = () => join(crowHome(), "bundles", "workspace", ".env");
@@ -35,12 +37,25 @@ export function getConfig() {
   if (e.WORKSPACE_BOOTSTRAP_DONE !== "1" || !appPassword || !host) {
     throw new WsError("not_ready", `Crow Workspace setup has not finished. On the Crow machine run: bash ${join(crowHome(), "bundles", "workspace", "ops", "bootstrap.sh")}`);
   }
+  // The bot's own Nextcloud login: crow-bot on the instance that runs Workspace; an attached instance has its own
+  // least-privilege user (ops/attach.sh writes it). Present but invalid fails closed, and the message never echoes it.
+  const rawUser = String(e.WORKSPACE_BOT_USER ?? "").trim();
+  if (rawUser && !USER_RE.test(rawUser)) {
+    throw new WsError("not_ready", "WORKSPACE_BOT_USER in the Workspace settings is not a valid Nextcloud user name (2-32 lowercase letters, digits, dots, dashes or underscores, starting with a letter). Fix that line in the bundle .env, then try again.");
+  }
+  const user = rawUser || BOT_USER;
   const jwtSecret = e.WORKSPACE_ONLYOFFICE_JWT_SECRET || "";
   // Comment loop (§3.2 a): the owners' Nextcloud uids; default the admin login bootstrap uses.
   const listed = String(e.WORKSPACE_OWNER_UIDS || "").split(",").map((x) => x.trim()).filter(Boolean);
   const ownerUids = Object.freeze(listed.length ? [...new Set(listed)] : [e.WORKSPACE_ADMIN_USER || "admin"]);
+  // Every account a comment may come from: crow-bot and this instance's own bot always, plus the other instances'
+  // bots the first instance listed (attach.sh appends its own). An invalid name is ignored.
+  const extraBots = String(e.WORKSPACE_KNOWN_BOT_USERS || "").split(",").map((x) => x.trim()).filter((x) => USER_RE.test(x));
+  const knownBotUsers = Object.freeze([...new Set([BOT_USER, user, ...extraBots])]);
   return Object.freeze({
-    user: BOT_USER, appPassword, jwtSecret, host,
+    user, appPassword, jwtSecret, host, knownBotUsers,
+    // Attached to another instance's Workspace (ops/attach.sh): no comment watcher, no editor secret.
+    attached: e.WORKSPACE_ATTACHED === "1",
     ncUrl: (process.env.WORKSPACE_NC_INTERNAL_URL || "http://127.0.0.1:3070").replace(/\/+$/, ""),
     ooUrl: (process.env.WORKSPACE_OO_INTERNAL_URL || "http://127.0.0.1:3071").replace(/\/+$/, ""),
     webBase: `https://${host}:${port}`,

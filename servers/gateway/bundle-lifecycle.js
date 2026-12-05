@@ -219,30 +219,40 @@ function installedListsId(installedPath, id) {
  * Who else has containers in `project`?
  *   owner     — another Crow install OF THIS BUNDLE: <H>/bundles/<id>[/subdir], H ≠ crowHome,
  *               and <H>/installed.json lists <id>. Callers refuse.
+ *   self      — this install's OWN compose dir (`projectDir`): the project is already run from
+ *               here. Callers that must NOT run a project of their own (an attach install)
+ *               refuse on it.
  *   unrelated — every other foreign working_dir (a legacy ~/crow-addons path, a repo
  *               checkout, a stale home). Callers warn and proceed, exactly as before.
  * Docker unreachable → nobody (compose will fail on its own).
+ *
+ * The `owner` / `unrelated` answers are exactly what they were before `self` existed: a
+ * container started from `projectDir` was skipped, and is now reported instead.
  */
 export async function classifyProjectOwners({ project, projectDir, bundleId, crowHome, runner }) {
   let stdout = "";
   try {
     ({ stdout } = await runner("docker", ["ps", "-a", "--filter", `label=com.docker.compose.project=${project}`, "--format", '{{.Label "com.docker.compose.project.working_dir"}}'], { timeout: 15_000 }));
   } catch {
-    return { owner: null, unrelated: [] };
+    return { owner: null, unrelated: [], self: null };
   }
   const mine = realOrSelf(projectDir);
   const myHome = realOrSelf(crowHome);
   const marker = `/bundles/${bundleId}`;
   let owner = null;
+  let self = null;
   const unrelated = [];
   for (const d of [...new Set(String(stdout).split("\n").map((l) => l.trim()).filter(Boolean))]) {
     const r = realOrSelf(d);
-    if (r === mine) continue;
+    if (r === mine) { self = d; continue; }
     const at = r.lastIndexOf(marker);
     const rest = at >= 0 ? r.slice(at + marker.length) : null;
     const home = at >= 0 && (rest === "" || rest.startsWith("/")) ? r.slice(0, at) : null;
+    // A working dir under OUR OWN home naming this bundle is this install's project too
+    // (a non-default composefile puts it a level below the bundle dir).
+    if (!self && home && home === myHome) self = d;
     if (!owner && home && home !== myHome && installedListsId(join(home, "installed.json"), bundleId)) owner = d;
     else unrelated.push(d);
   }
-  return { owner, unrelated };
+  return { owner, unrelated, self };
 }
