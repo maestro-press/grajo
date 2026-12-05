@@ -12,7 +12,7 @@ export default {
   route: "/dashboard/campaigns",
   navOrder: 25,
 
-  async handler(req, res, { db, layout, appRoot }) {
+  async handler(req, res, { db, layout, appRoot, lang }) {
     const { pathToFileURL } = await import("node:url");
     const { join } = await import("node:path");
     const { existsSync } = await import("node:fs");
@@ -35,6 +35,18 @@ export default {
       const action = req.query.action;
       const postId = req.query.post_id ? Number(req.query.post_id) : null;
       const campaignIdParam = req.query.campaign_id;
+
+      // Approve and retry make a post publishable under the owner's Reddit credential: the
+      // owner's own session only (dashboard/local-session.js: never a peer's SSO session, a
+      // signed peer call, or a request from this machine itself). CSRF on this POST is the
+      // dashboard's own /dashboard middleware.
+      if ((action === "approve" || action === "retry") && postId) {
+        const { isLocalPasswordSession } = await import(pathToFileURL(join(appRoot, "servers/gateway/dashboard/local-session.js")).href);
+        if (!(await isLocalPasswordSession(req))) {
+          const back = campaignIdParam ? `?campaign_id=${encodeURIComponent(campaignIdParam)}&notice=owner_only` : "?view=pending&notice=owner_only";
+          return res.redirectAfterPost(`/dashboard/campaigns${back}`);
+        }
+      }
 
       if (action === "approve" && postId) {
         const post = await cdb.execute({ sql: "SELECT status FROM campaigns_posts WHERE id = ?", args: [postId] });
@@ -107,6 +119,13 @@ export default {
     }
 
     const view = req.query.view;
+
+    // The refusal the approve/retry POST above redirects with (fixed key, never echoed text).
+    let ownerNotice = "";
+    if (req.query.notice === "owner_only") {
+      const { t } = await import(pathToFileURL(join(appRoot, "servers/gateway/dashboard/shared/i18n.js")).href);
+      ownerNotice = `<div role="alert" style="padding:0.6rem 0.8rem;margin-bottom:1rem;border:1px solid #f59e0b;border-radius:6px;font-size:0.85rem">${escapeHtml(t("campaigns.ownerOnlyApprove", lang))}</div>`;
+    }
     const campaignId = req.query.campaign_id ? Number(req.query.campaign_id) : null;
 
     // ============================================================
@@ -220,6 +239,7 @@ export default {
             <a href="/dashboard/campaigns" style="color:var(--crow-accent);text-decoration:none">&larr; Back</a>
             <h1 style="margin:0;font-size:1.4rem">Pending Approvals (${pending.length})</h1>
           </div>
+          ${ownerNotice}
           ${tableHtml}
         </div>`;
       return layout({ title: "Pending Approvals", content });
@@ -303,9 +323,8 @@ export default {
       // Campaign header
       const cColor = campaignStatusColor(campaign.status);
       const cBadge = `<span style="display:inline-block;padding:0.2rem 0.6rem;border-radius:12px;font-size:0.75rem;font-weight:500;background:${cColor}20;color:${cColor}">${escapeHtml(campaign.status)}</span>`;
-      const approvalBadge = campaign.require_approval
-        ? '<span style="font-size:0.75rem;color:#f59e0b">Approval required</span>'
-        : '<span style="font-size:0.75rem;color:#22c55e">Auto-publish</span>';
+      // Every post needs the owner's approval; an old row's require_approval = 0 changes nothing.
+      const approvalBadge = '<span style="font-size:0.75rem;color:#f59e0b">Approval required</span>';
 
       const content = `
         <div style="max-width:1100px;margin:0 auto;padding:1rem">
@@ -315,6 +334,7 @@ export default {
             ${cBadge}
             ${approvalBadge}
           </div>
+          ${ownerNotice}
 
           ${campaign.brief ? `<div style="padding:0.75rem;background:var(--crow-bg-surface);border:1px solid var(--crow-border);border-radius:6px;margin-bottom:1rem;font-size:0.85rem;color:var(--crow-text-secondary)"><strong>Brief:</strong> ${escapeHtml(campaign.brief)}</div>` : ""}
 

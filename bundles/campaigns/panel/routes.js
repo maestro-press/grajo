@@ -26,6 +26,25 @@ const { createRedditClient, testAuth } = await import(pathToFileURL(join(serverD
 
 const { campaignsKey } = await import(pathToFileURL(join(serverDir, "key.js")).href);
 
+// The gateway's server-bound CSRF check and the owner check (a local password session used from
+// another machine: never a peer's SSO session, a signed peer call, or a request from this box such
+// as a bot with a shell or the egress relay's socket), both from the app root so an installed
+// copy finds them.
+const { APP_ROOT } = await import(pathToFileURL(join(serverDir, "app-root.js")).href);
+const { csrfMiddleware } = await import(
+  pathToFileURL(join(APP_ROOT, "servers", "gateway", "dashboard", "shared", "csrf.js")).href
+);
+const { isLocalPasswordSession } = await import(
+  pathToFileURL(join(APP_ROOT, "servers", "gateway", "dashboard", "local-session.js")).href
+);
+
+/** Approving a post lets it publish under the owner's Reddit credential: the owner's act alone.
+ *  Anyone else gets the same 404 as an unknown path. */
+async function ownerOnly(req, res, next) {
+  if (await isLocalPasswordSession(req)) return next();
+  res.status(404).json({ error: "Not found" });
+}
+
 /**
  * @param {Function} authMiddleware - Dashboard auth middleware
  * @returns {Router}
@@ -83,7 +102,7 @@ export default function campaignsRouter(authMiddleware) {
   });
 
   // --- Bulk approve posts ---
-  router.post("/api/campaigns/:id/approve", async (req, res) => {
+  router.post("/api/campaigns/:id/approve", ownerOnly, csrfMiddleware, async (req, res) => {
     try {
       const postIds = req.body.post_ids;
       if (!Array.isArray(postIds) || postIds.length === 0) {
@@ -111,8 +130,8 @@ export default function campaignsRouter(authMiddleware) {
     }
   });
 
-  // --- Update post ---
-  router.put("/api/posts/:id", async (req, res) => {
+  // --- Update post (owner-only: it can set any status, approved included) ---
+  router.put("/api/posts/:id", ownerOnly, csrfMiddleware, async (req, res) => {
     try {
       const postId = Number(req.params.id);
       const { title, body, flair_id, flair_text, status, scheduled_at } = req.body;
@@ -165,7 +184,7 @@ export default function campaignsRouter(authMiddleware) {
   });
 
   // --- Retry failed post (reset to approved) ---
-  router.post("/api/posts/:id/retry", async (req, res) => {
+  router.post("/api/posts/:id/retry", ownerOnly, csrfMiddleware, async (req, res) => {
     try {
       const postId = Number(req.params.id);
       const post = await db.execute({ sql: "SELECT * FROM campaigns_posts WHERE id = ?", args: [postId] });

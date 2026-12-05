@@ -4,7 +4,12 @@
  * Social media campaign management: create campaigns, manage posts,
  * store encrypted credentials, schedule and publish to Reddit.
  *
- * 13 tools: campaign CRUD (4) + credentials (1) + subreddit intelligence (2) + post management (3) + AI drafting (1) + publishing (2)
+ * 12 tools: campaign CRUD (4) + credentials (1) + subreddit intelligence (2) + post management (2) + AI drafting (1) + publishing (2)
+ *
+ * Approval is the OWNER's act and lives only on the dashboard (panel/campaigns.js, panel/routes.js),
+ * like the board's owner verbs: no tool here approves a post, turns approval off, or publishes a
+ * post the owner has not approved. A post scheduled or edited through MCP always (re)enters
+ * pending_approval, whatever an old campaign row's require_approval says.
  *
  * Factory function: createCampaignsServer(dbPath?, options?)
  */
@@ -20,6 +25,13 @@ import { publishPost, checkRateLimit } from "./post-publisher.js";
 import { generateDraft } from "./draft-generator.js";
 
 const ENCRYPTION_KEY = process.env.CROW_CAMPAIGNS_ENCRYPTION_KEY;
+
+/** require_approval:false through MCP is refused, never silently dropped: a caller told "done"
+ *  would tell the owner their posts will publish unattended, and they will not. */
+const APPROVAL_NOT_OPTIONAL =
+  "Error: Approval can't be turned off. Every post waits for the owner to approve it in the Campaigns dashboard (Pending approvals) before it can publish.";
+const REQUIRE_APPROVAL_ARG = z.boolean().optional()
+  .describe("Always true: every post needs the owner's approval in the Campaigns dashboard. false is refused.");
 
 export function createCampaignsServer(dbPath, options = {}) {
   const server = new McpServer(
@@ -42,10 +54,13 @@ export function createCampaignsServer(dbPath, options = {}) {
       description: z.string().max(2000).optional().describe("Campaign description"),
       brief: z.string().max(5000).optional().describe("Campaign brief for AI drafting"),
       credential_id: z.number().int().optional().describe("Credential ID to use (nullable for drafts)"),
-      require_approval: z.boolean().optional().describe("Require approval before publishing (default: true)"),
+      require_approval: REQUIRE_APPROVAL_ARG,
     },
     async ({ name, description, brief, credential_id, require_approval }) => {
       try {
+        if (require_approval === false) {
+          return { content: [{ type: "text", text: APPROVAL_NOT_OPTIONAL }], isError: true };
+        }
         // Validate credential_id if provided
         if (credential_id != null) {
           const cred = await db.execute({
@@ -59,13 +74,12 @@ export function createCampaignsServer(dbPath, options = {}) {
 
         const result = await db.execute({
           sql: `INSERT INTO campaigns_campaigns (name, description, brief, credential_id, require_approval)
-                VALUES (?, ?, ?, ?, ?)`,
+                VALUES (?, ?, ?, ?, 1)`,
           args: [
             name,
             description || null,
             brief || null,
             credential_id ?? null,
-            require_approval === false ? 0 : 1,
           ],
         });
 
@@ -84,7 +98,7 @@ export function createCampaignsServer(dbPath, options = {}) {
   // --- crow_campaign_update ---
   server.tool(
     "crow_campaign_update",
-    "Update a campaign's name, description, brief, status, credential, or approval setting.",
+    "Update a campaign's name, description, brief, status, or credential.",
     {
       campaign_id: z.number().int().describe("Campaign ID"),
       name: z.string().min(1).max(200).optional().describe("New name"),
@@ -92,10 +106,13 @@ export function createCampaignsServer(dbPath, options = {}) {
       brief: z.string().max(5000).optional().describe("New campaign brief"),
       status: z.enum(["draft", "active", "paused", "completed", "archived"]).optional().describe("New status"),
       credential_id: z.number().int().optional().describe("New credential ID"),
-      require_approval: z.boolean().optional().describe("Require approval before publishing"),
+      require_approval: REQUIRE_APPROVAL_ARG,
     },
     async ({ campaign_id, name, description, brief, status, credential_id, require_approval }) => {
       try {
+        if (require_approval === false) {
+          return { content: [{ type: "text", text: APPROVAL_NOT_OPTIONAL }], isError: true };
+        }
         const existing = await db.execute({
           sql: "SELECT * FROM campaigns_campaigns WHERE id = ?",
           args: [campaign_id],
@@ -123,7 +140,6 @@ export function createCampaignsServer(dbPath, options = {}) {
         if (brief !== undefined) { updates.push("brief = ?"); args.push(brief); }
         if (status !== undefined) { updates.push("status = ?"); args.push(status); }
         if (credential_id !== undefined) { updates.push("credential_id = ?"); args.push(credential_id); }
-        if (require_approval !== undefined) { updates.push("require_approval = ?"); args.push(require_approval ? 1 : 0); }
 
         if (updates.length === 0) {
           return { content: [{ type: "text", text: "No fields to update" }], isError: true };
@@ -463,7 +479,7 @@ export function createCampaignsServer(dbPath, options = {}) {
   // --- crow_campaign_update_post ---
   server.tool(
     "crow_campaign_update_post",
-    "Update a post's title, body, flair, type, scheduled time, or status.",
+    "Update a post's title, body, flair, type, scheduled time, or status. Editing a post that is past draft/pending_approval (approved, scheduled, failed) sends it back to pending_approval.",
     {
       post_id: z.number().int().describe("Post ID"),
       title: z.string().min(1).max(300).optional().describe("New title"),
@@ -471,7 +487,7 @@ export function createCampaignsServer(dbPath, options = {}) {
       post_type: z.enum(["text", "link"]).optional().describe("New post type"),
       flair_id: z.string().max(100).optional().describe("New flair ID"),
       flair_text: z.string().max(100).optional().describe("New flair text"),
-      status: z.enum(["draft", "scheduled", "pending_approval", "approved"]).optional().describe("New status (only pre-publish statuses)"),
+      status: z.enum(["draft", "scheduled", "pending_approval"]).optional().describe("New status (only pre-publish statuses; only the owner approves, in the Campaigns dashboard)"),
       scheduled_at: z.string().max(50).optional().describe("ISO 8601 scheduled time"),
     },
     async ({ post_id, title, body, post_type, flair_id, flair_text, status, scheduled_at }) => {
@@ -504,19 +520,25 @@ export function createCampaignsServer(dbPath, options = {}) {
         if (flair_text !== undefined) { updates.push("flair_text = ?"); args.push(flair_text); }
         if (scheduled_at !== undefined) { updates.push("scheduled_at = ?"); args.push(scheduled_at); }
 
-        if (status !== undefined && status !== oldPost.status) {
-          updates.push("status = ?");
-          args.push(status);
-          // Record status change
-          await db.execute({
-            sql: `INSERT INTO campaigns_post_history (post_id, from_status, to_status, details)
-                  VALUES (?, ?, ?, 'Manual status change')`,
-            args: [post_id, oldPost.status, status],
-          });
+        if (updates.length === 0 && (status === undefined || status === oldPost.status)) {
+          return { content: [{ type: "text", text: "No fields to update" }], isError: true };
         }
 
-        if (updates.length === 0) {
-          return { content: [{ type: "text", text: "No fields to update" }], isError: true };
+        // Past draft/pending_approval the owner has approved THIS post as it was (a failed post
+        // too: the owner's Retry republishes it), so any content change through MCP needs a new
+        // approval, and a rewritten failed post is no longer retryable.
+        const newStatus = status !== undefined ? status
+          : updates.length > 0 && !["draft", "pending_approval"].includes(oldPost.status) ? "pending_approval"
+          : oldPost.status;
+        if (newStatus !== oldPost.status) {
+          updates.push("status = ?");
+          args.push(newStatus);
+          await db.execute({
+            sql: `INSERT INTO campaigns_post_history (post_id, from_status, to_status, details)
+                  VALUES (?, ?, ?, ?)`,
+            args: [post_id, oldPost.status, newStatus,
+              status !== undefined ? "Manual status change" : "Edited after approval: needs the owner's approval again"],
+          });
         }
 
         updates.push("updated_at = datetime('now')");
@@ -533,61 +555,6 @@ export function createCampaignsServer(dbPath, options = {}) {
         });
 
         return { content: [{ type: "text", text: JSON.stringify(post.rows[0], null, 2) }] };
-      } catch (err) {
-        return { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true };
-      }
-    }
-  );
-
-  // --- crow_campaign_approve_posts ---
-  server.tool(
-    "crow_campaign_approve_posts",
-    "Batch approve posts by ID. Moves them from pending_approval/draft to approved.",
-    {
-      post_ids: z.array(z.number().int()).min(1).max(50).describe("Array of post IDs to approve"),
-    },
-    async ({ post_ids }) => {
-      try {
-        const results = [];
-
-        for (const postId of post_ids) {
-          const existing = await db.execute({
-            sql: "SELECT * FROM campaigns_posts WHERE id = ?",
-            args: [postId],
-          });
-
-          if (existing.rows.length === 0) {
-            results.push({ id: postId, status: "error", message: "Not found" });
-            continue;
-          }
-
-          const post = existing.rows[0];
-
-          if (post.status === "published" || post.status === "publishing") {
-            results.push({ id: postId, status: "skipped", message: `Already ${post.status}` });
-            continue;
-          }
-
-          if (post.status === "approved") {
-            results.push({ id: postId, status: "skipped", message: "Already approved" });
-            continue;
-          }
-
-          await db.execute({
-            sql: "UPDATE campaigns_posts SET status = 'approved', updated_at = datetime('now') WHERE id = ?",
-            args: [postId],
-          });
-
-          await db.execute({
-            sql: `INSERT INTO campaigns_post_history (post_id, from_status, to_status, details)
-                  VALUES (?, ?, 'approved', 'Batch approved')`,
-            args: [postId, post.status],
-          });
-
-          results.push({ id: postId, status: "approved", subreddit: post.subreddit_name, title: post.title });
-        }
-
-        return { content: [{ type: "text", text: JSON.stringify(results, null, 2) }] };
       } catch (err) {
         return { content: [{ type: "text", text: `Error: ${err.message}` }], isError: true };
       }
@@ -701,7 +668,7 @@ export function createCampaignsServer(dbPath, options = {}) {
   // --- crow_campaign_publish_post ---
   server.tool(
     "crow_campaign_publish_post",
-    "Immediately publish a single post to Reddit. Requires confirmation.",
+    "Immediately publish a single post the owner has approved to Reddit. Requires confirmation.",
     {
       post_id: z.number().int().describe("Post ID to publish"),
       confirm_token: z.string().optional().describe("Confirmation token from preview call"),
@@ -727,6 +694,12 @@ export function createCampaignsServer(dbPath, options = {}) {
         }
         if (post.status === "publishing") {
           return { content: [{ type: "text", text: "Post is currently being published" }], isError: true };
+        }
+        if (post.status !== "approved") {
+          return {
+            content: [{ type: "text", text: `Error: This post is ${post.status}, not approved. The owner approves posts in the Campaigns dashboard (Pending approvals); publish it after that.` }],
+            isError: true,
+          };
         }
         if (!post.credential_id) {
           return { content: [{ type: "text", text: "Error: Campaign has no credentials assigned" }], isError: true };
@@ -784,7 +757,7 @@ export function createCampaignsServer(dbPath, options = {}) {
   // --- crow_campaign_schedule_post ---
   server.tool(
     "crow_campaign_schedule_post",
-    "Schedule a post for future publishing. Sets scheduled_at and moves to appropriate status.",
+    "Schedule a post for future publishing. Sets scheduled_at and moves it to pending_approval: it publishes at that time only after the owner approves it in the Campaigns dashboard.",
     {
       post_id: z.number().int().describe("Post ID"),
       scheduled_at: z.string().min(1).max(50).describe("ISO 8601 datetime for publishing (e.g., 2026-04-10T14:00:00Z)"),
@@ -792,7 +765,7 @@ export function createCampaignsServer(dbPath, options = {}) {
     async ({ post_id, scheduled_at }) => {
       try {
         const existing = await db.execute({
-          sql: "SELECT p.*, c.require_approval FROM campaigns_posts p JOIN campaigns_campaigns c ON p.campaign_id = c.id WHERE p.id = ?",
+          sql: "SELECT * FROM campaigns_posts WHERE id = ?",
           args: [post_id],
         });
         if (existing.rows.length === 0) {
@@ -814,8 +787,8 @@ export function createCampaignsServer(dbPath, options = {}) {
           return { content: [{ type: "text", text: `Error: Invalid date format: ${scheduled_at}` }], isError: true };
         }
 
-        // Determine target status based on campaign's approval setting
-        const newStatus = post.require_approval ? "pending_approval" : "approved";
+        // Always the owner's approval next, whatever an old campaign row's require_approval says.
+        const newStatus = "pending_approval";
 
         await db.execute({
           sql: "UPDATE campaigns_posts SET scheduled_at = ?, status = ?, updated_at = datetime('now') WHERE id = ?",
@@ -833,9 +806,7 @@ export function createCampaignsServer(dbPath, options = {}) {
           args: [post_id],
         });
 
-        const statusNote = post.require_approval
-          ? "Post is pending approval. Approve it to enable scheduled publishing."
-          : "Post is approved and will publish at the scheduled time.";
+        const statusNote = "Post is pending approval. It publishes at the scheduled time once the owner approves it in the Campaigns dashboard.";
 
         return {
           content: [{
