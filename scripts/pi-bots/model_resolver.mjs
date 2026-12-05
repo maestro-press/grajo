@@ -19,8 +19,9 @@
  *        `escalationRequestedButUnavailable` so the bridge can surface an
  *        in-band reply notice (the Gmail operator never sees stderr).
  *  - Fail-closed: ANY models.json read/parse failure, or an unknown
- *        provider/model key, resolves to LOCAL_FALLBACK. resolveModel() never
- *        throws.
+ *        provider/model key, resolves to the fallback key — the instance's own
+ *        `crow-local` model when the loaded list names one, else
+ *        LOCAL_FALLBACK. resolveModel() never throws.
  *
  * `validateModelKey()` is exported for reuse by the Phase-3.2 panel
  * (save-time validation) and the Phase-3.1 MULTI_AGENT_CAPABLE drift check
@@ -37,7 +38,32 @@ import { botsDbPath } from "./instance-paths.mjs";
 
 const HOME = process.env.HOME || homedir();
 const MODELS_JSON = process.env.PI_MODELS_JSON || HOME + "/.pi/agent/models.json";
+/**
+ * LAST-RESORT fallback key: used only when the loaded models list carries no
+ * usable `crow-local` model (see localFallbackKey()). Kept exported and fixed
+ * because other modules (servers/shared/model-consumers.js) and tests name it;
+ * the live fallback follows the instance's own `crow-local` entry instead, so a
+ * served-id swap (this instance moving to a new local model) does not leave
+ * every fallback pointing at an id that no longer exists.
+ */
 export const LOCAL_FALLBACK = "crow-local/qwen3.6-35b-a3b";
+
+/**
+ * The fallback `provider/model` key, taken from the loaded models list: the
+ * FIRST model id listed under `crow-local`, which is what this instance
+ * actually serves. LOCAL_FALLBACK when the list is absent, carries no
+ * `crow-local` provider, lists no model, or names an id that is not a plain
+ * (non-empty, slash-free) model id. Pure, never throws.
+ * @param {{providers?: object}|null|undefined} models
+ * @returns {string}
+ */
+export function localFallbackKey(models) {
+  const provider = models && models.providers && models.providers["crow-local"];
+  const first = provider && Array.isArray(provider.models) ? provider.models[0] : null;
+  const id = first && typeof first.id === "string" ? first.id.trim() : "";
+  if (!id || id.includes("/")) return LOCAL_FALLBACK;
+  return "crow-local/" + id;
+}
 
 /** Split a "provider/model" key on the FIRST "/" (model ids carry no "/"). */
 export function splitKey(key) {
@@ -126,11 +152,18 @@ export function validateModelKey(models, key) {
  * input, naming the role behind the returned model; a failed escalation role
  * on a fallback result is reported as escalationRole/escalationReason.
  * A raw key never opens the role path.
+ *
+ * `source` names the path the key came from: "escalation" (the requested
+ * escalation key resolved), "default" (the default key resolved — the def's
+ * own, or the fallback key the resolver uses when the def names none), or
+ * "fallback" (that key did not validate and the last-resort fallback was
+ * supplied instead: an unknown key, an unresolvable role, a read failure).
  */
 export async function resolveModel(def, opts) {
   const escalate = !!(opts && opts.escalate);
   const models = await loadModels();
-  const fb = splitKey(LOCAL_FALLBACK);
+  const fallbackKey = localFallbackKey(models);
+  const fb = splitKey(fallbackKey);
   const out = (provider, model, escalated, source, unavailable) => ({
     provider,
     model,
@@ -140,7 +173,12 @@ export async function resolveModel(def, opts) {
     escalationRequestedButUnavailable: !!unavailable,
   });
 
-  let defaultKey = (def && def.models && def.models.default) || LOCAL_FALLBACK;
+  // A def that names NO default is served by the fallback key (the instance's
+  // own crow-local model) as its default: the panel's "configured model
+  // unavailable, using the fallback" badge keys off `source: "fallback"`, which
+  // must stay reserved for a key that did not validate.
+  const defDefault = (def && def.models && def.models.default) || null;
+  let defaultKey = defDefault || fallbackKey;
   let escKey = def && def.models && def.models.escalation;
 
   let defRole = null, escRole = null;
