@@ -176,7 +176,59 @@ holds. A resend checks that seal before it builds any mail:
 - The daily caps (emails, comments per recipient, bot minutes, extra step runs) come from Crow's code. A
   setting can lower one, never raise it.
 
+- The seal also records the delivery mode and default comment tier the run was approved with, so a
+  resend and the first send use one set of values, whatever the report row says later.
+- A resend sends only the waiting rows the owner's own "Send to the rest" tap wrote, each once, to the
+  recipient the tap named. A row added, changed or re-added by anything else settles `refused` /
+  `not_requested` and is not sent. Tap again to send it.
+- A public link opens only the version the run sealed, and only while that version's document, files
+  and links still match. Otherwise the reader gets the normal "not found" page.
+
+- If the seal itself cannot be written when a run finishes, that run mails nothing. Each recipient's row
+  settles `refused` / `seal_failed` and the owner is told: "This run's copy could not be sealed, so no
+  email was sent for it. Run the report again to send it."
+- A run asked for in the owner's name (Run now, Preview) counts as the owner's only when the owner's own
+  dashboard route asked. A request row written any other way is dropped.
+- Each Run now or Preview the owner asks for runs at most once. A request row that is reset or written
+  again does not start another run; ask again from the dashboard.
+- An owner request must be used within 7 days; an older one is dropped. Ask again from the dashboard.
+- If Crow cannot record an owner request safely, or the gateway stops right after recording it, that
+  request does not run, and the owner is told: "Crow could not record your Run now or Preview request
+  safely, so it did not run. Ask again from the Reports page." (A crash at that exact moment gives no
+  notice: press Run again.)
+- Bot preview requests for a report run one at a time, and at most four bot previews run at once. One
+  asked while that is full is dropped.
+- Mail for a private project is judged by the project the run was sealed with. If the seal names no
+  project but the report has one, nothing is sent and the owner is told: "This run's sealed copy names no
+  project, but the report belongs to one, so no email was sent for it. Run the report again to send it."
+- If a file of a report page no longer matches what was published, the reader gets the normal "not
+  found" page and the owner gets one notice: "A file of a report version no longer matches what was
+  published, so the page was not shown to its reader."
+
+**After this update:** public `/r/` links mailed before it no longer open (the reader sees the normal
+"not found" page, and the owner gets at most one notice per report a day: "A link mailed before a security update was
+opened, and it no longer works. Run the report again to send its recipients new links."), and "Send to
+the rest" on a run from before it is refused with the "could not be verified" notice. Running the
+report again fixes both.
+
 Never edit a run's stored rows to change what a resend says. It will not work, and it stops the resend.
+
+## Where report links point
+
+Two addresses, both owner files in `<CROW_HOME>/secrets`, never database settings:
+
+- The public address for tier `a`/`b` readers' links:
+  `node scripts/cli/reports-public-origin.mjs set https://reports.example.com` (an exact https origin,
+  no path, no trailing slash). The old `reports.public_origin` dashboard setting is ignored, with one
+  warning in the gateway log. Without it, tier `a`/`b` recipients cannot be mailed.
+- The dashboard address for tier `c` readers' links:
+  `node scripts/cli/reports-dashboard-base.mjs set <origin>`, or `CROW_DASHBOARD_URL` in the gateway's
+  environment (which wins). Without either, tier `c` mail still goes, with no link and the line "Open
+  the report in your Crow dashboard.", and the owner gets one notice naming the command. Crow never
+  guesses this address from the instance registry or `CROW_GATEWAY_URL`.
+
+Each command also takes `show` and `clear`. Run them in the instance's own environment, so they write
+that instance's Crow home.
 
 ## Private projects
 

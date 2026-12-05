@@ -332,9 +332,12 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
     const derivedFrom = baseVersion != null ? Number(baseVersion) : cur;
     const parents = (await db.execute({ sql: "SELECT untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=? AND n IN (?,?)", args: [artifactId, derivedFrom, cur] })).rows;
     const tainted = untrusted || parents.some(isTainted);
+    // The exact manifest text the row stores, also handed back to the caller (the reports bridge seals
+    // it), so nobody has to read the row back to learn what was written.
+    const filesJson = JSON.stringify(manifest);
     const stmts = [
       { sql: "INSERT INTO artifact_versions (artifact_id,n,state,files_json,source_json,size,content_hash,made_by,made_by_bot,round_id,untrusted_input,derived_from,change_note,anchor_map_json,proposed_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        args: [artifactId, n, state, JSON.stringify(manifest), sourceJson, size, contentHash, madeBy || (bot ? "bot" : "user"), bot, roundId, tainted ? 1 : 0, derivedFrom, changeNote ? String(changeNote).slice(0, LIMITS.changeNoteChars) : null, rendered.anchorMap ? JSON.stringify(rendered.anchorMap) : null, stale ? "base_moved" : proposedReason] },
+        args: [artifactId, n, state, filesJson, sourceJson, size, contentHash, madeBy || (bot ? "bot" : "user"), bot, roundId, tainted ? 1 : 0, derivedFrom, changeNote ? String(changeNote).slice(0, LIMITS.changeNoteChars) : null, rendered.anchorMap ? JSON.stringify(rendered.anchorMap) : null, stale ? "base_moved" : proposedReason] },
     ];
     if (state === "current") {
       stmts.push({ sql: "UPDATE artifact_versions SET state='past' WHERE artifact_id=? AND n=? AND state='current'", args: [artifactId, cur] });
@@ -359,7 +362,7 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
       await audit(db, { artifactId, actor, action: state === "current" ? "version" : "version-proposed", target: `v${n}`, detail: { base: baseVersion, roundId, untrusted: tainted } });
       const pruned = await prune(db, artifactId);
       if (pruned.keys.length) await gcKeys(db, blobs, pruned.keys);
-      return { n, state, anchorMap: rendered.anchorMap, untrusted: tainted, design: rendered.design || null };
+      return { n, state, anchorMap: rendered.anchorMap, untrusted: tainted, design: rendered.design || null, filesJson };
     } catch (e) {
       if (attempt < 2 && (e.code === "cas_lost" || /UNIQUE|PRIMARY KEY/.test(String(e.message)))) continue;
       await gcKeys(db, blobs, manifest.map((m) => m.key));

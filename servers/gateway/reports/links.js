@@ -9,8 +9,10 @@
  *     `b`), which need a per-recipient, per-run token minted here. The page kind is DERIVED from the
  *     token's scope (`comment` -> `public-comment`, `view` -> `public-view`), never stored as a kind.
  *
- * THE PUBLIC ORIGIN IS A SETTING, NOT A GUESS: `reports.public_origin` (a clean https origin, see
- * `publicOriginOf`) is the only place a public link points. With no setting `publicLinkFor` answers null,
+ * THE PUBLIC ORIGIN IS AN OWNER FILE, NOT A GUESS: `<CROW_HOME>/secrets/reports-public-origin.json` (an
+ * exact https origin, see `publicOriginOf`; set with `scripts/cli/reports-public-origin.mjs`) is the only
+ * place a public link points. It is never a crow.db row: a contained bot can write crow.db, and the old
+ * `dashboard_settings` `reports.public_origin` row is ignored with one warning. With no setting `publicLinkFor` answers null,
  * which both callers already read as "this recipient cannot be mailed": delivery skips it and rings the
  * owner's notice, and go-live refuses with `link_unavailable`. A report whose recipients are all tier `c`
  * therefore keeps working with no setting at all, and nobody ever mails a link built on an address this
@@ -19,7 +21,7 @@
  * THE TOKEN (spec R15): 32 random bytes, base64url (43 characters), minted per send row, so per
  * recipient and per run. Only its sha256 is stored (`report_link_tokens.token_hash`, unique): the raw
  * token is returned to the caller that mails it and is never written, logged or named in an error. It
- * opens exactly ONE version, the run's non-preview `report_versions` row AS IT STOOD AT MINT: that
+ * opens exactly ONE version, the version the run's MAIL SEAL names (mail-seal.js), verified at mint: that
  * artifact id and version number are columns of the token row (`artifact_id`, `version_n`), so a
  * resolve serves what the mail was sent for and never re-derives it from the run, and exactly one
  * reader, a recipient that is still approved with a seal that still verifies. `resolveLinkToken`
@@ -74,28 +76,29 @@
  * route is keyed by the project's slug, not its id. A report with no project, or a project row this
  * instance no longer has, has no slug: `linkFor` answers null rather than a wrong URL.
  *
- * THE BASE is the caller's (`baseUrl`) when one is given, else the dashboard base
- * `resolveDashboardBase` resolves for this instance (`servers/gateway/dashboard-link-base.js`):
- * `CROW_DASHBOARD_URL`, then this instance's own `crow_instances.gateway_url` (never a wildcard bind or
- * a loopback address), then `CROW_GATEWAY_URL`. A caller that already knows which registry row is this
- * instance's own passes `localInstanceId`, so the own-row step reads that row instead of the
- * instance-id file. The order exists because on a Tailscale install
- * `CROW_GATEWAY_URL` is the PUBLIC Funnel origin on port 443, which serves only the public paths in
- * PUBLIC_FUNNEL_PREFIXES and answers 404 for `/dashboard`: the dashboard lives on its own tailnet-only
- * HTTPS port, and that is the door an email link has to name.
+ * THE BASE is the caller's (`baseUrl`) when one is given, else `reportsDashboardBase`: the operator's
+ * `CROW_DASHBOARD_URL`, then the owner file `<CROW_HOME>/secrets/reports-dashboard-base.json`
+ * (`scripts/cli/reports-dashboard-base.mjs`). It is NEVER this instance's `crow_instances.gateway_url`
+ * (the general `resolveDashboardBase` reads that row, and a contained bot can write it) and never
+ * `CROW_GATEWAY_URL` (on a Tailscale install that is the PUBLIC Funnel origin, which answers 404 for
+ * `/dashboard`: the dashboard lives on its own tailnet-only HTTPS port).
  *
- * With no base at all the answer is NULL, never the path alone: a mail client cannot open a relative
- * path, and both callers read null as "this recipient cannot be mailed" (delivery skips it and rings
- * the owner's own notice; go-live refuses with `link_unavailable`). `isAbsoluteHttpUrl` is the second,
- * independent check a caller makes on a link it was handed.
+ * With no base at all the answer is `{kind: "dashboard", url: null, unset: true}`, never the path alone
+ * and never a guessed address: delivery mails that recipient with the fixed "Open the report in your
+ * Crow dashboard." line and rings the owner once to set the address, and go-live accepts it.
+ * `isAbsoluteHttpUrl` is the second, independent check a caller makes on a link it was handed.
  *
  * Nothing here sends anything. The dashboard path is two reads (the project's slug and this instance's
  * secret-free base URL) and one string; the public path adds one setting read, the token's own row and,
  * on a click, the checks `resolveLinkToken` makes.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { resolveDashboardBase } from "../dashboard-link-base.js";
 import { findLinkRowByToken, mintReportLinkHash } from "./link-token.js";
+import { sealLinkBinding, verifyLinkBinding, verifyRunMail } from "./mail-seal.js";
+import { createNotification } from "../../shared/notifications.js";
+import { PRE_UPDATE_LINK_BODY, PRE_UPDATE_LINK_TITLE } from "./email/copy.js";
+import { resolveCrowHome } from "../../shared/crow-home.js";
+import { readReportsDashboardBase, readReportsPublicOrigin } from "../../shared/reports-link-files.js";
 import { privateListInUse, reportIsPrivate } from "./private-only.js";
 
 /** The link kinds a recipient may get. */
@@ -218,7 +221,37 @@ function resolveDeps(db, deps) {
     now: fn("now", Date.now),
     holdVersion: fn("holdVersion", (args) => defaultHoldVersion(db, given, args)),
     releaseHolds: fn("releaseHolds", ({ holder }) => defaultReleaseHolds(db, given, holder)),
+    onPreUpdateLink: fn("onPreUpdateLink", (where) => notifyPreUpdateLink(db, where, Number(fn("now", Date.now)()))),
   };
+}
+
+/** When each report last rang the old-link notice, in this process (at most once a day per report). */
+const preUpdateRung = new Map();
+const PRE_UPDATE_EVERY_MS = 24 * 60 * 60 * 1000;
+const PRE_UPDATE_MAX_KEYS = 10000;
+
+/**
+ * Tell the owner, at most once per report per day in this gateway process, that a link mailed before the
+ * link binding existed was opened and no longer works. Fixed words; nothing from the stored rows. A bot
+ * that opens many such links (or many runs' links) rings it no more often.
+ */
+export async function notifyPreUpdateLink(db, { reportId, runId } = {}, now = Date.now()) {
+  const key = text(reportId);
+  const at = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const last = preUpdateRung.get(key);
+  if (last != null && at - last < PRE_UPDATE_EVERY_MS) return;
+  preUpdateRung.delete(key);
+  if (preUpdateRung.size >= PRE_UPDATE_MAX_KEYS) preUpdateRung.delete(preUpdateRung.keys().next().value);
+  preUpdateRung.set(key, at);
+  await createNotification(db, {
+    type: "reports",
+    source: "reports",
+    essential: true,
+    priority: "normal",
+    title: PRE_UPDATE_LINK_TITLE,
+    body: PRE_UPDATE_LINK_BODY,
+    metadata: { reportId: text(reportId), runId: text(runId), reason: "link_before_update" },
+  });
 }
 
 /**
@@ -258,37 +291,6 @@ async function linkDaysOf(db) {
     // A setting that cannot be read is the default, never a failed link.
   }
   return DEFAULT_LINK_DAYS;
-}
-
-/**
- * The version one run of one report wrote, as a link may pin it: the `report_versions` row whose run and
- * report both match, whose trigger is not `preview`, newest version first. Null when there is no such
- * row: a preview is never a page a reader is shown, and a run that wrote no version has nothing to open.
- *
- * @param {object} db
- * @param {string} reportId
- * @param {string} runId
- * @returns {Promise<{artifactId: string, versionN: number}|null>}
- */
-async function runVersionOf(db, reportId, runId) {
-  if (!reportId || !runId) return null;
-  let row;
-  try {
-    const { rows } = await db.execute({
-      sql: `SELECT artifact_id, n FROM report_versions
-             WHERE run_id = ? AND report_id = ? AND "trigger" <> 'preview'
-             ORDER BY n DESC LIMIT 1`,
-      args: [runId, reportId],
-    });
-    row = rows[0] ?? null;
-  } catch {
-    return null;
-  }
-  const artifactId = text(row?.artifact_id).trim();
-  const versionN = Number(row?.n);
-  if (!artifactId) return null;
-  if (!Number.isInteger(versionN) || versionN <= 0) return null;
-  return { artifactId, versionN };
 }
 
 /** The scope a token row stored: `comment` only when the row says so, `view` for any other word. A
@@ -402,8 +404,13 @@ export async function mintLinkToken(db, deps, {
   // A private-reports-only project never gets a public link, whatever a stale row or tier asks for.
   if (await reportIsPrivate(db, report)) return null;
 
-  const version = await runVersionOf(db, reportId, runId);
-  if (!version) return null;
+  // The version is the one the run's mail seal names, never the newest `report_versions` row (a bot can
+  // add one): a run whose seal does not verify, or that wrote no version, has nothing a token may open.
+  // `matchRun: false`: the mint's question is which version, and the caller's run object may carry only
+  // its id; who asked for the run is the send door's own check.
+  const sealed = await verifyRunMail(db, { reportId, runId, matchRun: false });
+  if (!sealed.ok || sealed.pinned == null || !sealed.artifactId) return null;
+  const version = { artifactId: sealed.artifactId, versionN: sealed.pinned };
 
   const approvalNonce = await currentApprovalNonce(db, reportId, recipientId);
   if (!approvalNonce) return null;
@@ -431,6 +438,18 @@ export async function mintLinkToken(db, deps, {
     versionN: version.versionN, scope, hash: storedHash, approvalNonce, expiresAt, now,
   });
   if (!tokenId) return null;
+
+  // The WHOLE binding is signed (mail-seal.js `sealLinkBinding`): a token row a bot repoints at another
+  // run, version, send or recipient no longer verifies. No binding, no token.
+  try {
+    await sealLinkBinding(db, {
+      tokenId, reportId, recipientId, runId, sendId: send, artifactId: version.artifactId,
+      versionN: version.versionN, scope, approvalNonce,
+    }, { now });
+  } catch {
+    await revokeLinkTokens(db, d, { reportId, sendId: send });
+    return null;
+  }
 
   try {
     await d.holdVersion({
@@ -592,6 +611,21 @@ export async function resolveLinkToken(db, deps, rawToken) {
   // The version the mail was sent for, as the row stored it at mint: a row with none is no page at all.
   if (!artifactId || !Number.isInteger(versionN) || versionN <= 0) return unknown;
 
+  // 1b. The token's whole binding, as signed at mint. A row repointed at another run, version, send or
+  // recipient is the same answer as a token that never existed. A token minted before the binding
+  // existed (every link mailed before this update) opens nothing either, and the owner is told once
+  // per run (`deps.onPreUpdateLink`), with a fixed line that names the fix: run the report again.
+  const binding = await verifyLinkBinding(db, {
+    tokenId, reportId, recipientId, runId, sendId, artifactId, versionN,
+    scope: text(row.scope), approvalNonce: text(row.approval_nonce),
+  });
+  if (binding !== "ok") {
+    if (binding === "missing" && typeof d.onPreUpdateLink === "function") {
+      try { await d.onPreUpdateLink({ reportId, runId }); } catch { /* the bell is a convenience */ }
+    }
+    return unknown;
+  }
+
   const now = Number(d.now());
   const expiry = row.expires_at == null ? null : Number(row.expires_at);
   const expiresAt = Number.isFinite(expiry) ? expiry : null;
@@ -635,6 +669,15 @@ export async function resolveLinkToken(db, deps, rawToken) {
   }
   if (!runReportId || runReportId !== reportId) return unknown;
   if (runTrigger === "preview") return unknown;
+
+  // 5b. The run's mail seal: the version this token opens must be the one the run sealed, and every
+  // digest of it (its markdown, its served files' manifest, its allowed links) must still match. A
+  // version a bot rewrote, or a token row repointed at another version, is the same answer as a token
+  // that never existed: the listener's normal 404.
+  // `matchRun: false`: the run's requester is inside the seal's MAC and the token's run inside the
+  // binding's, so a second read of `report_runs` would add nothing but a row a bot can write.
+  const sealed = await verifyRunMail(db, { reportId, runId, matchRun: false });
+  if (!sealed.ok || sealed.artifactId !== artifactId || sealed.pinned !== versionN) return unknown;
 
   // 6. The recipient, through the same seal check every other reader uses.
   let recipient = null;
@@ -717,6 +760,10 @@ export async function resolveLinkToken(db, deps, rawToken) {
       scope,
       storedScope,
       expiresAt,
+      // The verified links and manifest of the sealed version, so the page never re-reads
+      // `allowed_links_json` or `files_json` after this check.
+      allowedLinks: sealed.allowedLinks,
+      filesJson: sealed.filesJson,
     },
     report,
     recipient,
@@ -725,41 +772,88 @@ export async function resolveLinkToken(db, deps, rawToken) {
 
 /* ------------------------------------------------------------------- the public origin */
 
+let warnedDbOrigin = false;
+
 /**
- * The origin a public report link is built on, from the owner's own setting, or null.
+ * The origin a public report link is built on, from the owner's own file, or null.
  *
- * The setting is a URL and nothing else: exactly one of its parts is used, so the whole thing has to be
- * clean. Only `https` is accepted (a public page over plain http is a link anybody on the way can
- * rewrite), no username or password, no path beyond the bare `/`, no query and no fragment. Anything
- * else, an unreadable setting and one that is simply not there all answer null, which is the "this
- * instance has no public address" the two callers already understand.
+ * The file is `<CROW_HOME>/secrets/reports-public-origin.json` (`servers/shared/reports-link-files.js`),
+ * written by `scripts/cli/reports-public-origin.mjs`, and its value must be EXACTLY an https origin (no
+ * path, no trailing slash, no query, no fragment, no credentials). A missing or unusable file answers
+ * null, which is the "this instance has no public address" both callers already understand. A
+ * `reports.public_origin` row in `dashboard_settings` is IGNORED (a contained bot can write it), with
+ * one warning per process that names the CLI and never the row's value.
  *
- * @param {object} db a libsql-shaped client
- * @returns {Promise<string|null>} a normalised origin, e.g. `https://reports.example.com`
+ * @param {object} db a libsql-shaped client (read only to notice an old setting row)
+ * @returns {Promise<string|null>} an origin, e.g. `https://reports.example.com`
  */
 export async function publicOriginOf(db) {
-  let raw = "";
-  try {
-    const { rows } = await db.execute({
-      sql: "SELECT value FROM dashboard_settings WHERE key = ?",
-      args: [REPORTS_PUBLIC_ORIGIN_KEY],
-    });
-    raw = text(rows[0] == null ? "" : rows[0].value).trim();
-  } catch {
-    return null;
+  if (!warnedDbOrigin && db != null) {
+    try {
+      const { rows } = await db.execute({
+        sql: "SELECT value FROM dashboard_settings WHERE key = ?",
+        args: [REPORTS_PUBLIC_ORIGIN_KEY],
+      });
+      if (text(rows[0] == null ? "" : rows[0].value).trim()) {
+        warnedDbOrigin = true;
+        console.warn(`[reports] ${REPORTS_PUBLIC_ORIGIN_KEY} in dashboard_settings is ignored; `
+          + "set the public report origin with scripts/cli/reports-public-origin.mjs set <origin>");
+      }
+    } catch {
+      // No settings table: nothing to warn about.
+    }
   }
-  if (!raw) return null;
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return null;
+  return readReportsPublicOrigin({ crowHome: () => resolveCrowHome() }).value;
+}
+
+/** Test seam: forget the dashboard_settings warning. */
+export function resetPublicOriginWarning() {
+  warnedDbOrigin = false;
+}
+
+/**
+ * The base a tier `c` recipient's dashboard link is built on: the operator's `CROW_DASHBOARD_URL`, else
+ * the owner file `<CROW_HOME>/secrets/reports-dashboard-base.json` (`scripts/cli/reports-dashboard-base.mjs
+ * set <url>`). NEVER a crow.db row (the general resolver, `../dashboard-link-base.js`, also reads this
+ * instance's own `crow_instances.gateway_url`, which a contained bot can write) and NEVER a guess:
+ * `CROW_GATEWAY_URL` is not used either, because on a Tailscale install it is the PUBLIC Funnel origin,
+ * which answers 404 for `/dashboard`. "" when neither is set: the mail then goes with the fixed
+ * "Open the report in your Crow dashboard." line instead of a link (FAIL SAFE), and delivery rings the
+ * owner once to set it.
+ *
+ * @param {{env?: object}} [opts]
+ * @returns {string}
+ */
+export function reportsDashboardBase({ env = process.env } = {}) {
+  return reportsDashboardBaseState({ env }).base;
+}
+
+/**
+ * The dashboard base AND why there is none: `fault` is null when a base resolved, else `missing`
+ * (nothing set), `env_invalid` (`CROW_DASHBOARD_URL` set but not a usable http(s) address) or
+ * `file_unusable` (the owner file exists but fails its checks). The owner's notice names the fault.
+ *
+ * @returns {{base: string, fault: null|"missing"|"env_invalid"|"file_unusable"}}
+ */
+export function reportsDashboardBaseState({ env = process.env } = {}) {
+  const raw = text(env == null ? "" : env.CROW_DASHBOARD_URL).trim();
+  let envFault = false;
+  if (raw) {
+    try {
+      const url = new URL(raw);
+      const wildcard = url.hostname === "0.0.0.0" || url.hostname === "[::]";
+      if ((url.protocol === "https:" || url.protocol === "http:") && url.hostname && !wildcard) {
+        return { base: `${url.origin}${url.pathname}`.replace(/\/+$/, ""), fault: null };
+      }
+    } catch {
+      // fall through: an unusable env value
+    }
+    envFault = true;
   }
-  if (url.protocol !== "https:") return null;
-  if (url.username || url.password) return null;
-  if (url.pathname !== "" && url.pathname !== "/") return null;
-  if (url.search || url.hash) return null;
-  return url.origin;
+  const owned = readReportsDashboardBase({ crowHome: () => resolveCrowHome() });
+  if (owned.value) return { base: owned.value, fault: null };
+  if (envFault) return { base: "", fault: "env_invalid" };
+  return { base: "", fault: owned.fault ? "file_unusable" : "missing" };
 }
 
 /**
@@ -861,8 +955,7 @@ export async function projectSlug(db, report) {
 /**
  * A caller's explicit base URL with its trailing slashes trimmed, falling back to `CROW_GATEWAY_URL`
  * when none is given. Kept exported for callers that pass their own base: `linkFor` itself resolves a
- * base through `resolveDashboardBase` (`../dashboard-link-base.js`), which is the order the dashboard
- * and the public Funnel address need. "" means no base is known.
+ * base through `reportsDashboardBase`. "" means no base is known.
  *
  * @param {string|null|undefined} baseUrl
  * @returns {string}
@@ -917,9 +1010,14 @@ export async function linkFor(db, {
   if (!slug || !reportId || !runId) return null;
   const path = `/dashboard/project/${segment(slug)}/reports/${segment(reportId)}/runs/${segment(runId)}`;
   const given = text(baseUrl).trim();
-  const base = given ? given.replace(/\/+$/, "") : await resolveDashboardBase(db, { localInstanceId });
-  // No base, no link: a relative path in an email is a link nobody can open.
-  if (!base) return null;
+  // Never `resolveDashboardBase`: its second step is this instance's `crow_instances.gateway_url`, a row
+  // a contained bot can write. `localInstanceId` is kept in the signature for the callers that pass it.
+  void localInstanceId;
+  const state = given ? { base: given.replace(/\/+$/, ""), fault: null } : reportsDashboardBaseState();
+  const base = state.base;
+  // No base: the recipient is still mailed, with NO link and the fixed "open it in your dashboard" line
+  // (`url: null, unset: true`, and why), never a relative path or a guessed address.
+  if (!base) return { kind: "dashboard", url: null, unset: true, fault: state.fault ?? "missing" };
   return { kind: "dashboard", url: `${base}${path}` };
 }
 

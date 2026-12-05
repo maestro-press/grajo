@@ -33,6 +33,7 @@ const bundleStore = await bundleImport("store.js");
 const { initArtifactsTables } = await bundleImport("init-tables.js");
 
 const { createDbClient } = await import("../servers/db.js");
+const { sealRunFromRows, setOwnerPublicOrigin } = await import("./helpers/report-mail-seal.mjs");
 const {
   REPORTS_PUBLIC_ORIGIN_KEY, baseUrlOf, commentTierOf, hashToken, isAbsoluteHttpUrl, linkFor,
   mintLinkToken, projectSlug, publicLinkFor, publicOriginOf, reportPagePath, resolveLinkToken,
@@ -95,6 +96,7 @@ async function freshDb() {
   const crow = join(dir, "crow.db");
   copyFileSync(MASTER, crow);
   const db = createDbClient(crow);
+  setOwnerPublicOrigin(null);
   open.push(db);
   // The artifacts tables are bundle-owned, so init-db does not make them: a version hold needs them.
   await initArtifactsTables(db);
@@ -156,17 +158,19 @@ async function addRun(db, { id, reportId, trigger = "manual" }) {
           VALUES (?, ?, ?, 'owner', 'ok', ?)`,
     args: [id, reportId, trigger, T0],
   });
+  // The run engine seals every run right before its delivery; these runs are fabricated, so seal here.
+  if (trigger !== "preview") await sealRunFromRows(db, id, { now: T0 });
 }
 
 /** The artifact, its version and the run-to-version map row, which is what a token pins. */
-async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigger = "schedule" }) {
+async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigger = "schedule", seal = true }) {
   await db.execute({
     sql: "INSERT OR IGNORE INTO artifacts (id, title, type) VALUES (?, 'Weekly listings', 'document')",
     args: [artifactId],
   });
   await db.execute({
-    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, size, content_hash, made_by)
-          VALUES (?, ?, 'past', '[]', 0, 'abc', 'user')`,
+    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, source_json, size, content_hash, made_by)
+          VALUES (?, ?, 'past', '[]', '{"markdown":"# Weekly listings"}', 0, 'abc', 'user')`,
     args: [artifactId, n],
   });
   await db.execute({
@@ -174,6 +178,9 @@ async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigg
           VALUES (?, ?, ?, ?, ?, '[]', ?)`,
     args: [artifactId, n, reportId, runId, trigger, T0],
   });
+  // Re-seal the run with the version it wrote (`seal: false` stands for a row written by hand).
+  const run = (await db.execute({ sql: `SELECT "trigger" FROM report_runs WHERE id = ?`, args: [runId] })).rows[0];
+  if (seal && run && run.trigger !== "preview" && trigger !== "preview") await sealRunFromRows(db, runId, { now: T0 });
 }
 
 async function addSend(db, { id, runId, reportId, recipientId, status = "sent" }) {
@@ -185,11 +192,10 @@ async function addSend(db, { id, runId, reportId, recipientId, status = "sent" }
   });
 }
 
+/** The owner's public origin (an owner file now; `db` is kept so the call sites read as before). */
 async function setOrigin(db, value) {
-  await db.execute({
-    sql: "INSERT OR REPLACE INTO dashboard_settings (key, value) VALUES (?, ?)",
-    args: [REPORTS_PUBLIC_ORIGIN_KEY, value],
-  });
+  void db;
+  setOwnerPublicOrigin(value);
 }
 
 async function tokenRows(db) {

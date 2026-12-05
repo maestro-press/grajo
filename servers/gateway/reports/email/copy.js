@@ -83,6 +83,74 @@ export function emailsSkippedNotice(title) {
 export const EMAILS_SKIPPED_BODY =
   "A recipient has no way to open the report. Check the gateway address setting.";
 
+/** The notice when a report link mailed before the link binding existed is opened (once per run). */
+export const PRE_UPDATE_LINK_TITLE = "An older report link no longer opens";
+
+/** Its body: fixed words, nothing from the stored rows. */
+export const PRE_UPDATE_LINK_BODY =
+  "A link mailed before a security update was opened, and it no longer works. Run the report again to "
+  + "send its recipients new links.";
+
+/** The notice when a run's mail seal could not be written, so its emails did not go. */
+export const SEAL_FAILED_TITLE = "Report emails were not sent";
+
+/** Its body. */
+export const SEAL_FAILED_BODY =
+  "This run's copy could not be sealed, so no email was sent for it. Run the report again to send it.";
+
+/**
+ * The body of the one notice for a run whose sealed record says it had no project while the report has
+ * one now: the seal and the report disagree, so the private-only gate has no project it can trust and
+ * nothing is mailed.
+ */
+/** The one notice (per tick) for owner Run now / Preview requests Crow could not run. */
+export const OWNER_REQUEST_DROPPED_TITLE = "A report run you asked for did not start";
+export const OWNER_REQUEST_DROPPED_BODY =
+  "Crow could not record your Run now or Preview request safely, so it did not run. Ask again from the Reports page.";
+
+/** The one notice for a report version whose stored file does not match its content address. */
+export const BLOB_MISMATCH_TITLE = "A report page could not be shown";
+export const BLOB_MISMATCH_BODY =
+  "A file of a report version no longer matches what was published, so the page was not shown to its reader. The stored file may have been changed.";
+
+export const SEAL_INCONSISTENT_BODY =
+  "This run's sealed copy names no project, but the report belongs to one, so no email was sent for it. Run the report again to send it.";
+
+/**
+ * The footer line a tier `c` recipient's mail carries in place of a dashboard link when this instance has
+ * no dashboard address set (no `CROW_DASHBOARD_URL`, no `reports-dashboard-base.json` owner file). Fixed
+ * words and no URL: report mail never guesses at an address (links.js `reportsDashboardBase`).
+ */
+export const OPEN_IN_DASHBOARD_LINE = "Open the report in your Crow dashboard.";
+
+/** The title of the one notice that says report mail is going out without a dashboard link. */
+export const DASHBOARD_BASE_UNSET_TITLE = "Report emails have no dashboard link";
+
+/**
+ * Its body, one per fault, each naming the exact command (no placeholder: the owner types their own
+ * dashboard address after `set`).
+ */
+export const DASHBOARD_BASE_UNSET_BODIES = Object.freeze({
+  missing: "No dashboard address is set, so report emails ask readers to open the report in their Crow "
+    + "dashboard instead of linking to it. To add the link, run "
+    + "node scripts/cli/reports-dashboard-base.mjs set followed by your dashboard address, "
+    + "or set CROW_DASHBOARD_URL.",
+  env_invalid: "CROW_DASHBOARD_URL is set but is not a usable http or https address, so report emails "
+    + "go out without a dashboard link. Fix CROW_DASHBOARD_URL, or unset it and run "
+    + "node scripts/cli/reports-dashboard-base.mjs set followed by your dashboard address.",
+  file_unusable: "The dashboard address file in the Crow secrets folder cannot be used (its permissions, "
+    + "owner or contents are wrong), so report emails go out without a dashboard link. Run "
+    + "node scripts/cli/reports-dashboard-base.mjs show to see why, then set it again.",
+});
+
+/** The body for a fault (an unknown fault reads as `missing`). */
+export function dashboardBaseUnsetBody(fault) {
+  return DASHBOARD_BASE_UNSET_BODIES[fault] ?? DASHBOARD_BASE_UNSET_BODIES.missing;
+}
+
+/** Kept for callers that ring the plain "not set" case. */
+export const DASHBOARD_BASE_UNSET_BODY = DASHBOARD_BASE_UNSET_BODIES.missing;
+
 /**
  * The body of the notice a "Send to the rest" rings when the run's stored copy no longer matches the
  * mail seal the run wrote (mail-seal.js), or the run has no seal at all (it ran before the seal

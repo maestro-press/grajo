@@ -57,8 +57,9 @@ const {
 } = await import("../servers/gateway/reports/document.js");
 const { runRecipe } = await import("../servers/gateway/reports/blocks/run-recipe.js");
 const {
-  NOT_LIVE_TEXT, executeRun, getRun, startRun,
+  NOT_LIVE_TEXT, getRun, startRun,
 } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const {
   createReport, getReport, getState, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
@@ -937,7 +938,7 @@ test("a manual run of a live dashboard writes one artifact version and no send o
   const { runId } = await startRun(db, { now: () => T0 }, {
     reportId: id, trigger: "manual", requestedBy: "owner",
   });
-  const out = await executeRun(db, {
+  const out = await runWithExpected(db, {
     approvals: deps,
     now: () => T0,
     getSecrets: () => [],
@@ -996,7 +997,7 @@ test("switching a LIVE dashboard's delivery mode breaks the seal, and the report
     reportId: id, trigger: "manual", requestedBy: "owner",
   });
   const before = await artifactVersionCount(db, artifactId);
-  const out = await executeRun(db, {
+  const out = await runWithExpected(db, {
     approvals: deps,
     now: () => T0,
     getSecrets: () => [],

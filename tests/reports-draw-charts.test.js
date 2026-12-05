@@ -44,7 +44,8 @@ const {
   _resetArtifactsRuntimeForTest, CHART_FALLBACK_NOTE, makeWriteVersion, writeRunVersion,
 } = await import("../servers/gateway/reports/artifact-bridge.js");
 const { createReport, getReport, saveRecipe } = await import("../servers/gateway/reports/store.js");
-const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const { renderVersion, RENDERER_DOWN_NOTE } = await import("../bundles/artifacts/server/render.js");
 const { guardSpec, kitError } = await import("../bundles/design-kit/server/kit.js");
 
@@ -388,7 +389,7 @@ async function engineRun(rt, db, markdown) {
   const { runId } = await startRun(db, { now: () => T0 }, {
     reportId: report.id, trigger: "preview", requestedBy: "owner",
   });
-  const out = await executeRun(db, {
+  const out = await runWithExpected(db, {
     now: () => T0,
     getSecrets: () => [],
     runBlocks: async () => ({

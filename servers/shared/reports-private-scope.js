@@ -59,7 +59,7 @@ function trustedDir(dir) {
 }
 
 /** @returns {{raw: string|null, missing: boolean, reason: string|null}} */
-function readFileSafe(path) {
+function readFileSafe(path, maxBytes = REPORTS_PRIVATE_MAX_BYTES) {
   let fd;
   try {
     try {
@@ -77,7 +77,7 @@ function readFileSafe(path) {
     if ((Number(st.mode) & 0o077) !== 0) {
       return { raw: null, missing: false, reason: `it is readable by other users (mode ${(Number(st.mode) & 0o777).toString(8)})` };
     }
-    if (Number(st.size) > REPORTS_PRIVATE_MAX_BYTES) return { raw: null, missing: false, reason: "it is too large" };
+    if (Number(st.size) > maxBytes) return { raw: null, missing: false, reason: "it is too large" };
     if (Number(st.size) === 0) return { raw: null, missing: false, reason: "it is empty" };
     const buf = Buffer.alloc(Number(st.size));
     let off = 0;
@@ -149,6 +149,31 @@ export function readReportsPrivateProjects({ crowHome } = {}) {
     });
   }
   return { slugs: [...new Set(entries.map((e) => e.slug).filter(Boolean))], entries, fault: null };
+}
+
+/**
+ * One owner file in `<CROW_HOME>/secrets`, read with the same checks as the private list (the file first,
+ * then a 0700 directory of ours, then an O_NOFOLLOW regular file of ours with no group/other bits, at
+ * most `maxBytes`). Shared with the other reports owner files (`reports-link-files.js`).
+ *
+ * @returns {{raw: string|null, missing: boolean, fault: string|null}}
+ */
+export function readOwnerSecretText(home, fileName, maxBytes = REPORTS_PRIVATE_MAX_BYTES) {
+  if (typeof home !== "string" || home === "") return { raw: null, missing: false, fault: "no Crow home was resolved" };
+  const path = join(home, "secrets", fileName);
+  try {
+    lstatSync(path);
+  } catch (err) {
+    if (err && err.code === "ENOENT") return { raw: null, missing: true, fault: null };
+    return { raw: null, missing: false, fault: `it cannot be examined (${errCode(err)})` };
+  }
+  const dir = trustedDir(join(home, "secrets"));
+  if (dir.missing) return { raw: null, missing: true, fault: null };
+  if (!dir.dir) return { raw: null, missing: false, fault: dir.reason };
+  const file = readFileSafe(path, maxBytes);
+  if (file.missing) return { raw: null, missing: true, fault: null };
+  if (file.raw === null) return { raw: null, missing: false, fault: file.reason };
+  return { raw: file.raw, missing: false, fault: null };
 }
 
 let warnedFault = false;

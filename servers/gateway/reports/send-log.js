@@ -41,6 +41,7 @@ import { randomBytes } from "node:crypto";
 import { verifyRecipient } from "./approvals.js";
 import { getRun } from "./run.js";
 import { getReport } from "./store.js";
+import { recordSendToRest } from "./mail-seal.js";
 
 /** How many rows the list answers at most: a report's log is a page, not an export. */
 export const SEND_LIST_LIMIT = 200;
@@ -196,6 +197,7 @@ export async function createSendToRest(db, deps, { reportId, runId, actor } = {}
   });
 
   const created = [];
+  const tapped = [];
   const skipped = [];
   for (const recipient of recipients) {
     if (!(await verifyRecipient(db, d.approvals, recipient))) {
@@ -214,21 +216,36 @@ export async function createSendToRest(db, deps, { reportId, runId, actor } = {}
 
     const id = `rsd-${randomBytes(8).toString("hex")}`;
     let wrote = false;
+    let attempt = null;
     try {
       // OR IGNORE is what makes a double tap one set of rows: the unique (run_id, recipient_id,
       // attempt) index refuses the losing call's insert, and that call reports a skip instead.
+      attempt = nextAttempt(existing);
       const result = await db.execute({
         sql: `INSERT OR IGNORE INTO report_sends
                 (id, run_id, report_id, recipient_id, attempt, account_id, status, created_at, updated_at)
               VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
-        args: [id, runId, report.id, recipient.id, nextAttempt(existing), accountId, at, at],
+        args: [id, runId, report.id, recipient.id, attempt, accountId, at, at],
       });
       wrote = Number(result?.rowsAffected ?? 0) === 1;
     } catch {
       wrote = false;
     }
-    if (wrote) created.push(id);
+    if (wrote) {
+      created.push(id);
+      tapped.push({ id, recipientId: text(recipient.id), attempt });
+    }
     else skipped.push({ recipientId: recipient.id, reason: "pending" });
+  }
+  // The owner's tap is recorded under a key no bot holds (mail-seal.js): a resend sends only the
+  // `pending` rows a tap wrote, never one a bot inserted. A record that cannot be written leaves these
+  // rows unsendable, so the tap says so instead of pretending.
+  if (created.length) {
+    try {
+      await recordSendToRest(db, { reportId: report.id, runId, rows: tapped, now: at });
+    } catch {
+      throw fail("seal_failed", "send to the rest");
+    }
   }
   return { created, skipped };
 }

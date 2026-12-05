@@ -45,6 +45,7 @@ const { makeStateAccess, runRecipe } = await import(
 );
 const { isReservedStateKey } = await import("../servers/gateway/reports/artifact-bridge.js");
 const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const {
   createReport, getReport, getRevision, getState, saveRecipe, setState, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
@@ -526,7 +527,7 @@ test("a preview pinned at rev N is judged at N, not at a head that moved on (an 
   // Judged at the revision this run executes, the block is content the owner put there and no revision it
   // reads dropped, so it runs.
   const urls = [];
-  const out = await executeRun(db, runDeps(deps, { testSeams: true, testFetch: feedFetch(urls) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { testSeams: true, testFetch: feedFetch(urls) }), runId);
   const row = await getRun(db, runId);
   assert.deepEqual(out, { status: "ok", artifactVersion: null }, JSON.stringify(row.blockLog));
   assert.deepEqual(row.blockLog.sourceErrors, []);
@@ -570,7 +571,7 @@ test("a preview pinned at a bot's revision is judged as the bot's, even after th
     "the owner's revision is not");
 
   const urls = [];
-  const out = await executeRun(db, runDeps(deps, { testSeams: true, testFetch: feedFetch(urls) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { testSeams: true, testFetch: feedFetch(urls) }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors,
     [{ source: "feed", message: waitingForOkText("feed") }]);
@@ -830,7 +831,7 @@ test("a never-live report whose sender the owner saved in settings previews its 
 
   const folders = [];
   const runId = await queuePreview(db, report.id);
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "empty", artifactVersion: null });
   assert.deepEqual(folders, ["seam", "INBOX/Alerts"], "the draft's mail block read the owner's account");
 });
@@ -852,7 +853,7 @@ test("a never-live report whose sender was never sealed is refused, whatever its
     { ok: false, text: waitingForOkText("mail") });
   const botFolders = [];
   const botRun = await queuePreview(db, bot.id);
-  const botOut = await executeRun(db, runDeps(deps, { mail: mailStub(botFolders) }), botRun);
+  const botOut = await runWithExpected(db, runDeps(deps, { mail: mailStub(botFolders) }), botRun);
   assert.deepEqual(botOut, { status: "failed", artifactVersion: null });
   assert.deepEqual(botFolders, [], "no mailbox was read");
 
@@ -930,7 +931,7 @@ test("a preview of a live report whose head is a bot's free change reads the sea
 
   const folders = [];
   const runId = await queuePreview(db, report.id);
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "empty", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors, [], "no account_not_approved");
   assert.deepEqual(folders, ["seam", "INBOX/Alerts"], "the mailbox was read");
@@ -963,7 +964,7 @@ test("tampering the sender on that live report breaks the seal, so its preview r
 
   const folders = [];
   const runId = await queuePreview(db, report.id);
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors,
     [{ source: "mail", message: waitingForOkText("mail") }]);

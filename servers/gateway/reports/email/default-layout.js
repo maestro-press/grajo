@@ -48,6 +48,7 @@ import {
   EMPTY_LINE,
   FALLBACK_SUBJECT,
   LINK_MODE_OK_LINE,
+  OPEN_IN_DASHBOARD_LINE,
   OPEN_REPORT_PREFIX,
   REPLY_TO_COMMENT_LINE,
   RUN_FAILED_FALLBACK_LINE,
@@ -190,6 +191,21 @@ function commentLine(tier) {
   return "";
 }
 
+/** The footer with no address to link (a tier `c` mail while no dashboard address is set). */
+function unsetFooterHtml(tier) {
+  const lines = [`<p>${escapeHtml(OPEN_IN_DASHBOARD_LINE)}</p>`];
+  const comment = commentLine(tier);
+  if (comment) lines.push(`<p>${escapeHtml(comment)}</p>`);
+  return lines.join("\n");
+}
+
+function unsetFooterText(tier) {
+  const lines = [OPEN_IN_DASHBOARD_LINE];
+  const comment = commentLine(tier);
+  if (comment) lines.push(comment);
+  return lines.join("\n");
+}
+
 /** The footer's html: the link, then the tier's line, each on its own paragraph. */
 function footerHtml(link, tier) {
   const href = escapeHtml(link);
@@ -216,6 +232,8 @@ function footerText(link, tier) {
  * @param {{markdown?: string, title?: string}|null} [input.document] the run's document, or null
  * @param {string} input.link the recipient's link (required, except for a failed run, which has no version
  *   to point at and is mailed without a footer)
+ * @param {boolean} [input.dashboardUnset] a tier `c` mail while this instance has no dashboard address:
+ *   built with no link and the fixed "Open the report in your Crow dashboard." line instead
  * @param {"email_full"|"email_link"|"both"} input.deliveryMode the report's approved delivery mode
  * @param {"a"|"b"|"c"|null} [input.tier] the recipient's tier, which picks the footer's comment line
  * @param {string[]|Set<string>} [input.allowedLinks] the URLs the run's own items carry
@@ -228,13 +246,14 @@ export function defaultLayout(input) {
   const given = input != null && typeof input === "object" ? input : {};
   const {
     report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [],
-    override = null, private: privateOnly = false, privateItems = [],
+    override = null, private: privateOnly = false, privateItems = [], dashboardUnset = false,
   } = given;
   const status = run != null && typeof run.status === "string" ? run.status : "";
   const url = typeof link === "string" ? link.trim() : "";
   // A failed run's body is the honest line and nothing else, so it is also the one mail that can be built
   // with no link: the run wrote no version, and a link to nothing is worse than none.
-  if (!url && status !== "failed") throw fail("bad_input", "defaultLayout: the link is required");
+  const unset = !url && dashboardUnset === true;
+  if (!url && !unset && status !== "failed") throw fail("bad_input", "defaultLayout: the link is required");
   if (!LAYOUT_DELIVERY_MODES.includes(deliveryMode)) {
     throw fail("bad_input", `defaultLayout: ${String(deliveryMode)} is not a delivery mode this layout builds`);
   }
@@ -294,9 +313,12 @@ export function defaultLayout(input) {
   // The footer goes on after the body is sanitised, so nothing in the body can drop it or pass for it.
   // A linkless failed-run mail has no footer at all: no link line, and no comment line pointing at a page
   // that does not exist.
+  // A tier `c` mail with no dashboard address gets the fixed line instead of a link (never a guess).
   const footer = url
     ? { html: footerHtml(url, tier), text: footerText(url, tier) }
-    : { html: "", text: "" };
+    : unset
+      ? { html: unsetFooterHtml(tier), text: unsetFooterText(tier) }
+      : { html: "", text: "" };
   return {
     subject,
     html: footer.html ? (bodyHtml ? `${bodyHtml}\n${footer.html}` : footer.html) : bodyHtml,

@@ -30,7 +30,19 @@ const {
 const { createReport, getReport, saveRecipe, updateReportColumns } = await import(
   "../servers/gateway/reports/store.js"
 );
-const { startRun, getRun } = await import("../servers/gateway/reports/run.js");
+const { startRun: engineStartRun, getRun } = await import("../servers/gateway/reports/run.js");
+const { sealRunFromRows } = await import("./helpers/report-mail-seal.mjs");
+
+/**
+ * `startRun`, then the run's mail seal the engine signs before its delivery: the door takes who asked for
+ * a run from that seal (mail-seal.js `readSealedRun`), and these tests hand the door rows of runs they
+ * never executed.
+ */
+async function startRun(db, deps, input) {
+  const out = await engineStartRun(db, deps, input);
+  await sealRunFromRows(db, out.runId, { now: T0 });
+  return out;
+}
 const { SEND_REASONS, sendReportMail } = await import("../servers/gateway/mail/reports-door.js");
 const { createAccount, updateAccount } = await import("../servers/gateway/mail/store/accounts.js");
 const { writeClaim } = await import("../servers/gateway/mail/claims.js");

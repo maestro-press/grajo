@@ -20,6 +20,14 @@
 /** The only two things a requester may ask for. */
 export const REQUEST_KINDS = Object.freeze(["preview", "run_now"]);
 
+/**
+ * `claimed_at` of a row the owner's route inserted and has not sealed yet (owner-requests.js): never
+ * claimed. A held row older than `HELD_RETENTION_MS` was abandoned (a crash between insert and release)
+ * and is pruned.
+ */
+export const HELD_CLAIMED_AT = Number.MAX_SAFE_INTEGER;
+export const HELD_RETENTION_MS = 60 * 60 * 1000;
+
 /** How long a claimed request is kept before `pruneRunRequests` may remove it. */
 export const REQUEST_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -119,5 +127,9 @@ export async function pruneRunRequests(db, { olderThanMs = REQUEST_RETENTION_MS,
     sql: "DELETE FROM report_run_requests WHERE claimed_at IS NOT NULL AND claimed_at < ?",
     args: [cutoff],
   });
-  return { deleted: result.rowsAffected };
+  const held = await db.execute({
+    sql: "DELETE FROM report_run_requests WHERE claimed_at = ? AND created_at < ?",
+    args: [HELD_CLAIMED_AT, clock(now) - HELD_RETENTION_MS],
+  });
+  return { deleted: Number(result.rowsAffected) + Number(held.rowsAffected) };
 }

@@ -122,7 +122,8 @@ import {
   PRIVATE_FULL_EMAIL, PRIVATE_LIST_UNUSABLE, PRIVATE_PUBLIC_TIER, privateCodeFor, privateListFault, privateViolation, reportIsPrivate,
 } from "./private-only.js";
 import {
-  EMAILS_SKIPPED_BODY, RESEND_UNVERIFIED_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
+  DASHBOARD_BASE_UNSET_TITLE, dashboardBaseUnsetBody, EMAILS_SKIPPED_BODY, RESEND_UNVERIFIED_BODY,
+  SEAL_FAILED_BODY, SEAL_FAILED_TITLE, SEAL_INCONSISTENT_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
   runReadyNotice,
 } from "./email/copy.js";
 import {
@@ -130,7 +131,9 @@ import {
 } from "./links.js";
 import { SENDABLE_RUN_STATUSES } from "./send-log.js";
 import { getRun } from "./run.js";
-import { MAIL_SEAL_REFUSED, verifyRunMail } from "./mail-seal.js";
+import {
+  MAIL_SEAL_REFUSED, NOT_REQUESTED, consumeTapEntryDetailed, tapEntryMatches, tappedRowIds, verifyRunMail,
+} from "./mail-seal.js";
 import { getReport } from "./store.js";
 import { isDashboardMode } from "./delivery-mode.js";
 import { countsText } from "./send-sweep.js";
@@ -343,6 +346,39 @@ async function ring(db, deps, notice) {
   }
 }
 
+/** The fixed reason a send row settles with when its run's mail seal could not be written. */
+export const SEAL_FAILED_REASON = "seal_failed";
+/** The back-off of a tap entry whose consume could not be written, per row, in this process. */
+const CONSUME_BACKOFF_MS = 60 * 1000;
+const CONSUME_BACKOFF_MAX_MS = 60 * 60 * 1000;
+const CONSUME_BACKOFF_MAX_KEYS = 10000;
+const consumeBackoff = new Map();
+/** A run whose seal names no project while its report has one: nothing is mailed. */
+export const SEAL_INCONSISTENT_REASON = "seal_inconsistent";
+
+let dashboardUnsetRung = false;
+
+/**
+ * Tell the owner, once per gateway process, that report mail is going out without a dashboard link and
+ * what to run to add it. Rung only after such a mail actually went.
+ */
+async function ringDashboardUnsetOnce(db, d, fault) {
+  if (dashboardUnsetRung) return;
+  dashboardUnsetRung = true;
+  await ring(db, d, {
+    title: DASHBOARD_BASE_UNSET_TITLE,
+    body: dashboardBaseUnsetBody(fault),
+    priority: "high",
+    essential: true,
+    metadata: { reason: "dashboard_base_unset", fault: fault ?? "missing" },
+  });
+}
+
+/** Test seam: let the next linkless tier `c` mail ring again. */
+export function resetDashboardUnsetNotice() {
+  dashboardUnsetRung = false;
+}
+
 /**
  * The private-reports-only re-check, made at every send (a project may have become private since the
  * report went live). Answers null for a report that is not private, `{items}` (what its mail may carry:
@@ -458,6 +494,7 @@ async function claimSendRow(db, { report, run, recipient, now }) {
  */
 async function sendOne(db, deps, {
   report, run, status, recipient, link, sendId, document, allowedLinks, override, privateMail = null,
+  dashboardUnset = false,
 }) {
   let mail;
   try {
@@ -466,6 +503,7 @@ async function sendOne(db, deps, {
       run,
       document: status === "failed" ? null : document,
       link: link == null ? "" : text(link.url),
+      dashboardUnset,
       deliveryMode: text(report.delivery_mode),
       tier: commentTierOf(report, recipient),
       allowedLinks,
@@ -499,31 +537,6 @@ async function sendOne(db, deps, {
 }
 
 /**
- * Did this run write a version a recipient could be shown? A failed run that stopped before its version
- * step wrote none, which is the one case a public reader's mail goes out with no link (see the module
- * comment). A read that fails answers `true`: "it wrote one" runs the mint path and settles
- * `link_mint_failed` exactly as before, which is the answer that never mails a link that does not work.
- *
- * @param {object} db a libsql-shaped client
- * @param {string} reportId
- * @param {string} runId
- * @returns {Promise<boolean>}
- */
-async function runWroteVersion(db, reportId, runId) {
-  if (!reportId || !runId) return true;
-  try {
-    const { rows } = await db.execute({
-      sql: `SELECT 1 FROM report_versions
-             WHERE run_id = ? AND report_id = ? AND "trigger" <> 'preview' LIMIT 1`,
-      args: [runId, reportId],
-    });
-    return rows.length > 0;
-  } catch {
-    return true;
-  }
-}
-
-/**
  * One recipient's whole delivery: the link, the row it goes through, the mail and the hold.
  *
  * This is the per-recipient part of `deliver`, and it is shared with `deliverPending` so the two cannot
@@ -545,7 +558,7 @@ async function runWroteVersion(db, reportId, runId) {
  */
 async function deliverToRecipient(db, d, {
   report, run, status, recipient, document, allowedLinks, override, artifactId, pinned, now, linkDays,
-  sendId = null, privateMail: gatePrivateMail = null,
+  sendId = null, privateMail: gatePrivateMail = null, wroteVersion = false,
 }) {
   // The private rule is judged again for THIS recipient, right before its mail: the project may have
   // become private since the gate ran, and one recipient's tier is its own.
@@ -556,7 +569,6 @@ async function deliverToRecipient(db, d, {
   }
   const tier = commentTierOf(report, recipient);
   const reportId = text(report == null ? "" : report.id);
-  const runId = text(run == null ? "" : run.id);
 
   // The probe: `sendId: null` asks only whether a link of this recipient's kind can be made, and writes
   // nothing. A tier `a` or `b` recipient has no link until this instance has a public origin configured
@@ -573,7 +585,13 @@ async function deliverToRecipient(db, d, {
   } catch {
     link = null;
   }
-  if (link == null || typeof link.url !== "string" || !isAbsoluteHttpUrl(link.url)) return "nolink";
+  // A tier `c` recipient on an instance with no dashboard address is mailed with the fixed line and no
+  // link (links.js `linkFor` answers `unset`), never skipped and never sent a guessed address.
+  const dashboardUnset = tier === DASHBOARD_TIER && link != null && link.kind === "dashboard"
+    && link.url == null && link.unset === true;
+  if (!dashboardUnset && (link == null || typeof link.url !== "string" || !isAbsoluteHttpUrl(link.url))) {
+    return "nolink";
+  }
 
   const rowId = sendId ?? await claimSendRow(db, { report, run, recipient, now });
   if (!rowId) return "skipped";
@@ -581,8 +599,10 @@ async function deliverToRecipient(db, d, {
   // A failed run that wrote no version has no page a public reader could open, so its mail is the honest
   // line alone: no link, no token, and the row goes out like any other. A tier `c` reader keeps the
   // dashboard link (this instance's own run page, which exists without a version), exactly as before.
-  const failedForPublicReader = status === "failed" && tier !== DASHBOARD_TIER
-    && !(await runWroteVersion(db, reportId, runId));
+  // "Did this run write a version?" is the caller's own answer (the run's in-memory version on a first
+  // send, the sealed one on a resend), never a read of `report_versions`, which a bot can add to or
+  // delete from.
+  const failedForPublicReader = status === "failed" && tier !== DASHBOARD_TIER && wroteVersion !== true;
   let mailLink = failedForPublicReader ? null : link;
 
   // The mint, for the one kind that carries a token and only now that the row it is minted per exists.
@@ -613,9 +633,10 @@ async function deliverToRecipient(db, d, {
   }
 
   const outcome = await sendOne(db, d, {
-    report, run, status, recipient, link: mailLink, sendId: rowId, document, allowedLinks, override,
-    privateMail,
+    report, run, status, recipient, link: dashboardUnset ? null : mailLink, sendId: rowId, document,
+    allowedLinks, override, privateMail, dashboardUnset,
   });
+  if (dashboardUnset && (outcome === "sent" || outcome === "unknown")) await ringDashboardUnsetOnce(db, d, link.fault);
 
   // A mail that did not go leaves no working link: the token this row minted is revoked, and the version
   // hold it carried goes with it, so a failed or refused attempt cannot be opened later by anybody. Best
@@ -663,9 +684,14 @@ async function deliverToRecipient(db, d, {
 export async function deliver(db, deps, payload = {}) {
   const d = resolveDeps(db, deps);
   const given = payload != null && typeof payload === "object" ? payload : {};
-  const report = given.report ?? null;
-  const run = given.run ?? null;
+  // A first send builds its mail from ONE read: the report row the run started with, with its delivery
+  // mode and default comment tier taken from the VERIFIED live set the run executed (the same values the
+  // run's mail seal carries), never from a later read of the bot-writable `reports` columns.
   const live = given.live ?? null;
+  const report = given.report != null && live != null && typeof live.deliveryMode === "string"
+    ? { ...given.report, delivery_mode: live.deliveryMode, comment_tier_default: text(live.commentTierDefault) }
+    : (given.report ?? null);
+  const run = given.run ?? null;
   const result = given.result ?? null;
   const status = text(given.status) || text(run == null ? "" : run.status);
   const counts = zeroCounts();
@@ -725,6 +751,29 @@ export async function deliver(db, deps, payload = {}) {
     return counts;
   }
 
+  // THE SEAL FAILED (run.js could not write this run's mail seal): the send door, a resend and a public
+  // link all need it, so nothing is mailed. Each approved recipient gets a row settled `refused` /
+  // `seal_failed`, so the send log says why, and the owner hears it once with a fixed line.
+  if (given.sealFailed === true) {
+    for (const recipient of recipients) {
+      if (recipient == null || recipient.state !== "approved" || recipient.verified !== true) continue;
+      if (await alreadySpokenFor(db, text(run == null ? "" : run.id), text(recipient.id))) continue;
+      const rowId = await claimSendRow(db, { report, run, recipient, now });
+      if (!rowId) continue;
+      await settlePendingRow(db, rowId, "refused", SEAL_FAILED_REASON, now);
+      counts.refused += 1;
+    }
+    await ring(db, d, {
+      title: SEAL_FAILED_TITLE,
+      body: SEAL_FAILED_BODY,
+      priority: "high",
+      essential: true,
+      action_url: actionUrl,
+      metadata: { reportId: text(report.id), runId: text(run == null ? "" : run.id) || null, reason: SEAL_FAILED_REASON },
+    });
+    return counts;
+  }
+
   // Skips kept apart: only a missing link is something the owner has to hear about.
   let linkSkips = 0;
   let privateSkips = 0;
@@ -735,6 +784,7 @@ export async function deliver(db, deps, payload = {}) {
     const outcome = await deliverToRecipient(db, d, {
       report, run, status, recipient, document, allowedLinks, override, artifactId, pinned,
       now, linkDays, privateMail,
+      wroteVersion: Number.isInteger(Number(given.artifactVersion)) && Number(given.artifactVersion) > 0,
     });
     // A recipient with no absolute link owns no row: the owner hears about it in its own notice below.
     if (outcome === "nolink") {
@@ -837,7 +887,7 @@ async function settlePendingRow(db, id, status, reason, now) {
 /** One run's `pending` rows, oldest first: exactly the rows "Send to the rest" wrote. */
 async function pendingSendRows(db, reportId, runId) {
   const { rows } = await db.execute({
-    sql: `SELECT id, recipient_id FROM report_sends
+    sql: `SELECT id, recipient_id, attempt FROM report_sends
            WHERE run_id = ? AND report_id = ? AND status = 'pending'
            ORDER BY created_at ASC, id ASC`,
     args: [runId, reportId],
@@ -925,17 +975,6 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     byId.set(text(recipient.id), recipient);
   }
 
-  // Items are not kept with a finished run, so a private report's late mail carries its line and link only.
-  const privateMail = await privateGateOf(db, d, report, recipients, []);
-  if (privateMail && privateMail.refused) {
-    const at = Number(d.now());
-    for (const row of await pendingSendRows(db, reportId, runId)) {
-      await settlePendingRow(db, text(row.id), "refused", "private_project", at);
-    }
-    await ringPrivateRefusal(db, d, report, run, title, actionUrl, privateMail.refused);
-    return counts;
-  }
-
   // THE MAIL SEAL (mail-seal.js), verified before anything is built: the document, the links, the title
   // and the run's status, error text and late flag all come from the run's own sealed record (or from
   // the version it names, once its digests match), never from a row a bot could have rewritten since.
@@ -962,16 +1001,105 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     }
     return counts;
   }
-  // The title the run's recipients already saw, even when the owner renamed the report since.
-  const mailReport = { ...report, title: sealed.title };
+  // A run sealed as crow_only has no mail, whatever the row says now.
+  if (sealed.deliveryMode === "crow_only") {
+    const at = Number(d.now());
+    for (const row of await pendingSendRows(db, reportId, runId)) {
+      await settlePendingRow(db, text(row.id), "refused", "not_live", at);
+    }
+    return counts;
+  }
+  // The title the run's recipients already saw, even when the owner renamed the report since, and the
+  // delivery mode and default tier the run was approved with: ONE source for the whole mail, so a row a
+  // bot flips between this read and the door's own live check changes nothing in what is sent.
+  // The project is the SEALED one only: the report row's `project_id` is bot-writable, so it is never a
+  // fallback. A seal with no project over a report that has one is inconsistent and mails nothing; a seal
+  // and a report that both name no project go to the private gate with no project, which counts as
+  // private whenever the owner has a private list (`reportIsPrivate`).
+  const rowProject = report.project_id == null || report.project_id === "" ? null : report.project_id;
+  if ((sealed.projectId == null || sealed.projectId === "") && rowProject != null) {
+    const at = Number(d.now());
+    let settled = 0;
+    for (const row of await pendingSendRows(db, reportId, runId)) {
+      await settlePendingRow(db, text(row.id), "refused", SEAL_INCONSISTENT_REASON, at);
+      settled += 1;
+    }
+    counts.refused += settled;
+    if (settled > 0) {
+      await ring(db, d, {
+        title: emailsNotSentNotice(title),
+        body: SEAL_INCONSISTENT_BODY,
+        priority: "high",
+        essential: true,
+        action_url: actionUrl,
+        metadata: { reportId: text(report.id), runId, reason: SEAL_INCONSISTENT_REASON },
+      });
+    }
+    return counts;
+  }
+  const mailReport = {
+    ...report,
+    title: sealed.title,
+    project_id: sealed.projectId ?? null,
+    delivery_mode: sealed.deliveryMode,
+    comment_tier_default: sealed.commentTierDefault,
+  };
+
+  // THE PRIVATE-ONLY GATE judges the SEALED mode, tier and project (a bot that rewrites the report's
+  // `project_id` or `delivery_mode` cannot walk a private project's mail past it), against the owner's
+  // private list as it stands now. Items are not kept with a finished run, so a private report's late
+  // mail carries its line and link only.
+  const privateMail = await privateGateOf(db, d, mailReport, recipients, []);
+  if (privateMail && privateMail.refused) {
+    const at = Number(d.now());
+    for (const row of await pendingSendRows(db, reportId, runId)) {
+      await settlePendingRow(db, text(row.id), "refused", "private_project", at);
+    }
+    await ringPrivateRefusal(db, d, mailReport, run, title, actionUrl, privateMail.refused);
+    return counts;
+  }
   const mailRun = { ...run, status: sealed.status, errorText: sealed.errorText, late: sealed.late };
   const status = sealed.status;
   const mailTitle = noticeTitleOf(mailReport);
   const { artifactId, pinned, allowedLinks, document } = sealed;
 
+  // THE OWNER'S TAP (mail-seal.js `tappedRowIds`): only a `pending` row a "Send to the rest" tap wrote is
+  // sent. A contained bot can INSERT a `pending` row, and the hook's tick would otherwise send it; such a
+  // row settles `refused` / `not_requested` and counts as a skip (it rings no notice: a bot's insert is
+  // not something the owner has to act on).
+  const tapped = await tappedRowIds(db, { reportId, runId });
   let linkSkips = 0;
   for (const row of await pendingSendRows(db, reportId, runId)) {
     const rowId = text(row.id);
+    // The row must be EXACTLY the one a tap entry names (its recipient and attempt) and the entry not yet
+    // consumed; then the entry is consumed under the MAC BEFORE anything acts on the row, so a row a bot
+    // re-inserts under this id later is refused. A consume that cannot be written sends nothing.
+    const entry = tapped.get(rowId);
+    if (!tapEntryMatches(entry, row)) {
+      await settlePendingRow(db, rowId, "refused", NOT_REQUESTED, now);
+      counts.skipped += 1;
+      continue;
+    }
+    // A consume whose record could not be WRITTEN is retried only after a back-off (one minute, doubling
+    // to an hour), not on every tick; a refusal (already used, no entry) is final as before.
+    const backoffKey = `${text(reportId)}:${text(runId)}:${rowId}`;
+    const waiting = consumeBackoff.get(backoffKey);
+    if (waiting && Number(now) < waiting.until) {
+      counts.skipped += 1;
+      continue;
+    }
+    const consumed = await consumeTapEntryDetailed(db, { reportId, runId, rowId, now });
+    if (!consumed.ok) {
+      if (consumed.fault) {
+        const wait = Math.min(CONSUME_BACKOFF_MAX_MS, waiting ? waiting.wait * 2 : CONSUME_BACKOFF_MS);
+        consumeBackoff.set(backoffKey, { until: Number(now) + wait, wait });
+        if (consumeBackoff.size > CONSUME_BACKOFF_MAX_KEYS) consumeBackoff.delete(consumeBackoff.keys().next().value);
+        console.warn(`[reports] run ${text(runId)}: a send could not be marked used; trying again in ${Math.round(wait / 1000)} s`);
+      }
+      counts.skipped += 1;
+      continue;
+    }
+    consumeBackoff.delete(backoffKey);
     const recipient = byId.get(text(row.recipient_id)) ?? null;
     // A pending row whose recipient is not approved (or whose seal no longer verifies) is not mail and
     // never will be: it settles `refused` / `recipient_not_approved`, the door's own word for exactly
@@ -992,7 +1120,7 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
 
     const outcome = await deliverToRecipient(db, d, {
       report: mailReport, run: mailRun, status, recipient, document, allowedLinks, override: null,
-      artifactId, pinned, now, linkDays, sendId: rowId, privateMail,
+      artifactId, pinned, now, linkDays, sendId: rowId, privateMail, wroteVersion: pinned != null,
     });
     if (outcome === "nolink") {
       // Nothing was claimed and nothing was mailed: the row settles `failed` / `no_link`, so it stops

@@ -47,8 +47,11 @@
  * NO SCRIPT, ANYWHERE: the output contains no `script` element, no `on*` attribute and no `javascript:`
  * URL, and a test pins that against hostile document HTML.
  */
+import { createHash } from "node:crypto";
 import sanitize from "sanitize-html";
 import { loadArtifactsRuntime } from "./artifact-bridge.js";
+import { createNotification } from "../../shared/notifications.js";
+import { BLOB_MISMATCH_BODY, BLOB_MISMATCH_TITLE } from "./email/copy.js";
 import { copyFor, RECIPIENT_COPY } from "./recipient-copy.js";
 
 /** The most one inlined asset may weigh. */
@@ -666,7 +669,32 @@ export function renderRecipientNotice({ kind = "unknown", lang = "en" } = {}) {
  * @param {{artifactId?: string, n?: number}} input the pinned version
  * @returns {Promise<{indexHtml: string, readAsset: Function, listAssets: Function}|null>}
  */
-export async function loadVersionForView(db, deps, { artifactId, n } = {}) {
+/** Versions whose blob mismatch the owner has already heard about, in this process. */
+const blobMismatchRung = new Set();
+const BLOB_MISMATCH_MAX_KEYS = 10000;
+
+/** Tell the owner once per version per process that a stored file did not match its key. Never throws. */
+async function notifyBlobMismatch(db, { artifactId, n, reportId }) {
+  const key = `${artifactId}:${n}`;
+  if (blobMismatchRung.has(key)) return;
+  if (blobMismatchRung.size >= BLOB_MISMATCH_MAX_KEYS) blobMismatchRung.clear();
+  blobMismatchRung.add(key);
+  try {
+    await createNotification(db, {
+      type: "reports",
+      source: "reports",
+      essential: true,
+      priority: "high",
+      title: BLOB_MISMATCH_TITLE,
+      body: BLOB_MISMATCH_BODY,
+      metadata: { reportId: reportId == null ? null : String(reportId), artifactId, n, reason: "blob_mismatch" },
+    });
+  } catch {
+    // A notice that cannot be written does not change the answer: the page is still not shown.
+  }
+}
+
+export async function loadVersionForView(db, deps, { artifactId, n, filesJson = null, reportId = null } = {}) {
   if (typeof artifactId !== "string" || !artifactId) return null;
   const version = Number(n);
   if (!Number.isInteger(version) || version < 1) return null;
@@ -693,23 +721,40 @@ export async function loadVersionForView(db, deps, { artifactId, n } = {}) {
 
   const row = await store.getVersion(db, artifactId, version);
   if (!row || row.flagged_reason) return null;
+  // The manifest is the caller's VERIFIED text when one is given (the public page: `resolveLinkToken`
+  // checked it against the run's mail seal), never a second read of the row, which a bot could rewrite
+  // between the check and this read.
   let files;
   try {
-    files = JSON.parse(row.files_json);
+    files = JSON.parse(typeof filesJson === "string" ? filesJson : row.files_json);
   } catch {
     return null;
   }
   if (!Array.isArray(files)) return null;
+  // Every blob is re-hashed against its manifest key (`sha256/<hex>`, the store's content address), so a
+  // stored object that was swapped under its key is served as missing.
+  const readVerified = async (key) => {
+    const body = await blobs.get(key);
+    if (!body) return null;
+    if (typeof filesJson === "string") {
+      const digest = createHash("sha256").update(Buffer.isBuffer(body) ? body : Buffer.from(String(body))).digest("hex");
+      if (key !== `sha256/${digest}`) {
+        await notifyBlobMismatch(db, { artifactId, n: version, reportId });
+        return null;
+      }
+    }
+    return body;
+  };
   const index = files.find((file) => file && file.path === "index.html");
   if (!index) return null;
-  const indexBody = await blobs.get(index.key);
+  const indexBody = await readVerified(index.key);
   if (!indexBody) return null;
 
   const readAsset = async (path) => {
     if (typeof path !== "string" || !path) return null;
     const file = files.find((entry) => entry && entry.path === path);
     if (!file) return null;
-    const body = await blobs.get(file.key);
+    const body = await readVerified(file.key);
     if (!body) return null;
     return { body, contentType: file.contentType };
   };

@@ -8,7 +8,7 @@
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -22,6 +22,7 @@ const REPO = new URL("..", import.meta.url).pathname;
 const MASTER = join(root, "master", "crow.db");
 
 const { createDbClient } = await import("../servers/db.js");
+const { sealRunFromRows, tapPendingRows } = await import("./helpers/report-mail-seal.mjs");
 const {
   SETTINGS_CHANGED_TEXT, deliverNotWired, kickReportsHook, registerReportsHook,
   startReportsAtBoot, _setReportsHookForTest,
@@ -29,7 +30,6 @@ const {
 const { approveGoLive, approveRecipient, pauseReport, proposeRecipient, updateSettings } =
   await import("../servers/gateway/reports/approvals.js");
 const { NOT_LIVE_TEXT, RESTARTED_TEXT, startRun } = await import("../servers/gateway/reports/run.js");
-const { sealRunMail } = await import("../servers/gateway/reports/mail-seal.js");
 const {
   createReport, getReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
@@ -1145,6 +1145,341 @@ test("CROW_DISABLE_INSTANCE_SYNC=1 has no effect on reports", async () => {
 
 /* ------------------------------------------------------------------ the requests */
 
+/**
+ * An owner's run request the way the owner's own route makes it (routes/reports-api.js): the row, then
+ * its seal (`report_run_requests` is bot-writable, so the hook counts an `owner` request only with it).
+ */
+async function ownerRequest(db, { reportId, kind, now }) {
+  const { queueOwnerRequest } = await import("../servers/gateway/reports/owner-requests.js");
+  return queueOwnerRequest(db, { reportId, kind, now });
+}
+
+/** What a bot can save of an owner's request: its row and its seal row, to put back later. */
+async function saveRequest(db, id) {
+  const [request] = await rows(db, "SELECT * FROM report_run_requests WHERE id = ?", [id]);
+  const seals = await rows(db, "SELECT * FROM report_state WHERE key = ?", [`run_request:${id}`]);
+  return { request, seals };
+}
+
+async function restoreSeals(db, seals) {
+  for (const seal of seals) {
+    await db.execute({
+      sql: `INSERT INTO report_state (report_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)
+            ON CONFLICT(report_id, key) DO UPDATE SET value_json = excluded.value_json`,
+      args: [seal.report_id, seal.key, seal.value_json, seal.updated_at],
+    });
+  }
+}
+
+test("I-new-1: an owner run now whose claim a bot resets runs once, never again", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const saved = await saveRequest(db, queued.id);
+  assert.equal(saved.seals.length, 1, "the owner's route sealed it");
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1);
+
+  // The bot resets the claim and puts the seal back, twice.
+  for (let i = 0; i < 2; i += 1) {
+    await db.execute({ sql: "UPDATE report_run_requests SET claimed_at = NULL WHERE id = ?", args: [queued.id] });
+    await restoreSeals(db, saved.seals);
+    await hook.tick(db);
+    await settle();
+  }
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1, "a consumed owner request never runs again");
+  await hook.stop();
+});
+
+test("I-new-1: an owner request a bot re-inserts with the same id and seal runs nothing", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const saved = await saveRequest(db, queued.id);
+  await hook.tick(db);
+  await settle();
+  await db.execute({ sql: "DELETE FROM report_run_requests WHERE id = ?", args: [queued.id] });
+  await db.execute({
+    sql: "INSERT INTO report_run_requests (id, report_id, kind, requested_by, created_at) VALUES (?, ?, ?, ?, ?)",
+    args: [saved.request.id, saved.request.report_id, saved.request.kind, saved.request.requested_by, saved.request.created_at],
+  });
+  await restoreSeals(db, saved.seals);
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1, "the replayed request ran nothing");
+  await hook.stop();
+});
+
+const MARKS = () => join(process.env.CROW_HOME, "secrets", "report-request-marks.json");
+
+test("rows a bot plants at the next 300 request ids never block the owner's request", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  let next = 1;
+  try {
+    const marks = JSON.parse(readFileSync(join(process.env.CROW_HOME, "secrets", "report-request-marks.json"), "utf8"));
+    if (Number.isSafeInteger(marks.issued)) next = marks.issued + 1;
+  } catch { /* no file yet */ }
+  for (let i = 0; i < 300; i += 1) {
+    await db.execute({
+      sql: "INSERT INTO report_run_requests (id, report_id, kind, requested_by, created_at, claimed_at) VALUES (?, ?, 'preview', 'bot:bot-1', ?, ?)",
+      args: [next + i, live.id, clock, clock],
+    });
+  }
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs WHERE requested_by = 'owner'")).length, 1);
+  await hook.stop();
+});
+
+/** A claimed request, the way claimRunRequests hands it to the hook. */
+async function requestOf(db, id) {
+  const [row] = await rows(db, "SELECT * FROM report_run_requests WHERE id = ?", [id]);
+  return { id: Number(row.id), reportId: row.report_id, kind: row.kind, requestedBy: row.requested_by };
+}
+
+const DAY = 24 * 60 * 60 * 1000;
+
+test("an owner seal older than the replay horizon is refused", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const { consumeOwnerRequest } = await import("../servers/gateway/reports/owner-requests.js");
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  assert.equal(await consumeOwnerRequest(db, await requestOf(db, queued.id), { now: clock + 8 * DAY }), false);
+});
+
+test("a consumed nonce pruned by age and replayed is refused for its age", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const { consumeOwnerRequest } = await import("../servers/gateway/reports/owner-requests.js");
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const request = await requestOf(db, queued.id);
+  const [seal] = await rows(db, "SELECT * FROM report_state WHERE key = ?", [`run_request:${queued.id}`]);
+  const nonce = JSON.parse(seal.value_json).nonce;
+  assert.match(String(nonce), /^[0-9a-f]{32}$/, "the seal carries a 128-bit nonce");
+  assert.equal(await consumeOwnerRequest(db, request, { now: clock + 1 }), true);
+  assert.equal(await consumeOwnerRequest(db, request, { now: clock + 2 }), false, "the same nonce twice");
+  // Much later another owner request is consumed: the old nonce is pruned from the file by age.
+  const later = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock + 8 * DAY });
+  assert.equal(await consumeOwnerRequest(db, await requestOf(db, later.id), { now: clock + 8 * DAY }), true);
+  assert.ok(!readFileSync(MARKS(), "utf8").includes(nonce), "the old nonce was pruned");
+  await restoreSeals(db, [seal]);
+  assert.equal(await consumeOwnerRequest(db, request, { now: clock + 8 * DAY }), false, "refused for its age");
+});
+
+
+test("an owner seal saved before the marks file was lost never runs after it is recreated", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  rmSync(MARKS(), { force: true }); // a first file, so the old id sits inside the new file's range
+  const old = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const saved = await saveRequest(db, old.id);
+  // The bot hides the seal, the file is lost, and the owner asks again (a new file is made).
+  await db.execute({ sql: "DELETE FROM report_state WHERE key = ?", args: [`run_request:${old.id}`] });
+  rmSync(MARKS(), { force: true });
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  await restoreSeals(db, saved.seals);
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1, "only the request made under the new file ran");
+  await hook.stop();
+});
+
+test("a planted huge request id never blocks the owner's next request", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  rmSync(MARKS(), { force: true });
+  const huge = Number.MAX_SAFE_INTEGER;
+  await db.execute({
+    sql: "INSERT INTO report_state (report_id, key, value_json, updated_at) VALUES (?, ?, '{}', ?)",
+    args: [live.id, `run_request:${huge}`, clock],
+  });
+  await db.execute({
+    sql: "INSERT INTO report_run_requests (id, report_id, kind, requested_by, created_at, claimed_at) VALUES (?, ?, 'preview', 'owner', ?, ?)",
+    args: [huge - 1, live.id, clock, clock],
+  });
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs WHERE requested_by = 'owner'")).length, 1);
+  await hook.stop();
+});
+
+test("non-owner previews run one at a time per report, whatever requester text they carry", async () => {
+  const db = await freshDb();
+  const { requestRun } = await import("../servers/gateway/reports/run-requests.js");
+  const live = await liveReport(db);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const hook = registerReportsHook(db, hookDeps(live, {
+    concurrency: 8,
+    runBlocks: async () => { await gate; return { items: [{ subject: "a" }] }; },
+  }));
+  for (const who of ["bot:bot-1", "bot:bot-1 ", "bot:x", "bot:bot-2", "bot:bot-1"]) {
+    await requestRun(db, { reportId: live.id, kind: "preview", requestedBy: who, now: clock });
+  }
+  await hook.tick(db);
+  await settle();
+  // A replay of the claimed requests while the first is still running is dropped too.
+  await db.execute("UPDATE report_run_requests SET claimed_at = NULL");
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs WHERE requested_by LIKE 'bot:%'")).length, 1,
+    "one non-owner preview in flight for the report");
+  release();
+  await settle(100);
+  await hook.stop();
+});
+
+test("at most four non-owner previews run at once across reports", async () => {
+  const db = await freshDb();
+  const { requestRun } = await import("../servers/gateway/reports/run-requests.js");
+  const reports = [];
+  for (let i = 0; i < 6; i += 1) reports.push(await seedReport(db, { title: `Report ${i}` }));
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const hook = registerReportsHook(db, hookDeps(reports[0], {
+    concurrency: 8,
+    runBlocks: async () => { await gate; return { items: [{ subject: "a" }] }; },
+  }));
+  for (const report of reports) {
+    await requestRun(db, { reportId: report.id, kind: "preview", requestedBy: `bot:b-${report.id}`, now: clock });
+  }
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs WHERE requested_by LIKE 'bot:%'")).length, 4);
+  release();
+  await settle(100);
+  await hook.stop();
+});
+
+test("two gateway processes racing one owner request consume it exactly once", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const request = await requestOf(db, queued.id);
+  const dbPath = join(root, "t" + n, "crow.db");
+  const repo = new URL("..", import.meta.url).pathname;
+  const childDir = mkdtempSync(join(tmpdir(), "reports-race-"));
+  const child = join(childDir, "race.mjs");
+  writeFileSync(child, `
+    const [dbPath, requestJson, startAt, now] = process.argv.slice(2);
+    const { createDbClient } = await import(${JSON.stringify(repo + "servers/db.js")});
+    const { consumeOwnerRequest } = await import(${JSON.stringify(repo + "servers/gateway/reports/owner-requests.js")});
+    const db = createDbClient(dbPath);
+    while (Date.now() < Number(startAt)) { /* the same start for every racer */ }
+    const ok = await consumeOwnerRequest(db, JSON.parse(requestJson), { now: Number(now) });
+    process.stdout.write(ok ? "ok" : "no");
+    db.close?.();
+  `);
+  const { spawn } = await import("node:child_process");
+  const startAt = Date.now() + 1500;
+  const racers = Array.from({ length: 6 }, () => new Promise((resolve, reject) => {
+    const proc = spawn(process.execPath, [child, dbPath, JSON.stringify(request), String(startAt), String(clock)], {
+      env: process.env, stdio: ["ignore", "pipe", "inherit"],
+    });
+    let out = "";
+    proc.stdout.on("data", (chunk) => { out += chunk; });
+    proc.on("error", reject);
+    proc.on("close", () => resolve(out.trim()));
+  }));
+  const answers = await Promise.all(racers);
+  rmSync(childDir, { recursive: true, force: true });
+  assert.equal(answers.filter((a) => a === "ok").length, 1, `exactly one process consumed it (${answers.join(",")})`);
+});
+
+test("an owner seal issued more than five minutes in the future is refused", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const { consumeOwnerRequest } = await import("../servers/gateway/reports/owner-requests.js");
+  const queued = await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock + 10 * 60 * 1000 });
+  assert.equal(await consumeOwnerRequest(db, await requestOf(db, queued.id), { now: clock }), false);
+});
+
+test("held request rows older than an hour are pruned", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const { pruneRunRequests, HELD_CLAIMED_AT } = await import("../servers/gateway/reports/run-requests.js");
+  for (const age of [2 * 60 * 60 * 1000, 10 * 60 * 1000]) {
+    await db.execute({
+      sql: "INSERT INTO report_run_requests (report_id, kind, requested_by, created_at, claimed_at) VALUES (?, 'run_now', 'owner', ?, ?)",
+      args: [live.id, clock - age, HELD_CLAIMED_AT],
+    });
+  }
+  await pruneRunRequests(db, { now: clock });
+  const left = await rows(db, "SELECT created_at FROM report_run_requests");
+  assert.deepEqual(left.map((r) => Number(r.created_at)), [clock - 10 * 60 * 1000]);
+});
+
+test("an owner request dropped because the ledger is unusable rings one fixed notice", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const copy = await import("../servers/gateway/reports/email/copy.js");
+  const hook = registerReportsHook(db, hookDeps(live));
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
+  const { chmodSync } = await import("node:fs");
+  chmodSync(MARKS(), 0o644);
+  notes = [];
+  try {
+    await hook.tick(db);
+    await settle();
+  } finally {
+    chmodSync(MARKS(), 0o600);
+  }
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 0);
+  const told = notes.filter((note) => note.title === copy.OWNER_REQUEST_DROPPED_TITLE);
+  assert.equal(told.length, 1, "one notice, however many requests were dropped");
+  assert.equal(told[0].body, copy.OWNER_REQUEST_DROPPED_BODY);
+  await hook.stop();
+});
+
+test("(b) an owner request whose seal fails leaves no row and answers an error", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const failing = {
+    execute: async (q) => {
+      const sql = typeof q === "string" ? q : q.sql;
+      if (/INSERT INTO report_state/.test(sql)) throw new Error("disk full");
+      return db.execute(q);
+    },
+  };
+  await assert.rejects(ownerRequest(failing, { reportId: live.id, kind: "run_now", now: clock }));
+  assert.deepEqual(await rows(db, "SELECT * FROM report_run_requests"), [], "no orphan request row");
+});
+
+test("(b) an owner request cannot be claimed before its seal is written", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  let ticked = false;
+  const watching = {
+    execute: async (q) => {
+      const sql = typeof q === "string" ? q : q.sql;
+      if (!ticked && /INSERT INTO report_state/.test(sql) && /run_request:/.test(String(q.args?.[1] ?? ""))) {
+        ticked = true;
+        await hook.tick(db);
+        await settle();
+        assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 0, "nothing ran before the seal");
+      }
+      return db.execute(q);
+    },
+  };
+  await ownerRequest(watching, { reportId: live.id, kind: "run_now", now: clock });
+  assert.equal(ticked, true);
+  await hook.tick(db);
+  await settle();
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1, "the sealed request runs once");
+  await hook.stop();
+});
+
 test("the request queue: a preview always runs, a run now needs a live report", async () => {
   const db = await freshDb();
   const { requestRun } = await import("../servers/gateway/reports/run-requests.js");
@@ -1152,9 +1487,9 @@ test("the request queue: a preview always runs, a run now needs a live report", 
   const live = await liveReport(db);
   const hook = registerReportsHook(db, hookDeps(live));
 
-  await requestRun(db, { reportId: draft.id, kind: "preview", requestedBy: "owner", now: clock });
+  await ownerRequest(db, { reportId: draft.id, kind: "preview", now: clock });
   await requestRun(db, { reportId: draft.id, kind: "run_now", requestedBy: "bot:bot-1", now: clock });
-  await requestRun(db, { reportId: live.id, kind: "run_now", requestedBy: "owner", now: clock });
+  await ownerRequest(db, { reportId: live.id, kind: "run_now", now: clock });
   await hook.tick(db);
 
   const runs = await rows(db, "SELECT * FROM report_runs ORDER BY created_at, id");
@@ -1170,6 +1505,21 @@ test("the request queue: a preview always runs, a run now needs a live report", 
   await settle();
 });
 
+test("I1: a run request a bot inserted in the owner's name runs nothing", async () => {
+  const db = await freshDb();
+  const live = await liveReport(db);
+  const hook = registerReportsHook(db, hookDeps(live));
+  // The table is bot-writable: a raw row that says `owner`, with no seal from the owner's own route.
+  await db.execute({
+    sql: "INSERT INTO report_run_requests (report_id, kind, requested_by, created_at) VALUES (?, 'run_now', 'owner', ?)",
+    args: [live.id, clock],
+  });
+  await hook.tick(db);
+  assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 0, "no run in the owner's name");
+  await settle();
+  await hook.stop();
+});
+
 test("kick drains the queue in a process with a hook and does nothing without one", async () => {
   const db = await freshDb();
   const { requestRun } = await import("../servers/gateway/reports/run-requests.js");
@@ -1177,7 +1527,7 @@ test("kick drains the queue in a process with a hook and does nothing without on
 
   assert.equal(kickReportsHook(), false, "no hook in this process");
   const hook = registerReportsHook(db, hookDeps(report));
-  await requestRun(db, { reportId: report.id, kind: "preview", requestedBy: "owner", now: clock });
+  await ownerRequest(db, { reportId: report.id, kind: "preview", now: clock });
   assert.equal(kickReportsHook(), true);
   await settle(50);
   assert.equal((await rows(db, "SELECT * FROM report_runs")).length, 1);
@@ -1197,6 +1547,8 @@ async function pendingSendRow(db, {
           VALUES (?, ?, ?, ?, 1, ?, ?, ?)`,
     args: [id, runId, reportId, recipientId, status, createdAt, createdAt],
   });
+  // The row stands for what the owner's "Send to the rest" wrote, so its tap record goes with it.
+  if (status === "pending") await tapPendingRows(db, runId, { rowIds: [id], now: createdAt });
 }
 
 /**
@@ -1206,14 +1558,9 @@ async function pendingSendRow(db, {
 async function finishedRun(db, report, id, { status = "ok" } = {}) {
   await insertRun(db, report, { id, status, gateway: gatewayRunId(), endedAt: NOW });
   // The run's mail seal, as the run engine signs it right before its own delivery (mail-seal.js): a
-  // resend verifies it before it mails anything. These runs wrote no version.
-  const [run] = await rows(db, `SELECT "trigger", requested_by, status, error_text, late
-                                 FROM report_runs WHERE id = ?`, [id]);
-  const [stored] = await rows(db, "SELECT title FROM reports WHERE id = ?", [report.id]);
-  assert.equal(await sealRunMail(db, {
-    reportId: report.id, runId: id, trigger: run.trigger, requestedBy: run.requested_by,
-    title: stored.title, status: run.status, errorText: run.error_text, late: run.late, now: NOW,
-  }), true, "the run's mail seal was written");
+  // resend verifies it before it mails anything (the shared helper reads the run and report rows,
+  // delivery mode included). These runs wrote no version.
+  assert.equal(await sealRunFromRows(db, id, { now: NOW }), true, "the run's mail seal was written");
 }
 
 /** A recipient of the report that is approved now, with a seal that verifies. */
@@ -1794,6 +2141,7 @@ test("2100 stuck pending rows do not hide the good pair behind them", async () =
             VALUES ${values.join(", ")}`,
       args,
     });
+    await tapPendingRows(db, STUCK_RUN, { rowIds: Array.from({ length: size }, (_, i) => stuckId(start + i)), now: NOW });
   }
   const good = await approvedRecipient(db, report, {});
   const GOOD_RUN = "rrn-0000000000000399";

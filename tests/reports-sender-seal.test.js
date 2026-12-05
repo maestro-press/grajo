@@ -40,6 +40,7 @@ const { blockRegistry } = await import("../servers/gateway/reports/blocks/index.
 const { makeStateAccess } = await import("../servers/gateway/reports/blocks/run-recipe.js");
 const { isReservedStateKey } = await import("../servers/gateway/reports/artifact-bridge.js");
 const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const {
   createReport, getReport, getState, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
@@ -188,7 +189,7 @@ function mailBlock(accountId) {
 /** Queue a bot's preview of a report and answer what the run recorded. */
 async function preview(db, reportId, deps, over = {}) {
   const runId = await queuePreview(db, reportId);
-  const out = await executeRun(db, runDeps(deps, over), runId);
+  const out = await runWithExpected(db, runDeps(deps, over), runId);
   const row = await getRun(db, runId);
   return { runId, out, sourceErrors: row.blockLog ? row.blockLog.sourceErrors : [] };
 }

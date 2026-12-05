@@ -457,7 +457,24 @@ export async function startRun(db, deps, { reportId, trigger, requestedBy, sched
  * @param {string} runId
  * @returns {Promise<{status: string|null, artifactVersion: number|null}>}
  */
-export async function executeRun(db, deps, runId) {
+/** The fixed answer for a call that did not say who asked for the run. */
+export const EXPECTED_MISSING = Object.freeze({ status: "refused", reason: "expected_missing", artifactVersion: null });
+
+/** Is this the caller's own record of who asked for a run: a known trigger and a requester? */
+function validExpected(expected) {
+  return expected != null && typeof expected === "object"
+    && RUN_TRIGGERS.includes(expected.trigger)
+    && typeof expected.requestedBy === "string" && expected.requestedBy !== "";
+}
+
+export async function executeRun(db, deps, runId, expected) {
+  // WHO ASKED is REQUIRED from the caller's memory (the scheduler hook's queue knows it for every run it
+  // makes); there is no fallback to the run row, which a bot can rewrite. Without it nothing runs and the
+  // row is left `queued` for a caller that knows.
+  if (!validExpected(expected)) {
+    console.warn(`[reports] run ${String(runId)}: not run, the caller did not say who asked for it`);
+    return { ...EXPECTED_MISSING };
+  }
   const d = resolveDeps(deps);
   const processRunId = gatewayRunId();
   const claimedAt = clock(d);
@@ -473,7 +490,7 @@ export async function executeRun(db, deps, runId) {
   }
 
   try {
-    return await runClaimed(db, d, runId, processRunId);
+    return await runClaimed(db, d, runId, processRunId, expected);
   } catch (err) {
     // Nothing after the claim is expected to throw (every seam below is guarded), but a read the
     // database refuses is not something to leave a `running` row over. The finish is guarded exactly
@@ -522,9 +539,18 @@ async function finishOrphanedQueuedRun(db, d, runId) {
 }
 
 /** The claimed run's work, from the row read to the guarded finish. Throws only on a database failure. */
-async function runClaimed(db, d, runId, processRunId) {
-  const run = await getRun(db, runId);
-  if (!run) return { status: null, artifactVersion: null };
+async function runClaimed(db, d, runId, processRunId, expected) {
+  const row = await getRun(db, runId);
+  if (!row) return { status: null, artifactVersion: null };
+  // WHO ASKED comes from the caller's own memory when it has it (the scheduler hook knows a window's run
+  // is the schedule's, and an owner request's seal was verified before it was started), never from the
+  // row: `report_runs` is bot-writable, and a bot could relabel its queued manual run as the owner's
+  // between `startRun` and this claim. A row that disagrees is overruled and logged; the run proceeds
+  // as what it really is (a bot's run never mails), and the mail seal signs the caller's values.
+  if (row.trigger !== expected.trigger || row.requestedBy !== expected.requestedBy) {
+    console.warn(`[reports] run ${runId}: its row no longer says who asked for it; the queued values are used`);
+  }
+  const run = { ...row, trigger: expected.trigger, requestedBy: expected.requestedBy };
 
   const secrets = secretsOf(d);
   const report = await getReport(db, run.reportId);
@@ -701,34 +727,44 @@ async function runClaimed(db, d, runId, processRunId) {
       blockLog,
       errorText,
     };
-    // THE MAIL SEAL (mail-seal.js): what a later "Send to the rest" may mail for this run, signed here,
-    // in the gateway, from this run's own in-memory values (the title the run started with, the final
-    // status and error text, the version the bridge just wrote and its markdown and links), never from a
-    // re-read. A seal that cannot be made only means a resend of this run is refused; this delivery
-    // mails the run's own result either way.
+    // THE MAIL SEAL (mail-seal.js): what this run may mail, signed here, in the gateway, from this run's
+    // own in-memory values (who asked for it, the title it started with, the final status and error
+    // text, the version the bridge just wrote and its markdown, manifest and links), never from a
+    // re-read. The send door, every public link and a later resend all need it, so a seal that cannot
+    // be made mails NOTHING: `deliver` settles each recipient's row `refused` / `seal_failed` and rings
+    // the owner once (`sealFailed`).
+    let sealed = false;
     try {
-      await d.sealRunMail(db, {
+      sealed = await d.sealRunMail(db, {
         reportId: run.reportId,
         runId: run.id,
         trigger: run.trigger,
         requestedBy: run.requestedBy,
         title: report.title,
+        projectId: report.project_id ?? null,
+        // The verified live set's mode and tier: what this run was approved to send, sealed so a resend and
+        // the send door never read the bot-writable `reports` columns again.
+        deliveryMode: live?.deliveryMode,
+        commentTierDefault: live?.commentTierDefault,
         status,
         errorText,
         late: run.late,
         artifactId: artifactVersion != null ? (written?.artifactId ?? live?.artifactId ?? null) : null,
         n: artifactVersion,
         markdown: artifactVersion != null && typeof written?.markdown === "string" ? written.markdown : null,
+        filesJson: artifactVersion != null && typeof written?.filesJson === "string" ? written.filesJson : null,
         allowedLinksJson: artifactVersion != null && typeof written?.allowedLinksJson === "string"
           ? written.allowedLinksJson
           : null,
         now: clock(d),
-      });
+      }) === true;
     } catch {
-      // The run's own delivery never depends on its seal; an unsealed run is only one a resend refuses.
+      sealed = false;
     }
     try {
-      await d.deliver(db, { report, run: finished, live, status, artifactVersion, result });
+      await d.deliver(db, {
+        report, run: finished, live, status, artifactVersion, result, ...(sealed ? {} : { sealFailed: true }),
+      });
     } catch (err) {
       deliveryThrew = true;
       const note = `Delivery failed: ${redactedText(err?.message || "unknown error", secrets, MESSAGE_MAX)}`;

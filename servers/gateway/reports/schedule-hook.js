@@ -120,12 +120,19 @@ import { releaseLease, takeLease } from "./lease.js";
 import { repairDanglingSchedulePointers } from "./schedule-clear.js";
 import { executeRun, getRun, getScheduledRun, NOT_LIVE_TEXT, RESTARTED_TEXT, startRun, statusAuditOk } from "./run.js";
 import { claimRunRequests, pruneRunRequests } from "./run-requests.js";
+import {
+  OWNER_DROP_REASONS, OWNER_REQUEST_DROPPED_BODY, OWNER_REQUEST_DROPPED_TITLE, consumeOwnerRequestDetailed,
+} from "./owner-requests.js";
+
 // The run statuses a send may start from. `send-log.js` owns the list and imports no mail module, so the
 // hook takes it from there rather than keeping a second copy of it.
 import { SENDABLE_RUN_STATUSES } from "./send-log.js";
 import { sweepStaleSends, refusePendingSends } from "./send-sweep.js";
 import { pickupTick } from "./pickup.js";
 import { getReport, getRevision, recordAudit } from "./store.js";
+
+/** The most non-owner (bot) previews queued or running at once, across all reports. */
+const NON_OWNER_PREVIEW_CAP = 4;
 
 /** The hook id the gateway's scheduler knows this by. */
 export const REPORTS_HOOK_ID = "reports";
@@ -289,6 +296,10 @@ export function registerReportsHook(database, deps = {}) {
     pendingWarned: new Set(),
     pendingAttempted: new Set(),
     warnedNotPrimary: false,
+    // The report id (from the reports row, never any requester text) of each non-owner preview queued or
+    // running: one at a time per report and at most NON_OWNER_PREVIEW_CAP at once, so a bot that replays
+    // its own requests, or varies the requester it writes, cannot pile up runs.
+    botPreviews: new Set(),
     warnedSweepSkipped: false,
     swept: false,
     sendSwept: false,
@@ -303,12 +314,14 @@ export function registerReportsHook(database, deps = {}) {
       state.running += 1;
       // Fire and forget: nothing in a tick may wait for a run.
       Promise.resolve()
-        .then(() => executeRun(job.db ?? database, d, job.runId))
+        // The queue's own knowledge of who asked (never the run row's): see run.js `runClaimed`.
+        .then(() => executeRun(job.db ?? database, d, job.runId, job.expected))
         .then((outcome) => notifyRefused(job, outcome))
         .catch((err) => console.warn(`[reports] run ${job.runId} could not execute: ${err?.message || err}`))
         .finally(() => {
           state.running -= 1;
           state.inFlight.delete(job.reportId);
+          if (job.botPreviewKey) state.botPreviews.delete(job.botPreviewKey);
           pump();
         });
     }
@@ -316,6 +329,14 @@ export function registerReportsHook(database, deps = {}) {
 
   function enqueue(job) {
     if (!job?.runId) return false;
+    // Every job names who asked for its run, from this hook's own knowledge (a schedule window, the
+    // Schedule page's Run now, or a request whose requester was verified): never the run row. A job
+    // without it is refused here, and executeRun refuses it again.
+    const expected = job.expected;
+    if (!expected || typeof expected.trigger !== "string" || typeof expected.requestedBy !== "string" || !expected.requestedBy) {
+      console.warn(`[reports] run ${job.runId}: not queued, it does not say who asked for it`);
+      return false;
+    }
     if (state.queue.some((queued) => queued.runId === job.runId)) return false;
     state.queue.push(job);
     state.inFlight.add(job.reportId);
@@ -677,7 +698,7 @@ export function registerReportsHook(database, deps = {}) {
       });
     }
 
-    enqueue({ reportId: report.id, runId, db });
+    enqueue({ reportId: report.id, runId, db, expected: { trigger: "schedule", requestedBy: "schedule" } });
   }
 
   /* ---------------------------------------------------------------- the requests */
@@ -691,15 +712,55 @@ export function registerReportsHook(database, deps = {}) {
       console.warn(`[reports] the run requests could not be claimed: ${err?.message || err}`);
       return;
     }
+    let ownerDropped = null;
     for (const request of claimed) {
+      let consumedOwner = false;
       try {
+        // `report_run_requests` is bot-writable: a request that says `owner` counts only with the seal the
+        // owner's own route wrote (mail-seal.js `sealRunRequest`); a bot's own request names the bot.
+        // Anything else is dropped, so a bot cannot ask for a run in the owner's name.
+        const requester = String(request.requestedBy ?? "");
+        const ownerRequest = requester === "owner";
+        // An owner request is also CONSUMED here, before any run starts: its sealed nonce is written to the
+        // ledger under a cross-process lock (owner-requests.js), so a bot that resets the claim or re-inserts
+        // the row with the seal put back gets nothing. A drop that is not a bot's doing (the ledger is
+        // missing, unusable or full, or the run could not start after the consume) rings the owner once per
+        // drain.
+        if (ownerRequest) {
+          const consumed = await consumeOwnerRequestDetailed(db, request, { now });
+          if (!consumed.ok) {
+            console.warn(`[reports] request ${request.id}: not run (${consumed.reason})`);
+            if (consumed.reason !== OWNER_DROP_REASONS.unverified) ownerDropped = String(request.reportId ?? "");
+            continue;
+          }
+          consumedOwner = true;
+        } else if (!/^bot:.+$/.test(requester)) {
+          console.warn(`[reports] request ${request.id}: its requester could not be verified; dropped`);
+          continue;
+        }
         const report = await getReport(db, request.reportId);
         if (!report) continue; // a request for a report that is gone is dropped
         if (request.kind === "preview") {
-          const started = await startRun(db, d, {
-            reportId: report.id, trigger: "preview", requestedBy: request.requestedBy,
-          });
-          if (started?.runId) enqueue({ reportId: report.id, runId: started.runId, db });
+          const botPreviewKey = ownerRequest ? null : String(report.id);
+          if (botPreviewKey && (state.botPreviews.has(botPreviewKey) || state.botPreviews.size >= NON_OWNER_PREVIEW_CAP)) {
+            console.warn(`[reports] request ${request.id}: a bot preview of this report (or the most at once) is already in flight; dropped`);
+            continue;
+          }
+          if (botPreviewKey) state.botPreviews.add(botPreviewKey);
+          let queued = false;
+          try {
+            const started = await startRun(db, d, {
+              reportId: report.id, trigger: "preview", requestedBy: requester,
+            });
+            if (started?.runId) {
+              queued = enqueue({
+                reportId: report.id, runId: started.runId, db, botPreviewKey,
+                expected: { trigger: "preview", requestedBy: requester },
+              });
+            }
+          } finally {
+            if (botPreviewKey && !queued) state.botPreviews.delete(botPreviewKey);
+          }
           continue;
         }
         if (request.kind !== "run_now") continue;
@@ -707,12 +768,21 @@ export function registerReportsHook(database, deps = {}) {
         if (report.status !== REPORT_LIVE) continue;
         if (!(await verifyLive(db, d.approvals, report))) continue;
         const started = await startRun(db, d, {
-          reportId: report.id, trigger: "manual", requestedBy: request.requestedBy,
+          reportId: report.id, trigger: "manual", requestedBy: requester,
         });
-        if (started?.runId) enqueue({ reportId: report.id, runId: started.runId, db });
+        if (started?.runId) {
+          enqueue({ reportId: report.id, runId: started.runId, db, expected: { trigger: "manual", requestedBy: requester } });
+        }
       } catch (err) {
         console.warn(`[reports] request ${request.id}: ${err?.message || err}`);
+        // The owner's request was used up but its run did not start: it is lost, so the owner hears it.
+        if (consumedOwner) ownerDropped = String(request.reportId ?? "");
       }
+    }
+    if (ownerDropped != null) {
+      await notifyOwner(db, {
+        title: OWNER_REQUEST_DROPPED_TITLE, body: OWNER_REQUEST_DROPPED_BODY, reportId: ownerDropped,
+      });
     }
     try {
       await pruneRunRequests(db, { olderThanMs: REQUEST_RETENTION_MS, now });
@@ -1053,7 +1123,9 @@ export function registerReportsHook(database, deps = {}) {
         const started = await startRun(db, d, {
           reportId: report.id, trigger: "manual", requestedBy: "schedule",
         });
-        if (started?.runId) enqueue({ reportId: report.id, runId: started.runId, db });
+        if (started?.runId) {
+          enqueue({ reportId: report.id, runId: started.runId, db, expected: { trigger: "manual", requestedBy: "schedule" } });
+        }
         return { ok: true };
       } catch (err) {
         return { ok: false, error: err?.code === "not_found" ? "not found" : "could not start" };

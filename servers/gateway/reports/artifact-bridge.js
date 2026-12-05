@@ -200,10 +200,10 @@ export const RESERVED_STATE_KEYS = Object.freeze([
  * one key name. `step_state:` is a custom step's own stored state, keyed by block id (step-state.js): only
  * the run executor's own `writeStepState` may write it, so no other block or bot can forge it.
  * `mail_seal:` is one run's mail seal (mail-seal.js), written only by the run engine right before its
- * delivery and read by a resend.
+ * delivery, and `send_rest:` is the owner's "Send to the rest" tap record for one run (same module).
  */
 export const RESERVED_STATE_PREFIXES = Object.freeze([
-  "source_approval:", "revision_author:", "step_state:", "mail_seal:",
+  "source_approval:", "revision_author:", "step_state:", "mail_seal:", "send_rest:", "link_bind:", "run_request:",
 ]);
 
 /**
@@ -597,20 +597,23 @@ export function normalizeAllowedLinks(links) {
  *   `storage_nearly_full`, `dashboard_no_schedule` (a dashboard never runs on a schedule), `not_found`,
  *   `bad_input`
  */
-export async function writeRunVersion(db, deps, input) {
+export async function writeRunVersion(db, deps, input = {}) {
   return (await writeRunVersionWithNote(db, deps, input)).n;
 }
 
 /**
- * The write `writeRunVersion` performs, plus the one thing the run log needs to know about it: whether the
- * version fell back to code because a chart could not be drawn (`chartFallback`).
+ * The write `writeRunVersion` performs, plus the two things its callers need to know about it: whether the
+ * version fell back to code because a chart could not be drawn (`chartFallback`), and the EXACT
+ * `files_json` text the store inserted for the version (the artifacts store hands it back from the write
+ * itself), or null when the installed store does not. The run engine seals that value: a re-read of the
+ * row could return what a bot wrote a moment later.
  *
  * @param {object} db
  * @param {object} deps
  * @param {{report: object, run: object, source: object, allowedLinks?: string[], live?: object}} input
  *   `live` names the delivery mode when the run has a verified live set (the draft's own row decides
  *   otherwise); the preview branch replaces `report` with the fresh row and reads the mode from that
- * @returns {Promise<{n: number, chartFallback: boolean}>}
+ * @returns {Promise<{n: number, chartFallback: boolean, filesJson: string|null}>}
  */
 async function writeRunVersionWithNote(db, deps, { report, run, source, allowedLinks = [], live = null } = {}) {
   if (!report || typeof report !== "object" || !report.id) throw fail("bad_input", "report");
@@ -723,7 +726,11 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
   if (!(await reportVersionFor(db, artifactId, n))) {
     throw fail("artifacts_outdated", ARTIFACTS_OUTDATED_TEXT);
   }
-  return { n, chartFallback };
+  return {
+    n,
+    chartFallback,
+    filesJson: typeof written.filesJson === "string" ? written.filesJson : null,
+  };
 }
 
 /* ------------------------------------------------------------------------ the seam */
@@ -782,17 +789,23 @@ export function makeWriteVersion(deps = {}) {
     // The live set rides down with the write because the version's chart cap is decided from it
     // (`writeRunVersion`: `documentLimitsFor`'s own subject). A preview has no approved mode to read, so it
     // names none and the row it writes for decides.
-    const { n, chartFallback } = await writeRunVersionWithNote(db, deps, {
+    const { n, chartFallback, filesJson: writtenFiles } = await writeRunVersionWithNote(db, deps, {
       report: target, run, source, allowedLinks, live: preview ? null : live,
     });
+    // The artifact id is the live set's for an approved run; a preview is never sealed, so it answers none.
+    const artifactId = live && !preview ? text(target.artifact_id).trim() : null;
     // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
-    // markdown and the exact `allowed_links_json` text the map row stored. The artifact id is the live
-    // set's for an approved run; a preview is never sealed, so it answers none. `warnings` rides along so
-    // the engine records the fallback on the run, where the owner's run history counts it.
+    // markdown and the exact `allowed_links_json` text the map row stored. `warnings` rides along so the
+    // engine records the fallback on the run, where the owner's run history counts it.
+    // The manifest is the exact text the store inserted, handed back by the write itself: never a
+    // re-read of the row, which a bot could rewrite right after the batch. An installed store that does
+    // not hand it back leaves it null, and the seal then refuses this version (fail closed).
+    const filesJson = artifactId ? writtenFiles : null;
     return {
       artifactVersion: n,
-      artifactId: live && !preview ? text(target.artifact_id).trim() : null,
+      artifactId,
       markdown: source.markdown,
+      filesJson,
       allowedLinksJson: JSON.stringify(normalizeAllowedLinks(allowedLinks)),
       warnings: chartFallback ? [CHART_FALLBACK_WARNING] : [],
     };

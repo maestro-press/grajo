@@ -27,6 +27,7 @@ const {
   DELIVERY_NOT_WIRED_TEXT, NOT_LIVE_TEXT, REPORT_GONE_TEXT, RESTARTED_TEXT, executeRun, getRun,
   getRunForApproval, listRuns, startRun, statusAuditOk,
 } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const {
   claimRunRequests, pruneRunRequests, requestRun,
 } = await import("../servers/gateway/reports/run-requests.js");
@@ -265,7 +266,7 @@ test("a source error gives failed, and the text names the source", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   const seen = [];
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({
       items: [{ subject: "one" }],
@@ -299,7 +300,7 @@ test("zero items with no errors gives empty, not ok", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   const seen = [];
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [], sourceErrors: [] }),
     deliver: async (_db, payload) => { seen.push(payload); },
@@ -316,7 +317,7 @@ test("items with no errors give ok", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   const seen = [];
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [{ subject: "a" }, { subject: "b" }] }),
     deliver: async (_db, payload) => { seen.push(payload); },
@@ -332,7 +333,7 @@ test("items with no errors give ok", async () => {
 test("a throw from a block run is a failed run, never a throw out of executeRun", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { throw new Error("the block runner fell over"); },
   }), runId);
@@ -359,7 +360,7 @@ test("a read that throws after the claim leaves the run failed, not running", as
     },
   };
 
-  const out = await executeRun(flakyDb, runDeps({ approvals: deps }), runId);
+  const out = await runWithExpected(flakyDb, runDeps({ approvals: deps }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   const row = await getRun(db, runId);
   assert.equal(row.status, "failed", "the run is not left running");
@@ -379,7 +380,7 @@ test("a preview runs a draft's saved revision and never calls deliver", async ()
   let deliverCalls = 0;
   let sawRecipe = null;
   let sawLive = "not set";
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: approvalsDeps(),
     runBlocks: async ({ recipe, live }) => {
       blocks += 1;
@@ -409,7 +410,7 @@ test("a preview of a revision that is gone is failed, and no block runs", async 
     args: [report.id, report.rev],
   });
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
   }), runId);
   assert.equal(out.status, "failed");
@@ -425,7 +426,7 @@ test("a scheduled run of a draft report is failed and runs no blocks", async () 
   const runId = await queueRun(db, report.id, { trigger: "schedule", requestedBy: "schedule", scheduledFor: T0 });
   let blocks = 0;
   const seen = [];
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: approvalsDeps(),
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
     deliver: async (_db, payload) => { seen.push(payload); },
@@ -448,7 +449,7 @@ test("a run whose report row is gone is not claimed, and nothing runs or goes ou
   await db.execute({ sql: "DELETE FROM reports WHERE id = ?", args: [report.id] });
   let blocks = 0;
   let deliverCalls = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
     deliver: async () => { deliverCalls += 1; },
@@ -471,7 +472,7 @@ test("a run queued before its report was deleted does nothing when it executes",
   });
   let blocks = 0;
   let deliverCalls = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
     deliver: async () => { deliverCalls += 1; },
@@ -485,7 +486,7 @@ test("a report deleted while its run is working is not delivered", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   let deliverCalls = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => {
       // The report goes between the claim and the one outgoing step.
@@ -511,7 +512,7 @@ test("a run someone else owns is left exactly as it is", async () => {
     args: [runId],
   });
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
   }), runId);
@@ -533,7 +534,7 @@ test("a scheduled run of a paused report whose seal no longer verifies is failed
 
   const runId = await queueRun(db, report.id, { trigger: "schedule", requestedBy: "schedule", scheduledFor: T0 });
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
   }), runId);
@@ -555,7 +556,7 @@ test("a scheduled run executes the SEALED live revision, not a newer head revisi
   let sawRecipe = null;
   let sawLive = null;
   let sawReport = null;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async ({ recipe, live, report: reportArg }) => {
       sawRecipe = recipe;
@@ -591,7 +592,7 @@ test("a report flipped back to live by a direct UPDATE after a pause refuses to 
 
   const runId = await queueRun(db, report.id);
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
   }), runId);
@@ -608,7 +609,7 @@ test("a report that was never live, forced to live by a direct UPDATE, refuses t
 
   const runId = await queueRun(db, report.id);
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: approvalsDeps(),
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
   }), runId);
@@ -621,7 +622,7 @@ test("a scheduled run with no delivery seam is failed and runs no blocks at all"
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id, { trigger: "schedule", requestedBy: "schedule", scheduledFor: T0 });
   let blocks = 0;
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => { blocks += 1; return { items: [{}] }; },
     deliver: undefined,
@@ -638,7 +639,7 @@ test("a scheduled run with no delivery seam is failed and runs no blocks at all"
 test("a delivery throw keeps the run's status and is appended to its error text", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [{ subject: "a" }] }),
     deliver: async () => { throw new Error("the mail server refused"); },
@@ -654,7 +655,7 @@ test("delivery gets the finished run row, the verified live set and the version"
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   const seen = [];
-  await executeRun(db, runDeps({
+  await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [{ subject: "a" }] }),
     writeVersion: async () => ({ artifactVersion: 12 }),
@@ -675,7 +676,7 @@ test("delivery gets the run's own result, so the mail is built from what the run
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
   const seen = [];
-  await executeRun(db, runDeps({
+  await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({
       items: [{ subject: "a" }],
@@ -700,7 +701,7 @@ test("a secret echoed by a source never reaches the error text or the block log"
   const { db, report, deps } = await liveReport();
   const SECRET = "swordfish-value";
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     getSecrets: () => [SECRET],
     runBlocks: async () => ({
@@ -724,7 +725,7 @@ test("a secret in a thrown message is redacted too, and the text is capped", asy
   const { db, report, deps } = await liveReport();
   const SECRET = "swordfish-value";
   const runId = await queueRun(db, report.id);
-  await executeRun(db, runDeps({
+  await runWithExpected(db, runDeps({
     approvals: deps,
     getSecrets: () => [SECRET],
     runBlocks: async () => { throw new Error(`${SECRET} ${"x".repeat(5000)}`); },
@@ -750,8 +751,8 @@ test("two executors on one queued run execute it once", async () => {
     },
   });
   const [first, second] = await Promise.all([
-    executeRun(db, deps2, runId),
-    executeRun(db, deps2, runId),
+    runWithExpected(db, deps2, runId),
+    runWithExpected(db, deps2, runId),
   ]);
   assert.equal(blocks, 1, "the blocks ran once");
   assert.deepEqual([first.status, second.status].sort(), ["ok", "running"],
@@ -762,7 +763,7 @@ test("two executors on one queued run execute it once", async () => {
 test("a swept run is not overwritten by a late finish", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => {
       // A boot sweep inside another process's shoes: the run is closed while the blocks are working.
@@ -787,7 +788,7 @@ test("a swept run is not overwritten by a late finish", async () => {
 test("a written version is stored on the run; a failed write fails the run", async () => {
   const { db, report, deps } = await liveReport();
   const okRun = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [{ subject: "a" }] }),
     writeVersion: async (_db, input) => ({ artifactVersion: 4, sawRecipe: input.result.items.length }),
@@ -796,7 +797,7 @@ test("a written version is stored on the run; a failed write fails the run", asy
   assert.equal((await getRun(db, okRun)).artifactVersion, 4);
 
   const failedRun = await queueRun(db, report.id);
-  const failed = await executeRun(db, runDeps({
+  const failed = await runWithExpected(db, runDeps({
     approvals: deps,
     getSecrets: () => ["swordfish-value"],
     runBlocks: async () => ({ items: [{ subject: "a" }] }),
@@ -813,7 +814,7 @@ test("a written version is stored on the run; a failed write fails the run", asy
 test("without a version writer the run keeps no artifact version", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({ items: [{ subject: "a" }] }),
   }), runId);

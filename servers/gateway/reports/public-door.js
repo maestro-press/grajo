@@ -219,7 +219,12 @@ async function renderPage(db, given, {
 } = {}) {
   const artifactId = text(resolved.token.artifactId);
   const versionN = Number(resolved.token.versionN);
-  const version = await loadVersionForView(db, given, { artifactId, n: versionN });
+  // The manifest the resolve verified against the run's mail seal: the page renders from that text.
+  const filesJson = typeof resolved.token.filesJson === "string" ? resolved.token.filesJson : null;
+  if (filesJson == null) return null;
+  const version = await loadVersionForView(db, given, {
+    artifactId, n: versionN, filesJson, reportId: resolved.report?.id ?? null,
+  });
   if (!version) return null;
   const threads = await visibleThreadsFor(db, given, {
     report: resolved.report,
@@ -246,7 +251,11 @@ async function renderPage(db, given, {
     // A view-scope link has no form to offer, so its refusal carries the fixed line alone.
     commentForm = { notice: line };
   }
-  const allowedLinks = await allowedLinksOf(db, artifactId, versionN);
+  // The resolve verified these against the run's mail seal; a caller-injected resolver that carries none
+  // falls back to the stored row.
+  const allowedLinks = Array.isArray(resolved.token.allowedLinks)
+    ? resolved.token.allowedLinks
+    : await allowedLinksOf(db, artifactId, versionN);
   const html = await buildRecipientView({
     indexHtml: version.indexHtml,
     readAsset: version.readAsset,

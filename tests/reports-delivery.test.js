@@ -26,10 +26,13 @@ const MASTER = join(root, "master", "crow.db");
 const { createDbClient } = await import("../servers/db.js");
 const {
   DEFAULT_LINK_DAYS, LINK_DAYS_KEY, deliver, deliverPending, makeDeliver, makeDeliverPending,
+  resetDashboardUnsetNotice,
 } = await import("../servers/gateway/reports/delivery.js");
 const { DEFAULT_EMPTY_TEXT } = await import("../servers/gateway/reports/document.js");
 const { STORAGE_NEARLY_FULL_TEXT } = await import("../servers/gateway/reports/artifact-bridge.js");
-const { EMAILS_SKIPPED_BODY, RUN_FAILED_FALLBACK_LINE } = await import("../servers/gateway/reports/email/copy.js");
+const {
+  DASHBOARD_BASE_UNSET_TITLE, EMAILS_SKIPPED_BODY, OPEN_IN_DASHBOARD_LINE, RUN_FAILED_FALLBACK_LINE,
+} = await import("../servers/gateway/reports/email/copy.js");
 const {
   approveGoLive, approveRecipient, proposeRecipient, revokeRecipient, updateSettings,
 } = await import("../servers/gateway/reports/approvals.js");
@@ -37,7 +40,7 @@ const {
   createReport, getReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
 const { startRun } = await import("../servers/gateway/reports/run.js");
-const { sealRunMail } = await import("../servers/gateway/reports/mail-seal.js");
+const { sealRunFromRows, setOwnerPublicOrigin, tapPendingRows } = await import("./helpers/report-mail-seal.mjs");
 const { createSendToRest, listSends } = await import("../servers/gateway/reports/send-log.js");
 const { registerReportsHook } = await import("../servers/gateway/reports/schedule-hook.js");
 const { createAccount } = await import("../servers/gateway/mail/store/accounts.js");
@@ -97,6 +100,7 @@ async function freshDb() {
   const crow = join(dir, "crow.db");
   copyFileSync(MASTER, crow);
   const db = createDbClient(crow);
+  setOwnerPublicOrigin(null);
   open.push(db);
   return db;
 }
@@ -167,6 +171,8 @@ async function world({ address = "reports@example.com", title = "Weekly listings
   const { runId } = await startRun(db, { now: () => T0 }, {
     reportId: id, trigger: "manual", requestedBy: "owner",
   });
+  // The engine seals each run before its delivery (the send door reads who asked from that seal).
+  await sealLikeTheEngine(db, runId);
   const report = await getReport(db, id);
   const run = {
     id: runId, reportId: id, trigger: "manual", requestedBy: "owner", status: "ok",
@@ -244,6 +250,8 @@ async function addSendRow(db, {
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [id, runId, reportId, recipientId, attempt, accountId, status, reason, T0, T0],
   });
+  // These rows stand for what the owner's "Send to the rest" writes, so its tap record goes with them.
+  if (status === "pending") await tapPendingRows(db, runId, { rowIds: [id], now: T0 });
   return id;
 }
 
@@ -258,27 +266,11 @@ async function finishRun(db, runId) {
 
 /**
  * The run's mail seal, signed the way the run engine signs it right before its own delivery
- * (mail-seal.js): these tests fabricate their finished runs, so the seal a resend verifies is written
- * here from the rows the test itself wrote (the run, the report's title, and the version it mapped).
+ * (mail-seal.js): these tests fabricate their finished runs, so the seal is written from the rows the
+ * test itself wrote (the shared helper reads the run, the report and the version it mapped).
  */
 async function sealLikeTheEngine(db, runId) {
-  const [run] = await rowsOf(db, `SELECT report_id, "trigger", requested_by, status, error_text, late
-                                   FROM report_runs WHERE id = ?`, [runId]);
-  const [report] = await rowsOf(db, "SELECT title FROM reports WHERE id = ?", [run.report_id]);
-  const [version] = await rowsOf(db, `SELECT artifact_id, n, allowed_links_json FROM report_versions
-                                       WHERE run_id = ? AND "trigger" <> 'preview' ORDER BY n DESC LIMIT 1`, [runId]);
-  let markdown = null;
-  if (version) {
-    const [stored] = await rowsOf(db, "SELECT source_json FROM artifact_versions WHERE artifact_id = ? AND n = ?",
-      [version.artifact_id, version.n]);
-    markdown = JSON.parse(stored?.source_json || "null")?.markdown ?? null;
-  }
-  assert.equal(await sealRunMail(db, {
-    reportId: run.report_id, runId, trigger: run.trigger, requestedBy: run.requested_by,
-    title: report.title, status: run.status, errorText: run.error_text, late: run.late,
-    artifactId: version ? version.artifact_id : null, n: version ? Number(version.n) : null,
-    markdown, allowedLinksJson: version ? version.allowed_links_json : null, now: T0,
-  }), true, "the run's mail seal was written");
+  assert.equal(await sealRunFromRows(db, runId, { now: T0 }), true, "the run's mail seal was written");
 }
 
 const noticeRows = (db) => rowsOf(db, "SELECT * FROM notifications WHERE source = 'reports' ORDER BY id");
@@ -929,28 +921,37 @@ test("makeDeliver hands run.js's payload and its own deps to deliver", async () 
 
 /* --------------------------------------------------- a recipient with no link */
 
-test("a recipient with no resolvable dashboard base is skipped, and the owner hears there was no link", async () => {
+test("a recipient with no dashboard address is mailed the fixed line with no link, and the owner is told once", async () => {
   const w = await world();
   await recipientFor(w.db, w.reportId, { address: "alex@example.com" });
   await recipientFor(w.db, w.reportId, { address: "sam@example.com" });
   const mail = recorder();
   const bell = notes();
-  // No base URL, no CROW_DASHBOARD_URL and no CROW_GATEWAY_URL: links.js answers null, because a mail
-  // client cannot open a path.
-  const counts = await deliver(w.db, deliveryDeps({
-    sendMail: mail.sendMail, notify: bell.notify, baseUrl: undefined,
-  }), {
-    report: w.report, run: w.run, live: null, status: "ok", artifactVersion: null,
-  });
-  assert.deepEqual(counts, { sent: 0, refused: 0, failed: 0, unknown: 0, skipped: 2 });
-  assert.equal(mail.calls.length, 0, "nothing was mailed");
-  assert.equal((await sendRows(w.db, w.runId)).length, 0, "and nothing was claimed");
-  assert.equal(bell.list.length, 1, "one notice for the run, not one per recipient");
-  assert.equal(bell.list[0].title, "Weekly listings: some emails could not be sent, no link");
-  assert.equal(bell.list[0].body, EMAILS_SKIPPED_BODY);
-  assert.equal(bell.list[0].essential, true, "nothing else records that the mail did not go");
-  assert.equal(bell.list[0].priority, "high");
-  assert.equal(bell.list[0].action_url, `/dashboard/project/weekly-listings/reports/${w.reportId}`);
+  const saved = { gw: process.env.CROW_GATEWAY_URL, dash: process.env.CROW_DASHBOARD_URL };
+  // A gateway URL is set but is never a guess for report mail; no CROW_DASHBOARD_URL, no owner file.
+  process.env.CROW_GATEWAY_URL = "https://public.example.com";
+  delete process.env.CROW_DASHBOARD_URL;
+  resetDashboardUnsetNotice();
+  try {
+    const counts = await deliver(w.db, deliveryDeps({
+      sendMail: mail.sendMail, notify: bell.notify, baseUrl: undefined,
+    }), {
+      report: w.report, run: w.run, live: null, status: "ok", artifactVersion: null,
+    });
+    assert.equal(counts.skipped, 0, "nobody is skipped");
+    assert.equal(mail.calls.length, 2, "both recipients are mailed");
+    for (const call of mail.calls) {
+      assert.ok(call.text.includes(OPEN_IN_DASHBOARD_LINE), "the fixed line");
+      assert.equal(/https?:\/\//.test(call.text), false, "and no address at all");
+    }
+    assert.equal(bell.list.filter((n) => n.title === DASHBOARD_BASE_UNSET_TITLE).length, 1,
+      "one notice, not one per recipient");
+    assert.equal(bell.list.some((n) => n.body === EMAILS_SKIPPED_BODY), false, "no skip notice");
+  } finally {
+    if (saved.gw === undefined) delete process.env.CROW_GATEWAY_URL; else process.env.CROW_GATEWAY_URL = saved.gw;
+    if (saved.dash === undefined) delete process.env.CROW_DASHBOARD_URL; else process.env.CROW_DASHBOARD_URL = saved.dash;
+    resetDashboardUnsetNotice();
+  }
 });
 
 test("a recipient already spoken for on an earlier call is skipped without a skip notice", async () => {
@@ -1281,10 +1282,8 @@ test("concurrent deliverPending calls and hook passes send one pending row exact
 
 /** The origin a public report link is built on, as the owner's setting carries it. */
 async function setReportsOrigin(db, value = ORIGIN) {
-  await db.execute({
-    sql: "INSERT OR REPLACE INTO dashboard_settings (key, value) VALUES (?, ?)",
-    args: [REPORTS_PUBLIC_ORIGIN_KEY, value],
-  });
+  void db;
+  setOwnerPublicOrigin(value);
 }
 
 /**
@@ -1315,6 +1314,9 @@ async function publicWorld({
     });
   }
   if (origin) await setReportsOrigin(w.db, origin);
+  else setOwnerPublicOrigin(null);
+  // The engine seals the run with the version it wrote before its delivery (a fabricated run: seal here).
+  await sealLikeTheEngine(w.db, w.runId);
   const recipient = await recipientFor(w.db, w.reportId, { address, tier });
   return { ...w, recipient, report: { ...w.report, artifact_id: "art-1" } };
 }
@@ -1501,7 +1503,8 @@ test("a failed run that did write a version still mails its link and token", asy
     run: { ...w.run, status: "failed", errorText: "Couldn't reach Mail." },
     live: null,
     status: "failed",
-    artifactVersion: null,
+    // The run's own answer (run.js hands deliver the version it wrote), never a report_versions read.
+    artifactVersion: 1,
   });
   assert.deepEqual(counts, { sent: 1, refused: 0, failed: 0, unknown: 0, skipped: 0 });
   const raw = tokenIn(mail.calls[0].text);

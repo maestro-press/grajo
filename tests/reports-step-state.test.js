@@ -25,6 +25,7 @@ const { approveStep, proposeStep } = await import("../servers/gateway/reports/st
 const { approveGoLive, ownerAuthorSealerFor, updateSettings } =
   await import("../servers/gateway/reports/approvals.js");
 const { executeRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const { makeStateAccess, runRecipe } = await import("../servers/gateway/reports/blocks/run-recipe.js");
 const { MAX_STEP_STATE_BYTES, stepStateKey } = await import("../servers/gateway/reports/step-state.js");
 const { isReservedStateKey } = await import("../servers/gateway/reports/artifact-bridge.js");
@@ -146,7 +147,7 @@ async function runAs(db, reportId, trigger, deps) {
     ? { trigger, requestedBy: "schedule", scheduledFor: T0 + 1000 * (++slot) }
     : { trigger, requestedBy: "owner" };
   const { runId } = await startRun(db, { now: () => T0 }, { reportId: reportId, ...over });
-  return executeRun(db, deps, runId);
+  return runWithExpected(db, deps, runId);
 }
 
 const KEY = stepStateKey("fetch");
@@ -316,7 +317,7 @@ test("a preview through executeRun shows custom_state_invalid and writes nothing
   const { db, report, deps } = await liveReport();
   await setState(db, report.id, KEY, { v: 1 });
   const { runId } = await startRun(db, { now: () => T0 }, { reportId: report.id, trigger: "preview", requestedBy: "owner" });
-  const out = await executeRun(db, {
+  const out = await runWithExpected(db, {
     ...blockDeps([], async () => ({ ok: true, output: { state: { blob: "x".repeat(MAX_STEP_STATE_BYTES) } } })), approvals: deps,
   }, runId);
   assert.notEqual(out.status, null);

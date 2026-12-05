@@ -49,6 +49,7 @@ const {
   createReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
 const { executeRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const { createSendToRest } = await import("../servers/gateway/reports/send-log.js");
 const { createAccount } = await import("../servers/gateway/mail/store/accounts.js");
 const { CAP_DEFAULTS, CAP_KEYS, getCaps } = await import("../servers/gateway/reports/caps.js");
@@ -213,7 +214,7 @@ async function ranWorld({ afterVersion = null, blocks = null, adapterFor = null 
   const firstMail = recorder();
   const writeVersion = makeWriteVersion({ artifacts: rt, now: () => T0 });
   const { runId } = await startRun(db, { now: () => T0 }, { reportId, trigger: "manual", requestedBy: "owner" });
-  const out = await executeRun(db, {
+  const out = await runWithExpected(db, {
     approvals: approvalsDeps(),
     now: () => T0,
     getSecrets: () => [],

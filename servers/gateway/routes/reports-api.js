@@ -68,7 +68,7 @@ import { clearReportSchedule } from "../reports/schedule-clear.js";
 import { setReportSchedule } from "../reports/schedule-set.js";
 import { listRuns } from "../reports/run.js";
 import { approveSource, listDraftSources, revokeSource } from "../reports/source-approvals.js";
-import { requestRun } from "../reports/run-requests.js";
+import { queueOwnerRequest } from "../reports/owner-requests.js";
 import { DEFAULT_PENDING_GRACE_MS, kickReportsHook } from "../reports/schedule-hook.js";
 import { createSendToRest, listSends } from "../reports/send-log.js";
 import {
@@ -651,7 +651,9 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
     const id = idOf(req, res);
     if (!id) return;
     if (!(await getReport(db, id))) return sendError(res, 404, "not_found");
-    await requestRun(db, { reportId: id, kind: "preview", requestedBy: "owner" });
+    // The request table is bot-writable: the owner's route picks a fresh id, seals the request before it
+    // can be claimed, and the hook runs it at most once (owner-requests.js).
+    await queueOwnerRequest(db, { reportId: id, kind: "preview" });
     kickReportsHook();
     res.status(202).json({ requested: true });
   }));
@@ -666,7 +668,9 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
     if (row.status !== "live" || !(await isLive(db, approvalsDeps, row))) {
       return sendError(res, 409, "go_live_needed");
     }
-    await requestRun(db, { reportId: id, kind: "run_now", requestedBy: "owner" });
+    // The request table is bot-writable: the owner's route picks a fresh id, seals the request before it
+    // can be claimed, and the hook runs it at most once (owner-requests.js).
+    await queueOwnerRequest(db, { reportId: id, kind: "run_now" });
     kickReportsHook();
     res.status(202).json({ requested: true });
   }));

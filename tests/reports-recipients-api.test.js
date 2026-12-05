@@ -38,6 +38,7 @@ const MASTER = join(root, "master", "crow.db");
 
 const { default: express } = await import("express");
 const { createDbClient } = await import("../servers/db.js");
+const { sealRunFromRows } = await import("./helpers/report-mail-seal.mjs");
 const { csrfMiddleware } = await import("../servers/gateway/dashboard/shared/csrf.js");
 const { fetchMetadataGate } = await import("../servers/gateway/dashboard/fetch-metadata.js");
 const { reportsApiRouter, REPORTS_API_PREFIX, OWNER_LABEL } = await import(
@@ -501,8 +502,8 @@ async function mintedLink(db, reportId, recipientId, { sendId = "rsd-00000000000
     args: [artifactId],
   });
   await db.execute({
-    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, size, content_hash, made_by)
-          VALUES (?, 1, 'past', '[]', 0, 'hash', 'user')`,
+    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, source_json, size, content_hash, made_by)
+          VALUES (?, 1, 'past', '[]', '{"markdown":"# Weekly listings"}', 0, 'hash', 'user')`,
     args: [artifactId],
   });
   await db.execute({
@@ -510,6 +511,8 @@ async function mintedLink(db, reportId, recipientId, { sendId = "rsd-00000000000
           VALUES (?, 1, ?, ?, 'schedule', '[]', ?)`,
     args: [artifactId, reportId, runId, T0],
   });
+  // The run engine seals the version it wrote before its delivery; this run is fabricated, so seal here.
+  assert.equal(await sealRunFromRows(db, runId, { now: T0 }), true);
   await db.execute({
     sql: `INSERT INTO report_sends
             (id, run_id, report_id, recipient_id, attempt, account_id, status, created_at, updated_at)

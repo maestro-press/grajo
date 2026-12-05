@@ -38,6 +38,7 @@ const { makeStateAccess } = await import("../servers/gateway/reports/blocks/run-
 const { sourcesHash } = await import("../servers/gateway/reports/recipe-hash.js");
 const { approveHost, approveStep, proposeHost, proposeStep } = await import("../servers/gateway/reports/steps.js");
 const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const {
   createReport, getReport, getState, saveRecipe, setState, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
@@ -263,7 +264,7 @@ async function queueRun(db, reportId, { trigger = "manual", requestedBy = "owner
 /** Ask for a preview as a bot and execute it, answering the run's status and its source errors. */
 async function botPreview(db, reportId, deps, over = {}) {
   const runId = await queueRun(db, reportId, { trigger: "preview", requestedBy: BOT });
-  const out = await executeRun(db, runDeps(deps, over), runId);
+  const out = await runWithExpected(db, runDeps(deps, over), runId);
   const row = await getRun(db, runId);
   return { runId, out, sourceErrors: row.blockLog ? row.blockLog.sourceErrors : [] };
 }
@@ -294,7 +295,7 @@ test("bot changes mail_alerts label on a live report and the scheduled run uses 
   const runId = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "empty", artifactVersion: null });
   assert.deepEqual(folders, ["INBOX/Alerts"], "the sealed label, not the one the bot saved");
 });
@@ -313,7 +314,7 @@ test("bot changes http_json url query on a live report and the manual run uses t
 
   const urls = [];
   const runId = await queueRun(db, report.id, { trigger: "manual", requestedBy: "owner" });
-  const out = await executeRun(db, runDeps(deps, fakeFetch(urls)), runId);
+  const out = await runWithExpected(db, runDeps(deps, fakeFetch(urls)), runId);
   assert.deepEqual(out, { status: "ok", artifactVersion: null });
   assert.deepEqual(urls, [FEED_URL], "the sealed query, not the one the bot saved");
 });
@@ -366,7 +367,7 @@ test("an owner's preview of a draft source runs with no approval, because the ow
   await approveHostFor(db, report.id);
   const urls = [];
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
-  const out = await executeRun(db, runDeps(approvalDeps(report), fakeFetch(urls)), runId);
+  const out = await runWithExpected(db, runDeps(approvalDeps(report), fakeFetch(urls)), runId);
   assert.deepEqual(out, { status: "ok", artifactVersion: null });
   assert.deepEqual(urls, [FEED_URL]);
 });
@@ -477,7 +478,7 @@ test("a run whose model was down records the ai_fallback code in its block log",
   await approveGoLive(db, deps, { reportId: report.id, previewRunId: PREVIEW, actor: OWNER });
 
   const runId = await queueRun(db, report.id, { trigger: "manual", requestedBy: "owner" });
-  const out = await executeRun(db, runDeps(deps, {
+  const out = await runWithExpected(db, runDeps(deps, {
     ...fakeFetch([]),
     complete: async () => { throw new Error("model down"); },
   }), runId);
@@ -505,7 +506,7 @@ test("an owner preview of a draft mail_alerts block they wrote reads the report'
 
   const folders = [];
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "empty", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors, []);
   assert.deepEqual(folders, ["INBOX/Alerts"], "the draft's mail block really read the owner's account");
@@ -610,7 +611,7 @@ test("an owner's preview of a bot-authored head reads only approved content, who
   await botSaveRecipe(db, deps, { reportId: report.id, recipe: { blocks: [head] } });
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
   const folders = [];
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors, [waiting("mail")]);
   assert.deepEqual(folders, [], "no mailbox was read for content the owner never put there");
@@ -620,7 +621,7 @@ test("an owner's preview of a bot-authored head reads only approved content, who
   await ownerSaveRecipe(db, deps, { reportId: report.id, recipe: { blocks: [head] }, actor: OWNER });
   const secondRun = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
   const secondFolders = [];
-  const second = await executeRun(db, runDeps(deps, { mail: mailStub(secondFolders) }), secondRun);
+  const second = await runWithExpected(db, runDeps(deps, { mail: mailStub(secondFolders) }), secondRun);
   assert.deepEqual(second, { status: "failed", artifactVersion: null }, "a later owner save is not an approval");
   assert.deepEqual(secondFolders, []);
 
@@ -630,7 +631,7 @@ test("an owner's preview of a bot-authored head reads only approved content, who
   });
   const thirdRun = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
   const thirdFolders = [];
-  const third = await executeRun(db, runDeps(deps, { mail: mailStub(thirdFolders) }), thirdRun);
+  const third = await runWithExpected(db, runDeps(deps, { mail: mailStub(thirdFolders) }), thirdRun);
   assert.deepEqual(third, { status: "empty", artifactVersion: null });
   assert.deepEqual(thirdFolders, ["INBOX/Other"], "the approved label runs");
 });
@@ -669,7 +670,7 @@ test("a label a bot introduced stays gated after the owner saves the whole recip
   assert.equal(saved.restamped, false, "a mail label is a live-set change, not a free one");
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
   const folders = [];
-  const out = await executeRun(db, runDeps(deps, { mail: mailStub(folders) }), runId);
+  const out = await runWithExpected(db, runDeps(deps, { mail: mailStub(folders) }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors, [waiting("mail")]);
   assert.deepEqual(folders, [], "the bot's label is still waiting for the owner's OK");
@@ -840,7 +841,7 @@ test("an owner free change applies with an auto preview, so the next scheduled r
   const runId = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  const out = await executeRun(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), runId);
+  const out = await runWithExpected(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), runId);
   assert.deepEqual(out, { status: "empty", artifactVersion: null },
     "the edited filter keeps nothing, so the run says so");
 });
@@ -868,7 +869,7 @@ test("a bot free change waits for Apply and never re-stamps the seal on its own"
   const firstRun = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  const first = await executeRun(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), firstRun);
+  const first = await runWithExpected(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), firstRun);
   assert.deepEqual(first, { status: "ok", artifactVersion: null });
 
   // One owner tap applies the bot's change, and the next run executes it: nothing passes the filter now.
@@ -877,7 +878,7 @@ test("a bot free change waits for Apply and never re-stamps the seal on its own"
   const secondRun = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0 + 60_000,
   });
-  const out = await executeRun(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), secondRun);
+  const out = await runWithExpected(db, runDeps(deps, fakeFetch([], FEED_ITEMS)), secondRun);
   assert.deepEqual(out, { status: "empty", artifactVersion: null });
   assert.equal(Number((await getReport(db, report.id)).live_rev), saved.rev);
   assert.equal(await isLive(db, deps, await getReport(db, report.id)), true);

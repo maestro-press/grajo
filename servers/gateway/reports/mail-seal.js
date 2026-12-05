@@ -1,33 +1,39 @@
 /**
- * The run's mail seal: what a later "Send to the rest" may mail for one run, under a key no bot holds.
+ * The run's mail seal: what a run said, and which of its waiting rows the owner asked to send, under a
+ * key no bot holds.
  *
- * WHY. A resend (`delivery.js` `deliverPending`) builds its mail from stored rows: the document from
- * `artifact_versions.source_json`, the clickable links from `report_versions.allowed_links_json`, the
- * subject from `reports.title` and the honest line from `report_runs.status` / `error_text`. A contained
- * bot has crow.db read-write, so without a seal it could rewrite any of those and the owner's tap would
- * mail the bot's text and links to the approved recipients from the owner's own account. The recipient
- * and live seals (`seal.js`) say WHO may be mailed and WHAT the report was approved to do; this seal says
- * WHAT THIS RUN SAID.
+ * WHY. A resend (`delivery.js` `deliverPending`), the send door, a public link's mint and the public
+ * page (`links.js`) all used to read a run's facts from crow.db rows: the document
+ * from `artifact_versions.source_json` / `files_json`, the clickable links from
+ * `report_versions.allowed_links_json`, the subject from `reports.title`, the requester from
+ * `report_runs`, the delivery mode from `reports`. A contained bot has crow.db read-write, so without a
+ * seal it could rewrite any of those. The recipient and live seals (`seal.js`) say WHO may be mailed and
+ * WHAT the report was approved to do; this seal says WHAT THIS RUN SAID.
  *
  * THE MECHANISM. Right before its own delivery, the run engine (`run.js`, gateway process only) signs one
  * record per run with a keyed MAC under `<CROW_HOME>/secrets/token-hmac.key`, family `report:mail`
  * (`servers/shared/token-mac.js` `macToken`): an `h1.` value over the canonical JSON of the report id,
- * the run id, the run's trigger and requester, the title the run started with, its final status, its
- * error text and late flag, the artifact version it wrote (`artifactId`, `n`), the sha256 of that
- * version's markdown and the sha256 of the exact `allowed_links_json` text the bridge stored. The record
- * lives in `report_state` under the RESERVED prefix `mail_seal:` (`artifact-bridge.js`
- * `RESERVED_STATE_PREFIXES`, so no recipe block may write it; a direct SQL writer can, but cannot make
- * a MAC verify). The report id and run id are inside the MAC, so a record copied to another run or
- * report never verifies.
+ * the run id, the run's trigger and requester, the title the run started with, the delivery mode and
+ * default comment tier of the VERIFIED live set it ran under, its final status, error text and late
+ * flag, the artifact version it wrote (`artifactId`, `n`), and the sha256 of that version's markdown, of
+ * its exact `files_json` manifest text as the store INSERTED it (handed back by the write itself, never
+ * read back from the row; the blob keys are content hashes, so the manifest pins the bytes the public
+ * page serves) and of its exact `allowed_links_json` text. The record lives in `report_state`
+ * under the RESERVED prefix `mail_seal:` (`artifact-bridge.js` `RESERVED_STATE_PREFIXES`, so no recipe
+ * block may write it; a direct SQL writer can, but cannot make a MAC verify). The report id and run id
+ * are inside the MAC, so a record copied to another run or report never verifies.
  *
- * WHAT A RESEND USES. `verifyRunMail` answers the SEALED title, status, error text and late flag (a
- * report the owner renamed since still resends under the title its recipients already saw), and the
- * document and links read from the sealed version only after their digests match. A version row a bot
- * added for the run is never read: the sealed `(artifactId, n)` is. Any mismatch, a missing record (a
- * run from before this seal existed) or a key that cannot be loaded is a refusal: nothing is mailed.
+ * WHAT A READER USES. `verifyRunMail` answers the SEALED title, mode, tier, status, error text and late
+ * flag, and the document and links read from the sealed version only after every digest matches. A
+ * version row a bot added for the run is never read: the sealed `(artifactId, n)` is. `readSealedRun`
+ * is the MAC-only read the send door takes the requester from. Any mismatch, a missing record (a run from
+ * before this seal existed), an older record version or a key that cannot be loaded is a refusal.
  *
- * The first delivery does not need it: `run.js` hands `deliver` the run's own in-memory result, so the
- * mail a run sends never reads these rows back.
+ * THE OWNER'S TAP. "Send to the rest" (`send-log.js` `createSendToRest`, owner-only) records the rows it
+ * wrote in a second keyed record per run (`send_rest:<runId>`, family `report:rest`), each bound to the
+ * row's id, recipient and attempt. A resend sends a `pending` row only when an unconsumed entry names it
+ * exactly, and consumes that entry first (see THE TAP RECORD below), so a row a bot inserted, changed or
+ * re-inserted under a tapped id is never sent.
  *
  * HOST-ONLY. This module holds the MAC key through token-mac; no bot-reachable file may import it
  * (`tests/bot-seed-import-guard.test.js`).
@@ -36,22 +42,43 @@ import { createHash } from "node:crypto";
 import { macToken, verifyMacValue } from "../../shared/token-mac.js";
 import { ensureReportLinkKey } from "./link-token.js";
 import { canonicalJson } from "./recipe-hash.js";
+import { generationAccepted, planGeneration, settleGeneration } from "../../shared/report-tap-generations.js";
 
 /** The token-mac family (MAC domain) of a run's mail seal. */
 export const REPORT_MAIL_FAMILY = "report:mail";
 
+/** The token-mac family of the owner's "Send to the rest" tap record. */
+export const REPORT_REST_FAMILY = "report:rest";
+
 /** The reserved `report_state` key prefix a run's mail seal lives under. */
 export const MAIL_SEAL_PREFIX = "mail_seal:";
 
-/** The record's own version, inside the MAC. */
-export const MAIL_SEAL_VERSION = 1;
+/** The reserved `report_state` key prefix the owner's tap record lives under. */
+export const SEND_REST_PREFIX = "send_rest:";
+
+/**
+ * The record's own version, inside the MAC. 2 added the live set's mode and tier and the manifest
+ * digest; a version 1 record (written before those) is refused, so such a run is re-run, never guessed.
+ */
+export const MAIL_SEAL_VERSION = 2;
 
 /** The fixed reason a resend row is settled with when the seal does not verify. */
 export const MAIL_SEAL_REFUSED = "content_unverified";
 
+/** The fixed reason a `pending` row no owner tap wrote is settled with. */
+export const NOT_REQUESTED = "not_requested";
+
+/** The most row ids one run's tap record carries (one per recipient per tap; far above any real list). */
+const MAX_TAPPED_ROWS = 5000;
+
 /** The `report_state` key one run's seal lives under. */
 export function mailSealKey(runId) {
   return MAIL_SEAL_PREFIX + String(runId);
+}
+
+/** The `report_state` key one run's tap record lives under. */
+export function sendRestKey(runId) {
+  return SEND_REST_PREFIX + String(runId);
 }
 
 function text(value) {
@@ -62,6 +89,8 @@ function text(value) {
 function sha256Hex(value) {
   return createHash("sha256").update(String(value), "utf8").digest("hex");
 }
+
+const digestOrNull = (value) => (typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null);
 
 /** The sealed fields, in one shape, from whatever the caller handed in. */
 function fieldsOf(input) {
@@ -74,29 +103,54 @@ function fieldsOf(input) {
     trigger: text(input.trigger),
     requestedBy: text(input.requestedBy),
     title: text(input.title),
+    projectId: input.projectId == null || input.projectId === "" ? null : text(input.projectId),
+    deliveryMode: text(input.deliveryMode),
+    commentTierDefault: text(input.commentTierDefault),
     status: text(input.status),
     errorText: text(input.errorText),
     late: input.late === true || Number(input.late) === 1 ? 1 : 0,
     artifactId: hasVersion ? text(input.artifactId) : null,
     n: hasVersion ? n : null,
-    docSha256: typeof input.docSha256 === "string" ? input.docSha256 : null,
-    linksSha256: typeof input.linksSha256 === "string" ? input.linksSha256 : null,
+    docSha256: digestOrNull(input.docSha256),
+    filesSha256: digestOrNull(input.filesSha256),
+    linksSha256: digestOrNull(input.linksSha256),
   };
 }
 
+async function upsertState(db, reportId, key, value, at) {
+  await db.execute({
+    sql: `INSERT INTO report_state (report_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(report_id, key) DO UPDATE SET value_json = excluded.value_json,
+            updated_at = excluded.updated_at`,
+    args: [reportId, key, canonicalJson(value), at],
+  });
+}
+
+async function readState(db, reportId, key) {
+  const { rows } = await db.execute({
+    sql: "SELECT value_json FROM report_state WHERE report_id = ? AND key = ?",
+    args: [text(reportId), key],
+  });
+  if (!rows[0]) return null;
+  const parsed = JSON.parse(text(rows[0].value_json));
+  return parsed != null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+}
+
+const clockOf = (now) => (Number.isFinite(Number(now)) ? Number(now) : Date.now());
+
 /**
  * Sign and store one run's mail seal. Never throws: a seal that cannot be made (a lost key, a write the
- * database refused) leaves the run unsealed, which only means a later resend of it is refused. The run's
- * own delivery does not depend on it.
+ * database refused) leaves the run unsealed, which means the send door, a resend and its public links
+ * refuse it.
  *
- * `markdown` and `allowedLinksJson` are exactly what the bridge wrote for this run's version (the
- * document's markdown, and the `allowed_links_json` text). A version given without them is sealed with
- * null digests, which a resend refuses.
+ * `markdown`, `filesJson` and `allowedLinksJson` are exactly what the bridge wrote for this run's
+ * version. A version given without them is sealed with null digests, which every reader refuses.
  *
  * @param {object} db
  * @param {{reportId: string, runId: string, trigger: string, requestedBy: string, title: string,
- *   status: string, errorText?: string|null, late?: number|boolean, artifactId?: string|null,
- *   n?: number|null, markdown?: string|null, allowedLinksJson?: string|null, now?: number}} input
+ *   deliveryMode?: string, commentTierDefault?: string, status: string, errorText?: string|null,
+ *   late?: number|boolean, artifactId?: string|null, n?: number|null, markdown?: string|null,
+ *   filesJson?: string|null, allowedLinksJson?: string|null, now?: number}} input
  * @returns {Promise<boolean>} whether a seal was stored
  */
 export async function sealRunMail(db, input = {}) {
@@ -104,18 +158,13 @@ export async function sealRunMail(db, input = {}) {
     const fields = fieldsOf({
       ...input,
       docSha256: typeof input.markdown === "string" ? sha256Hex(input.markdown) : null,
+      filesSha256: typeof input.filesJson === "string" ? sha256Hex(input.filesJson) : null,
       linksSha256: typeof input.allowedLinksJson === "string" ? sha256Hex(input.allowedLinksJson) : null,
     });
     if (!fields.reportId || !fields.runId) return false;
     await ensureReportLinkKey(db);
     const mac = macToken(REPORT_MAIL_FAMILY, canonicalJson(fields));
-    const at = Number.isFinite(Number(input.now)) ? Number(input.now) : Date.now();
-    await db.execute({
-      sql: `INSERT INTO report_state (report_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)
-            ON CONFLICT(report_id, key) DO UPDATE SET value_json = excluded.value_json,
-              updated_at = excluded.updated_at`,
-      args: [fields.reportId, mailSealKey(fields.runId), canonicalJson({ ...fields, mac }), at],
-    });
+    await upsertState(db, fields.reportId, mailSealKey(fields.runId), { ...fields, mac }, clockOf(input.now));
     return true;
   } catch {
     return false;
@@ -123,40 +172,62 @@ export async function sealRunMail(db, input = {}) {
 }
 
 /**
- * The verified content one run may be resent with, or a refusal.
+ * The run's sealed record, its MAC verified, WITHOUT reading the version it names: what the send door
+ * takes a run's trigger, requester, mode and title from. Never throws.
  *
- * @param {object} db
- * @param {{reportId: string, runId: string, run: object}} input `run` is the run row as `getRun` maps it
- * @returns {Promise<{ok: true, title: string, status: string, errorText: string, late: number,
- *   artifactId: string|null, pinned: number|null, document: {markdown: string}|null,
- *   allowedLinks: string[]} | {ok: false, reason: string}>}
+ * @returns {Promise<{ok: true, fields: object} | {ok: false, reason: string}>}
  */
-export async function verifyRunMail(db, { reportId, runId, run } = {}) {
+export async function readSealedRun(db, { reportId, runId } = {}) {
   const refuse = (reason) => ({ ok: false, reason });
   try {
-    const { rows } = await db.execute({
-      sql: "SELECT value_json FROM report_state WHERE report_id = ? AND key = ?",
-      args: [text(reportId), mailSealKey(runId)],
-    });
-    if (!rows[0]) return refuse("unsealed");
-    const record = JSON.parse(text(rows[0].value_json));
-    if (record == null || typeof record !== "object" || Array.isArray(record)) return refuse("unsealed");
+    const record = await readState(db, reportId, mailSealKey(runId));
+    if (!record) return refuse("unsealed");
+    if (record.v !== MAIL_SEAL_VERSION) return refuse("unsealed");
     const fields = fieldsOf(record);
     // The ids the caller asked about are what is checked, never the ones the record names.
     if (fields.reportId !== text(reportId) || fields.runId !== text(runId)) return refuse("seal_mismatch");
-    if (record.v !== MAIL_SEAL_VERSION) return refuse("seal_mismatch");
     const verdict = verifyMacValue(REPORT_MAIL_FAMILY, canonicalJson(fields), record.mac);
     if (!verdict.ok) return refuse("seal_mismatch");
+    // A version and its digests come together or not at all.
+    const digests = [fields.docSha256, fields.filesSha256, fields.linksSha256];
+    if (fields.n == null && digests.some((d) => d != null)) return refuse("seal_mismatch");
+    if (fields.n != null && digests.some((d) => d == null)) return refuse("version_unsealed");
+    return { ok: true, fields };
+  } catch {
+    return refuse("unreadable");
+  }
+}
 
+/**
+ * The verified content one run may be resent (or shown) with, or a refusal.
+ *
+ * @param {object} db
+ * @param {{reportId: string, runId: string, run?: object, matchRun?: boolean}} input `run` is the run row
+ *   as `getRun` maps it (or the run's in-memory object): its trigger and requester must still say what
+ *   was sealed. `matchRun: false` skips that comparison for a caller whose question is only WHICH
+ *   version the run sealed (a link mint): the MAC already binds the requester to the record.
+ * @returns {Promise<{ok: true, title: string, deliveryMode: string, commentTierDefault: string,
+ *   status: string, errorText: string, late: number, trigger: string, requestedBy: string,
+ *   artifactId: string|null, pinned: number|null, document: {markdown: string}|null,
+ *   allowedLinks: string[]} | {ok: false, reason: string}>}
+ */
+export async function verifyRunMail(db, { reportId, runId, run, matchRun = true } = {}) {
+  const refuse = (reason) => ({ ok: false, reason });
+  const sealed = await readSealedRun(db, { reportId, runId });
+  if (!sealed.ok) return sealed;
+  const { fields } = sealed;
+  try {
     // The run row the send door reads must still say what was sealed: who asked and why.
     const trigger = text(run == null ? "" : run.trigger);
     const requestedBy = text(run == null ? "" : (run.requestedBy ?? run.requested_by));
-    if (trigger !== fields.trigger || requestedBy !== fields.requestedBy) return refuse("run_changed");
+    if (matchRun !== false && (trigger !== fields.trigger || requestedBy !== fields.requestedBy)) {
+      return refuse("run_changed");
+    }
 
     let document = null;
     let allowedLinks = [];
+    let verifiedFiles = null;
     if (fields.n != null) {
-      if (fields.docSha256 == null || fields.linksSha256 == null) return refuse("version_unsealed");
       const mapped = (await db.execute({
         sql: `SELECT allowed_links_json FROM report_versions
                WHERE artifact_id = ? AND n = ? AND report_id = ? AND "trigger" <> 'preview'`,
@@ -169,28 +240,336 @@ export async function verifyRunMail(db, { reportId, runId, run } = {}) {
       if (!Array.isArray(parsedLinks)) return refuse("links_changed");
       allowedLinks = parsedLinks.filter((url) => typeof url === "string");
       const stored = (await db.execute({
-        sql: "SELECT source_json FROM artifact_versions WHERE artifact_id = ? AND n = ?",
+        sql: "SELECT source_json, files_json FROM artifact_versions WHERE artifact_id = ? AND n = ?",
         args: [fields.artifactId, fields.n],
       })).rows[0];
-      const source = stored == null ? null : JSON.parse(text(stored.source_json) || "null");
+      if (!stored) return refuse("version_changed");
+      const filesJson = text(stored.files_json);
+      if (sha256Hex(filesJson) !== fields.filesSha256) return refuse("files_changed");
+      const source = JSON.parse(text(stored.source_json) || "null");
       const markdown = source != null && typeof source === "object" && typeof source.markdown === "string"
         ? source.markdown
         : null;
       if (markdown == null || sha256Hex(markdown) !== fields.docSha256) return refuse("document_changed");
       document = { markdown };
+      verifiedFiles = filesJson;
     }
     return {
       ok: true,
       title: fields.title,
+      projectId: fields.projectId,
+      deliveryMode: fields.deliveryMode,
+      commentTierDefault: fields.commentTierDefault,
       status: fields.status,
       errorText: fields.errorText,
       late: fields.late,
+      trigger: fields.trigger,
+      requestedBy: fields.requestedBy,
       artifactId: fields.artifactId,
       pinned: fields.n,
       document,
       allowedLinks,
+      // The exact manifest text whose digest matched: a reader renders from THIS, never a re-read.
+      filesJson: verifiedFiles,
     };
   } catch {
     return refuse("unreadable");
+  }
+}
+
+/* ------------------------------------------------------------------ the owner's tap */
+
+/**
+ * THE TAP RECORD (`send_rest:<runId>`, family `report:rest`): one entry per `report_sends` row an owner
+ * "Send to the rest" tap wrote, BOUND to that row's id, `recipient_id` and `attempt`, with a `consumed`
+ * flag a resend sets (under the MAC) before it acts on the row. So a bot cannot get a row sent by
+ * inserting one (no entry), by changing a tapped row's recipient or attempt (the entry says otherwise),
+ * or by re-inserting a row it deleted under a tapped id (the entry is consumed).
+ *
+ * ROLLBACK: the record carries a GENERATION inside its MAC, counted outside crow.db in
+ * `<CROW_HOME>/secrets/report-tap-generations.json` (`servers/shared/report-tap-generations.js`). Every
+ * write plans the next generation in that file first, writes the record under a compare-and-swap on its
+ * stored text, then settles the file; a record whose generation is not the accepted one (a saved older
+ * record put back after a consume) is refused. Writes are serialized in this process (`tapLock`), and the
+ * CAS keeps a write from landing over a record it did not read. Record version 1 (bare ids) and 2 (no
+ * generation) are not accepted: their rows are refused, and the owner taps again.
+ */
+const TAP_RECORD_VERSION = 3;
+const TAP_CAS_TRIES = 8;
+
+let tapChain = Promise.resolve();
+/** One tap-record write at a time in this process. */
+function tapLock(fn) {
+  const run = tapChain.then(fn, fn);
+  tapChain = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+function entryOf(raw) {
+  if (raw == null || typeof raw !== "object") return null;
+  const id = text(raw.id);
+  const recipientId = text(raw.recipientId);
+  const attempt = Number(raw.attempt);
+  if (!id || !recipientId || !Number.isInteger(attempt) || attempt < 1) return null;
+  return { id, recipientId, attempt, consumed: raw.consumed === 1 || raw.consumed === true ? 1 : 0 };
+}
+
+function tapFields(reportId, runId, gen, entries) {
+  const byId = new Map();
+  for (const raw of entries) {
+    const entry = entryOf(raw);
+    if (!entry) continue;
+    const prior = byId.get(entry.id);
+    // An id is never reused for another recipient or attempt, and a consumed mark never comes off.
+    if (prior && (prior.recipientId !== entry.recipientId || prior.attempt !== entry.attempt)) continue;
+    byId.set(entry.id, { ...entry, consumed: prior && prior.consumed ? 1 : entry.consumed });
+  }
+  const list = [...byId.values()].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  return {
+    v: TAP_RECORD_VERSION, reportId: text(reportId), runId: text(runId), gen: Number(gen),
+    entries: list.slice(-MAX_TAPPED_ROWS),
+  };
+}
+
+/** The verified tap record's entries and the exact stored text (the CAS token), or empty. */
+async function readTapRecord(db, reportId, runId, genOpts) {
+  const { rows } = await db.execute({
+    sql: "SELECT value_json FROM report_state WHERE report_id = ? AND key = ?",
+    args: [text(reportId), sendRestKey(runId)],
+  });
+  if (!rows[0]) return { entries: new Map(), stored: null };
+  const stored = text(rows[0].value_json);
+  const none = { entries: new Map(), stored };
+  const record = JSON.parse(stored);
+  if (record == null || typeof record !== "object" || record.v !== TAP_RECORD_VERSION || !Array.isArray(record.entries)) {
+    return none;
+  }
+  const fields = tapFields(reportId, runId, record.gen, record.entries);
+  if (record.reportId !== fields.reportId || record.runId !== fields.runId) return none;
+  if (fields.entries.length !== record.entries.length) return none;
+  if (!verifyMacValue(REPORT_REST_FAMILY, canonicalJson(fields), record.mac).ok) return none;
+  // The generation must be the one the owner-side file accepted: an older signed record is a rollback.
+  if (!generationAccepted(`${fields.reportId}:${fields.runId}`, fields.gen, genOpts)) return none;
+  return { entries: new Map(fields.entries.map((e) => [e.id, e])), stored };
+}
+
+/**
+ * The owner's tapped entries for one run, verified, keyed by row id (`{id, recipientId, attempt,
+ * consumed}`), or an empty map (no record, one that does not verify or is behind its generation, a key
+ * that cannot be loaded). Never throws.
+ *
+ * @returns {Promise<Map<string, {id: string, recipientId: string, attempt: number, consumed: number}>>}
+ */
+export async function tappedRowIds(db, { reportId, runId, genOpts } = {}) {
+  try {
+    return (await readTapRecord(db, reportId, runId, genOpts)).entries;
+  } catch {
+    return new Map();
+  }
+}
+
+/** Is this `pending` row exactly the one a tap entry names, and not consumed? */
+export function tapEntryMatches(entry, row) {
+  if (!entry || entry.consumed) return false;
+  return text(row?.recipient_id ?? row?.recipientId) === entry.recipientId && Number(row?.attempt) === entry.attempt;
+}
+
+/**
+ * Change the run's tap record: `mutate(entries)` gets the verified entries (an unverifiable record counts
+ * as none) and returns the entries to store, or throws to abandon. Serialized in this process, written
+ * at a freshly planned generation under a compare-and-swap. Throws on a key, file or write problem, or
+ * when the CAS keeps losing.
+ */
+function updateTapRecord(db, { reportId, runId, now, genOpts }, mutate) {
+  return tapLock(async () => {
+    if (!text(reportId) || !text(runId)) throw new Error("bad_input");
+    await ensureReportLinkKey(db);
+    for (let i = 0; i < TAP_CAS_TRIES; i += 1) {
+      const { entries, stored } = await readTapRecord(db, reportId, runId, genOpts);
+      const nextEntries = mutate([...entries.values()]);
+      const genKey = `${text(reportId)}:${text(runId)}`;
+      const gen = await planGeneration(genKey, genOpts);
+      let landed = false;
+      try {
+        const fields = tapFields(reportId, runId, gen, nextEntries);
+        const mac = macToken(REPORT_REST_FAMILY, canonicalJson(fields));
+        const value = canonicalJson({ ...fields, mac });
+        const at = clockOf(now);
+        const result = stored == null
+          ? await db.execute({
+            sql: `INSERT OR IGNORE INTO report_state (report_id, key, value_json, updated_at) VALUES (?, ?, ?, ?)`,
+            args: [fields.reportId, sendRestKey(fields.runId), value, at],
+          })
+          : await db.execute({
+            sql: `UPDATE report_state SET value_json = ?, updated_at = ?
+                   WHERE report_id = ? AND key = ? AND value_json = ?`,
+            args: [value, at, fields.reportId, sendRestKey(fields.runId), stored],
+          });
+        landed = Number(result?.rowsAffected ?? 0) === 1;
+      } finally {
+        await settleGeneration(genKey, gen, landed, genOpts);
+      }
+      if (landed) return;
+    }
+    throw new Error("tap_record_busy");
+  });
+}
+
+/**
+ * Add the rows one owner tap wrote to the run's tap record. Called only from the owner's own path
+ * (`createSendToRest`). Throws on a key or write problem, so the tap can say it did not land.
+ *
+ * @param {object} db
+ * @param {{reportId: string, runId: string, rows: {id: string, recipientId: string, attempt: number}[],
+ *   now?: number}} input
+ */
+export async function recordSendToRest(db, { reportId, runId, rows = [], now, genOpts } = {}) {
+  const added = rows.map((r) => ({ id: text(r.id), recipientId: text(r.recipientId), attempt: Number(r.attempt), consumed: 0 }));
+  await updateTapRecord(db, { reportId, runId, now, genOpts }, (entries) => [...entries, ...added]);
+}
+
+/**
+ * Mark one tapped row consumed, under the MAC, BEFORE a resend acts on it: a row a bot later re-inserts
+ * under this id is refused. Succeeds only for an entry that is there and not yet consumed in the record
+ * as it stands NOW, so of two concurrent passes exactly one acts on the row. Answers false (and the row
+ * must not be sent) otherwise. Never throws.
+ */
+export async function consumeTapEntry(db, { reportId, runId, rowId, now, genOpts } = {}) {
+  return (await consumeTapEntryDetailed(db, { reportId, runId, rowId, now, genOpts })).ok;
+}
+
+/**
+ * The same, saying why it did not: `{ok: true}`, `{ok: false, fault: false}` for an entry that is missing
+ * or already used (a refusal), or `{ok: false, fault: true}` when the record could not be written (the
+ * caller backs off before trying again). Never throws.
+ */
+export async function consumeTapEntryDetailed(db, { reportId, runId, rowId, now, genOpts } = {}) {
+  const id = text(rowId);
+  try {
+    await updateTapRecord(db, { reportId, runId, now, genOpts }, (entries) => {
+      const entry = entries.find((e) => e.id === id);
+      if (!entry || entry.consumed) throw Object.assign(new Error("not_consumable"), { refusal: true });
+      return entries.map((e) => (e.id === id ? { ...e, consumed: 1 } : e));
+    });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, fault: !(err && err.refusal === true) };
+  }
+}
+
+/* ------------------------------------------------------------------ the link token's binding */
+
+/** The token-mac family of a public link token's binding. */
+export const REPORT_LINK_BIND_FAMILY = "report:linkbind";
+
+/** The reserved `report_state` key prefix a link token's binding lives under. */
+export const LINK_BIND_PREFIX = "link_bind:";
+
+function bindingFields(input) {
+  return {
+    v: 1,
+    tokenId: text(input.tokenId),
+    reportId: text(input.reportId),
+    recipientId: text(input.recipientId),
+    runId: text(input.runId),
+    sendId: text(input.sendId),
+    artifactId: text(input.artifactId),
+    versionN: Number(input.versionN),
+    scope: text(input.scope),
+    approvalNonce: text(input.approvalNonce),
+  };
+}
+
+/**
+ * Sign one public link token's whole binding at mint: which report, recipient, run, send and version it
+ * opens, its stored scope and the approval it was minted under. Throws on a key or write problem (the
+ * caller then revokes the token).
+ */
+export async function sealLinkBinding(db, input, { now } = {}) {
+  const fields = bindingFields(input);
+  if (!fields.tokenId || !fields.reportId) throw new Error("bad_input");
+  await ensureReportLinkKey(db);
+  const mac = macToken(REPORT_LINK_BIND_FAMILY, canonicalJson(fields));
+  await upsertState(db, fields.reportId, LINK_BIND_PREFIX + fields.tokenId, { ...fields, mac }, clockOf(now));
+}
+
+/**
+ * Does the token row still say exactly what was signed at mint? `missing` (a token minted before the
+ * binding existed), `mismatch` (a row repointed at another run, version, send or recipient) or `ok`.
+ * Never throws (`mismatch` on any fault).
+ *
+ * @returns {Promise<"ok"|"missing"|"mismatch">}
+ */
+export async function verifyLinkBinding(db, row) {
+  try {
+    const fields = bindingFields(row);
+    const record = await readState(db, fields.reportId, LINK_BIND_PREFIX + fields.tokenId);
+    if (!record) return "missing";
+    if (!verifyMacValue(REPORT_LINK_BIND_FAMILY, canonicalJson(fields), record.mac).ok) return "mismatch";
+    return "ok";
+  } catch {
+    return "mismatch";
+  }
+}
+
+/* ------------------------------------------------------------------ the owner's run request */
+
+/** The token-mac family of an owner's run request (Run now, Preview from the dashboard). */
+export const REPORT_REQUEST_FAMILY = "report:request";
+
+/** The reserved `report_state` key prefix an owner's run request seal lives under. */
+export const RUN_REQUEST_PREFIX = "run_request:";
+
+const EPOCH_RE = /^[0-9a-f]{64}$/;
+const NONCE_RE = /^[0-9a-f]{32}$/;
+
+function requestFields(request, { epoch, nonce, issuedAt }) {
+  return {
+    v: 2,
+    epoch: text(epoch),
+    nonce: text(nonce),
+    issuedAt: Number(issuedAt),
+    id: Number(request.id),
+    reportId: text(request.reportId),
+    kind: text(request.kind),
+    requestedBy: text(request.requestedBy),
+  };
+}
+
+/**
+ * Sign an owner's run request right after the owner's own route inserted it: `report_run_requests` is
+ * bot-writable, so a request that says `owner` counts only with this seal. The MAC covers the marks file's
+ * `epoch`, a random 128-bit `nonce` (what makes the request once-only) and its `issuedAt` (what bounds how
+ * long it may be used). Throws on a key or write problem.
+ */
+export async function sealRunRequest(db, request, { now, epoch, nonce, issuedAt } = {}) {
+  const fields = requestFields(request, { epoch, nonce, issuedAt });
+  if (!Number.isInteger(fields.id) || !fields.reportId || !EPOCH_RE.test(fields.epoch)
+    || !NONCE_RE.test(fields.nonce) || !Number.isSafeInteger(fields.issuedAt) || fields.issuedAt < 0) {
+    throw new Error("bad_input");
+  }
+  await ensureReportLinkKey(db);
+  const mac = macToken(REPORT_REQUEST_FAMILY, canonicalJson(fields));
+  await upsertState(db, fields.reportId, RUN_REQUEST_PREFIX + fields.id, { ...fields, mac }, clockOf(now));
+}
+
+/**
+ * Does this claimed request carry the owner's seal under the CURRENT marks file's epoch? Answers
+ * `{nonce, issuedAt}` from the verified seal, or null. Never throws.
+ */
+export async function verifyRunRequest(db, request, { epoch } = {}) {
+  try {
+    if (!EPOCH_RE.test(text(epoch))) return null;
+    const id = Number(request?.id);
+    const reportId = text(request?.reportId);
+    if (!Number.isInteger(id) || !reportId) return null;
+    const record = await readState(db, reportId, RUN_REQUEST_PREFIX + id);
+    if (!record || typeof record !== "object") return null;
+    const fields = requestFields(request, { epoch, nonce: record.nonce, issuedAt: record.issuedAt });
+    if (!NONCE_RE.test(fields.nonce) || !Number.isSafeInteger(fields.issuedAt)) return null;
+    if (!verifyMacValue(REPORT_REQUEST_FAMILY, canonicalJson(fields), record.mac).ok) return null;
+    return { nonce: fields.nonce, issuedAt: fields.issuedAt };
+  } catch {
+    return null;
   }
 }

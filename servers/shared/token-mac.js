@@ -141,6 +141,13 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // record of what one run said (title, status, version, document and links digests), stored in
   // `report_state`, so a resend never mails a row a bot rewrote. A document MAC, not a verifier.
   "report:mail",
+  // The owner's "Send to the rest" tap record for one run (same module): the row ids that tap wrote, so
+  // a `pending` row a bot inserted is never sent by a resend.
+  "report:rest",
+  // A public report link token's whole binding (run, version, send, recipient), signed at mint.
+  "report:linkbind",
+  // An owner's run request (Run now / Preview), signed by the owner's own route at insert.
+  "report:request",
   // §1d — bot DEFINITIONS (`pi_bot_defs`): one MAC per row over the canonical form of
   // (bot_id, enabled, project_id, definition, generation), so a contained bot that can write
   // crow.db cannot raise its own policy (`tools.crow_mcp`, `permission_policy`, `write_paths`,

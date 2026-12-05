@@ -72,6 +72,7 @@ import { claimEmailSlot, dayInTz, getCaps, getUsage } from "../reports/caps.js";
 import { isLive, verifyRecipient } from "../reports/approvals.js";
 import { getReport } from "../reports/store.js";
 import { getRun } from "../reports/run.js";
+import { readSealedRun } from "../reports/mail-seal.js";
 import { gatewayRunId } from "../run-id.js";
 import { getSecretValues } from "../../shared/secret-values.js";
 import { redactSecrets } from "../../shared/redact-secrets.js";
@@ -351,8 +352,13 @@ export async function sendReportMail(db, deps, input) {
     return { status: "refused", reason: "not_live" };
   }
   const run = await d.getRun(db, send.run_id);
-  const trigger = text(run?.trigger) || text(run?.kind);
-  const ownerManual = trigger === "manual" && text(run?.requestedBy) === "owner";
+  // WHO ASKED FOR THE RUN comes from the run's MAIL SEAL (reports/mail-seal.js), which the run engine
+  // signs from its own memory right before its delivery: `report_runs.trigger` / `requested_by` are rows
+  // a contained bot can rewrite while the run is working (a bot's manual run relabelled as the owner's).
+  // A run with no seal that verifies is no run this door mails.
+  const sealedRun = await readSealedRun(db, { reportId: send.report_id, runId: send.run_id });
+  const trigger = sealedRun.ok ? sealedRun.fields.trigger : "";
+  const ownerManual = trigger === "manual" && sealedRun.ok && sealedRun.fields.requestedBy === "owner";
   if (!run || run.reportId !== report.id || (trigger !== "schedule" && !ownerManual)) {
     await refuseRow(db, send.id, "not_live", now);
     return { status: "refused", reason: "not_live" };

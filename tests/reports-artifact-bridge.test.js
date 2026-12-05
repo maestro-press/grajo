@@ -36,6 +36,7 @@ const { approveGoLive, pauseReport, updateSettings, verifyLive } = await import(
 const { createReport, getReport, getState, saveRecipe, setState, updateReportColumns } = await import(
   "../servers/gateway/reports/store.js");
 const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 
 const bundleStore = await bundleImport("store.js");
 const { initArtifactsTables } = await bundleImport("init-tables.js");
@@ -511,7 +512,7 @@ test("makeWriteVersion works end to end: the run row keeps the version, and a pr
   const { runId } = await startRun(db, deps, {
     reportId: report.id, trigger: "manual", requestedBy: "owner",
   });
-  const manual = await executeRun(db, deps, runId);
+  const manual = await runWithExpected(db, deps, runId);
   assert.equal(manual.status, "ok");
   assert.equal(manual.artifactVersion, 2);
 
@@ -526,7 +527,7 @@ test("makeWriteVersion works end to end: the run row keeps the version, and a pr
   const preview = await startRun(db, deps, {
     reportId: report.id, trigger: "preview", requestedBy: "owner",
   });
-  const previewOut = await executeRun(db, deps, preview.runId);
+  const previewOut = await runWithExpected(db, deps, preview.runId);
   assert.equal(previewOut.status, "ok");
   const previewState = await getState(db, report.id, "preview_artifact_id");
   assert.match(previewState.artifactId, /^art_/);

@@ -23,6 +23,7 @@ const REPO = new URL("..", import.meta.url).pathname;
 const MASTER = join(root, "master", "crow.db");
 
 const { createDbClient } = await import("../servers/db.js");
+const { sealRunFromRows } = await import("./helpers/report-mail-seal.mjs");
 const {
   approveGoLive, approveRecipient, proposeRecipient, updateSettings,
 } = await import("../servers/gateway/reports/approvals.js");
@@ -143,6 +144,8 @@ async function world({ title = "Weekly listings" } = {}) {
   const { runId } = await startRun(db, { now: () => T0 }, {
     reportId: id, trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
+  // The engine seals each run before its delivery; the send door takes who asked for it from that seal.
+  await sealRunFromRows(db, runId, { now: T0 });
   return { db, reportId: id, account, recipient, runId, scheduleId };
 }
 

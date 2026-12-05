@@ -44,6 +44,8 @@ const {
   createReport, getReport, saveRecipe, updateReportColumns,
 } = await import("../servers/gateway/reports/store.js");
 const { approvalSeal, newApprovalNonce } = await import("../servers/gateway/reports/seal.js");
+const { sealRunFromRows, setOwnerPublicOrigin } = await import("./helpers/report-mail-seal.mjs");
+const { resetReportsLinkFileWarnings } = await import("../servers/shared/reports-link-files.js");
 
 const PROJECT = 7;
 const BASE = "https://crow.example.ts.net";
@@ -87,6 +89,7 @@ async function freshDb() {
   copyFileSync(MASTER, crow);
   const db = createDbClient(crow);
   open.push(db);
+  setOwnerPublicOrigin(null);
   // The artifacts tables are bundle-owned, so init-db does not make them: a version hold needs them.
   await initArtifactsTables(db);
   return db;
@@ -147,17 +150,19 @@ async function addRun(db, { id, reportId, trigger = "manual" }) {
           VALUES (?, ?, ?, 'owner', 'ok', ?)`,
     args: [id, reportId, trigger, T0],
   });
+  // The run engine seals every run right before its delivery; these runs are fabricated, so seal here.
+  if (trigger !== "preview") await sealRunFromRows(db, id, { now: T0 });
 }
 
 /** The artifact, its version and the run-to-version map row, which is what a token pins. */
-async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigger = "schedule" }) {
+async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigger = "schedule", seal = true }) {
   await db.execute({
     sql: "INSERT OR IGNORE INTO artifacts (id, title, type) VALUES (?, 'Weekly listings', 'document')",
     args: [artifactId],
   });
   await db.execute({
-    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, size, content_hash, made_by)
-          VALUES (?, ?, 'past', '[]', 0, 'abc', 'user')`,
+    sql: `INSERT INTO artifact_versions (artifact_id, n, state, files_json, source_json, size, content_hash, made_by)
+          VALUES (?, ?, 'past', '[]', '{"markdown":"# Weekly listings"}', 0, 'abc', 'user')`,
     args: [artifactId, n],
   });
   await db.execute({
@@ -165,6 +170,9 @@ async function addVersion(db, { artifactId = ARTIFACT, n, reportId, runId, trigg
           VALUES (?, ?, ?, ?, ?, '[]', ?)`,
     args: [artifactId, n, reportId, runId, trigger, T0],
   });
+  // Re-seal the run with the version it wrote (a run that exists; a preview run is never sealed).
+  const run = (await db.execute({ sql: `SELECT "trigger" FROM report_runs WHERE id = ?`, args: [runId] })).rows[0];
+  if (seal && run && run.trigger !== "preview" && trigger !== "preview") await sealRunFromRows(db, runId, { now: T0 });
 }
 
 async function addSend(db, { id, runId, reportId, recipientId, status = "sent" }) {
@@ -176,11 +184,10 @@ async function addSend(db, { id, runId, reportId, recipientId, status = "sent" }
   });
 }
 
+/** The owner's public origin (an owner file now; `db` is kept so the call sites read as before). */
 async function setOrigin(db, value) {
-  await db.execute({
-    sql: "INSERT OR REPLACE INTO dashboard_settings (key, value) VALUES (?, ?)",
-    args: [REPORTS_PUBLIC_ORIGIN_KEY, value],
-  });
+  void db;
+  setOwnerPublicOrigin(value);
 }
 
 async function tokenRows(db) {
@@ -388,7 +395,9 @@ test("with no base URL there is no link at all: never a relative path in an emai
       run: runRow(),
       baseUrl: "",
     });
-    assert.equal(link, null, "a mail client cannot open a path, so there is no link to mail");
+    // No path and no guess: the mail goes with the fixed "open it in your dashboard" line instead.
+    assert.deepEqual(link, { kind: "dashboard", url: null, unset: true, fault: "missing" },
+      "a mail client cannot open a path, so there is no link to mail");
     assert.equal(isAbsoluteHttpUrl("/dashboard/x"), false, "a path is still not a URL delivery may mail");
   } finally {
     if (saved !== undefined) process.env.CROW_GATEWAY_URL = saved;
@@ -396,22 +405,27 @@ test("with no base URL there is no link at all: never a relative path in an emai
   }
 });
 
-test("the base URL is the caller's, else this instance's own address, with trailing slashes trimmed", async () => {
+test("the base URL is the caller's, else CROW_DASHBOARD_URL, never CROW_GATEWAY_URL, with trailing slashes trimmed", async () => {
   const db = await freshDb();
   await addProject(db);
   const saved = process.env.CROW_GATEWAY_URL;
+  const savedDashboard = process.env.CROW_DASHBOARD_URL;
   try {
     process.env.CROW_GATEWAY_URL = "https://crow.example.ts.net///";
+    delete process.env.CROW_DASHBOARD_URL;
     assert.equal(baseUrlOf(null), "https://crow.example.ts.net");
-    const link = await linkFor(db, {
-      report: reportRow(), recipient: recipientRow(), run: runRow(), baseUrl: null,
-    });
-    assert.ok(link.url.startsWith("https://crow.example.ts.net/dashboard/project/"), link.url);
+    const ask = () => linkFor(db, { report: reportRow(), recipient: recipientRow(), run: runRow(), baseUrl: null });
+    assert.deepEqual(await ask(), { kind: "dashboard", url: null, unset: true, fault: "missing" },
+      "the gateway URL (the public origin on a Funnel install) is never a report mail's dashboard base");
+    process.env.CROW_DASHBOARD_URL = "https://crow.example.ts.net:8444///";
+    assert.ok((await ask()).url.startsWith("https://crow.example.ts.net:8444/dashboard/project/"));
     assert.equal(baseUrlOf("http://127.0.0.1:8080/"), "http://127.0.0.1:8080");
-    assert.equal(baseUrlOf(undefined), "https://crow.example.ts.net", "the instance's own address is the fallback");
+    assert.equal(baseUrlOf(undefined), "https://crow.example.ts.net", "baseUrlOf keeps its own fallback");
   } finally {
     if (saved === undefined) delete process.env.CROW_GATEWAY_URL;
     else process.env.CROW_GATEWAY_URL = saved;
+    if (savedDashboard === undefined) delete process.env.CROW_DASHBOARD_URL;
+    else process.env.CROW_DASHBOARD_URL = savedDashboard;
   }
 });
 
@@ -500,7 +514,8 @@ test("a token opens exactly its own version", async () => {
 
   // The version is STORED on the token row, never re-derived from its run: a later version the same run
   // maps to (written by hand here) cannot move a page that is already in somebody's inbox.
-  await addVersion(w.db, { n: 3, reportId: w.report.id, runId: RUN_A });
+  // `seal: false`: a row written by hand is not the engine's write, so the run's seal still names 1.
+  await addVersion(w.db, { n: 3, reportId: w.report.id, runId: RUN_A, seal: false });
   const stored = await resolveLinkToken(w.db, linksDeps(), first.token);
   assert.equal(stored.status, "ok", "the link still opens after its run gained a newer version");
   assert.equal(stored.token.versionN, 1, "and it opens the version the mint stored, not the newest");
@@ -824,9 +839,9 @@ test("publicOriginOf accepts only a clean https origin", async () => {
   }
   await setOrigin(db, ORIGIN);
   assert.equal(await publicOriginOf(db), ORIGIN, "a bare https origin");
-  await setOrigin(db, `${ORIGIN}/`);
-  assert.equal(await publicOriginOf(db), ORIGIN, "a trailing slash is the same origin");
+  // The owner file holds the EXACT origin the owner CLI writes: a trailing slash is refused, not trimmed.
   for (const bad of [
+    `${ORIGIN}/`,
     "http://reports.example.com",
     `${ORIGIN}/r`,
     `${ORIGIN}/?a=1`,
@@ -835,6 +850,7 @@ test("publicOriginOf accepts only a clean https origin", async () => {
     "ftp://reports.example.com",
     "javascript:alert(1)",
   ]) {
+    resetReportsLinkFileWarnings();
     await setOrigin(db, bad);
     assert.equal(await publicOriginOf(db), null, bad);
   }

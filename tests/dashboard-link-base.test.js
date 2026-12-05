@@ -4,11 +4,13 @@
 // can touch a real Crow data dir), real project/report/recipient rows, real `crow_instances` rows keyed
 // by a staged instance id, and — for the two sender tests — a stubbed `globalThis.fetch`, so no mail or
 // push leaves this file. The run-view test mounts the REAL dashboard router over its own scratch data
-// dir and asks it for the link's own path, with and without an owner session.
+// dir and asks it for the link's own path, with and without an owner session. A report link's base is set
+// the one way an owner sets it — the owner file `<CROW_HOME>/secrets/reports-dashboard-base.json` (or
+// `CROW_DASHBOARD_URL`) — never a `crow_instances` row, which a contained bot can write.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { actAsServe, serveHeaders } from "./fixtures/serve-peer.mjs";
@@ -103,6 +105,32 @@ async function withEnv(patch, fn) {
     }
   }
 }
+
+const SECRETS = join(process.env.CROW_HOME, "secrets");
+
+/**
+ * The owner's dashboard link base, set the only way a report mail may learn it: the owner file
+ * `<CROW_HOME>/secrets/reports-dashboard-base.json` (`scripts/cli/reports-dashboard-base.mjs`), written
+ * the way that CLI writes it (0700 dir, 0600 file). NEVER a `crow_instances` row: a contained bot can
+ * write those, which is the whole point of the file.
+ */
+function setOwnerDashboardBase(base = DASH) {
+  mkdirSync(SECRETS, { recursive: true, mode: 0o700 });
+  chmodSync(SECRETS, 0o700);
+  const path = join(SECRETS, "reports-dashboard-base.json");
+  rmSync(path, { force: true });
+  writeFileSync(path, JSON.stringify({ base }), { mode: 0o600 });
+  chmodSync(path, 0o600);
+  return path;
+}
+
+/** Back to "this instance has no owner dashboard base at all". */
+function clearOwnerDashboardBase() {
+  rmSync(join(SECRETS, "reports-dashboard-base.json"), { force: true });
+}
+
+/** A `crow_instances` row with an address no report mail may ever be built on (a bot can write it). */
+const OWN_ROW_DECOY = "https://own-row.example.net:9999";
 
 /** One `crow_instances` row keyed by `id`, with whatever address the test wants it to advertise. */
 async function addInstanceRow(db, id, gatewayUrl) {
@@ -312,14 +340,30 @@ test("the click base takes NTFY_CLICK_BASE_URL first, trimmed, else the dashboar
 
 /* ---------------------------------------------------------------- the report link */
 
-test("with no base at all linkFor answers null: never a relative path in an email", async () => {
+test("with no base at all linkFor answers a null url, never a relative path, even with an own row", async () => {
   const db = await freshDb();
   await addProject(db);
+  // An own `crow_instances` row IS present, advertising a plausible address: a contained bot can write
+  // that row, so report mail never reads it for a base and the answer stays "no URL" rather than it.
+  await addOwnRow(db, DASH);
+  clearOwnerDashboardBase();
   await withEnv({}, async () => {
     const link = await linkFor(db, {
       report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: "",
     });
-    assert.equal(link, null);
+    assert.equal(link.kind, "dashboard");
+    assert.equal(link.url, null, "no URL at all: never the run-view path on its own");
+    assert.equal(link.unset, true, "delivery reads this as `mail the fixed line, no link`");
+    assert.equal(JSON.stringify(link).includes(`/dashboard/project/${SLUG}`), false,
+      "the path is never offered on its own either");
+  });
+  await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
+    // A gateway URL is not a base either: on a Funnel install it is the public origin, which 404s /dashboard.
+    const link = await linkFor(db, {
+      report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+    });
+    assert.equal(link.url, null, "never a guessed address");
+    assert.equal(link.unset, true);
   });
 });
 
@@ -336,58 +380,88 @@ test("an explicit baseUrl still wins over everything the resolver would answer",
   });
 });
 
-test("with no baseUrl linkFor builds on the own row, not on the Funnel origin", async () => {
+test("with no baseUrl linkFor builds on the owner's dashboard base, not the Funnel origin and never the own row", async () => {
   const db = await freshDb();
   await addProject(db);
-  await addOwnRow(db, DASH);
-  await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
-    const link = await linkFor(db, {
-      report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+  // The own row advertises a DIFFERENT address, so a base taken from it would be visible below.
+  await addOwnRow(db, OWN_ROW_DECOY);
+  setOwnerDashboardBase(DASH);
+  try {
+    await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
+      const link = await linkFor(db, {
+        report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+      });
+      assert.equal(link.url, `${DASH}/dashboard/project/${SLUG}/reports/${REPORT_ID}/runs/${RUN_ID}`);
+      assert.ok(!link.url.startsWith(FUNNEL + "/"), "not on the public origin");
+      assert.ok(!link.url.includes("own-row.example.net"), "never the bot-writable own row");
     });
-    assert.equal(link.url, `${DASH}/dashboard/project/${SLUG}/reports/${REPORT_ID}/runs/${RUN_ID}`);
-    assert.ok(!link.url.startsWith(FUNNEL + "/"), "not on the public origin");
-  });
+  } finally {
+    clearOwnerDashboardBase();
+  }
 });
 
 test("the run view's path is never under a Funnel public prefix", async () => {
   const db = await freshDb();
   await addProject(db);
-  await addOwnRow(db, DASH);
-  await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
-    const link = await linkFor(db, {
-      report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+  setOwnerDashboardBase(DASH);
+  try {
+    await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
+      const link = await linkFor(db, {
+        report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+      });
+      const path = new URL(link.url).pathname;
+      // The gateway's own allowlist function (servers/gateway/funnel.js), on the link's PATH: it is a
+      // path allowlist, so a whole URL would never answer anything but "not public".
+      assert.equal(isFunnelPublicPath(path), false, `${path} is a private path`);
+      assert.ok(path.startsWith("/dashboard/"), path);
+      // The same function says yes to a public path, so the assertion above is not vacuous.
+      assert.equal(isFunnelPublicPath("/blog"), true, "/blog is public by the same function");
     });
-    const path = new URL(link.url).pathname;
-    // The gateway's own allowlist function (servers/gateway/funnel.js), on the link's PATH: it is a
-    // path allowlist, so a whole URL would never answer anything but "not public".
-    assert.equal(isFunnelPublicPath(path), false, `${path} is a private path`);
-    assert.ok(path.startsWith("/dashboard/"), path);
-    // The same function says yes to a public path, so the assertion above is not vacuous.
-    assert.equal(isFunnelPublicPath("/blog"), true, "/blog is public by the same function");
-  });
+  } finally {
+    clearOwnerDashboardBase();
+  }
 });
 
-test("linkFor honours a passed localInstanceId: the own row of THAT id is the base", async () => {
+test("a passed localInstanceId never makes a crow_instances row the base", async () => {
   const db = await freshDb();
   const OTHER_ID = "fedcba9876543210fedcba9876543210";
   const OTHER = "https://peer.example.ts.net:8555";
   await addProject(db);
   await addOwnRow(db, DASH);
   await addInstanceRow(db, OTHER_ID, OTHER);
+  clearOwnerDashboardBase();
   await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
-    // The caller's id decides which registry row is read, not the staged instance-id file.
+    // Rows exist for BOTH ids (this instance's staged one and the caller's), and neither is a base: the
+    // id decides which registry row a reader would find, never what a report mail points at.
     const theirs = await linkFor(db, {
       report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
       localInstanceId: OTHER_ID,
     });
-    assert.equal(theirs.url, `${OTHER}/dashboard/project/${SLUG}/reports/${REPORT_ID}/runs/${RUN_ID}`);
+    assert.equal(theirs.url, null, "another instance's row is never the base");
+    assert.equal(theirs.unset, true);
 
-    // With none passed, the id this instance staged (LOCAL_ID) is the row that answers.
     const own = await linkFor(db, {
       report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
     });
-    assert.equal(own.url, `${DASH}/dashboard/project/${SLUG}/reports/${REPORT_ID}/runs/${RUN_ID}`);
+    assert.equal(own.url, null, "nor is this instance's own row");
   });
+
+  setOwnerDashboardBase(DASH);
+  try {
+    await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
+      // With an owner base, that one address is the base whatever id the caller passes.
+      for (const localInstanceId of [OTHER_ID, null]) {
+        const link = await linkFor(db, {
+          report: reportRow(), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
+          localInstanceId,
+        });
+        assert.equal(link.url, `${DASH}/dashboard/project/${SLUG}/reports/${REPORT_ID}/runs/${RUN_ID}`,
+          String(localInstanceId));
+      }
+    });
+  } finally {
+    clearOwnerDashboardBase();
+  }
 });
 
 /* ------------------------------------------------------------- the email it builds */
@@ -395,17 +469,24 @@ test("linkFor honours a passed localInstanceId: the own row of THAT id is the ba
 test("the report email carries the dashboard base, not the Funnel origin", async () => {
   const db = await freshDb();
   const world = await deliveryWorld(db);
-  await addOwnRow(db, DASH);
-  await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
-    const { counts, calls } = await deliveredMail(world);
-    assert.deepEqual(counts, { sent: 1, refused: 0, failed: 0, unknown: 0, skipped: 0 });
-    assert.equal(calls.length, 1);
-    const url = `${DASH}/dashboard/project/${SLUG}/reports/${world.report.id}/runs/${RUN_ID}`;
-    assert.ok(calls[0].text.includes(url), calls[0].text);
-    assert.ok(calls[0].html.includes(`href="${url}"`), "the html footer links the same door");
-    assert.ok(!calls[0].text.includes(`${FUNNEL}/dashboard`), "no Funnel dashboard link");
-    assert.equal(isFunnelPublicPath(new URL(url).pathname), false, "the mailed path is not public");
-  });
+  // The own row advertises another address; the owner file is the only base a mail may use.
+  await addOwnRow(db, OWN_ROW_DECOY);
+  setOwnerDashboardBase(DASH);
+  try {
+    await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => {
+      const { counts, calls } = await deliveredMail(world);
+      assert.deepEqual(counts, { sent: 1, refused: 0, failed: 0, unknown: 0, skipped: 0 });
+      assert.equal(calls.length, 1);
+      const url = `${DASH}/dashboard/project/${SLUG}/reports/${world.report.id}/runs/${RUN_ID}`;
+      assert.ok(calls[0].text.includes(url), calls[0].text);
+      assert.ok(calls[0].html.includes(`href="${url}"`), "the html footer links the same door");
+      assert.ok(!calls[0].text.includes(`${FUNNEL}/dashboard`), "no Funnel dashboard link");
+      assert.ok(!calls[0].text.includes("own-row.example.net"), "nor the bot-writable own row");
+      assert.equal(isFunnelPublicPath(new URL(url).pathname), false, "the mailed path is not public");
+    });
+  } finally {
+    clearOwnerDashboardBase();
+  }
 });
 
 /* ------------------------------------------------------------- the real run view */
@@ -420,7 +501,9 @@ async function routerWorld() {
   const db = createDbClient(crow);
   open.push(db);
   await addProject(db);
-  await addOwnRow(db, DASH);
+  // The own row advertises a DIFFERENT address: the base this test's link carries comes from the owner
+  // file the test sets, never from this bot-writable row.
+  await addOwnRow(db, OWN_ROW_DECOY);
   await db.execute({
     sql: `INSERT INTO reports (id, project_id, owner, bot_id, title, created_at, updated_at)
           VALUES (?, ?, 'owner', 'bot-1', 'Weekly listings', 1, 1)`,
@@ -459,6 +542,7 @@ test("the link's own path opens the run view on the real router with an owner se
   const savedDbPath = process.env.CROW_DB_PATH;
   process.env.CROW_DB_PATH = join(world.dir, "crow.db");
   actAsServe();
+  setOwnerDashboardBase(DASH);
   try {
     const link = await withEnv({ CROW_GATEWAY_URL: FUNNEL }, async () => linkFor(world.db, {
       report: reportRow({ id: REPORT_ID }), recipient: recipientRow(), run: { id: RUN_ID }, baseUrl: null,
@@ -481,6 +565,7 @@ test("the link's own path opens the run view on the real router with an owner se
     assert.notEqual(anonymous.status, 200);
     assert.ok(!anonymousBody.includes("Weekly listings"), "no report content without a session");
   } finally {
+    clearOwnerDashboardBase();
     if (savedDbPath === undefined) delete process.env.CROW_DB_PATH;
     else process.env.CROW_DB_PATH = savedDbPath;
     server.close();

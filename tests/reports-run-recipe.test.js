@@ -37,6 +37,7 @@ const { approveGoLive, approveRecipient, ownerAuthorSealerFor, proposeRecipient,
 );
 const { deliver } = await import("../servers/gateway/reports/delivery.js");
 const { executeRun, getRun, startRun } = await import("../servers/gateway/reports/run.js");
+const { runWithExpected } = await import("./helpers/run-with-expected.mjs");
 const { makeStateAccess, runRecipe } = await import(
   "../servers/gateway/reports/blocks/run-recipe.js"
 );
@@ -392,7 +393,7 @@ test("an unknown block type in a stored revision fails closed at run", async () 
     args: [JSON.stringify({ blocks: [{ id: "gone", type: "something_new", settings: { url: "https://example.com" } }] }), report.id],
   });
   const runId = await queueRun(db, report.id, { trigger: "preview" });
-  const out = await executeRun(db, runDeps(), runId);
+  const out = await runWithExpected(db, runDeps(), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   const row = await getRun(db, runId);
   assert.deepEqual(row.blockLog.sourceErrors, [{ source: "gone", message: "unknown_block_type" }]);
@@ -430,7 +431,7 @@ test("a shape block that fails is a warning, not a source error", async () => {
 test("failed run leaves report_state unchanged", async () => {
   const { db, report, deps } = await liveReport({ recipe: FAILING_RECIPE });
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({ approvals: deps }), runId);
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), runId);
   assert.equal(out.status, "failed", "the unreadable source fails the run");
   assert.equal(await getState(db, report.id, "seen:seen"), null,
     "the buffered dedupe write never landed");
@@ -443,7 +444,7 @@ test("a preview never writes state", async () => {
   await approveStepFor(db, report.id);
   assert.equal((await getReport(db, report.id)).status, "draft");
   const runId = await queueRun(db, report.id, { trigger: "preview" });
-  const out = await executeRun(db, runDeps(), runId);
+  const out = await runWithExpected(db, runDeps(), runId);
   assert.deepEqual(out, { status: "ok", artifactVersion: null });
   assert.equal(await getState(db, report.id, "seen:seen"), null);
   assert.deepEqual(await stateRows(db, report.id), []);
@@ -454,7 +455,7 @@ test("a successful scheduled run applies its buffered writes once", async () => 
   const runId = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  const out = await executeRun(db, runDeps({ approvals: deps }), runId);
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), runId);
   assert.deepEqual(out, { status: "ok", artifactVersion: null });
   const seen = await getState(db, report.id, "seen:seen");
   assert.deepEqual(Object.keys(seen).sort(), ["a", "b"], "both items were recorded");
@@ -465,7 +466,7 @@ test("a successful scheduled run applies its buffered writes once", async () => 
   const second = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0 + 1000,
   });
-  assert.equal((await executeRun(db, runDeps({ approvals: deps }), second)).status, "empty");
+  assert.equal((await runWithExpected(db, runDeps({ approvals: deps }), second)).status, "empty");
   assert.deepEqual(await getState(db, report.id, "seen:seen"), seen);
   assert.deepEqual(await stateRows(db, report.id), ["seen:seen"]);
 });
@@ -486,7 +487,7 @@ test("setState refuses the keys the artifact bridge owns", () => {
 test("the run engine refuses a reserved state key a buffered list carries, and writes the rest", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runBlocks: async () => ({
       items: [{ id: "a" }],
@@ -510,7 +511,7 @@ test("the run engine refuses a reserved state key a buffered list carries, and w
 test("a recipe cannot name a custom block's trigger: a manual run still counts one extra step run", async () => {
   const { db, report, deps } = await liveReport();
   const manual = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({ approvals: deps }), manual);
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), manual);
   assert.deepEqual(out, { status: "ok", artifactVersion: null }, "the settings said schedule; the run row said manual");
   assert.equal((await getUsage(db, report.id, DAY)).extraStepRuns, 1);
 
@@ -518,7 +519,7 @@ test("a recipe cannot name a custom block's trigger: a manual run still counts o
   const scheduled = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  const second = await executeRun(db, runDeps({ approvals: deps }), scheduled);
+  const second = await runWithExpected(db, runDeps({ approvals: deps }), scheduled);
   assert.equal(second.status, "empty", "the dedupe block saw the same items again");
   assert.equal((await getUsage(db, report.id, DAY)).extraStepRuns, 1, "a scheduled run is not an extra run");
 });
@@ -541,7 +542,7 @@ const CREDENTIALED_ITEMS = Object.freeze({
 
 test("a manual run with one custom block counts one extra step run, not two", async () => {
   const { db, report, deps } = await liveReport();
-  const out = await executeRun(db, runDeps({ approvals: deps }), await queueRun(db, report.id));
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), await queueRun(db, report.id));
   assert.deepEqual(out, { status: "ok", artifactVersion: null });
   assert.equal((await getUsage(db, report.id, DAY)).extraStepRuns, 1,
     "the run's one claim went through the step, and the step did not claim another");
@@ -555,7 +556,7 @@ test("a manual run with only an approved credentialed http_json block counts one
   await approveGoLive(db, deps, { reportId: report.id, previewRunId: "prv-1", actor: OWNER });
 
   const urls = [];
-  const out = await executeRun(
+  const out = await runWithExpected(
     db,
     runDeps({ approvals: deps, testSeams: true, testFetch: fetchStub(urls) }),
     await queueRun(db, report.id),
@@ -568,14 +569,14 @@ test("a manual run with only an approved credentialed http_json block counts one
   const scheduled = await queueRun(db, report.id, {
     trigger: "schedule", requestedBy: "schedule", scheduledFor: T0,
   });
-  await executeRun(db, runDeps({ approvals: deps, testSeams: true, testFetch: fetchStub([]) }), scheduled);
+  await runWithExpected(db, runDeps({ approvals: deps, testSeams: true, testFetch: fetchStub([]) }), scheduled);
   assert.equal((await getUsage(db, report.id, DAY)).extraStepRuns, 1, "the schedule is not an extra run");
 });
 
 test("a credentialed http_json block whose credential is refused spends nothing", async () => {
   const { db, report, deps } = await liveReport({ recipe: { blocks: [CREDENTIALED_FEED] } });
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({ approvals: deps }), runId);
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), runId);
   // The host is not approved, so the credential rule is never resolved and no request is sent: the
   // claim comes after the rule, so the day's cap was not touched.
   assert.equal(out.status, "failed");
@@ -601,7 +602,7 @@ async function botSave(db, reportId, blocks) {
 /** Run one preview and answer the run's status, its source errors and the day's extra step count. */
 async function previewUsage(db, reportId) {
   const runId = await queueRun(db, reportId, { trigger: "preview", requestedBy: "bot:bot-1" });
-  const out = await executeRun(db, runDeps(), runId);
+  const out = await runWithExpected(db, runDeps(), runId);
   const row = await getRun(db, runId);
   return {
     out,
@@ -669,7 +670,7 @@ test("a run with a custom block plus a credentialed http_json block claims one e
 
   const urls = [];
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(
+  const out = await runWithExpected(
     db,
     runDeps({ approvals: deps, testSeams: true, testFetch: fetchStub(urls) }),
     runId,
@@ -686,7 +687,7 @@ test("a preview whose step is still waiting claims no extra step run", async () 
   // Nothing approves the step, so `runnableStep` answers step_waiting: the claim comes after it.
   let ran = 0;
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     runStep: async () => { ran += 1; return { ok: true, output: { items: [] } }; },
   }), runId);
   assert.equal(out.status, "failed");
@@ -704,7 +705,7 @@ test("a reached extra step cap fails the run and spends nothing", async () => {
     args: [],
   });
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({ approvals: deps }), runId);
+  const out = await runWithExpected(db, runDeps({ approvals: deps }), runId);
   assert.deepEqual(out, { status: "failed", artifactVersion: null });
   // The claim happens where the spend does, so the refusal is the custom block's own error.
   assert.deepEqual((await getRun(db, runId)).blockLog.sourceErrors,
@@ -784,7 +785,7 @@ test("a custom step's email body rides the run result out to delivery", async ()
   const { db, report, deps } = await liveReport();
   const seen = [];
   const runId = await queueRun(db, report.id);
-  const out = await executeRun(db, runDeps({
+  const out = await runWithExpected(db, runDeps({
     approvals: deps,
     runStep: stepAnswer({ items: ITEMS, email: { html: "<p>ours</p>", text: "ours" } }),
     deliver: async (_db, payload) => { seen.push(payload); },
@@ -891,7 +892,7 @@ test("a custom step's email output that is not a body is a warning, and the run 
   // The executor records the advisory note beside the run and fails nothing.
   const live = await liveReport();
   const runId = await queueRun(live.db, live.report.id);
-  const executed = await executeRun(live.db, runDeps({
+  const executed = await runWithExpected(live.db, runDeps({
     approvals: live.deps,
     runStep: stepAnswer({ items: ITEMS, email: { html: 42 } }),
   }), runId);

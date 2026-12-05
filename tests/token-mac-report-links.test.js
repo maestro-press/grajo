@@ -46,6 +46,7 @@ const { createBlobStore } = await bundleImport("blob-store-minio.js");
 const { markdownBlocks } = await import("../servers/blog/renderer.js");
 
 const { createDbClient } = await import("../servers/db.js");
+const { sealRunFromRows, setOwnerPublicOrigin } = await import("./helpers/report-mail-seal.mjs");
 const { createNotification } = await import("../servers/shared/notifications.js");
 const { createDoorHandler } = await import("../servers/gateway/reports/public-door.js");
 const {
@@ -116,6 +117,7 @@ async function freshDb() {
   const crow = join(dir, "crow.db");
   copyFileSync(MASTER, crow);
   const db = createDbClient(crow);
+  setOwnerPublicOrigin(null);
   open.push(db);
   dbPaths.set(db, crow);
   // The dry run attributes a copied DB by the instance id beside it.
@@ -176,15 +178,20 @@ async function addRun(db, { id, reportId, trigger = "manual" }) {
           VALUES (?, ?, ?, 'owner', 'ok', ?)`,
     args: [id, reportId, trigger, T0],
   });
+  // The run engine seals every run right before its delivery; these runs are fabricated, so seal here.
+  if (trigger !== "preview") await sealRunFromRows(db, id, { now: T0 });
 }
 
-async function addVersionRow(db, { artifactId, n, reportId, runId, trigger = "schedule" }) {
+async function addVersionRow(db, { artifactId, n, reportId, runId, trigger = "schedule", seal = true }) {
   await db.execute({
     sql: `INSERT INTO report_versions
             (artifact_id, n, report_id, run_id, "trigger", allowed_links_json, created_at)
           VALUES (?, ?, ?, ?, ?, '[]', ?)`,
     args: [artifactId, n, reportId, runId, trigger, T0],
   });
+  // Re-seal the run with the version it wrote (`seal: false` stands for a row written by hand).
+  const run = (await db.execute({ sql: `SELECT "trigger" FROM report_runs WHERE id = ?`, args: [runId] })).rows[0];
+  if (seal && run && run.trigger !== "preview" && trigger !== "preview") await sealRunFromRows(db, runId, { now: T0 });
 }
 
 async function addSend(db, { id, runId, reportId, recipientId, status = "sent" }) {
