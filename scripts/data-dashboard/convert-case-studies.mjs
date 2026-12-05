@@ -62,12 +62,16 @@
  *     still holds ONE SQLite build: `createRequire` is built from `servers/db.js`'s own URL. `--columns-from`
  *     stays a DRY RUN option: it names a COPY of the dataset file, and apply reads the live one.
  *   - THE PLAN DIGEST is printed by every run (`Plan digest: <64 hex>`, sha256 over the canonical JSON of
- *     `{studies: [{id, title, blocks: [{type, settings}]}]}` — exactly the recipe that would be saved, in
- *     order, with no path, no mode and no timestamp in it). `--apply` REQUIRES `--plan-digest <hex>` equal to
- *     the digest of the plan it builds from the live database, and refuses — printing both digests, writing
- *     nothing and taking no backup — when it is not. So a dry run on a copy and the apply on the live
- *     database agree on the same data, and anything that moved in between is a refusal, not a silent
- *     difference.
+ *     `{studies: [{id, title, blocks: [{type, settings}], parts?: [{part, title, blocks: [block ids]}]}]}` —
+ *     exactly the recipe that would be saved, in order, with no path, no mode and no timestamp in it). A study
+ *     that is SPLIT into parts (`planStudyParts`) hashes its parts too — each part's number, its title and its
+ *     block ids in order — because those parts ARE what gets written (the blocks' own type/settings are
+ *     already hashed). A study without `parts` hashes exactly as it always did, so a plan with no split study
+ *     keeps its digest byte for byte. `--apply` REQUIRES `--plan-digest <hex>` equal to the digest of the plan
+ *     it builds from the live database, and refuses — printing both digests, writing nothing and taking no
+ *     backup — when it is not. So a dry run on a copy and the apply on the live database agree on the same
+ *     data, and anything that moved in between (a study that now splits, a different cut, a part's title) is a
+ *     refusal, not a silent difference.
  *
  * APPLY IS AN OWNER CLI ON THIS INSTANCE'S LIVE DATABASE, NOT A SECOND KIND OF DRY RUN. The dry run works on
  * a BACKUP COPY of crow.db and writes no database at all. `--apply` writes DRAFT DASHBOARDS INTO THE LIVE
@@ -86,15 +90,19 @@
  *     missing, `authorSealForSave`), takes a `VACUUM INTO` backup of the live database (0600, printed), prints
  *     the plan it is about to save, and re-checks the target's `realpath` and `(dev, ino)` immediately before
  *     the first INSERT.
- *   - per study it writes exactly two things: the `reports` row (`createReport`, `deliveryMode: "dashboard"`,
+ *   - per UNIT it writes exactly two things: the `reports` row (`createReport`, `deliveryMode: "dashboard"`,
  *     `botId: null`) and the owner's recipe save (`ownerSaveRecipe`), and it requires `authorSealed === true`
- *     in the answer. No settings, no recipients, no schedule, no preview, no go-live, no delivery — and never
+ *     in the answer. A UNIT is one study — or ONE PART of a study whose block list is over the reports store's
+ *     `MAX_RECIPE_BLOCKS` (60), which is split at section boundaries into "Part 1", "Part 2", … instead of
+ *     being refused (see `planStudyParts`); a study that cannot be split refuses the WHOLE run before the
+ *     first write. No settings, no recipients, no schedule, no preview, no go-live, no delivery — and never
  *     a row in the two old tables.
- *   - after each study it appends `{studyId, reportId, rev, convertedAt}` to the host ledger
- *     `<CROW_HOME>/secrets/case-study-conversion.json` (0600, through the shared host-ledger engine and its
- *     lock) and fsyncs it before the next study starts. A study already in the ledger is SKIPPED (and the
- *     run REFUSES if its dashboard has since been deleted, never silently recreating it), a corrupt or
- *     unreadable ledger refuses the whole run, and a partial run resumes on the next one.
+ *   - after each unit it appends `{studyId, reportId, rev, convertedAt}` (plus `part` for a split study's
+ *     part) to the host ledger `<CROW_HOME>/secrets/case-study-conversion.json` (0600, through the shared
+ *     host-ledger engine and its lock) and fsyncs it before the next unit starts. The key is `"<studyId>"`
+ *     for an unsplit study and `"<studyId>#<part>"` for a part. A unit already in the ledger is SKIPPED (and
+ *     the run REFUSES if its dashboard has since been deleted, never silently recreating it), a corrupt or
+ *     unreadable ledger refuses the whole run, and a partial run resumes on the next one — per part.
  *
  * This is an OWNER CLI, Tier A: it is ordinary same-uid code, so a process running as this Crow's own user
  * (an UNCONTAINED bot, a shell in the same account) could run it too — exactly like the other owner CLIs
@@ -124,6 +132,12 @@
  * reads column names from the LIVE project's own dataset instead (see "APPLY MUST PRODUCE EXACTLY THE PLAN
  * THE OWNER REVIEWED" above).
  *
+ * THE CLI GUARD DOES NOT AWAIT `main()`. `--apply` lazy-imports `apply-case-studies.mjs`, and that module
+ * statically imports THIS one: an `await main()` at the bottom of the file would leave this module's own
+ * evaluation pending while the import waited for it, so Node would print "Warning: Detected unsettled
+ * top-level await" and exit 13 having done nothing. The guard therefore starts `main()` and hands its answer
+ * to `process.exitCode`; the module finishes evaluating, and the run ends when the work does.
+ *
  * Usage:
  *   node scripts/data-dashboard/convert-case-studies.mjs --db <backup.db> --database <file.db>
  *        [--boundary-set <id>] [--columns-from <dataset-copy.db>]
@@ -146,6 +160,7 @@ import { chartBlock, chartInlineData, SPEC_MAX_BYTES } from "../../servers/gatew
 import { choroplethBlock } from "../../servers/gateway/reports/blocks/present/choropleth.js";
 import { datasetBlock } from "../../servers/gateway/reports/blocks/sources/dataset.js";
 import { textBlock } from "../../servers/gateway/reports/blocks/present/text.js";
+import { MAX_RECIPE_BLOCKS } from "../../servers/gateway/reports/store.js";
 
 /**
  * better-sqlite3, loaded ONLY when a read-only handle is really opened (the dry run's `--columns-from`, and
@@ -228,10 +243,10 @@ const USAGE = `Usage:
   --out <path>      write the English conversion report to this markdown file
   --json <path>     write the conversion plan (the exact block list) to this JSON file
   --dry-run         read and report only (the default)
-  --apply           write one DRAFT dashboard per study into this instance's LIVE crow.db (needs CROW_HOME,
+  --apply           write DRAFT dashboards into this instance's LIVE crow.db (needs CROW_HOME,
                      --plan-digest and --i-have-kevins-signoff; holds one run lock for the whole run, backs
-                     the database up first and records each study in
-                     $CROW_HOME/secrets/case-study-conversion.json so a re-run resumes)
+                     the database up first and records each study - or each part of a study too big for one
+                     dashboard - in $CROW_HOME/secrets/case-study-conversion.json so a re-run resumes)
   --i-have-kevins-signoff  the explicit go-ahead --apply requires
 
   --database names the file; APPLY reads its column names from the LIVE project's own dataset
@@ -1128,6 +1143,151 @@ export function convertSection(section, options = {}) {
   return { blocks, problems, notes, chart };
 }
 
+/* ------------------------------------------- splitting a study into part-sized dashboards */
+
+/**
+ * A study whose block list is over `MAX_RECIPE_BLOCKS` becomes SEVERAL draft dashboards ("Part 1", "Part 2",
+ * …), cut ONLY at section boundaries, each part holding at most the limit. The plan carries them as
+ * `parts: [{part, title, blocks}]` on THAT study alone, so a study at or under the limit keeps exactly the plan
+ * record (and the digest) it had before. A study that IS split hashes its parts as well as its own block list
+ * (`planDigest`): which sections land in which part, and what each part is called, is part of what the owner
+ * approves, so a changed cut is a changed digest.
+ *
+ * A section's blocks always stay together and keep their order: the plan's blocks are grouped by `sectionId` in
+ * the order the plan holds them, and the parts are filled greedily in that order — a new part starts when the
+ * next section would push the current one past the limit.
+ *
+ * TWO THINGS MAKE A STUDY NOT CONVERTIBLE, and each is a `problems` entry rather than a silently broken
+ * dashboard:
+ *   - ONE section alone over the limit: it fits in no part, so no cut exists;
+ *   - a block whose settings NAME a block id that landed in ANOTHER part. This conversion's present blocks
+ *     consume the items of the source before them in order, but a recipe block can also name another block by
+ *     id (`enrich_lookup`'s `source`, a chart's `dataFrom`, a spec's named dataset), and such a name that
+ *     resolves into another part would draw nothing there. The scan takes EVERY string value inside a block's
+ *     settings, so it is deliberately over-inclusive (a caption that is exactly another part's block id refuses
+ *     too): a refusal is the safe direction, and a converted plan carries no such value.
+ */
+
+/** The problem codes a split decision records on a study. */
+export const SPLIT_PROBLEM_CODES = Object.freeze(["section_over_limit", "cross_part_reference"]);
+
+/** The title of one part: the study's own title with the part in brackets. */
+export function partTitleOf(study, part) {
+  const own = typeof study?.title === "string" ? study.title.trim() : "";
+  return `${own || `Case study ${study?.id ?? ""}`.trim()} (Part ${part})`;
+}
+
+/** The plan's blocks grouped by section, in the order the plan holds them (a section's blocks stay together). */
+export function sectionGroupsOf(blocks) {
+  const groups = new Map();
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    const key = String(block?.sectionId ?? "");
+    if (!groups.has(key)) groups.set(key, { sectionId: block?.sectionId ?? null, blocks: [] });
+    groups.get(key).blocks.push(block);
+  }
+  return [...groups.values()];
+}
+
+/** Every string value inside one block's settings, nested objects and arrays included. */
+function settingStrings(value, out = [], depth = 0) {
+  if (depth > 24) return out;
+  if (typeof value === "string") {
+    out.push(value);
+    return out;
+  }
+  if (Array.isArray(value)) {
+    for (const entry of value) settingStrings(entry, out, depth + 1);
+    return out;
+  }
+  if (value != null && typeof value === "object") {
+    for (const entry of Object.values(value)) settingStrings(entry, out, depth + 1);
+  }
+  return out;
+}
+
+/** The cross-part references among already-filled parts, as `problems` entries (empty when there are none). */
+function crossPartReferences(parts) {
+  const partOf = new Map();
+  for (const part of parts) for (const block of part.blocks) partOf.set(block.id, part.part);
+  const problems = [];
+  for (const part of parts) {
+    for (const block of part.blocks) {
+      const seen = new Set();
+      for (const text of settingStrings(block.settings)) {
+        const target = partOf.get(text);
+        if (target === undefined || target === part.part || seen.has(text)) continue;
+        seen.add(text);
+        problems.push({
+          sectionId: block.sectionId ?? null,
+          code: "cross_part_reference",
+          detail: `block ${block.id} (part ${part.part}) names ${text}, which is in part ${target}`,
+        });
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * The split decision for one study's plan: `{parts, problems}`. A study at or under `max` answers
+ * `{parts: null, problems: []}` — no parts at all, so its plan record is unchanged. A study over the limit that
+ * cannot be split answers `{parts: null, problems: [...]}`, which is what marks it not convertible.
+ *
+ * @param {{id: number, title: string, blocks: object[]}} studyPlan
+ * @param {number} [max] the dashboard block limit (`MAX_RECIPE_BLOCKS`)
+ * @returns {{parts: {part: number, title: string, blocks: object[]}[]|null, problems: object[]}}
+ */
+export function planStudyParts(studyPlan, max = MAX_RECIPE_BLOCKS) {
+  const blocks = Array.isArray(studyPlan?.blocks) ? studyPlan.blocks : [];
+  const limit = Number.isInteger(max) && max > 0 ? max : MAX_RECIPE_BLOCKS;
+  if (blocks.length <= limit) return { parts: null, problems: [] };
+
+  const groups = sectionGroupsOf(blocks);
+  const problems = [];
+  for (const group of groups) {
+    if (group.blocks.length <= limit) continue;
+    problems.push({
+      sectionId: group.sectionId,
+      code: "section_over_limit",
+      detail: `${group.blocks.length} blocks, over the dashboard limit of ${limit}`,
+    });
+  }
+  if (problems.length) return { parts: null, problems };
+
+  const filled = [];
+  let current = [];
+  for (const group of groups) {
+    if (current.length && current.length + group.blocks.length > limit) {
+      filled.push(current);
+      current = [];
+    }
+    current.push(...group.blocks);
+  }
+  if (current.length) filled.push(current);
+
+  const parts = filled.map((partBlocks, index) => ({
+    part: index + 1,
+    title: partTitleOf(studyPlan, index + 1),
+    blocks: partBlocks,
+  }));
+  const crossParts = crossPartReferences(parts);
+  if (crossParts.length) return { parts: null, problems: crossParts };
+  return { parts, problems: [] };
+}
+
+/** The split problems recorded on one study's plan (empty for a study that is not over the limit). */
+export function splitProblemsOf(studyPlan) {
+  const codes = new Set(SPLIT_PROBLEM_CODES);
+  return (Array.isArray(studyPlan?.problems) ? studyPlan.problems : []).filter((entry) => codes.has(entry?.code));
+}
+
+/** One split problem as the English line the report and the apply refusal print. */
+export function splitProblemText(entry) {
+  if (entry?.code === "section_over_limit") return `section ${entry.sectionId} has ${entry.detail || "too many blocks"}`;
+  const where = entry?.sectionId == null ? "" : `section ${entry.sectionId}: `;
+  return `${where}${entry?.detail || String(entry?.code || "cannot_split")}`;
+}
+
 /* ------------------------------------------------------------------------------- the plan */
 
 /**
@@ -1159,17 +1319,25 @@ export function buildStudyPlan(study, options) {
       ...(converted.chart ? { chart: converted.chart } : {}),
     });
   }
-  return {
+  const problems = sectionRecords.flatMap((record) => record.problems.map((entry) => ({
+    sectionId: record.id, ...entry,
+  })));
+  const record = {
     id: study.id,
     title: study.title,
     projectId: study.projectId,
     sectionCount: sections.length,
     blocks,
     sections: sectionRecords,
-    problems: sectionRecords.flatMap((record) => record.problems.map((entry) => ({
-      sectionId: record.id, ...entry,
-    }))),
+    problems,
   };
+  // A study over the dashboard block limit is SPLIT at section boundaries; one that cannot be split carries
+  // the problems that say so (and no parts at all). A study at or under the limit is returned exactly as it
+  // was built above. See `planStudyParts`.
+  const split = planStudyParts(record);
+  if (split.parts) record.parts = split.parts;
+  else if (split.problems.length) problems.push(...split.problems);
+  return record;
 }
 
 /**
@@ -1181,7 +1349,8 @@ export function buildStudyPlan(study, options) {
  * (see `liveColumnsReader`), so each study can read a different project folder.
  *
  * The plan carries its own DIGEST (`planDigest`): it covers the studies, their titles and their ordered
- * blocks — what would be saved — and nothing else, so the same data gives the same digest in either mode.
+ * blocks — what would be saved — plus, for a study that is SPLIT into parts, the parts themselves (their
+ * number, title and block ids), and nothing else, so the same data gives the same digest in either mode.
  *
  * @param {object[]} studies
  * @param {{database: string, mode?: string, dbPath?: string, boundarySet?: string,
@@ -1222,7 +1391,7 @@ export function buildPlan(studies, {
   }
 }
 
-/** The recipe a study's dashboard saves: block id, type and settings only. */
+/** The recipe a study's dashboard saves: block id, type and settings only. One part's dashboard saves its own. */
 export function recipeOf(studyPlan) {
   return { blocks: studyPlan.blocks.map(({ id, type, settings }) => ({ id, type, settings })) };
 }
@@ -1248,9 +1417,13 @@ function canonicalJson(value) {
 
 /**
  * The digest of a plan: sha256 over the canonical JSON of the studies it would save — per study its id, its
- * title and its ordered blocks, each block's type and settings. Paths, modes, timestamps, section problems
- * and per-run bookkeeping are NOT in it, so the dry run on a COPY and the apply on the LIVE database give
- * the same digest for the same data, and any difference between them is a refusal.
+ * title and its ordered blocks, each block's type and settings. A study that is SPLIT into parts (`parts` on
+ * that study's plan record) also hashes those parts: each part's number, its title and its block ids in order,
+ * because the parts are exactly what gets written (the blocks' own type and settings are already hashed). A
+ * study WITHOUT `parts` contributes exactly what it always did, so a plan with no split study keeps its
+ * digest byte for byte. Paths, modes, timestamps, section problems and per-run bookkeeping are NOT in it, so
+ * the dry run on a COPY and the apply on the LIVE database give the same digest for the same data, and any
+ * difference between them is a refusal.
  *
  * @param {{studies?: object[]}} plan any plan-shaped object
  * @returns {string} 64 lower-case hex characters
@@ -1265,6 +1438,17 @@ export function planDigest(plan) {
         type: block.type,
         settings: block.settings,
       })),
+      // Only a SPLIT study carries parts, so only a split study hashes them: an unsplit study's digest is
+      // exactly the one it had before the split existed.
+      ...(Array.isArray(study.parts)
+        ? {
+          parts: study.parts.map((part) => ({
+            part: part.part,
+            title: part.title,
+            blocks: (Array.isArray(part.blocks) ? part.blocks : []).map((block) => block.id),
+          })),
+        }
+        : {}),
     })),
   });
   return createHash("sha256").update(body, "utf8").digest("hex");
@@ -1296,6 +1480,14 @@ function noteText(note) {
  * section that could not be converted with its reason, every problem on a converted section, the mapper's
  * own notes, and each chart's row-drop status. No owner text beyond this script's own lines is printed.
  *
+ * A study whose block list is over the reports store's own `MAX_RECIPE_BLOCKS` is converted into SEVERAL
+ * dashboards, cut only at section boundaries: it carries one `SPLIT into <k> dashboards` line under its
+ * listing, then one line per part with the part's title, its section range and its block count. A study that
+ * cannot be split (one section alone over the limit, or a block naming a block id in another part) carries
+ * `CANNOT CONVERT:` lines instead, and the totals count both cases separately. A split study's parts are part
+ * of the plan's digest (see `planDigest`), because they are what gets written; these report lines add nothing
+ * to it beyond the parts they describe.
+ *
  * @param {object} plan
  * @returns {string}
  */
@@ -1317,6 +1509,9 @@ export function formatReport(plan) {
   lines.push(`Plan digest: ${planDigest(plan)}`);
   let totalBlocks = 0;
   let totalUnmapped = 0;
+  let splitStudies = 0;
+  let totalParts = 0;
+  let cannotConvert = 0;
   for (const study of plan.studies) {
     lines.push("");
     lines.push(`Study ${study.id}: "${study.title}" (project ${study.projectId == null ? "none" : study.projectId}), ${study.sectionCount} sections`);
@@ -1327,6 +1522,20 @@ export function formatReport(plan) {
       lines.push(`  ${index + 1}. ${block.id} (${block.type}): ${block.summary}`);
     });
     totalBlocks += study.blocks.length;
+    const splitProblems = splitProblemsOf(study);
+    if (Array.isArray(study.parts)) {
+      splitStudies += 1;
+      totalParts += study.parts.length;
+      lines.push(`  SPLIT into ${study.parts.length} dashboards (a dashboard holds at most ${MAX_RECIPE_BLOCKS} blocks):`);
+      for (const part of study.parts) {
+        const first = part.blocks[0]?.sectionId ?? "?";
+        const last = part.blocks[part.blocks.length - 1]?.sectionId ?? "?";
+        lines.push(`    Part ${part.part}: "${part.title}", sections ${first}\u2013${last}, ${part.blocks.length} blocks`);
+      }
+    } else if (splitProblems.length) {
+      cannotConvert += 1;
+      for (const entry of splitProblems) lines.push(`  CANNOT CONVERT: ${splitProblemText(entry)}`);
+    }
 
     const unmapped = study.sections.filter((section) => !section.mapped);
     totalUnmapped += unmapped.length;
@@ -1375,9 +1584,25 @@ export function formatReport(plan) {
           : `  Not applied: ${study.apply.error || "apply_failed"}`);
       }
     }
+    // A split study's dashboards are one per part, so each part says what became of its own draft.
+    if (Array.isArray(study.parts)) {
+      for (const part of study.parts) {
+        const record = part.apply;
+        if (!record) continue;
+        if (record.skipped) {
+          lines.push(`  Part ${part.part}: already converted (in the ledger): dashboard ${record.reportId}, revision ${record.rev}`);
+        } else if (record.reportId) {
+          lines.push(`  Part ${part.part}: applied: dashboard ${record.reportId}, revision ${record.rev}`);
+        } else {
+          lines.push(`  Part ${part.part}: not applied: ${record.error || "apply_failed"}`);
+        }
+      }
+    }
   }
   lines.push("");
   lines.push(`Total blocks: ${totalBlocks}. Sections that could not be converted: ${totalUnmapped}.`);
+  lines.push(`Studies split into parts: ${splitStudies} (${totalParts} dashboards)`);
+  lines.push(`Studies that cannot be converted: ${cannotConvert}`);
   return `${lines.join("\n")}\n`;
 }
 
@@ -1392,13 +1617,19 @@ export function formatReport(plan) {
  * only the studies it would really write.
  *
  * @param {{studies: object[]}} plan
- * @returns {{study: number, errors: string[]}[]}
+ * @returns {{study: number, part: number|null, errors: string[]}[]}
  */
 export function recipeRefusals(plan) {
   const invalid = [];
   for (const study of plan.studies) {
-    const errors = validateRecipe(recipeOf(study));
-    if (errors.length) invalid.push({ study: study.id, errors });
+    // A split study's dashboard saves ONE PART's recipe, so each part is judged on its own block list.
+    const units = Array.isArray(study.parts)
+      ? study.parts.map((part) => ({ part: part.part, blocks: part.blocks }))
+      : [{ part: null, blocks: study.blocks }];
+    for (const unit of units) {
+      const errors = validateRecipe(recipeOf(unit));
+      if (errors.length) invalid.push({ study: study.id, part: unit.part, errors });
+    }
   }
   return invalid;
 }
@@ -1603,7 +1834,8 @@ export async function main({
   const invalid = recipeRefusals(plan);
   if (invalid.length) {
     for (const entry of invalid) {
-      err(`study ${entry.study}: the recipe would be refused (${entry.errors.join(", ")})\n`);
+      err(`study ${entry.study}${entry.part ? ` part ${entry.part}` : ""}: the recipe would be refused`
+        + ` (${entry.errors.join(", ")})\n`);
     }
     exitCode = 1;
   }
@@ -1630,5 +1862,13 @@ export async function main({
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  process.exitCode = await main();
+  // NOT awaited: `--apply` imports `apply-case-studies.mjs`, which imports this module back, so an
+  // `await main()` here would deadlock the two evaluations (see the header).
+  main().then(
+    (code) => { process.exitCode = code; },
+    (failure) => {
+      console.error(failure);
+      process.exitCode = 1;
+    },
+  );
 }

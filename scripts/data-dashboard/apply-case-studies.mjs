@@ -38,10 +38,18 @@
  *      this refuses, with one line, having written nothing. After each save `authorSealed === true` is
  *      required; anything else stops the run there.
  *   5. THE PLAN DIGEST MUST MATCH. The plan is printed (step 7) with its `Plan digest:` — sha256 over its
- *      studies, titles and ordered blocks, the recipe that would be saved — and this module recomputes that
- *      digest from the plan it has just built. Unless `--plan-digest` equals it, the run REFUSES, printing both
+ *      studies, titles and ordered blocks, the recipe that would be saved, plus the parts of a study that is
+ *      split into several dashboards — and this module recomputes that digest from the plan it has just built.
+ *      Unless `--plan-digest` equals it, the run REFUSES, printing both
  *      digests, with nothing written and NO BACKUP: the dashboards land only for the plan the owner saw, and a
  *      database that moved between the dry run and the apply is a refusal instead of a silent difference.
+ *   5b. THE DASHBOARD BLOCK LIMIT, AND THE SPLIT. A recipe is capped at `MAX_RECIPE_BLOCKS` (the reports
+ *      store's own constant), and the store refuses one above it (`bad_recipe: too_many_blocks`). A study whose
+ *      block list is over the limit becomes SEVERAL dashboards, cut only at section boundaries (the plan's own
+ *      `parts`); a study that CANNOT be split — one section alone over the limit, or a block whose settings
+ *      name a block id that landed in another part — is refused for the WHOLE run right after the digest
+ *      matches and BEFORE the backup and the first write, so a run that would stop half way does not start at
+ *      all. A study (or a part) the ledger already records as done is skipped, never judged.
  *   6. BACKUP. Before the first write, `VACUUM INTO <CROW_HOME>/backups/crow.db.case-study-conversion.<UTC
  *      stamp>` through the same client, mode 0600, refused when that file already exists. SQLite creates the
  *      file under the process umask, and an EXISTING `<CROW_HOME>/backups` keeps its own mode (mkdir never
@@ -54,9 +62,10 @@
  *      converted and why.
  *   8. RE-CHECK, THEN WRITE. Immediately before the first INSERT the target's `realpath` and `(dev, ino)` are
  *      compared with the values taken in step 1; a target that moved (a swapped file, a symlink planted over
- *      it) refuses with nothing written. Per study the run then writes EXACTLY TWO things: the `reports` row
- *      (`createReport`, `deliveryMode: "dashboard"`, `botId: null`, so it is born a draft dashboard) and the
- *      owner's own recipe save (`ownerSaveRecipe`, `actor: {kind: "owner"}`). No settings, no recipients, no
+ *      it) refuses with nothing written. Per UNIT — one study, or one part of a split study — the run then
+ *      writes EXACTLY TWO things: the `reports` row (`createReport`, `deliveryMode: "dashboard"`, `botId:
+ *      null`, so it is born a draft dashboard, titled with the part's own title) and the owner's own recipe save
+ *      (`ownerSaveRecipe`, `actor: {kind: "owner"}`) of THAT unit's blocks. No settings, no recipients, no
  *      schedule, no preview, no go-live, no delivery — and never a row in `data_case_studies` or
  *      `data_case_study_sections`, which this module only ever SELECTs. A study whose project is missing
  *      cannot become a report (a report always names its project), so it is recorded `missing_project` and
@@ -66,10 +75,14 @@
  *      starting no further study, never a second, half-built one.
  *   9. THE LEDGER. `<CROW_HOME>/secrets/case-study-conversion.json` (0600, in the existing 0700 secrets dir,
  *      through the shared engine `servers/shared/host-ledger.js` and its cross-process lock) gets one entry per
- *      study — `{studyId, reportId, rev, convertedAt}` — written and fsynced BEFORE the next study starts. A
- *      study already in the ledger is SKIPPED, and its dashboard must still exist (a ledgered study whose
- *      dashboard was deleted refuses the run; nothing is silently recreated). A corrupt or unreadable ledger
- *      refuses the whole run, so a conversion never "starts over", and a partial run resumes on the next one.
+ *      UNIT — `{studyId, reportId, rev, convertedAt}`, plus `part: <n>` for a split study's part — written and
+ *      fsynced BEFORE the next unit starts. The key is `"<studyId>"` for an unsplit study (the form every
+ *      ledger written before the split existed carries) and `"<studyId>#<part>"` for a part, each part
+ *      recorded right after its own save, so a re-run resumes PER PART: a recorded part is skipped, and only
+ *      the parts not yet recorded are created. A unit already in the ledger is SKIPPED, and its dashboard must
+ *      still exist (a ledgered unit whose dashboard was deleted refuses the run; nothing is silently
+ *      recreated). A corrupt or unreadable ledger refuses the whole run, so a conversion never "starts over",
+ *      and a partial run resumes on the next one.
  *
  * RUN ONE CONVERSION AT A TIME, AND MEAN IT. The ledger's own cross-process lock makes each append whole, but
  * two runs would still each create their own drafts (the second one's ledger write answers `ledger_conflict`,
@@ -100,6 +113,7 @@ import { readLedgerFile, updateLedger } from "../../servers/shared/host-ledger.j
 import { ensureSecretsDir } from "../../servers/shared/secrets-dir.js";
 import {
   buildPlan, formatReport, liveColumnsReader, readCaseStudiesLive, recipeOf, recipeRefusals,
+  splitProblemText, splitProblemsOf,
 } from "./convert-case-studies.mjs";
 
 /** The report's owner: the instance owner's label, never a bot and never a person's name. */
@@ -312,14 +326,17 @@ export function conversionLedgerPathOf(home) {
 
 /**
  * The ledger's SCHEMA (the shared engine owns the file handling, this owns the shape):
- * `{v: 1, studies: {"<studyId>": {studyId, reportId, rev, convertedAt}}}`.
+ * `{v: 1, studies: {"<studyId>": {studyId, reportId, rev, convertedAt}}}` for an unsplit study, and
+ * `{"<studyId>#<part>": {studyId, part, reportId, rev, convertedAt}}` for one part of a split study.
  *
- * Anything else — a different version, a key that is not the entry's own study id, a report id that is not
- * text, a revision that is not a whole number of at least 1, a missing timestamp — is `corrupt`, and the
- * engine refuses to write over it. "There is no ledger yet" (`null`) is an empty ledger: that is a first run.
+ * Anything else — a different version, a key that is not a study id (or `<studyId>#<part>`), a key that does
+ * not match the entry's own `studyId`/`part`, a report id that is not text, a revision that is not a whole
+ * number of at least 1, a missing timestamp — is `corrupt`, and the engine refuses to write over it. "There is
+ * no ledger yet" (`null`) is an empty ledger: that is a first run. The `"<studyId>"` form is exactly what every
+ * ledger written before a study could be split carries, and it is read unchanged.
  *
  * @param {object|null} doc
- * @returns {{state?: {studies: Map<number, object>}, corrupt?: boolean}}
+ * @returns {{state?: {studies: Map<string, object>}, corrupt?: boolean}}
  */
 export function parseConversionLedger(doc) {
   if (doc == null) return { state: { studies: new Map() } };
@@ -327,21 +344,61 @@ export function parseConversionLedger(doc) {
   const studies = new Map();
   for (const [key, value] of Object.entries(doc.studies)) {
     if (!isPlainObject(value)) return { corrupt: true };
-    const studyId = Number(value.studyId);
-    if (!Number.isInteger(studyId) || String(studyId) !== key) return { corrupt: true };
+    const parsed = parseLedgerKey(key);
+    if (!parsed) return { corrupt: true };
+    // The key and the entry must name the same unit: `"1"` is not `"01"`, and `"1#2"` is not a study alone.
+    if (String(value.studyId) !== String(parsed.studyId)) return { corrupt: true };
+    let part = null;
+    if (value.part !== undefined && value.part !== null) {
+      part = Number(value.part);
+      if (!Number.isInteger(part) || part < 1) return { corrupt: true };
+    }
+    if (part !== parsed.part) return { corrupt: true };
     const rev = Number(value.rev);
     if (typeof value.reportId !== "string" || value.reportId === "") return { corrupt: true };
     if (!Number.isInteger(rev) || rev < 1) return { corrupt: true };
     if (typeof value.convertedAt !== "string" || value.convertedAt === "") return { corrupt: true };
-    studies.set(studyId, { studyId, reportId: value.reportId, rev, convertedAt: value.convertedAt });
+    const entry = {
+      studyId: parsed.studyId, reportId: value.reportId, rev, convertedAt: value.convertedAt,
+    };
+    if (part !== null) entry.part = part;
+    studies.set(key, entry);
   }
   return { state: { studies } };
 }
 
-/** One state as the document to persist (studies in id order, so the file reads the same every time). */
+/**
+ * The ledger key of one unit of work: `"<studyId>"` for a study converted as ONE dashboard, and
+ * `"<studyId>#<part>"` for one part of a split study.
+ */
+export function ledgerKeyOf(studyId, part = null) {
+  return part == null ? String(studyId) : `${studyId}#${part}`;
+}
+
+/** A ledger key parsed back into `{studyId, part}` (`part` null for a whole study), or null when it is none. */
+export function parseLedgerKey(key) {
+  const match = /^(\d+)(?:#(\d+))?$/.exec(String(key));
+  if (!match) return null;
+  const studyId = Number(match[1]);
+  if (!Number.isSafeInteger(studyId) || studyId < 1) return null;
+  if (match[2] === undefined) return { studyId, part: null };
+  const part = Number(match[2]);
+  if (!Number.isSafeInteger(part) || part < 1) return null;
+  return { studyId, part };
+}
+
+/** Ledger keys in reading order: study id, then the whole study before its parts. */
+function ledgerKeyOrder(left, right) {
+  const a = parseLedgerKey(left);
+  const b = parseLedgerKey(right);
+  if (!a || !b) return String(left).localeCompare(String(right));
+  return (a.studyId - b.studyId) || ((a.part ?? 0) - (b.part ?? 0));
+}
+
+/** One state as the document to persist (keys in reading order, so the file reads the same every time). */
 export function ledgerDocOf(studies) {
   const out = {};
-  for (const studyId of [...studies.keys()].sort((a, b) => a - b)) out[String(studyId)] = studies.get(studyId);
+  for (const key of [...studies.keys()].sort(ledgerKeyOrder)) out[key] = studies.get(key);
   return { v: 1, studies: out };
 }
 
@@ -351,7 +408,7 @@ export function ledgerDocOf(studies) {
  * cannot understand, because the studies it already converted would be converted a second time.
  *
  * @param {string} ledgerPath
- * @returns {{exists: boolean, studies: Map<number, object>}}
+ * @returns {{exists: boolean, studies: Map<string, object>}}
  * @throws {Error} `ledger_corrupt`, `ledger_unreadable`
  */
 export function readConversionLedger(ledgerPath) {
@@ -378,7 +435,8 @@ export function readConversionLedger(ledgerPath) {
     throw fail(
       "ledger_corrupt",
       `refusing: the conversion ledger ${ledgerPath} does not have the shape this conversion writes`
-      + ` ({v: 1, studies: {<studyId>: {studyId, reportId, rev, convertedAt}}}); it is left untouched.`
+      + ` ({v: 1, studies: {"<studyId>": {studyId, reportId, rev, convertedAt}} or`
+      + ` "<studyId>#<part>": {studyId, part, reportId, rev, convertedAt}}); it is left untouched.`
       + " Nothing was written.",
     );
   }
@@ -386,34 +444,36 @@ export function readConversionLedger(ledgerPath) {
 }
 
 /**
- * Append one study's entry UNDER THE LEDGER'S OWN CROSS-PROCESS LOCK and fsync it (the shared engine's
- * atomic write: temp file, fsync, rename, directory fsync). An entry that is already there, unchanged, is a
- * no-op; an entry that is already there naming a DIFFERENT report is a refusal (two runs writing the same
- * study into two dashboards must never be recorded as one).
+ * Append one unit's entry UNDER THE LEDGER'S OWN CROSS-PROCESS LOCK and fsync it (the shared engine's
+ * atomic write: temp file, fsync, rename, directory fsync). `entry.part` (a split study's part number) selects
+ * the `"<studyId>#<part>"` key; without it the entry keeps the plain `"<studyId>"` key. An entry that is
+ * already there, unchanged, is a no-op; an entry that is already there naming a DIFFERENT report is a refusal
+ * (two runs writing the same unit into two dashboards must never be recorded as one).
  *
  * @param {string} ledgerPath
- * @param {{studyId: number, reportId: string, rev: number, convertedAt: string}} entry
+ * @param {{studyId: number, part?: number, reportId: string, rev: number, convertedAt: string}} entry
  * @returns {{written: boolean}}
  */
 export function recordConversion(ledgerPath, entry) {
+  const key = ledgerKeyOf(entry.studyId, entry.part ?? null);
   return updateLedger(ledgerPath, (state) => {
-    const existing = state.studies.get(entry.studyId);
+    const existing = state.studies.get(key);
     if (existing) {
       if (existing.reportId !== entry.reportId) {
         throw fail(
           "ledger_conflict",
-          `refusing: the conversion ledger ${ledgerPath} already records study ${entry.studyId} as`
+          `refusing: the conversion ledger ${ledgerPath} already records ${key} as`
           + ` dashboard ${existing.reportId}, not ${entry.reportId}. Review the ledger by hand.`,
         );
       }
       return { write: false, value: { written: false } };
     }
-    state.studies.set(entry.studyId, {
-      studyId: entry.studyId,
-      reportId: entry.reportId,
-      rev: entry.rev,
-      convertedAt: entry.convertedAt,
-    });
+    const stored = { studyId: entry.studyId };
+    if (entry.part != null) stored.part = entry.part;
+    stored.reportId = entry.reportId;
+    stored.rev = entry.rev;
+    stored.convertedAt = entry.convertedAt;
+    state.studies.set(key, stored);
     return { doc: ledgerDocOf(state.studies), value: { written: true } };
   }, { parse: parseConversionLedger, allowCreate: true, label: "case-study conversion ledger" });
 }
@@ -557,6 +617,17 @@ function titleOf(study) {
   return (own || `Case study ${study.id}`).slice(0, TITLE_MAX);
 }
 
+/** One part's title: the part's own title (built by the plan), or the study's title with the part appended. */
+function titleOfPart(study, part) {
+  const own = typeof part.title === "string" ? part.title.trim() : "";
+  return (own || `${titleOf(study)} (Part ${part.part})`).slice(0, TITLE_MAX);
+}
+
+/** How a ledger entry is named in a message: `study 1`, or `study 1 part 2` for a split study's part. */
+function ledgerUnitName(entry) {
+  return `study ${entry.studyId}${entry.part == null ? "" : ` part ${entry.part}`}`;
+}
+
 /**
  * The whole apply. See this module's header for the order and the reason for each step.
  *
@@ -651,8 +722,9 @@ export async function applyLiveConversion({
     }
 
     // 5. THE PLAN MUST BE THE ONE THE OWNER REVIEWED. The digest covers the studies, their titles and their
-    // ordered blocks — the recipe that would be saved — so anything that moved between the dry run and this
-    // run is a refusal, with both digests printed, nothing written and no backup.
+    // ordered blocks (and a split study's parts: which sections land in which dashboard, and each part's
+    // title) — the recipe that would be saved — so anything that moved between the dry run and this run is a
+    // refusal, with both digests printed, nothing written and no backup.
     if (!expectedPlanDigest) {
       return refusal(
         "apply needs --plan-digest: the 'Plan digest: ...' line printed by the run that built the plan."
@@ -675,7 +747,7 @@ export async function applyLiveConversion({
       problem(failure.message);
       return { exitCode: 1, plan };
     }
-    for (const [studyId, entry] of ledger.studies) {
+    for (const entry of ledger.studies.values()) {
       let found = false;
       try {
         found = await reportExists(db, entry.reportId);
@@ -684,26 +756,60 @@ export async function applyLiveConversion({
       }
       if (found) continue;
       problem(
-        `study ${studyId} is in the conversion ledger as dashboard ${entry.reportId}, but that dashboard no`
-        + ` longer exists. Refusing, so nothing is recreated behind your back: review ${ledgerPath} by hand`
-        + " (a study you remove from it is converted again on the next run).",
+        `${ledgerUnitName(entry)} is in the conversion ledger as dashboard ${entry.reportId}, but that dashboard`
+        + ` no longer exists. Refusing, so nothing is recreated behind your back: review ${ledgerPath} by hand`
+        + " (a unit you remove from it is converted again on the next run).",
       );
       problem("Nothing was written.");
       return { exitCode: 1, plan };
     }
 
+    // The ledger decides what is already done. An UNSplit study keeps the key it has always had (`"<id>"`), and
+    // a split study's parts each have their own (`"<id>#<n>"`), so a recorded part is skipped and only the
+    // parts the ledger does not carry are created. A study recorded under its plain key is done whole, even if
+    // it would be split today: the ledger is never rewritten over somebody's existing dashboard.
     for (const study of plan.studies) {
-      const entry = ledger.studies.get(study.id);
+      const entry = ledger.studies.get(ledgerKeyOf(study.id));
       if (entry) study.apply = { skipped: true, reportId: entry.reportId, rev: entry.rev };
     }
-    const pending = plan.studies.filter((study) => !ledger.studies.has(study.id));
+    const pending = plan.studies.filter((study) => !ledger.studies.has(ledgerKeyOf(study.id)));
 
-    // The store's OWN recipe validation, on the studies this run would really write: a recipe `saveRecipe`
-    // would refuse is not written, and the run refuses before the backup.
+    // A study that CANNOT be split — one section alone over the limit, or a block whose settings name a block
+    // id that landed in another part — can never be saved as dashboards the owner would get. It is judged
+    // BEFORE the backup and before the first write, for the WHOLE run, so a run that would stop half way
+    // (leaving empty drafts behind) does not start at all.
+    const cannotSplit = pending.filter((study) => splitProblemsOf(study).length);
+    if (cannotSplit.length) {
+      for (const study of cannotSplit) {
+        for (const entry of splitProblemsOf(study)) {
+          problem(`study ${study.id} "${titleOf(study)}": ${splitProblemText(entry)}, so it cannot be split into dashboards`);
+        }
+      }
+      problem("Nothing was written.");
+      return { exitCode: 1, plan };
+    }
+
+    // The UNIT of work is one study, or one part of a split study: its own draft, its own recipe, its own entry.
+    const units = [];
+    for (const study of pending) {
+      if (!Array.isArray(study.parts)) {
+        units.push({ study, part: null });
+        continue;
+      }
+      for (const part of study.parts) {
+        const recorded = ledger.studies.get(ledgerKeyOf(study.id, part.part));
+        if (recorded) part.apply = { skipped: true, reportId: recorded.reportId, rev: recorded.rev };
+        else units.push({ study, part });
+      }
+    }
+
+    // The store's OWN recipe validation, on the units this run would really write: a recipe `saveRecipe` would
+    // refuse is not written, and the run refuses before the backup.
     const invalid = recipeRefusals({ studies: pending });
     if (invalid.length) {
       for (const entry of invalid) {
-        problem(`study ${entry.study}: the recipe would be refused (${entry.errors.join(", ")})`);
+        problem(`study ${entry.study}${entry.part ? ` part ${entry.part}` : ""}: the recipe would be refused`
+          + ` (${entry.errors.join(", ")})`);
       }
       problem("Nothing was written.");
       return { exitCode: 1, plan };
@@ -711,7 +817,7 @@ export async function applyLiveConversion({
 
     // 6. The backup, before the first write. A run with nothing to write takes none.
     let backupPath = "";
-    if (pending.some(convertibleProject)) {
+    if (units.some((unit) => convertibleProject(unit.study))) {
       try {
         backupPath = await backupLiveDb(db, target.home, { now: now() });
       } catch (failure) {
@@ -723,15 +829,21 @@ export async function applyLiveConversion({
     // 7. The plan, printed in full before anything is written.
     out(formatReport(plan));
 
-    // 8 and 9: the writes and the ledger, study by study.
+    // 8 and 9: the writes and the ledger, unit by unit (a part is recorded right after its own save).
     let exitCode = 0;
     const applied = [];
     let targetChecked = false;
     try {
-      for (const [index, study] of pending.entries()) {
+      for (const [index, unit] of units.entries()) {
+        const { study, part } = unit;
+        const where = `study ${study.id}${part ? ` part ${part.part}` : ""}`;
+        const record = (value) => {
+          if (part) part.apply = value;
+          else study.apply = value;
+        };
         if (!convertibleProject(study)) {
-          study.apply = { error: "missing_project" };
-          problem(`study ${study.id}: no project, so it cannot become a dashboard (skipped).`);
+          record({ error: "missing_project" });
+          problem(`${where}: no project, so it cannot become a dashboard (skipped).`);
           exitCode = 1;
           continue;
         }
@@ -750,48 +862,49 @@ export async function applyLiveConversion({
           targetChecked = true;
         }
 
+        const title = part ? titleOfPart(study, part) : titleOf(study);
         let created = null;
         let saved = null;
-        // BEFORE a dashboard exists, a failure is a study-level answer: nothing was left behind, so it is
-        // reported and the next study still runs.
+        // BEFORE a dashboard exists, a failure is a unit-level answer: nothing was left behind, so it is
+        // reported and the next unit still runs.
         try {
           const report = await createReport(db, {
             projectId: study.projectId,
             owner: OWNER_LABEL,
             botId: null,
-            title: titleOf(study),
+            title,
             deliveryMode: DASHBOARD_DELIVERY_MODE,
           });
           created = report.id;
         } catch (failure) {
           const code = typeof failure?.code === "string" ? failure.code : "apply_failed";
-          study.apply = { error: code };
-          problem(`study ${study.id}: ${code}${failure?.message ? ` (${failure.message})` : ""}`);
+          record({ error: code });
+          problem(`${where}: ${code}${failure?.message ? ` (${failure.message})` : ""}`);
           exitCode = 1;
           continue;
         }
 
         // FROM HERE THE DRAFT EXISTS. Anything that fails now leaves that dashboard behind as an empty draft
         // with no ledger entry, so the run STOPS (the unsealed branch below does the same): one line names the
-        // study and the draft to delete, and no further study is started behind it.
+        // unit and the draft to delete, and no further unit is started behind it.
         try {
           saved = await ownerSaveRecipe(db, deps, {
             reportId: created,
-            recipe: recipeOf(study),
+            recipe: recipeOf(part ?? study),
             actor: { kind: "owner" },
           });
           if (saved.authorSealed !== true) {
             problem(
-              `dashboard ${created} for study ${study.id} was saved WITHOUT the owner's seal (the keychain key`
+              `dashboard ${created} for ${where} was saved WITHOUT the owner's seal (the keychain key`
               + " could not be used). Stopping here: review that draft, then run this again.",
             );
             return { exitCode: 1, plan, backupPath, ledgerPath };
           }
         } catch (failure) {
           const code = typeof failure?.code === "string" ? failure.code : "apply_failed";
-          study.apply = { error: code };
+          record({ error: code });
           problem(
-            `draft ${created} for study ${study.id} was created but its recipe was not saved; delete that`
+            `draft ${created} for ${where} was created but its recipe was not saved; delete that`
             + ` draft from the dashboard, then re-run (${code}${failure?.message ? `: ${failure.message}` : ""}).`,
           );
           return { exitCode: 1, plan, backupPath, ledgerPath };
@@ -799,6 +912,7 @@ export async function applyLiveConversion({
 
         const entry = {
           studyId: study.id,
+          ...(part ? { part: part.part } : {}),
           reportId: created,
           rev: Number(saved.rev),
           convertedAt: stamp(),
@@ -807,17 +921,19 @@ export async function applyLiveConversion({
           recordConversion(ledgerPath, entry);
         } catch (failure) {
           problem(
-            `dashboard ${created} for study ${study.id} was written, but the conversion ledger could not record`
+            `dashboard ${created} for ${where} was written, but the conversion ledger could not record`
             + ` it (${failure?.message || failure?.code || "ledger_failed"}). Stopping here; the next run starts`
             + ` from the ledger, so add this entry by hand (${ledgerPath}) before running again.`,
           );
           return { exitCode: 1, plan, backupPath, ledgerPath };
         }
-        study.apply = { reportId: created, rev: entry.rev, deliveryMode: DASHBOARD_DELIVERY_MODE };
-        applied.push({ studyId: study.id, title: titleOf(study), ...entry });
-        line(`study ${study.id} "${titleOf(study)}": dashboard ${created}, revision ${entry.rev}`);
+        record({ reportId: created, rev: entry.rev, deliveryMode: DASHBOARD_DELIVERY_MODE });
+        applied.push({ studyId: study.id, part: part ? part.part : null, title, ...entry });
+        line(`${where} "${title}": dashboard ${created}, revision ${entry.rev}`);
         if (typeof hooks.afterStudy === "function") {
-          hooks.afterStudy({ studyId: study.id, reportId: created, rev: entry.rev, index });
+          hooks.afterStudy({
+            studyId: study.id, part: part ? part.part : null, reportId: created, rev: entry.rev, index,
+          });
         }
       }
     } catch (failure) {
@@ -827,13 +943,27 @@ export async function applyLiveConversion({
 
     // The summary: what this run wrote, what the ledger already had, and what could not be converted.
     line("");
-    if (applied.length) line(`Converted ${applied.length} case ${applied.length === 1 ? "study" : "studies"} into draft dashboards.`);
+    if (applied.length) {
+      line(applied.some((entry) => entry.part != null)
+        ? `Created ${applied.length} draft ${applied.length === 1 ? "dashboard" : "dashboards"}.`
+        : `Converted ${applied.length} case ${applied.length === 1 ? "study" : "studies"} into draft dashboards.`);
+    }
     for (const study of plan.studies) {
       const record = study.apply || {};
       if (record.skipped) {
         line(`study ${study.id} "${titleOf(study)}": already converted, dashboard ${record.reportId} (revision ${record.rev})`);
       } else if (record.error) {
         line(`study ${study.id} "${titleOf(study)}": NOT converted (${record.error})`);
+      }
+      if (!Array.isArray(study.parts)) continue;
+      for (const part of study.parts) {
+        const partRecord = part.apply || {};
+        const where = `study ${study.id} part ${part.part} "${part.title}"`;
+        if (partRecord.skipped) {
+          line(`${where}: already converted, dashboard ${partRecord.reportId} (revision ${partRecord.rev})`);
+        } else if (partRecord.error) {
+          line(`${where}: NOT converted (${partRecord.error})`);
+        }
       }
     }
     if (backupPath) line(`Backup: ${backupPath}`);
