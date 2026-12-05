@@ -499,6 +499,11 @@ CAP_SPECS: tuple[CapSpec, ...] = (
 _CAP_BY_ENV = {spec.env: spec for spec in CAP_SPECS}
 _CAP_BY_FIELD = {spec.field: spec for spec in CAP_SPECS}
 
+
+def cap_env_name(field: str) -> str:
+    """The variable one cap is set with, by its field name (the only place that names it)."""
+    return _CAP_BY_FIELD[field].env
+
 # The one kv key the caps in force live under: a JSON object of variable ->
 # value-as-text, so every cap survives a restart in the shape it was set in.
 RUNTIME_CAPS_KEY = "runtime_caps"

@@ -67,6 +67,7 @@ from decimal import Decimal
 from typing import Any, Callable, Mapping, Optional
 
 from .exchange import EQUITY_PREVIEW_UNCONFIRMED, PRODUCT_TYPE_UNKNOWN
+from .limits import cap_env_name
 from .gateway import (
     AI_OWNER,
     APPROVAL_REQUIRED,
@@ -238,6 +239,109 @@ MESSAGES = {
     ),
 }
 GENERIC_MESSAGE = "The order could not be placed."
+
+# Where each limit a cap refusal names is changed.  The nine caps in
+# `limits.CAP_SPECS` can be changed in the Trading panel (More options, "Limits
+# Crow may not pass"), never above the ceiling set in the add-on's settings; the
+# three stock limits are set in the add-on's settings alone.
+_PANEL_PLACE = (
+    "the Trading panel (More options, Limits Crow may not pass), "
+    "never above the ceiling in the Coinbase add-on's settings"
+)
+_SETTINGS_ONLY = (
+    "set in the Coinbase add-on's settings; the Trading panel cannot change it"
+)
+
+# The plain label of each coin cap a refusal names, by the variable that sets it.
+# The Trading panel carries the same five labels (its own `CAP_LABELS`), so a
+# sentence quotes the wording the owner reads on the panel itself.
+CAP_LABELS = {
+    cap_env_name("ai_max_order_usd"): "Largest single order from the AI",
+    cap_env_name("ai_daily_notional_usd"): "Most the AI may spend in a day",
+    cap_env_name("daily_notional_usd"): "Most Crow may spend in a day",
+    cap_env_name("ai_orders_per_hour"): "Most AI orders an hour",
+    cap_env_name("orders_per_hour"): "Most orders an hour",
+}
+
+
+def _usd(value: Any) -> str:
+    """A limit as a plain dollar figure: $25, $0, $12.5."""
+    text = format(D(value).normalize(), "f")
+    return "$" + text
+
+
+def _cap_message(
+    code: str, product: Any, limits: Any, figures: bool = True
+) -> Optional[str]:
+    """The refusal sentence for a cap code that names the limit and where it is set.
+
+    None for any code that is not a cap, so the caller keeps the code's own
+    sentence.  A limit whose figure cannot be read is named without it.
+    """
+    if code not in (ORDER_TOO_LARGE, DAILY_CAP, RATE_CAP, CAPITAL_CAP):
+        return None
+    try:
+        equity = bool(limits.is_equity(str(product)))
+
+        def figure(name: str) -> str:
+            if not figures:
+                return ""
+            try:
+                return f", which is {_usd(getattr(limits, name))}"
+            except Exception:  # noqa: BLE001 - the figure is a courtesy
+                return ""
+
+        if equity and code == ORDER_TOO_LARGE:
+            return (
+                "That order is over the most for one stock order"
+                f"{figure('equity_max_order_usd')}. That limit is "
+                f"{_SETTINGS_ONLY}."
+            )
+        if equity and code == DAILY_CAP:
+            return (
+                "That order would go over the stock orders a day"
+                f"{figure('equity_daily_notional_usd')}. That limit is "
+                f"{_SETTINGS_ONLY}."
+            )
+        if code == CAPITAL_CAP:
+            off = ""
+            try:
+                if figures and D(limits.equity_ai_capital_usd) == 0:
+                    off = " Stocks stay off until you set it."
+            except Exception:  # noqa: BLE001
+                pass
+            return (
+                "That order would go over the money set aside for AI stock "
+                f"trades{figure('equity_ai_capital_usd')}.{off} "
+                f"That limit is {_SETTINGS_ONLY}."
+            )
+        if code == ORDER_TOO_LARGE:
+            label = CAP_LABELS[cap_env_name("ai_max_order_usd")]
+            return (
+                "That order is over the most for one AI order"
+                f'{figure("ai_max_order_usd")}. You can change "{label}" in '
+                f"{_PANEL_PLACE}."
+            )
+        if code == DAILY_CAP:
+            ai_day = CAP_LABELS[cap_env_name("ai_daily_notional_usd")]
+            all_day = CAP_LABELS[cap_env_name("daily_notional_usd")]
+            return (
+                "That order would go over a daily limit: "
+                f'"{ai_day}" or "{all_day}". You can change them in '
+                f"{_PANEL_PLACE}."
+            )
+        ai_hour = CAP_LABELS[cap_env_name("ai_orders_per_hour")]
+        all_hour = CAP_LABELS[cap_env_name("orders_per_hour")]
+        return (
+            "That order would go over an hourly limit: "
+            f'"{ai_hour}" or "{all_hour}". You can change them in '
+            f"{_PANEL_PLACE}."
+        )
+    except Exception:  # noqa: BLE001 - fall back to the code's own sentence
+        log.warning(
+            "ai refusal: the cap sentence could not be built", exc_info=True
+        )
+        return None
 
 
 # ---------------------------------------------------------------- the environment
@@ -748,12 +852,16 @@ class AiOrders:
             "book": book,
             "hash": _preview_digest(product, side, size, limit_price, book),
             "payload_json": json.dumps(
-                self._payload_of(
-                    product=product,
-                    side=side,
-                    requested=requested,
-                    book=book,
-                    notional=notional,
+                self._payload_with_words(
+                    self._payload_of(
+                        product=product,
+                        side=side,
+                        requested=requested,
+                        book=book,
+                        notional=notional,
+                    ),
+                    refusal,
+                    product,
                 )
             ),
             "refusal": refusal,
@@ -941,6 +1049,27 @@ class AiOrders:
             log.warning("ai preview: the limits could not be read")
             return []
 
+    def _payload_with_words(
+        self, payload: dict, refusal: Optional[str], product: Any
+    ) -> dict:
+        """The payload with the refusal's sentence saved as it reads right now."""
+        if refusal is not None:
+            payload["refusal_message"] = self._words(refusal, product)
+        return payload
+
+    def _words(self, code: str, product: Any, figures: bool = True) -> str:
+        """The sentence for a refusal code: a cap names its limit, the rest as MESSAGES.
+
+        The figure a cap had is today's, so it is only for the answer given at the
+        moment of refusal (which also stores the sentence on the row); a sentence
+        rebuilt later for a row that stored none leaves the figure out.
+        """
+        if self.gateway is not None:
+            named = _cap_message(code, product, self.gateway.limits, figures)
+            if named is not None:
+                return named
+        return MESSAGES.get(code, GENERIC_MESSAGE)
+
     def _answer(self, row: Mapping[str, Any], message: Optional[str]) -> dict:
         """One preview row in the shape every AI order answer has.
 
@@ -967,7 +1096,11 @@ class AiOrders:
             "message": (
                 None
                 if refusal is None
-                else (message or MESSAGES.get(refusal, GENERIC_MESSAGE))
+                else (
+                    message
+                    or payload.get("refusal_message")
+                    or self._words(refusal, row.get("product"), figures=False)
+                )
             ),
         }
         equity = payload.get("equity")
@@ -1166,7 +1299,9 @@ class AiOrders:
                 code,
                 expected=(STATE_APPROVED, STATE_PLACED),
             )
+            words = self._words(code, row["product"])
             if retired:
+                self._keep_words(row["id"], words)
                 # Only a row this refusal really retired is news: a preview
                 # another answer already moved is not announced here.
                 _announce_quietly(
@@ -1178,7 +1313,25 @@ class AiOrders:
                         "data": {"code": code, "preview_id": row["id"]},
                     },
                 )
-            raise _refused(code, CONFLICT_STATUS)
+            raise _refused(code, CONFLICT_STATUS, words)
+
+    def _keep_words(self, identifier: str, words: str) -> None:
+        """Save a refusal's sentence on its row; the answer stands if this cannot be."""
+        try:
+            with self.store.tx() as conn:
+                found = conn.execute(
+                    "SELECT payload_json FROM ai_previews WHERE id=?", (identifier,)
+                ).fetchone()
+                if found is None:
+                    return
+                payload = _payload({"payload_json": found[0]})
+                payload["refusal_message"] = words
+                conn.execute(
+                    "UPDATE ai_previews SET payload_json=? WHERE id=?",
+                    (json.dumps(payload), identifier),
+                )
+        except Exception:  # noqa: BLE001
+            log.warning("ai refusal: the sentence could not be saved")
 
     def cancel_order(self, cid: str) -> dict:
         """Cancel one AI order through the gateway, and end the preview it placed.

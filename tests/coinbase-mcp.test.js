@@ -1083,13 +1083,12 @@ test("test_preview_limit_plain", async () => {
   // The engine's own preview limit: a fixed sentence, and no countdown.
   fake.next("POST", "/ai/previews", {
     status: 429,
-    body: { code: "PREVIEW_LIMIT", message: "whatever" },
+    body: { code: "PREVIEW_LIMIT" },
   });
   const limited = await call(sdk, "crow_cb_order_preview", previewArgs);
   assert.equal(limited.isError, true, "a full proposal shelf is a refusal");
   assert.equal(limited.text, PREVIEW_LIMIT_SENTENCE, "the preview limit earns its own sentence");
   assert.equal(/second/i.test(limited.text), false, `the preview limit names no seconds: ${limited.text}`);
-  assert.equal(limited.text.includes("whatever"), false, "the engine's own message is not repeated");
 
   // Any other 429 still carries the countdown.
   fake.next("POST", "/ai/previews", {
@@ -1348,9 +1347,100 @@ test("test_descriptions_honest", async () => {
   }
 });
 
+// ---- a refused or retired proposal is never presented as approvable ---------------------------
+
+test("test_refused_preview_carries_no_approval_link_and_says_why", async () => {
+  const fake = await openFake();
+  const reason = "That order would go over the money set aside for AI stock trades.";
+  const refused = fakePreview({
+    preview_id: "pv-refused-1",
+    state: "rejected",
+    refusal: "CAPITAL_CAP",
+    message: reason,
+  });
+  fake.next("POST", "/ai/previews", { status: 200, body: refused });
+  fake.state.previews.push(refused);
+  for (const state of ["expired", "cancelled", "placed", "approved"]) {
+    fake.state.previews.push(fakePreview({ preview_id: `pv-${state}-1`, state }));
+  }
+  const sdk = await connectToFake(fake);
+
+  const preview = await call(sdk, "crow_cb_order_preview", {
+    product: "NVDA-USD",
+    side: "BUY",
+    size: "1",
+    limit_price: "100",
+  });
+  assert.equal(preview.isError, false, preview.text);
+  assert.equal(preview.text.includes("approval_link"), false, "a refused preview has no approval link");
+  assert.equal(preview.text.includes("/dashboard/coinbase?preview="), false, "no link anywhere");
+  assert.equal(preview.text.includes("Nothing is placed until you approve"), false, "it does not invite an approval");
+  assert.match(preview.text, /was refused/i, `it says plainly that it was refused: ${preview.text}`);
+  assert.equal(preview.text.includes(reason), true, "the engine's own refusal sentence is the reason");
+
+  const placed = await call(sdk, "crow_cb_order_place", { preview_id: "pv-refused-1" });
+  assert.equal(placed.text.includes("/dashboard/coinbase?preview="), false, "place hands out no link either");
+  assert.match(placed.text, /was refused/i, placed.text);
+  assert.equal(placed.text.includes(reason), true, placed.text);
+
+  for (const state of ["expired", "cancelled", "placed", "approved"]) {
+    const answer = await call(sdk, "crow_cb_order_place", { preview_id: `pv-${state}-1` });
+    assert.equal(answer.text.includes("/dashboard/coinbase?preview="), false, `${state}: no link`);
+    assert.equal(answer.text.includes(WAITING_SENTENCE), false, `${state}: not waiting`);
+  }
+});
+
+test("test_refused_preview_without_engine_sentence_still_says_refused", async () => {
+  const fake = await openFake();
+  fake.next("POST", "/ai/previews", {
+    status: 200,
+    body: fakePreview({ preview_id: "pv-refused-2", state: "rejected", refusal: "TOO_SMALL", message: null }),
+  });
+  const sdk = await connectToFake(fake);
+  const out = await call(sdk, "crow_cb_order_preview", {
+    product: "BTC-USDC",
+    side: "BUY",
+    size: "0.0001",
+    limit_price: "60000",
+  });
+  assert.equal(out.text.includes("/dashboard/coinbase?preview="), false);
+  assert.match(out.text, /was refused/i, out.text);
+});
+
+test("test_pending_preview_still_gets_its_link", async () => {
+  const fake = await openFake();
+  fake.next("POST", "/ai/previews", {
+    status: 200,
+    body: fakePreview({ preview_id: "pv-ok-1", state: "pending" }),
+  });
+  const sdk = await connectToFake(fake);
+  const out = await call(sdk, "crow_cb_order_preview", {
+    product: "BTC-USDC",
+    side: "BUY",
+    size: "0.0010",
+    limit_price: "60000",
+  });
+  assert.equal(out.text.includes(APPROVAL_LINK("pv-ok-1")), true, out.text);
+  assert.equal(out.text.includes("Nothing is placed until you approve it in the Crow dashboard."), true);
+});
+
+test("test_preview_limit_keeps_the_engines_sentence_and_next_step", async () => {
+  const fake = await openFake();
+  const sdk = await connectToFake(fake);
+  const engineSentence =
+    "Too many previews are open right now; answer or dismiss one and try again in a little while.";
+  fake.next("POST", "/ai/previews", {
+    status: 429,
+    body: { code: "PREVIEW_LIMIT", message: engineSentence },
+  });
+  const limited = await call(sdk, "crow_cb_order_preview", argsForEveryTool().crow_cb_order_preview);
+  assert.equal(limited.isError, true);
+  assert.equal(limited.text, engineSentence, "the engine's sentence and its next step come through");
+});
+
 // ---- the manifest ships this server ------------------------------------------------------------
 
 test("manifest_version_bumped", () => {
   const manifest = JSON.parse(readFileSync(join(BUNDLE_DIR, "manifest.json"), "utf8"));
-  assert.equal(manifest.version, "0.4.16", `the bundle version is bumped (found ${manifest.version})`);
+  assert.equal(manifest.version, "0.4.17", `the bundle version is bumped (found ${manifest.version})`);
 });

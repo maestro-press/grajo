@@ -28,6 +28,7 @@ const UNSTATED_SENTENCE = "The trading engine could not complete that request.";
 // now: a 503 from GET /price is a cache with no usable snapshot, not a server fault.
 const NO_PRICE_SENTENCE = "No price is available for that product right now.";
 const WAITING_SENTENCE = "Waiting for your approval in the Crow dashboard.";
+// Only the fallback: the engine's own sentence (with its next step) is used whenever it gives one.
 const PREVIEW_LIMIT_SENTENCE =
   "Too many proposals are waiting for the owner's answer or were asked for this hour.";
 const BOT_LIMIT_SENTENCE =
@@ -100,7 +101,11 @@ function refusalSentence(result) {
   if (code === "ENGINE_AUTH" || code === "NOT_CONNECTED") return NOT_CONNECTED_SENTENCE;
   // The two 429s with a sentence of their own say it without a countdown, so they are
   // answered before the generic rate-limit branch below.
-  if (code === "PREVIEW_LIMIT") return PREVIEW_LIMIT_SENTENCE;
+  if (code === "PREVIEW_LIMIT") {
+    const own = typeof failed.message === "string" ? failed.message.trim() : "";
+    // The client fills in its own generic line when the engine said nothing: that is no sentence.
+    return own === "" || asSentence(own) === UNSTATED_SENTENCE ? PREVIEW_LIMIT_SENTENCE : asSentence(own);
+  }
   if (code === "BOT_LIMIT") return BOT_LIMIT_SENTENCE;
   if (code === "RATE_LIMITED" || status === 429) {
     const wait = Number.isFinite(failed.retryAfterS) ? failed.retryAfterS : DEFAULT_RETRY_AFTER_S;
@@ -192,6 +197,29 @@ function stateWords(state) {
   if (text === "rejected") return "rejected";
   if (text === "cancelled" || text === "canceled") return "cancelled";
   return text === "" ? "no longer open" : `in the state "${text}"`;
+}
+
+// The one state in which a proposal is waiting for the owner's answer.
+const WAITING_STATE = "pending";
+
+const PREVIEW_MEASURED_MESSAGE =
+  "The order was measured against the limits. Nothing is placed until you approve it in the Crow dashboard.";
+
+/**
+ * The plain words for a proposal that is NOT waiting for approval, and no link.
+ *
+ * A refused proposal says that it was refused and why, in the engine's own sentence when
+ * it gave one; any other state says what became of it.
+ */
+function notWaitingMessage(summary) {
+  const refused = summary.state === "rejected" || summary.refusal != null;
+  if (refused) {
+    const why = typeof summary.message_from_engine === "string" ? summary.message_from_engine.trim() : "";
+    return why === ""
+      ? "This order was refused, so there is nothing to approve."
+      : `This order was refused, so there is nothing to approve: ${asSentence(why)}`;
+  }
+  return `This order proposal is ${stateWords(summary.state)}, so nothing is waiting for your approval.`;
 }
 
 /** The rows of a list-shaped engine answer, or an empty list. */
@@ -484,12 +512,14 @@ export function createCoinbaseServer({ client, projectId } = {}) {
       const result = await client.aiPreview({ product, side, size, limit_price });
       if (!result || result.ok !== true) return refusal(result);
       const summary = previewSummary(result.data);
-      const out = {
-        ...summary,
-        message: "The order was measured against the limits. Nothing is placed until you approve it in the Crow dashboard.",
-      };
-      if (typeof summary.preview_id === "string" && summary.preview_id) {
-        out.approval_link = approvalLink(summary.preview_id);
+      const out = { ...summary };
+      if (summary.state === WAITING_STATE && summary.refusal == null) {
+        out.message = PREVIEW_MEASURED_MESSAGE;
+        if (typeof summary.preview_id === "string" && summary.preview_id) {
+          out.approval_link = approvalLink(summary.preview_id);
+        }
+      } else {
+        out.message = notWaitingMessage(summary);
       }
       return answer(out);
     }),
@@ -509,12 +539,12 @@ export function createCoinbaseServer({ client, projectId } = {}) {
       if (!found) return sentence("No order proposal with that id.");
 
       const out = previewSummary(found);
-      if (out.state === "pending") {
+      if (out.state === WAITING_STATE && out.refusal == null) {
         out.approval_link = approvalLink(preview_id);
         out.message = WAITING_SENTENCE;
         return answer(out);
       }
-      out.message = `This order proposal is ${stateWords(out.state)}.`;
+      out.message = notWaitingMessage(out);
       return answer(out);
     }),
   );

@@ -43,6 +43,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -679,7 +681,17 @@ def test_equity_refusals_have_plain_messages(tmp_path):
         """One refused preview, with its sentence, now and from the listing."""
         assert answer["state"] == REJECTED, (code, answer)
         assert answer["refusal"] == code, (code, answer)
-        assert answer["message"] == module.MESSAGES[code], (code, answer)
+        if code == CAPITAL_CAP:
+            # A cap refusal names its limit (see the tests at the end of this file).
+            # This case sets the pool to 60 in its own env.
+            expected = (
+                "That order would go over the money set aside for AI stock "
+                "trades, which is $60. That limit is set in the Coinbase "
+                "add-on's settings; the Trading panel cannot change it."
+            )
+        else:
+            expected = module.MESSAGES[code]
+        assert answer["message"] == expected, (code, answer)
         assert answer["message"] != module.GENERIC_MESSAGE, code
         stored = preview_row(h.store, answer["preview_id"])
         assert stored is not None, code
@@ -688,7 +700,7 @@ def test_equity_refusals_have_plain_messages(tmp_path):
         listed = {
             item["preview_id"]: item for item in h.engine.ai_orders.list()
         }
-        assert listed[answer["preview_id"]]["message"] == module.MESSAGES[code], code
+        assert listed[answer["preview_id"]]["message"] == expected, code
         assert_no_writes(h, code)
 
     # ---- PRICE_BAND: a limit far outside the band around the print
@@ -936,3 +948,311 @@ def test_crypto_preview_answer_unchanged(tmp_path):
     payload = json.loads(stored["payload_json"])
     assert "equity" not in payload, payload
     close(h)
+
+# ================================================ a cap refusal names the limit
+
+
+def _refused_words(tmp_path, label, env, product, size, price):
+    """The sentence a refused preview answers with, now and from the listing."""
+    h = build_engine(tmp_path / label, env=env)
+    try:
+        prime(h)
+        answer = h.engine.ai_orders.preview(product, "BUY", D(size), D(price))
+        assert answer["state"] == REJECTED, answer
+        listed = {i["preview_id"]: i for i in h.engine.ai_orders.list()}
+        assert listed[answer["preview_id"]]["message"] == answer["message"]
+        return answer["refusal"], answer["message"]
+    finally:
+        close(h)
+
+
+def test_stock_capital_refusal_names_the_limit_and_where_it_is_set(tmp_path):
+    """Stocks off at $0: the refusal says which limit, its setting, and that the panel cannot change it."""
+    code, words = _refused_words(
+        tmp_path, "cap-zero", {EQUITY_CAPITAL_ENV: "0"}, EQUITY, "1", "100"
+    )
+    assert code == "CAPITAL_CAP"
+    assert "the money set aside for AI stock trades" in words, words
+    assert words == (
+        "That order would go over the money set aside for AI stock trades, "
+        "which is $0. Stocks stay off until you set it. That limit is set in "
+        "the Coinbase add-on's settings; the Trading panel cannot change it."
+    ), words
+    assert "$0" in words, words
+    assert "Coinbase add-on's settings" in words, words
+    assert "Trading panel cannot change it" in words, words
+
+
+def test_stock_order_size_and_day_refusals_name_their_settings(tmp_path):
+    code, words = _refused_words(
+        tmp_path,
+        "stock-big",
+        {"CROW_COINBASE_EQUITY_MAX_ORDER_USD": "50"},
+        EQUITY,
+        "1",
+        "100",
+    )
+    assert code == "ORDER_TOO_LARGE"
+    assert "most for one stock order" in words, words
+    assert words == (
+        "That order is over the most for one stock order, which is $50. That "
+        "limit is set in the Coinbase add-on's settings; the Trading panel "
+        "cannot change it."
+    ), words
+    assert "Trading panel cannot change it" in words, words
+
+    code, words = _refused_words(
+        tmp_path,
+        "stock-day",
+        {"CROW_COINBASE_EQUITY_DAILY_NOTIONAL_USD": "50"},
+        EQUITY,
+        "1",
+        "100",
+    )
+    assert code == "DAILY_CAP"
+    assert "stock orders a day" in words, words
+    assert words == (
+        "That order would go over the stock orders a day, which is $50. That "
+        "limit is set in the Coinbase add-on's settings; the Trading panel "
+        "cannot change it."
+    ), words
+    assert "Trading panel cannot change it" in words, words
+
+
+def test_coin_order_size_refusal_points_to_the_trading_panel(tmp_path):
+    """A coin cap CAN be changed in the Trading panel, so the refusal points there."""
+    code, words = _refused_words(tmp_path, "coin-big", None, PRODUCT, "40", "1")
+    assert code == "ORDER_TOO_LARGE"
+    assert "most for one AI order" in words, words
+    assert words == (
+        "That order is over the most for one AI order, which is $25. You can "
+        'change "Largest single order from the AI" in the Trading panel (More '
+        "options, Limits Crow may not pass), never above the ceiling in the "
+        "Coinbase add-on's settings."
+    ), words
+    assert "Trading panel" in words and "Limits Crow may not pass" in words, words
+    assert "Trading panel cannot change it" not in words, words
+
+
+PANEL_SOURCE = Path(__file__).resolve().parents[2] / "panel" / "coinbase.js"
+PANEL_CAP_LABEL_LINE = re.compile(r'^\s*([A-Z_]+):\s*"([^"]*)",', re.MULTILINE)
+
+
+def _panel_cap_labels() -> dict:
+    """The panel's own cap labels: its `const CAP_LABELS = {...}` block, parsed."""
+    source = PANEL_SOURCE.read_text(encoding="utf-8")
+    start = source.index("const CAP_LABELS = {")
+    end = source.index("};", start)
+    labels = dict(PANEL_CAP_LABEL_LINE.findall(source[start:end]))
+    assert labels, source[start : start + 200]
+    return labels
+
+
+def test_a_cap_sentence_quotes_the_trading_panels_own_labels():
+    """Every label the engine's cap sentences use is the panel's own wording."""
+    module = ai_module()
+    panel = _panel_cap_labels()
+    engine_labels = dict(module.CAP_LABELS)
+
+    assert len(engine_labels) == 5, sorted(engine_labels)
+    for env, label in engine_labels.items():
+        assert env in panel, (env, sorted(panel))
+        assert panel[env] == label, (env, panel[env], label)
+    assert {env: panel[env] for env in engine_labels} == engine_labels
+
+
+def _cap_limits(*, equity: bool, **values: str):
+    """A limits object a cap sentence reads: fixed fields, one equity answer."""
+    limits = type(
+        "CapLimits", (), {"is_equity": lambda self, product: equity}
+    )()
+    for name, value in values.items():
+        setattr(limits, name, D(value))
+    return limits
+
+
+AI_CAP_LIMIT_VALUES = {
+    "ai_max_order_usd": "25",
+    "ai_daily_notional_usd": "30",
+    "daily_notional_usd": "40",
+    "ai_orders_per_hour": "5",
+    "orders_per_hour": "6",
+}
+STOCK_CAP_LIMIT_VALUES = {
+    "equity_max_order_usd": "25",
+    "equity_daily_notional_usd": "30",
+    "equity_ai_capital_usd": "0",
+}
+
+
+def test_cap_sentences_never_name_the_variable():
+    """All six cap sentences quote the panel's labels, never a variable name."""
+    module = ai_module()
+    ai = _cap_limits(equity=False, **AI_CAP_LIMIT_VALUES)
+    stock = _cap_limits(equity=True, **STOCK_CAP_LIMIT_VALUES)
+    panel_place = (
+        "the Trading panel (More options, Limits Crow may not pass), never "
+        "above the ceiling in the Coinbase add-on's settings"
+    )
+    settings_only = (
+        "set in the Coinbase add-on's settings; the Trading panel cannot "
+        "change it"
+    )
+
+    def text(code, product, limits, figures):
+        sentence = module._cap_message(code, product, limits, figures=figures)
+        assert isinstance(sentence, str) and sentence, (code, product)
+        assert "CROW_COINBASE_" not in sentence, sentence
+        return sentence
+
+    assert text("ORDER_TOO_LARGE", PRODUCT, ai, True) == (
+        "That order is over the most for one AI order, which is $25. You can "
+        'change "Largest single order from the AI" in ' + panel_place + "."
+    )
+    assert text("ORDER_TOO_LARGE", PRODUCT, ai, False) == (
+        "That order is over the most for one AI order. You can change "
+        '"Largest single order from the AI" in ' + panel_place + "."
+    )
+    assert text("DAILY_CAP", PRODUCT, ai, True) == (
+        'That order would go over a daily limit: "Most the AI may spend in a '
+        'day" or "Most Crow may spend in a day". You can change them in '
+        + panel_place
+        + "."
+    )
+    assert text("DAILY_CAP", PRODUCT, ai, False) == (
+        'That order would go over a daily limit: "Most the AI may spend in a '
+        'day" or "Most Crow may spend in a day". You can change them in '
+        + panel_place
+        + "."
+    )
+    assert text("RATE_CAP", PRODUCT, ai, True) == (
+        'That order would go over an hourly limit: "Most AI orders an hour" '
+        'or "Most orders an hour". You can change them in ' + panel_place + "."
+    )
+    assert text("RATE_CAP", PRODUCT, ai, False) == (
+        'That order would go over an hourly limit: "Most AI orders an hour" '
+        'or "Most orders an hour". You can change them in ' + panel_place + "."
+    )
+    assert text("ORDER_TOO_LARGE", EQUITY, stock, True) == (
+        "That order is over the most for one stock order, which is $25. That "
+        "limit is " + settings_only + "."
+    )
+    assert text("ORDER_TOO_LARGE", EQUITY, stock, False) == (
+        "That order is over the most for one stock order. That limit is "
+        + settings_only
+        + "."
+    )
+    assert text("DAILY_CAP", EQUITY, stock, True) == (
+        "That order would go over the stock orders a day, which is $30. That "
+        "limit is " + settings_only + "."
+    )
+    assert text("DAILY_CAP", EQUITY, stock, False) == (
+        "That order would go over the stock orders a day. That limit is "
+        + settings_only
+        + "."
+    )
+    assert text("CAPITAL_CAP", EQUITY, stock, True) == (
+        "That order would go over the money set aside for AI stock trades, "
+        "which is $0. Stocks stay off until you set it. That limit is "
+        + settings_only
+        + "."
+    )
+    assert text("CAPITAL_CAP", EQUITY, stock, False) == (
+        "That order would go over the money set aside for AI stock trades. "
+        "That limit is " + settings_only + "."
+    )
+
+
+class _UnreadableLimits:
+    """A limits object whose equity answer raises: no cap sentence can be built."""
+
+    payload = "canary-should-never-be-logged"
+
+    def is_equity(self, product: str) -> bool:
+        raise RuntimeError(f"{self.payload} for {product}")
+
+
+def test_a_cap_sentence_that_cannot_be_built_is_one_log_line(caplog):
+    """A cap sentence this module cannot build is a warning and nothing more."""
+    module = ai_module()
+    limits = _UnreadableLimits()
+
+    with caplog.at_level(logging.WARNING, logger="crow_coinbase.ai_orders"):
+        assert module._cap_message("ORDER_TOO_LARGE", PRODUCT, limits) is None
+
+    records = [
+        record
+        for record in caplog.records
+        if record.name == "crow_coinbase.ai_orders"
+    ]
+    assert records, caplog.records
+    record = records[-1]
+    assert record.levelno == logging.WARNING, record.levelno
+    text = record.getMessage()
+    assert limits.payload not in text, text
+    assert PRODUCT not in text, text
+    assert "payload" not in text, text
+
+
+def test_a_listed_refusal_keeps_the_figure_it_was_refused_under(tmp_path):
+    """Refused under $25, cap raised to $100: the listing still says what applied then."""
+    env = {"CROW_COINBASE_AI_MAX_ORDER_USD": "100"}
+    h = build_engine(tmp_path / "figure", env=env)
+    try:
+        prime(h)
+        h.engine.limits.set_caps({"CROW_COINBASE_AI_MAX_ORDER_USD": "25"})
+        answer = h.engine.ai_orders.preview(PRODUCT, "BUY", D("40"), D("1"))
+        assert answer["refusal"] == "ORDER_TOO_LARGE", answer
+        assert "$25" in answer["message"], answer["message"]
+
+        h.engine.limits.set_caps({"CROW_COINBASE_AI_MAX_ORDER_USD": "100"})
+        listed = {i["preview_id"]: i for i in h.engine.ai_orders.list()}
+        words = listed[answer["preview_id"]]["message"]
+        assert "$25" in words and "$100" not in words, words
+    finally:
+        close(h)
+
+
+def test_a_refusal_sentence_that_cannot_be_saved_lists_without_a_figure(tmp_path):
+    """An approve-time cap refusal answers its own words even when its row keeps none."""
+    module = ai_module()
+    h = build_engine(tmp_path / "unsaved-words")
+    try:
+        fund_ai(h)
+        prime(h)
+        answer = h.engine.ai_orders.preview(PRODUCT, "BUY", D("5"), D("0.98"))
+        assert answer["state"] == PENDING, answer
+        assert answer["message"] is None, answer
+
+        # The store itself refuses every write that would carry a refusal
+        # sentence on a preview row.
+        with h.store.tx() as conn:
+            conn.execute(
+                "CREATE TRIGGER ai_previews_keep_no_words "
+                "BEFORE UPDATE ON ai_previews "
+                "WHEN NEW.payload_json LIKE '%refusal_message%' "
+                "BEGIN SELECT RAISE(ABORT, 'no refusal sentence here'); END"
+            )
+
+        # The cap the preview was taken under drops below its notional, so the
+        # approval is refused with a cap code.
+        h.engine.limits.set_caps({"CROW_COINBASE_AI_MAX_ORDER_USD": "1"})
+        with pytest.raises(module.AiRefused) as caught:
+            h.engine.ai_orders.approve(answer["preview_id"], answer["hash"])
+        assert caught.value.code == "ORDER_TOO_LARGE", caught.value
+        assert "$1" in caught.value.message, caught.value.message
+
+        # The row kept none of it: the listing rebuilds the sentence without a
+        # figure, so neither the old one nor today's can be read into it.
+        h.engine.limits.set_caps({"CROW_COINBASE_AI_MAX_ORDER_USD": "25"})
+        listed = {i["preview_id"]: i for i in h.engine.ai_orders.list()}
+        words = listed[answer["preview_id"]]["message"]
+        assert isinstance(words, str) and words, words
+        assert "$" not in words, words
+        assert "$1" not in words and "$25" not in words, words
+        assert (
+            preview_row(h.store, answer["preview_id"])["refusal"]
+            == "ORDER_TOO_LARGE"
+        )
+    finally:
+        close(h)
