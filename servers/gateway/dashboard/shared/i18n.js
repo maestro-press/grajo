@@ -3960,6 +3960,14 @@ export const translations = {
   "settings.previewsImageBuilding": { en: "The preview image is still building. It will be removed when the build finishes.", es: "La imagen de vistas previas todavía se está creando. Se quitará cuando termine." },
   "settings.previewsImageFailed": { en: "The preview image could not be removed. The gateway log says why.", es: "No se pudo quitar la imagen de vistas previas. El registro del gateway explica por qué." },
 
+  // ─── Synced ids out of range (S28, servers/sharing/sync-id-bound.js) ───
+  // At most one notice a day per paired device (inbound); the near-cap bell in either
+  // direction. Never the item's content.
+  "sync.idRefusedTitle": { en: "{peer} sent an item Crow did not save", es: "{peer} envió un elemento que Crow no guardó" },
+  "sync.idRefusedBody": { en: "Its number was not one Crow can store, so it was not saved. It is listed under sync conflicts.", es: "Su número no es uno que Crow pueda guardar, así que no se guardó. Aparece en los conflictos de sincronización." },
+  "sync.idNearCapTitle": { en: "Item numbers are getting very large", es: "Los números de elementos son muy grandes" },
+  "sync.idNearCapBody": { en: "A synced list on this device is approaching the largest number Crow will use. Ask Claude to check sync numbers on the Crow host.", es: "Una lista sincronizada en este dispositivo se acerca al número más alto que Crow usará. Pídele a Claude que revise los números de sincronización en el equipo de Crow." },
+
   // ─── Sync Conflicts Section (W4-1) ───
   "syncConflicts.description": {
     en: "When two instances edit the same item at the same time, the newer version is kept and the other is saved here for review. Unresolved conflicts are shown first.",

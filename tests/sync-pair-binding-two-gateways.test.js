@@ -168,8 +168,11 @@ async function makeImpostor(A, claimId) {
     setKey(hex) { key = hex; },
     async marker(label) {
       const text = `pt2a ${label} impostor ${tag()}`;
-      // memories.id is an INTEGER key: a random id far above anything A holds.
-      await writeAndEmit(side, 9_000_000_000_000 + randomBytes(4).readUInt32BE(0), text);
+      // memories.id is an INTEGER key: a random id a small step above anything
+      // A holds, well under the synced-id ceiling (servers/sharing/sync-id-bound.js),
+      // past which the impostor would not send it and A would not take it.
+      const top = Number(A.sql("SELECT MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'memories'), 0), COALESCE((SELECT MAX(id) FROM memories), 0)) AS t")[0].t);
+      await writeAndEmit(side, top + 1 + (randomBytes(4).readUInt32BE(0) % 1_000), text);
       return text;
     },
     async cleanup() {

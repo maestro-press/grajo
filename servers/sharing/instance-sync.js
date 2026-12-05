@@ -66,6 +66,12 @@ import { noticeProviderKeyNeeded } from "../shared/provider-key-need.js";
 import { hasProviderKey } from "../shared/provider-key-shape.js";
 import { providerEndpointChanged, noticeProviderEndpointHeld } from "../shared/provider-endpoint.js";
 import { withWriteContext, peerWriteContext } from "../shared/history/write-context.js";
+import {
+  isWireIdTable,
+  judgeWireId,
+  maybeNoticeNearCap,
+  noticeInboundIdRefused,
+} from "./sync-id-bound.js";
 // Profile keys are device-local (servers/shared/profile-key-settings.js): a pure,
 // dependency-free module. instance-sync.js never imports the keychain, the key box
 // or the profile-key helper (tests/profile-key-local-lazy-import.test.js).
@@ -3273,6 +3279,14 @@ export class InstanceSyncManager {
     }
     if (!shouldSyncRow(table, row)) return null; // local-only row; don't broadcast
 
+    // I1 near-cap alert (outbound half): this list's numbers are getting close to the
+    // ceiling. At most one notice a day. The id itself needs no second judgement here:
+    // `syncableIdInRange` above already decided, and an out-of-range change is SEALED,
+    // queued and BLOCKED for the owner (never emitted, never dropped).
+    if ((op === "insert" || op === "update") && isWireIdTable(table)) {
+      await maybeNoticeNearCap(this.db, table, row?.id);
+    }
+
     // AN ERASE TRAVELS ONLY WHEN THE OPERATOR SAYS SO (servers/shared/history/
     // erase.js ERASE_SYNC_SETTING, default OFF). A peer on older code consumes
     // `op: "erase"` as a no-op (memories) or a lamport touch (crow_context) and
@@ -5620,6 +5634,16 @@ export class InstanceSyncManager {
    */
   async _applyInsert(table, row, lamportTs, instanceId, compareRow = row) {
     if (!(await this._wireColumnsValid(table, row, "insert"))) return;
+    // S28: the wire id becomes this table's rowid and raises its sqlite_sequence.
+    // A SHAPE/CEILING failure is refused and consumed (a sync conflict plus at
+    // most one owner notice a day); the rest of the batch applies.
+    if (isWireIdTable(table)) {
+      const verdict = judgeWireId(row?.id);
+      if (!verdict.ok) {
+        await this._refuseOutOfRangeId(table, row, lamportTs, instanceId, verdict.reason);
+        return;
+      }
+    }
     const cols = Object.keys(row);
     // Add sync metadata
     if (!cols.includes("lamport_ts")) cols.push("lamport_ts");
@@ -5646,6 +5670,10 @@ export class InstanceSyncManager {
     if (Number(result.rowsAffected) > 0 && SYNC_ID_TABLES.includes(table) && syncOutboxSealInstalled()) {
       advanceHighWaterSealed(table, Number(row.id));
     }
+
+    // Near-cap alert: cheap gate — the identity check runs only for an id in
+    // that neighbourhood, at most one notice a day.
+    if (isWireIdTable(table)) await maybeNoticeNearCap(this.db, table, row?.id);
 
     if (result.rowsAffected === 0) {
       // INSERT OR IGNORE skipped — figure out why.
@@ -5689,6 +5717,35 @@ export class InstanceSyncManager {
 
       if (inserted) await this._notifyConflict();
     }
+  }
+
+  /**
+   * S28 inbound REFUSAL (servers/sharing/sync-id-bound.js): the wire id is not a
+   * positive safe integer or is above the absolute ceiling (2^40), so it is not
+   * one Crow can store — writing it would raise this table's sqlite_sequence,
+   * and an id near the int64 maximum stops every later local insert
+   * (SQLITE_FULL). Consumed, and recorded as an op 'insert' sync conflict (so
+   * "restore the other version" is refused for it like any insert collision);
+   * the owner hears at most once a day per origin peer. Never the row's content
+   * in a log line or a notice.
+   * @returns {Promise<boolean>} true when the entry must NOT be applied
+   */
+  async _refuseOutOfRangeId(table, row, lamportTs, instanceId, reason = "shape") {
+    const verdict = { ok: false, reason };
+    console.warn(`[instance-sync] refused an inbound insert on ${table} from ${String(instanceId).slice(0, 64)}: its id is out of range (${verdict.reason}); not applied`);
+    try {
+      await this._insertConflictRow(
+        table, String(row?.id).slice(0, 64),
+        this.localInstanceId, instanceId,
+        0, lamportTs,
+        JSON.stringify({}), JSON.stringify(row),
+        "insert",
+      );
+    } catch (err) {
+      console.warn(`[instance-sync] could not record the refused id on ${table}:`, err?.message ?? err);
+    }
+    await noticeInboundIdRefused(this.db, instanceId);
+    return true;
   }
 
   /**
