@@ -17,7 +17,7 @@ import sanitizeHtml from "sanitize-html";
 import { renderMarkdown } from "../../../../blog/renderer.js";
 import { escapeHtml } from "../../shared/components.js";
 import {
-  BACK_TO_PROJECT_LINE, LINKS_IN_RUN_HEADING, RUN_FRAME_TITLE, RUN_VIEW_MISSING_LINE,
+  BACK_TO_PROJECT_LINE, ITEMS_IN_RUN_HEADING, LINKS_IN_RUN_HEADING, RUN_FRAME_TITLE, RUN_VIEW_MISSING_LINE,
   VERSION_NOT_AVAILABLE_LINE, moreLinksLine, runStatusLine, versionLine,
 } from "../../../reports/email/copy.js";
 
@@ -87,6 +87,12 @@ export function reportRunCss() {
     border: 1px solid var(--crow-error); background: rgba(239,68,68,0.08); word-break: break-word; }
   .rr-frame { width: 100%; min-height: 32rem; border: 1px solid var(--crow-border);
     border-radius: var(--crow-radius-card); background: #fff; }
+  .rr-items { margin-bottom: 1rem; }
+  .rr-items h3 { font-size: 1rem; margin-bottom: 0.5rem; }
+  .rr-items ul { list-style: none; padding: 0; }
+  .rr-item { margin-bottom: 0.25rem; padding: 0.3rem 0.5rem; border-radius: var(--crow-radius-card);
+    border: 1px solid transparent; word-break: break-word; scroll-margin-top: 1rem; }
+  .rr-item:target { border-color: var(--crow-accent, currentColor); background: color-mix(in srgb, var(--crow-accent) 12%, transparent); }
   .rr-links { margin-top: 1.5rem; }
   .rr-links h3 { font-size: 1rem; margin-bottom: 0.5rem; }
   .rr-links ul { list-style: none; }
@@ -114,6 +120,21 @@ function linksSection(view) {
   return `<section class="rr-links"><h3>${escapeHtml(LINKS_IN_RUN_HEADING)}</h3><ul>${items}</ul>${more}</section>`;
 }
 
+/**
+ * The run's items that carry an id, one `id="item-<token>"` target each (reports/item-anchors.js). They
+ * are on the PAGE, not in the frame: the frame is sandboxed with no scripts, so a `#item-...` in this
+ * page's address can only scroll to an element of this page. The label is text, escaped; the token was
+ * re-checked by `readItemAnchors` and is escaped again as an attribute value.
+ */
+function itemsSection(view) {
+  const anchors = view.version && Array.isArray(view.version.itemAnchors) ? view.version.itemAnchors : [];
+  if (!anchors.length) return "";
+  const rows = anchors
+    .map(({ anchor, label }) => `<li class="rr-item" id="${escapeHtml(anchor)}">${escapeHtml(label)}</li>`)
+    .join("");
+  return `<section class="rr-items"><h3>${escapeHtml(ITEMS_IN_RUN_HEADING)}</h3><ul>${rows}</ul></section>`;
+}
+
 /** The version the run wrote: its number, and either the inert frame or the not-available line. */
 function versionBlock(view) {
   if (!view.version) return "";
@@ -121,7 +142,7 @@ function versionBlock(view) {
   const body = view.version.markdown == null
     ? `<p class="rr-line">${escapeHtml(VERSION_NOT_AVAILABLE_LINE)}</p>`
     : `<iframe class="rr-frame" title="${escapeHtml(RUN_FRAME_TITLE)}" sandbox="${FRAME_SANDBOX}" srcdoc="${escapeHtml(frameDocument(view.version.markdown))}"></iframe>`;
-  return line + body;
+  return line + itemsSection(view) + body;
 }
 
 /**

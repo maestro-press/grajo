@@ -76,6 +76,7 @@ import { Marked } from "marked";
 import { normalizeAllowedLinks } from "./artifact-bridge.js";
 import { DASHBOARD_SPECS_PER_VERSION, deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
 import { breakUrlText, openFenceCloser } from "./email/neutralize-links.js";
+import { MAX_ANCHORS, readItemAnchors } from "./item-anchors.js";
 import { isUntrustedItem } from "./untrusted-items.js";
 
 /** The line a late run starts with. */
@@ -712,7 +713,7 @@ export function countSpecFences(markdownText) {
  *
  * @param {{report?: object|null, run?: object|null, sections?: object[], items?: object[],
  *   allowedLinks?: string[], botName?: string, emptyText?: string, limits?: object}} [input]
- * @returns {{source: {markdown: string, assets?: object[]}, allowedLinks: string[],
+ * @returns {{source: {markdown: string, assets?: object[], itemAnchors?: object[]}, allowedLinks: string[],
  *   summary: {count: number, newCount: number, headline: string}}}
  * @throws {Error} `too_large` with the sentence the limits name (`limits.tooLargeText`, which a dashboard's
  *   `documentLimitsFor` sets, else `TOO_LARGE_TEXT`) when the markdown or the spec count is over a limit,
@@ -790,6 +791,13 @@ export function assembleDocument({
 
   const source = { markdown };
   if (assets.length) source.assets = assets;
+  // The item anchors of the cards and tables the body carries (a section of any other type contributes
+  // none), the first of a token kept, re-checked by `readItemAnchors`.
+  const itemAnchors = readItemAnchors(included
+    .filter((section) => section.type === "cards" || section.type === "table")
+    .flatMap((section) => (Array.isArray(section.anchors) ? section.anchors : [])))
+    .slice(0, MAX_ANCHORS);
+  if (itemAnchors.length) source.itemAnchors = itemAnchors;
   return {
     source,
     allowedLinks: links,

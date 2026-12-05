@@ -722,6 +722,36 @@ test("a whole-URL table cell the run's items do not carry is not a live link in 
   assert.ok(withLink.calls[0].html.includes(`href="https://listings.example.com/42"`));
 });
 
+test("item anchors become per-item links in a tier c mail only, on the run page the footer links", async () => {
+  const w = await world();
+  await recipientFor(w.db, w.reportId);
+  const report = { ...w.report, delivery_mode: "email_full" };
+  const document = {
+    markdown: "- **title**: Kernel flaw",
+    itemAnchors: [{ anchor: "item-kev:a", label: "Kernel flaw" }],
+  };
+  const mail = recorder();
+  await deliver(w.db, deliveryDeps({ sendMail: mail.sendMail }), {
+    report, run: w.run, live: null, status: "ok", artifactVersion: null,
+    result: { document, allowedLinks: [] },
+  });
+  const { html, text: plain } = mail.calls[0];
+  const [, runUrl] = plain.match(/^Open this report: (\S+)$/m);
+  assert.ok(runUrl.startsWith(BASE), "the same base as the footer's run-page link");
+  assert.ok(html.includes(`<a href="${runUrl}#item-kev:a">Kernel flaw</a>`));
+  assert.ok(plain.includes(`- Kernel flaw: ${runUrl}#item-kev:a`));
+
+  // A public tier (a) reader gets no dashboard-anchored link, whatever the document carries.
+  const pub = await publicWorld({ tier: "a" });
+  const publicMail = recorder();
+  await deliver(pub.db, publicDeps({ sendMail: publicMail.sendMail }), {
+    report: { ...pub.report, delivery_mode: "email_full" }, run: pub.run, live: null, status: "ok", artifactVersion: 1,
+    result: { document, allowedLinks: [] },
+  });
+  assert.ok(publicMail.calls.length >= 1);
+  for (const call of publicMail.calls) assert.ok(!call.html.includes("#item-") && !call.text.includes("#item-"));
+});
+
 test("a custom email template cannot drop the footer", async () => {
   const w = await world();
   await recipientFor(w.db, w.reportId);

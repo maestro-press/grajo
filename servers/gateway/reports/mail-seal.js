@@ -18,13 +18,17 @@
  * flag, the artifact version it wrote (`artifactId`, `n`), and the sha256 of that version's markdown, of
  * its exact `files_json` manifest text as the store INSERTED it (handed back by the write itself, never
  * read back from the row; the blob keys are content hashes, so the manifest pins the bytes the public
- * page serves) and of its exact `allowed_links_json` text. The record lives in `report_state`
+ * page serves), of its exact `allowed_links_json` text, and (when the run recorded any) of the canonical
+ * JSON of its per-item anchors (`item-anchors.js` `readItemAnchors`, the same re-check the reader does).
+ * The anchors digest is OPTIONAL: a record sealed before it existed carries no `anchorsSha256`, verifies
+ * exactly as it always did and mails with no item list. The record lives in `report_state`
  * under the RESERVED prefix `mail_seal:` (`artifact-bridge.js` `RESERVED_STATE_PREFIXES`, so no recipe
  * block may write it; a direct SQL writer can, but cannot make a MAC verify). The report id and run id
  * are inside the MAC, so a record copied to another run or report never verifies.
  *
  * WHAT A READER USES. `verifyRunMail` answers the SEALED title, mode, tier, status, error text and late
- * flag, and the document and links read from the sealed version only after every digest matches. A
+ * flag, and the document, links and per-item anchors read from the sealed version only after every
+ * digest matches. A
  * version row a bot added for the run is never read: the sealed `(artifactId, n)` is. `readSealedRun`
  * is the MAC-only read the send door takes the requester from. Any mismatch, a missing record (a run from
  * before this seal existed), an older record version or a key that cannot be loaded is a refusal.
@@ -41,6 +45,7 @@
 import { createHash } from "node:crypto";
 import { macToken, verifyMacValue } from "../../shared/token-mac.js";
 import { ensureReportLinkKey } from "./link-token.js";
+import { readItemAnchors } from "./item-anchors.js";
 import { canonicalJson } from "./recipe-hash.js";
 import { generationAccepted, planGeneration, settleGeneration } from "../../shared/report-tap-generations.js";
 
@@ -96,7 +101,7 @@ const digestOrNull = (value) => (typeof value === "string" && /^[0-9a-f]{64}$/.t
 function fieldsOf(input) {
   const n = Number(input.n);
   const hasVersion = Number.isInteger(n) && n > 0 && text(input.artifactId) !== "";
-  return {
+  const fields = {
     v: MAIL_SEAL_VERSION,
     reportId: text(input.reportId),
     runId: text(input.runId),
@@ -115,6 +120,20 @@ function fieldsOf(input) {
     filesSha256: digestOrNull(input.filesSha256),
     linksSha256: digestOrNull(input.linksSha256),
   };
+  // `anchorsSha256` is OPTIONAL, and its PRESENCE is part of what the MAC covers: a record sealed before
+  // item anchors existed has no such key at all, so the key is written only when there is a digest (never
+  // as `null`, which would change the canonical text every earlier record's MAC was computed over).
+  const anchors = digestOrNull(input.anchorsSha256);
+  if (anchors != null) fields.anchorsSha256 = anchors;
+  return fields;
+}
+
+/**
+ * The canonical JSON of a run's per-item anchors, re-checked (`readItemAnchors`) as both the sealer and
+ * the reader do: the digest on both sides covers exactly the entries a tier `c` mail could link.
+ */
+function anchorsTextOf(list) {
+  return canonicalJson(readItemAnchors(list));
 }
 
 async function upsertState(db, reportId, key, value, at) {
@@ -143,14 +162,18 @@ const clockOf = (now) => (Number.isFinite(Number(now)) ? Number(now) : Date.now(
  * database refused) leaves the run unsealed, which means the send door, a resend and its public links
  * refuse it.
  *
- * `markdown`, `filesJson` and `allowedLinksJson` are exactly what the bridge wrote for this run's
- * version. A version given without them is sealed with null digests, which every reader refuses.
+ * `markdown`, `filesJson`, `allowedLinksJson` and `itemAnchors` are exactly what the bridge wrote for
+ * this run's version. A version given without them is sealed with null digests, which every reader
+ * refuses. `itemAnchors` is the run's own list, re-checked here the way the reader will re-check it; given
+ * no list at all (a caller from before anchors were sealed), the record carries no anchors digest and a
+ * resend lists no items.
  *
  * @param {object} db
  * @param {{reportId: string, runId: string, trigger: string, requestedBy: string, title: string,
  *   deliveryMode?: string, commentTierDefault?: string, status: string, errorText?: string|null,
  *   late?: number|boolean, artifactId?: string|null, n?: number|null, markdown?: string|null,
- *   filesJson?: string|null, allowedLinksJson?: string|null, now?: number}} input
+ *   filesJson?: string|null, allowedLinksJson?: string|null, itemAnchors?: object[]|null,
+ *   now?: number}} input
  * @returns {Promise<boolean>} whether a seal was stored
  */
 export async function sealRunMail(db, input = {}) {
@@ -160,6 +183,7 @@ export async function sealRunMail(db, input = {}) {
       docSha256: typeof input.markdown === "string" ? sha256Hex(input.markdown) : null,
       filesSha256: typeof input.filesJson === "string" ? sha256Hex(input.filesJson) : null,
       linksSha256: typeof input.allowedLinksJson === "string" ? sha256Hex(input.allowedLinksJson) : null,
+      anchorsSha256: Array.isArray(input.itemAnchors) ? sha256Hex(anchorsTextOf(input.itemAnchors)) : null,
     });
     if (!fields.reportId || !fields.runId) return false;
     await ensureReportLinkKey(db);
@@ -209,7 +233,8 @@ export async function readSealedRun(db, { reportId, runId } = {}) {
  * @returns {Promise<{ok: true, title: string, deliveryMode: string, commentTierDefault: string,
  *   status: string, errorText: string, late: number, trigger: string, requestedBy: string,
  *   artifactId: string|null, pinned: number|null, document: {markdown: string}|null,
- *   allowedLinks: string[]} | {ok: false, reason: string}>}
+ *   allowedLinks: string[], itemAnchors: {anchor: string, label: string}[]}
+ *   | {ok: false, reason: string}>}
  */
 export async function verifyRunMail(db, { reportId, runId, run, matchRun = true } = {}) {
   const refuse = (reason) => ({ ok: false, reason });
@@ -227,6 +252,8 @@ export async function verifyRunMail(db, { reportId, runId, run, matchRun = true 
     let document = null;
     let allowedLinks = [];
     let verifiedFiles = null;
+    // Only a version can carry item anchors: a run with none lists no items.
+    let itemAnchors = [];
     if (fields.n != null) {
       const mapped = (await db.execute({
         sql: `SELECT allowed_links_json FROM report_versions
@@ -251,6 +278,15 @@ export async function verifyRunMail(db, { reportId, runId, run, matchRun = true 
         ? source.markdown
         : null;
       if (markdown == null || sha256Hex(markdown) !== fields.docSha256) return refuse("document_changed");
+      // THE PER-ITEM ANCHORS, from the SAME `source_json` read the markdown came from: a tier `c` mail
+      // links `<run page>#item-…` per item, so anchors a bot rewrote after the seal would change what the
+      // mail shows. A record WITH the digest refuses on any mismatch (the document changed); a record
+      // WITHOUT one (sealed before anchors were sealed) lists no items and still sends.
+      const anchors = readItemAnchors(source.itemAnchors);
+      if (fields.anchorsSha256 != null) {
+        if (sha256Hex(anchorsTextOf(anchors)) !== fields.anchorsSha256) return refuse("document_changed");
+        itemAnchors = anchors;
+      }
       document = { markdown };
       verifiedFiles = filesJson;
     }
@@ -269,6 +305,7 @@ export async function verifyRunMail(db, { reportId, runId, run, matchRun = true 
       pinned: fields.n,
       document,
       allowedLinks,
+      itemAnchors,
       // The exact manifest text whose digest matched: a reader renders from THIS, never a re-read.
       filesJson: verifiedFiles,
     };

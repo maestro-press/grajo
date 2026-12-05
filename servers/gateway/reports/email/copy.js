@@ -175,6 +175,16 @@ export const RUN_VIEW_MISSING_LINE = "This report run is not here.";
 /** The heading above the list of the run's own links. */
 export const LINKS_IN_RUN_HEADING = "Links in this run";
 
+/** The heading above the run's items that carry an id (the run page, and the email's item links). */
+// ES (approved 12-04, for later): "Elementos de este informe"
+export const ITEMS_IN_RUN_HEADING = "Items in this report";
+
+/** The line a mail's item list ends with when more items had an id than it lists. */
+// ES (approved 12-04, for later): "y {n} más en el informe completo"
+export function moreItemsLine(count) {
+  return `and ${count} more in the full report`;
+}
+
 /** Shown in place of the document when the run's version cannot be read. */
 export const VERSION_NOT_AVAILABLE_LINE = "This version is not available.";
 

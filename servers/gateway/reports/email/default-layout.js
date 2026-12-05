@@ -47,12 +47,15 @@ import {
   EMAIL_LINK_REMOVED,
   EMPTY_LINE,
   FALLBACK_SUBJECT,
+  ITEMS_IN_RUN_HEADING,
   LINK_MODE_OK_LINE,
   OPEN_IN_DASHBOARD_LINE,
   OPEN_REPORT_PREFIX,
   REPLY_TO_COMMENT_LINE,
   RUN_FAILED_FALLBACK_LINE,
+  moreItemsLine,
 } from "./copy.js";
+import { itemAnchorToken, readItemAnchors } from "../item-anchors.js";
 import { neutralizeTextRuns, sanitizeOutgoing } from "./sanitize-outgoing.js";
 
 /**
@@ -178,10 +181,36 @@ function privateRows(items) {
     const title = bound(oneLine(typeof item.title === "string" ? item.title : ""), PRIVATE_TITLE_MAX).trim();
     if (!title) continue;
     const sev = typeof item.severity === "string" ? item.severity.trim().toLowerCase() : "";
-    rows.push({ title, severity: PRIVATE_SEVERITIES.includes(sev) ? sev : "" });
+    rows.push({
+      title,
+      severity: PRIVATE_SEVERITIES.includes(sev) ? sev : "",
+      // The same token the run page renders for this item (item-anchors.js); null when it has no `id`.
+      anchor: itemAnchorToken(Object.hasOwn(item, "id") ? item.id : undefined),
+    });
     if (rows.length >= PRIVATE_MAIL_MAX_ITEMS) break;
   }
   return rows;
+}
+
+/**
+ * A private mail's item list: `[severity] title` per item, each title linked to `<run page link>#item-<token>`
+ * when the item has an anchor and the reader is tier `c`. Built to be added AFTER the body is judged (the
+ * links are Crow's own), so each title is judged here, alone, against no allowed address. Null when empty.
+ */
+function privateListBlock(link, tier, items) {
+  const rows = privateRows(items);
+  if (!rows.length) return null;
+  const html = [];
+  const text = [];
+  for (const row of rows) {
+    const judged = sanitizeOutgoing({ html: escapeHtml(row.title), text: row.title }, []);
+    const badge = row.severity ? `[${row.severity}]` : "";
+    const href = row.anchor && link && tier === "c" ? `${link}#${row.anchor}` : "";
+    const titleHtml = href ? `<a href="${escapeHtml(href)}">${judged.html}</a>` : judged.html;
+    html.push(`<li>${badge ? `<strong>${escapeHtml(badge)}</strong> ` : ""}${titleHtml}</li>`);
+    text.push(`- ${badge ? `${badge} ` : ""}${neutralizeTextRuns(judged.text, [])}${href ? `: ${href}` : ""}`);
+  }
+  return { html: `<ul>${html.join("")}</ul>`, text: text.join("\n") };
 }
 
 /** The one comment line this recipient's tier earns, or "". */
@@ -204,6 +233,34 @@ function unsetFooterText(tier) {
   const comment = commentLine(tier);
   if (comment) lines.push(comment);
   return lines.join("\n");
+}
+
+/** The most item links one mail lists. */
+export const EMAIL_ITEM_LINKS_MAX = 50;
+
+/**
+ * The per-item links of a tier `c` mail: one `<run page link>#item-<token>` per item that carries an id
+ * (item-anchors.js). Crow's own links, built from the recipient's own run-page link, so they are added
+ * AFTER the body is judged, like the footer, and the label (item data) is neutralised as any body text is.
+ * Returns null when there is nothing to list.
+ */
+function itemLinksBlock(link, anchors, allowedLinks) {
+  const all = readItemAnchors(anchors);
+  if (!all.length) return null;
+  const shown = all.slice(0, EMAIL_ITEM_LINKS_MAX);
+  const rows = shown.map(({ anchor, label }) => ({
+    url: `${link}#${anchor}`,
+    label: neutralizeTextRuns(label || anchor, allowedLinks),
+  }));
+  const more = all.length - shown.length;
+  const html = [`<p>${escapeHtml(ITEMS_IN_RUN_HEADING)}</p>`, "<ul>"];
+  for (const { url, label } of rows) html.push(`<li><a href="${escapeHtml(url)}">${escapeHtml(label)}</a></li>`);
+  html.push("</ul>");
+  if (more > 0) html.push(`<p>${escapeHtml(moreItemsLine(more))}</p>`);
+  const text = [ITEMS_IN_RUN_HEADING];
+  for (const { url, label } of rows) text.push(`- ${label}: ${url}`);
+  if (more > 0) text.push(moreItemsLine(more));
+  return { html: html.join("\n"), text: text.join("\n") };
 }
 
 /** The footer's html: the link, then the tier's line, each on its own paragraph. */
@@ -238,6 +295,9 @@ function footerText(link, tier) {
  * @param {"a"|"b"|"c"|null} [input.tier] the recipient's tier, which picks the footer's comment line
  * @param {string[]|Set<string>} [input.allowedLinks] the URLs the run's own items carry
  * @param {{html?: string, text?: string}|null} [input.override] a custom step's own email body
+ * @param {{anchor: string, label: string}[]} [input.itemAnchors] the run's item anchors; listed as per-item
+ *   links ONLY for a tier `c` reader (the owner's own dashboard run page) and a mail that carries the
+ *   document. A public tier (`a`, `b`) never gets them: the anchor targets a page only the owner can open
  * @returns {{subject: string, html: string, text: string}}
  * @throws {Error} `bad_input` when the link is empty (on a run that did not fail) or the delivery mode is
  *   not one this layout builds
@@ -247,6 +307,7 @@ export function defaultLayout(input) {
   const {
     report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [],
     override = null, private: privateOnly = false, privateItems = [], dashboardUnset = false,
+    itemAnchors = [],
   } = given;
   const status = run != null && typeof run.status === "string" ? run.status : "";
   const url = typeof link === "string" ? link.trim() : "";
@@ -282,17 +343,6 @@ export function defaultLayout(input) {
     // email_link, a run with no document, or a failed or empty run: the honest line and nothing else.
     const line = honestLine(status, run);
     body = sanitizeOutgoing({ html: `<p>${escapeHtml(line)}</p>`, text: line }, allowedLinks);
-    if (privateOnly && status !== "failed" && status !== "empty") {
-      const rows = privateRows(privateItems);
-      if (rows.length) {
-        const list = sanitizeOutgoing({
-          html: `<ul>${rows.map((r) => `<li>${r.severity ? `<strong>[${escapeHtml(r.severity)}]</strong> ` : ""}${escapeHtml(r.title)}</li>`).join("")}</ul>`,
-          text: rows.map((r) => `- ${r.severity ? `[${r.severity}] ` : ""}${r.title}`).join("\n"),
-        }, []);
-        // The text half is judged on its final text against NO allowed links, as the html half was.
-        body = { html: `${body.html}\n${list.html}`, text: `${body.text}\n\n${neutralizeTextRuns(list.text, [])}` };
-      }
-    }
   }
 
   let bodyHtml = body.html;
@@ -314,6 +364,17 @@ export function defaultLayout(input) {
   // A linkless failed-run mail has no footer at all: no link line, and no comment line pointing at a page
   // that does not exist.
   // A tier `c` mail with no dashboard address gets the fixed line instead of a link (never a guess).
+  // A private project's mail carries its own item list (linked per item); otherwise a tier c mail that
+  // carries the document lists its anchored items. Never both.
+  const items = privateOnly
+    ? (status !== "failed" && status !== "empty" ? privateListBlock(url, tier, privateItems) : null)
+    : url && tier === "c" && withDocument && !failed && markdown
+      ? itemLinksBlock(url, itemAnchors, allowedLinks)
+      : null;
+  if (items) {
+    bodyHtml = bodyHtml ? `${bodyHtml}\n${items.html}` : items.html;
+    bodyText = bodyText ? `${bodyText}\n\n${items.text}` : items.text;
+  }
   const footer = url
     ? { html: footerHtml(url, tier), text: footerText(url, tier) }
     : unset

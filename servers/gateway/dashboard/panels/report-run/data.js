@@ -23,6 +23,7 @@ import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
 import { getSecretValues } from "../../../../shared/secret-values.js";
 import { redactSecrets } from "../../../../shared/redact-secrets.js";
 import { Marked } from "marked";
+import { readItemAnchors } from "../../../reports/item-anchors.js";
 
 /**
  * The lexer the artifact renderer reads a report document with (`{gfm: true, breaks: true}`, the same
@@ -128,10 +129,11 @@ export function carriedLinks(markdown, allowed) {
 }
 
 /**
- * The markdown one artifact version was written with, or null when it cannot be read (no artifacts
- * tables, no such version, no markdown in its source).
+ * The source one artifact version was written with, or null when it cannot be read (no artifacts
+ * tables, no such version, no markdown in its source): its markdown and its item anchors (re-checked;
+ * the stored row is input).
  */
-async function versionMarkdown(db, artifactId, n) {
+async function versionSource(db, artifactId, n) {
   if (!artifactId) return null;
   let rows;
   try {
@@ -151,7 +153,8 @@ async function versionMarkdown(db, artifactId, n) {
     return null;
   }
   const markdown = source == null ? null : source.markdown;
-  return typeof markdown === "string" ? markdown : null;
+  if (typeof markdown !== "string") return null;
+  return { markdown, itemAnchors: readItemAnchors(source.itemAnchors) };
 }
 
 /** One line of error text: redacted, whitespace collapsed, or null when there is none. */
@@ -200,10 +203,12 @@ export async function loadReportRun(db, { slug = "", reportId = "", runId = "" }
   if (mapped != null) {
     const artifactId = text(mapped.artifact_id);
     const n = Number(mapped.n);
+    const source = Number.isInteger(n) ? await versionSource(db, artifactId, n) : null;
     version = {
       artifactId,
       n: Number.isInteger(n) ? n : null,
-      markdown: Number.isInteger(n) ? await versionMarkdown(db, artifactId, n) : null,
+      markdown: source == null ? null : source.markdown,
+      itemAnchors: source == null ? [] : source.itemAnchors,
     };
   }
 

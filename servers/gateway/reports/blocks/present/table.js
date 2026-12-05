@@ -12,10 +12,14 @@
  * `Listings www.evil.example` must not be a link either). A cell's value comes from the run's items and
  * keeps `cellMarkdown`'s rule.
  *
+ * A row whose item carries an `id` is listed in the section's `anchors` (item-anchors.js), labelled by its
+ * first column; the markdown itself is unchanged.
+ *
  * The block only arranges data the run already has: it reads nothing, so it is not source-bearing and a
  * failure is a warning, never a failed run.
  */
 import { cellMarkdown, escapeRecipeText, readItemField } from "../../document.js";
+import { anchorsOfRows } from "../../item-anchors.js";
 
 /** How many rows a table shows when its settings name no `maxRows`. */
 export const DEFAULT_MAX_ROWS = 200;
@@ -74,6 +78,8 @@ function run(ctx, input) {
   }
 
   const section = { type: "table", blockId: ctx.blockId, markdown: lines.join("\n") };
+  const anchors = anchorsOfRows(shown, columns[0], readItemField);
+  if (anchors.length) section.anchors = anchors;
   return { items, sections: [...sections, section] };
 }
 

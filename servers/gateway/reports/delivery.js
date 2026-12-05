@@ -510,6 +510,8 @@ async function sendOne(db, deps, {
       override,
       private: privateMail != null,
       privateItems: privateMail == null ? [] : privateMail.items,
+      // Only a dashboard link (tier c) can carry an item anchor; the layout checks the tier as well.
+      itemAnchors: link != null && link.kind === "dashboard" && document != null ? document.itemAnchors : [],
     });
   } catch {
     return "failed";
@@ -1061,7 +1063,11 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
   const mailRun = { ...run, status: sealed.status, errorText: sealed.errorText, late: sealed.late };
   const status = sealed.status;
   const mailTitle = noticeTitleOf(mailReport);
-  const { artifactId, pinned, allowedLinks, document } = sealed;
+  const { artifactId, pinned, allowedLinks, itemAnchors } = sealed;
+  // The document a resend may show is the SEALED one, and so are the per-item anchors `verifyRunMail`
+  // answered (`itemAnchors`, verified against the sealed digest): the tier `c` layout links them, so they
+  // ride WITH the document and are never read from `source_json` a second time here.
+  const document = sealed.document == null ? null : { ...sealed.document, itemAnchors: itemAnchors ?? [] };
 
   // THE OWNER'S TAP (mail-seal.js `tappedRowIds`): only a `pending` row a "Send to the rest" tap wrote is
   // sent. A contained bot can INSERT a `pending` row, and the hook's tick would otherwise send it; such a

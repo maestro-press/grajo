@@ -121,6 +121,7 @@ import { createDbClient, resolveDataDir } from "../../db.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { REPORT_LIVE } from "./approvals.js";
 import { DASHBOARD_SPECS_PER_VERSION, deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
+import { readItemAnchors } from "./item-anchors.js";
 import { SENDER_SEAL_KEY } from "./sender-seal.js";
 import { getReport, getState, setState, updateReportColumns } from "./store.js";
 
@@ -755,6 +756,8 @@ function sourceFromResult(report, result) {
   if (doc && typeof doc === "object" && typeof doc.markdown === "string" && doc.markdown.trim()) {
     const source = { markdown: doc.markdown, title: titleOfDoc(doc.title) || fallbackTitle };
     if (Array.isArray(doc.assets) && doc.assets.length) source.assets = doc.assets;
+    const itemAnchors = readItemAnchors(doc.itemAnchors);
+    if (itemAnchors.length) source.itemAnchors = itemAnchors;
     return source;
   }
   return { markdown: `# ${fallbackTitle}\n\nNo new items this run.`, title: fallbackTitle };
@@ -777,8 +780,8 @@ function sourceFromResult(report, result) {
  *
  * @param {object} [deps] the bridge deps (`artifacts` in a test, `db` for the loader's own client)
  * @returns {Function} `(db, {report, run, live, result}) => Promise<{artifactVersion: number,
- *   artifactId: string|null, markdown: string, allowedLinksJson: string,
- *   warnings: {source: string, message: string}[]}>`
+ *   artifactId: string|null, markdown: string, itemAnchors: {anchor: string, label: string}[],
+ *   allowedLinksJson: string, warnings: {source: string, message: string}[]}>`
  */
 export function makeWriteVersion(deps = {}) {
   return async function writeVersion(db, { report, run, live, result } = {}) {
@@ -802,7 +805,8 @@ export function makeWriteVersion(deps = {}) {
     // The artifact id is the live set's for an approved run; a preview is never sealed, so it answers none.
     const artifactId = live && !preview ? text(target.artifact_id).trim() : null;
     // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
-    // markdown and the exact `allowed_links_json` text the map row stored. `warnings` rides along so the
+    // markdown, its per-item anchors (`source.itemAnchors`, the list `sourceFromResult` already re-checked)
+    // and the exact `allowed_links_json` text the map row stored. `warnings` rides along so the
     // engine records the fallback on the run, where the owner's run history counts it.
     // The manifest is the exact text the store inserted, handed back by the write itself: never a
     // re-read of the row, which a bot could rewrite right after the batch. An installed store that does
@@ -812,6 +816,9 @@ export function makeWriteVersion(deps = {}) {
       artifactVersion: n,
       artifactId,
       markdown: source.markdown,
+      // The anchors the version was written WITH, sealed by the engine from these very values: a resend
+      // lists them only when the sealed digest still matches the stored `source_json`.
+      itemAnchors: readItemAnchors(source.itemAnchors),
       filesJson,
       allowedLinksJson: JSON.stringify(normalizeAllowedLinks(allowedLinks)),
       warnings: chartFallback ? [CHART_FALLBACK_WARNING] : [],

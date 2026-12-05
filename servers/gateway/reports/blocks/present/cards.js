@@ -8,8 +8,12 @@
  *
  * The heading and the field names are the recipe's own words (`escapeRecipeText`, as in the table): a
  * bot-authored recipe must not be able to put a link, a line break or a heading marker in a card.
+ *
+ * A card whose item carries an `id` is listed in the section's `anchors` (item-anchors.js), labelled by its
+ * first field; the markdown itself is unchanged.
  */
 import { cellMarkdown, escapeRecipeText, readItemField } from "../../document.js";
+import { anchorsOfRows } from "../../item-anchors.js";
 import { DEFAULT_MAX_ROWS, moreLine } from "./table.js";
 
 function isPlainObject(value) {
@@ -60,6 +64,8 @@ function run(ctx, input) {
   }
 
   const section = { type: "cards", blockId: ctx.blockId, markdown: lines.join("\n") };
+  const anchors = anchorsOfRows(shown, first, readItemField);
+  if (anchors.length) section.anchors = anchors;
   return { items, sections: [...sections, section] };
 }
 

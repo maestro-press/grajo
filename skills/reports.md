@@ -106,6 +106,14 @@ Notes on the table:
   model other than the sealed one, and a document over the limit named on the next line.
 - One document holds at most 256 KB of text and 12 charts.
 - **Seal guarantees:** the `link_template` template is sealed by `sourcesHash` and the host by the host seal. The links it produces land in `allowed_links_json`, which #201 digests into the mail seal.
+- **Item ids and links.** A row that reaches `cards` or `table` may carry an `id` (a string or an integer,
+  stable from run to run). With one, the run page lists the item as a target
+  (`.../reports/<id>/runs/<run>#item-<token>`), and an email to the owner's own dashboard (the owner
+  tier, which opens the run page) lists a link to it for each item that has an id (document delivery
+  modes only; at most 50 links per mail). The token is `item-` plus the id, with every character outside
+  `A-Z a-z 0-9 . : -` written as `_` and two hex digits (an underscore is always such an escape; an id
+  past 120 characters is cut and ends in a short digest). A row with no `id` gets no link, and a public
+  recipient (comment or view tiers) never gets one.
 
 ## Sites and credentials
 

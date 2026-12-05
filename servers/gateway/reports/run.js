@@ -756,6 +756,10 @@ async function runClaimed(db, d, runId, processRunId, expected) {
         allowedLinksJson: artifactVersion != null && typeof written?.allowedLinksJson === "string"
           ? written.allowedLinksJson
           : null,
+        // The version's per-item anchors, as the bridge wrote them (its own re-check of the document's
+        // list, never a re-read of `source_json`): the tier `c` mail links them, so a bot that rewrote
+        // them after the seal must not change what a resend sends.
+        itemAnchors: artifactVersion != null && Array.isArray(written?.itemAnchors) ? written.itemAnchors : null,
         now: clock(d),
       }) === true;
     } catch {
