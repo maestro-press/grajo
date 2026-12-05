@@ -77,7 +77,7 @@ import { createBearerAuthMiddleware } from "./bearer-auth.js";
 import { getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import express from "express";
 import rateLimit from "express-rate-limit";
-import { generalLimiterSkip, dashboardLoginKey } from "./middleware/rate-limit.js";
+import { generalLimiterSkip, dashboardLoginKey, createOAuthLimiter } from "./middleware/rate-limit.js";
 import { trustedProxyList, resolveClientMiddleware, warnLoopbackProxiedDoors } from "../shared/peer-class.js";
 import cors from "cors";
 import { crowdsecMiddleware } from "./middleware/crowdsec.js";
@@ -1029,17 +1029,16 @@ if (!noAuth) {
   }));
 }
 
-// Rate limiting — auth endpoints (stricter)
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many authentication attempts, please try again later" },
-});
-app.use("/authorize", authLimiter);
-app.use("/token", authLimiter);
-app.use("/register", authLimiter);
+// Rate limiting — auth endpoints. ONE limiter for the three OAuth paths, keyed per
+// (source, kind, client_id) with a per-source ceiling on top (backlog #100): every
+// local MCP client reaches the gateway from the same address, so the old single
+// per-address bucket (20 / 15 min) let one client's retries lock every other client
+// out, sign-ins included. A refusal is logged as one line per bucket per window.
+// Deliberately NOT skipped for --no-auth, exactly like the limiter it replaces.
+const oauthLimiter = createOAuthLimiter();
+app.use("/authorize", oauthLimiter);
+app.use("/token", oauthLimiter);
+app.use("/register", oauthLimiter);
 
 // Dashboard login rate limit. Key on req.ip + the tailnet login tailscaled
 // asserted (never a client-supplied header; see dashboardLoginKey).
@@ -1204,6 +1203,13 @@ if (!noAuth) {
       provider,
       issuerUrl: serverUrl,
       scopesSupported: ["mcp:tools"],
+      // The SDK's own limiters are per-address only, and every local client shares
+      // one address, so they are off for exactly the three routes our own limiter
+      // covers: oauthLimiter sits in front of them and is per client. /revoke keeps
+      // its SDK limiter (`revocationOptions` untouched).
+      authorizationOptions: { rateLimit: false },
+      tokenOptions: { rateLimit: false },
+      clientRegistrationOptions: { rateLimit: false },
     }));
 
     // Protected resource metadata
