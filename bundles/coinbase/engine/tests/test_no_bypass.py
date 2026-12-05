@@ -1194,16 +1194,118 @@ LAB_FORBIDDEN_PREFIXES = (
 # import it.
 LAB_PACKAGE = "crow_coinbase.lab"
 LAB_URLLIB_FILES = frozenset({"lab/feeds.py"})
+LAB_THREADING_FILES = frozenset({"lab/store.py"})
 
 # Ways of reaching a name without spelling it out.
 LAB_DYNAMIC_CALLS = frozenset({"vars", "__import__", "eval", "exec", "compile"})
 LAB_NAMED_LOOKUPS = frozenset({"getattr", "setattr"})
 LAB_SCOPE_CALLS = frozenset({"globals", "locals"})
 
+# Standard-library modules that are a way out of the sandbox the allowlist
+# draws: running or resolving code by name, the loaded-module table, the
+# builtins, deserialisers that run code, native code, processes, sockets and the
+# introspection modules that hand over frames, closures and class trees.
+# `os` and `sys` stay importable (the CLI reads the environment and writes to
+# stdout); only the names below are refused on them and everywhere else.
+# `threading` is refused like `urllib`: one file (`lab/store.py`, the thread-local
+# connection) may import it, and every other lab file is a finding.
+LAB_FORBIDDEN_MODULES = frozenset(
+    {
+        "runpy",
+        "pkgutil",
+        "importlib",
+        "builtins",
+        "pickle",
+        "cPickle",
+        "_pickle",
+        "marshal",
+        "shelve",
+        "dill",
+        "ctypes",
+        "_ctypes",
+        "subprocess",
+        "socket",
+        "inspect",
+        "gc",
+        "types",
+        "functools",
+        "shutil",
+        "io",
+        "_thread",
+        "threading",
+        "_socket",
+        "ssl",
+        "code",
+        "codeop",
+        "imp",
+        "zipimport",
+        "pty",
+        "multiprocessing",
+        "asyncio",
+        "http",
+        "ftplib",
+        "smtplib",
+        "telnetlib",
+        "xmlrpc",
+        "socketserver",
+        "webbrowser",
+    }
+)
+# Attribute, function and imported names that reach a module table, a
+# builtins table, a function's globals or its frame, a class's bases or subclass
+# tree, a process or an arbitrary attribute.
+LAB_FORBIDDEN_ATTRS = frozenset(
+    {
+        "modules",
+        "__builtins__",
+        "builtins",
+        "__globals__",
+        "__dict__",
+        "__import__",
+        "__loader__",
+        "__spec__",
+        "__subclasses__",
+        "__mro__",
+        "_getframe",
+        "f_globals",
+        "f_locals",
+        "attrgetter",
+        "methodcaller",
+        "system",
+        "popen",
+        "fork",
+        "forkpty",
+        "kill",
+        "startfile",
+        "execl",
+        "execle",
+        "execlp",
+        "execlpe",
+        "execv",
+        "execve",
+        "execvp",
+        "execvpe",
+        "spawnl",
+        "spawnle",
+        "spawnlp",
+        "spawnlpe",
+        "spawnv",
+        "spawnve",
+        "spawnvp",
+        "spawnvpe",
+        "posix_spawn",
+        "posix_spawnp",
+    }
+)
+
 
 def _lab_name_forbidden(name: str) -> bool:
     """True when *name* is a name the lab must not spell."""
-    return name in LAB_FORBIDDEN_NAMES or name.startswith(LAB_FORBIDDEN_PREFIXES)
+    return (
+        name in LAB_FORBIDDEN_NAMES
+        or name in LAB_FORBIDDEN_ATTRS
+        or name.startswith(LAB_FORBIDDEN_PREFIXES)
+    )
 
 
 def _lab_depth(relative_path: str) -> int:
@@ -1232,6 +1334,49 @@ def _lab_called_name(call: ast.Call) -> str:
     return ""
 
 
+def _lab_bindings(tree: ast.AST) -> tuple[frozenset[str], dict[str, str]]:
+    """What the file binds itself: the names it stores to, and every lookup alias.
+
+    The first is what the `modules` exemption hangs on: only a file that stores
+    to a local `modules` has a module list rather than the module table.  An
+    alias is a name assigned `getattr` or `setattr` (`g = getattr`, `g: object =
+    getattr`) or a name assigned one of those aliases in turn (`h = g`), so a
+    lookup cannot be smuggled past the literal-name rule through a second name.
+
+    A chain may name an alias before the line that binds it, so the table is
+    closed over its own result until it stops growing.
+    """
+    stored: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stored.add(node.id)
+
+    assignments: list[tuple[str, ast.expr]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    assignments.append((target.id, node.value))
+        elif isinstance(node, ast.AnnAssign):
+            if isinstance(node.target, ast.Name) and node.value is not None:
+                assignments.append((node.target.id, node.value))
+
+    aliases: dict[str, str] = {}
+    growing = True
+    while growing:
+        growing = False
+        for name, value in assignments:
+            if name in aliases or not isinstance(value, ast.Name):
+                continue
+            if value.id in LAB_NAMED_LOOKUPS:
+                aliases[name] = value.id
+                growing = True
+            elif value.id in aliases:
+                aliases[name] = aliases[value.id]
+                growing = True
+    return frozenset(stored), aliases
+
+
 def scan_lab_source(relative_path: str, source: str) -> list[str]:
     """One finding per way a lab file reaches the live account, else an empty list.
 
@@ -1256,7 +1401,11 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
       CredentialSlot` — and so is any third-party module.
     * `urllib` is a rule of its own: standard library, but only `lab/feeds.py`
       (the one module that fetches) may import it.  Anywhere else it is a
-      finding.
+      finding.  `threading` is a rule of its own in the same way: only
+      `lab/store.py` (the thread-local connection) may import it.
+    * A star import is always a finding, absolute or relative: `from X import *`
+      binds whatever `X` holds, which is the one import that names nothing the
+      allowlist can check.
     * A relative import may climb no further than the lab package.  With
       `depth` the number of directories between `lab/` and the file
       (`lab/feeds.py` -> 0, `lab/rules/band.py` -> 1), a relative import at
@@ -1270,7 +1419,30 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
       to `vars`, `__import__`, `eval`, `exec` and `compile`, plus a subscript
       of `globals()`/`locals()`.  `getattr`/`setattr` are allowed only with a
       plain string literal for the name, so `getattr(module, "SIMULATOR",
-      None)` passes and `getattr(mod, "Order" + "Gateway")` does not.
+      None)` passes and `getattr(mod, "Order" + "Gateway")` does not; a literal
+      that is itself a forbidden name (`getattr(os, "system")`) is a finding.
+      A name the file binds to `getattr`/`setattr` — `g = getattr`, `g: object
+      = getattr`, or `h = g` — is refused wherever it is called, because the
+      lookup has moved into a name the call no longer shows.
+    * Calls to `globals()` and `locals()` are findings, not only subscripts.
+    * Standard-library modules that are a way out are refused outright
+      (`LAB_FORBIDDEN_MODULES`: `runpy`, `pkgutil`, `importlib`, `builtins`,
+      `pickle`, `marshal`, `ctypes`, `subprocess`, `socket`, `inspect`, `gc`,
+      `types`, `functools`, `shutil`, `io`, `_thread`, `threading`,
+      `multiprocessing` and the like), and so are names that reach the module
+      table, the builtins, a function's globals, its frame, a class's bases or
+      subclass tree, an arbitrary attribute or a process
+      (`LAB_FORBIDDEN_ATTRS`: `sys.modules`, `__builtins__`, `__globals__`,
+      `__dict__`, `__subclasses__`, `__mro__`, `_getframe`, `f_globals`,
+      `f_locals`, `operator.attrgetter`, `os.system`, `os.exec*`, `os.spawn*`,
+      `os.fork` ...).  `os` and `sys` themselves stay importable for the CLI.
+    * The plain name `modules` is exempt ONLY where the file also stores to it
+      (`modules = _chosen_rules(args.rule)`, then `for module in modules:`):
+      that is a list of rule modules.  A function, class, argument or keyword
+      named `modules`, and a read of a `modules` the file never binds, are
+      findings; `x.modules` always is.
+
+    This is a best-effort CI guard against accidental reach-through, not a sandbox.
     """
     if not relative_path.startswith("lab/"):
         return []
@@ -1279,6 +1451,11 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
     adapter = "crow_coinbase.exchange"
     depth = _lab_depth(relative_path)
     urllib_allowed = relative_path in LAB_URLLIB_FILES
+    threading_allowed = relative_path in LAB_THREADING_FILES
+    # `modules` and `getattr` are ordinary names only where the file makes them
+    # ordinary: a local `modules` it stores to, and a name it binds to getattr.
+    stored_names, lookup_aliases = _lab_bindings(tree)
+    modules_local = "modules" in stored_names
 
     def add(node: ast.AST, name: str) -> None:
         findings.append(
@@ -1302,7 +1479,10 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Name):
-            inspect(node, node.id)
+            # `modules` is an ordinary variable name only in a file that binds
+            # it as one; a read of it elsewhere is the module table in bare form.
+            if not (node.id == "modules" and modules_local):
+                inspect(node, node.id)
         elif isinstance(node, ast.Attribute):
             inspect(node, node.attr)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -1322,8 +1502,14 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
                     inspect(node, name)
                 if reached:
                     continue
-                if top == "importlib":
-                    add_import(node, alias.name, "a dynamic import is refused")
+                if top == "threading" and not threading_allowed:
+                    add_import(
+                        node, alias.name, "threading is only allowed in lab/store.py"
+                    )
+                elif top in LAB_FORBIDDEN_MODULES and not (
+                    top == "threading" and threading_allowed
+                ):
+                    add_import(node, alias.name, "a way around the allowlist")
                 elif top == "urllib" and not urllib_allowed:
                     add_import(
                         node, alias.name, "urllib is only allowed in lab/feeds.py"
@@ -1335,6 +1521,13 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
                     add_import(node, alias.name, "not the standard library")
         elif isinstance(node, ast.ImportFrom):
             module = node.module or ""
+            if any(alias.name == "*" for alias in node.names):
+                add_import(
+                    node,
+                    "." * node.level + module + ".*",
+                    "a star import binds names the allowlist never sees",
+                )
+                continue
             reached = False
             if is_adapter_module(module):
                 add(node, module)
@@ -1370,8 +1563,14 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
                     )
             elif module:
                 top = module.split(".")[0]
-                if top == "importlib":
-                    add_import(node, module, "a dynamic import is refused")
+                if top == "threading" and not threading_allowed:
+                    add_import(
+                        node, module, "threading is only allowed in lab/store.py"
+                    )
+                elif top in LAB_FORBIDDEN_MODULES and not (
+                    top == "threading" and threading_allowed
+                ):
+                    add_import(node, module, "a way around the allowlist")
                 elif top == "urllib" and not urllib_allowed:
                     add_import(
                         node, module, "urllib is only allowed in lab/feeds.py"
@@ -1383,12 +1582,16 @@ def scan_lab_source(relative_path: str, source: str) -> list[str]:
                     add_import(node, module, "not the standard library")
         elif isinstance(node, ast.Call):
             called = _lab_called_name(node)
-            if called in LAB_DYNAMIC_CALLS:
+            if called in LAB_DYNAMIC_CALLS or called in LAB_SCOPE_CALLS:
                 add(node, called)
             elif called in LAB_NAMED_LOOKUPS:
                 name = node.args[1] if len(node.args) > 1 else None
                 if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
                     add(node, f"{called} with a name that is not a literal")
+                elif _lab_name_forbidden(name.value):
+                    add(node, f"{called} of {name.value!r}")
+            elif isinstance(node.func, ast.Name) and called in lookup_aliases:
+                add(node, f"{lookup_aliases[called]} through the name {called!r}")
         elif isinstance(node, ast.Subscript):
             value = node.value
             if isinstance(value, ast.Call) and _lab_called_name(value) in LAB_SCOPE_CALLS:
@@ -1433,6 +1636,272 @@ def test_lab_tree_has_no_order_surface():
 
 
 LAB_NEGATIVE_CASES = [
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import runpy\nrunpy.run_module('x')"
+        ),
+        id="lab-runpy-import",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import pkgutil\npkgutil.resolve_name('a.b')"
+        ),
+        id="lab-pkgutil-import",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from pkgutil import resolve_name'
+        ),
+        id="lab-from-pkgutil",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import sys\nsys.modules['crow_coinbase.' + 'x']"
+        ),
+        id="lab-sys-modules-subscript",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from sys import modules'
+        ),
+        id="lab-sys-modules-from",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import sys\ngetattr(sys, 'modules')"
+        ),
+        id="lab-sys-modules-getattr",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from importlib import import_module'
+        ),
+        id="lab-importlib-via-import-module",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import importlib.util'
+        ),
+        id="lab-importlib-indirect-util",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "__builtins__['open']"
+        ),
+        id="lab-dunder-builtins-name",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'f.__builtins__'
+        ),
+        id="lab-dunder-builtins-attr",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import builtins'
+        ),
+        id="lab-builtins-import",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from builtins import open'
+        ),
+        id="lab-builtins-from",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "g = globals()\ng.get('x')"
+        ),
+        id="lab-globals-call",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'd = locals()'
+        ),
+        id="lab-locals-call",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'vars(mod)'
+        ),
+        id="lab-vars-dict",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import os\ngetattr(os, 'system')('ls')"
+        ),
+        id="lab-getattr-module-literal-dangerous",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "getattr(m, '__import__')"
+        ),
+        id="lab-getattr-literal-import",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "getattr(s, 'modules')"
+        ),
+        id="lab-getattr-literal-modules",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import operator\noperator.attrgetter('a.b')(x)"
+        ),
+        id="lab-operator-attrgetter",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from operator import attrgetter'
+        ),
+        id="lab-from-operator-attrgetter",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from operator import methodcaller'
+        ),
+        id="lab-operator-methodcaller",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import pickle'
+        ),
+        id="lab-pickle",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import marshal'
+        ),
+        id="lab-marshal",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import ctypes'
+        ),
+        id="lab-ctypes",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import subprocess'
+        ),
+        id="lab-subprocess",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from subprocess import run'
+        ),
+        id="lab-from-subprocess",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import os\nos.system('ls')"
+        ),
+        id="lab-os-system",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import os\nos.popen('ls')"
+        ),
+        id="lab-os-popen",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import os\nos.execv('/bin/sh', [])"
+        ),
+        id="lab-os-execv",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from os import execvp'
+        ),
+        id="lab-os-execvp-from",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "import os\nos.spawnl(0, 'a')"
+        ),
+        id="lab-os-spawn",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import os\nos.fork()'
+        ),
+        id="lab-os-fork",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import socket'
+        ),
+        id="lab-socket",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'from socket import create_connection'
+        ),
+        id="lab-from-socket",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import shelve'
+        ),
+        id="lab-shelve",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'import code'
+        ),
+        id="lab-code-module",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            'f.__globals__'
+        ),
+        id="lab-globals-attr-function",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            "b.__import__('os')"
+        ),
+        id="lab-dunder-import-attr",
+    ),
     pytest.param(
         "lab/sim.py",
         _module(
@@ -1877,6 +2346,292 @@ LAB_NEGATIVE_CASES = [
         ),
         id="lab-exec-call",
     ),
+    # ---- an attribute that reaches a table, a frame or a class tree
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            x.__dict__
+            """
+        ),
+        id="lab-attr-dict",
+    ),
+    pytest.param(
+        "lab/feeds.py",
+        _module(
+            """
+            import sys
+            sys._getframe()
+            """
+        ),
+        id="lab-attr-getframe",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            f.f_globals
+            """
+        ),
+        id="lab-attr-f-globals",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            f.f_locals
+            """
+        ),
+        id="lab-attr-f-locals",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            C.__mro__
+            """
+        ),
+        id="lab-attr-mro",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            C.__subclasses__()
+            """
+        ),
+        id="lab-attr-subclasses",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            fn.__globals__
+            """
+        ),
+        id="lab-attr-function-globals",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            m.__builtins__
+            """
+        ),
+        id="lab-attr-module-builtins",
+    ),
+    # ---- a star import names nothing the allowlist can check
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            from crow_coinbase.lab.store import *
+            """
+        ),
+        id="lab-star-import-absolute",
+    ),
+    pytest.param(
+        "lab/feeds.py",
+        _module(
+            """
+            from .store import *
+            """
+        ),
+        id="lab-star-import-relative",
+    ),
+    # ---- the modules that hand over the interpreter
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import inspect
+            inspect.stack()
+            """
+        ),
+        id="lab-module-inspect",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import gc
+            gc.get_objects()
+            """
+        ),
+        id="lab-module-gc",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            from types import FunctionType
+            """
+        ),
+        id="lab-module-types",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import ctypes.util
+            """
+        ),
+        id="lab-module-ctypes-submodule",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            from functools import reduce
+            """
+        ),
+        id="lab-module-functools",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import shutil
+            """
+        ),
+        id="lab-module-shutil",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import io
+            """
+        ),
+        id="lab-module-io",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import _thread
+            """
+        ),
+        id="lab-module-thread-lowlevel",
+    ),
+    pytest.param(
+        "lab/feeds.py",
+        _module(
+            """
+            import threading
+            """
+        ),
+        id="lab-module-threading-outside-store",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            from subprocess import Popen
+            """
+        ),
+        id="lab-module-subprocess-from",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            import multiprocessing
+            """
+        ),
+        id="lab-module-multiprocessing",
+    ),
+    # ---- a name bound to getattr is a lookup wherever it is called
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            g = getattr
+            g(mod, 'SIMULATOR')
+            """
+        ),
+        id="lab-getattr-alias-call",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            g: object = getattr
+            g(mod, 'SIMULATOR')
+            """
+        ),
+        id="lab-getattr-alias-annotated-call",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            g = getattr
+            h = g
+            h(mod, 'SIMULATOR')
+            """
+        ),
+        id="lab-getattr-alias-chained-call",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            g = setattr
+            g(mod, 'SIMULATOR', 1)
+            """
+        ),
+        id="lab-setattr-alias-call",
+    ),
+    # ---- `modules` is an ordinary name only where the file binds one
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            def modules():
+                pass
+            """
+        ),
+        id="lab-modules-function-name",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            class modules:
+                pass
+            """
+        ),
+        id="lab-modules-class-name",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            def f(modules):
+                pass
+            """
+        ),
+        id="lab-modules-argument",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            f(modules=1)
+            """
+        ),
+        id="lab-modules-keyword",
+    ),
+    pytest.param(
+        "lab/rules/band.py",
+        _module(
+            """
+            x = modules
+            """
+        ),
+        id="lab-modules-read-without-binding",
+    ),
 ]
 
 
@@ -2076,6 +2831,40 @@ LAB_ALLOWED_CASES = [
             """
         ),
         id="lab-getattr-literal-name",
+    ),
+    pytest.param(
+        "lab/__main__.py",
+        _module(
+            """
+            import os, sys
+            modules = [1]
+            for module in modules:
+                print(os.environ.get("X"), file=sys.stderr)
+            sys.exit(0)
+            """
+        ),
+        id="lab-os-sys-plain-use-and-modules-variable",
+    ),
+    pytest.param(
+        "lab/__main__.py",
+        _module(
+            """
+            modules = [1]
+            for m in modules:
+                pass
+            """
+        ),
+        id="lab-modules-local-list",
+    ),
+    pytest.param(
+        "lab/store.py",
+        _module(
+            """
+            import threading
+            _local = threading.local()
+            """
+        ),
+        id="lab-store-threading-import",
     ),
 ]
 

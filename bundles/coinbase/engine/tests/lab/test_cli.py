@@ -497,6 +497,51 @@ def test_cli_register_new_version_unchanged_grid_says_so(tmp_path, capsys):
         lab.close()
 
 
+def test_cli_register_new_version_reads_inside_the_transaction(
+    tmp_path, capsys, monkeypatch
+):
+    """The `--new-version` pre-read happens inside the run's own transaction.
+
+    A version read before the transaction began would settle the refusal against
+    one snapshot while the registering writes acted on another.
+    """
+    db = str(tmp_path / "lab.db")
+    assert (
+        main(["register", "--db", db, "--project-id", PROJECT, "--rule", "band"])
+        == 0
+    )
+    capsys.readouterr()
+
+    real = LabStore.get_rule
+    seen: list = []
+
+    def watched(self, *args, **kwargs):
+        seen.append(self.conn().in_transaction)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(LabStore, "get_rule", watched)
+
+    code = main(
+        [
+            "register",
+            "--db",
+            db,
+            "--project-id",
+            PROJECT,
+            "--rule",
+            "band",
+            "--new-version",
+        ]
+    )
+    out = capsys.readouterr().out
+    monkeypatch.undo()
+
+    assert code == 0
+    assert "is unchanged in project" in out
+    assert seen, "the new-version run never read the rule"
+    assert seen == [True] * len(seen), seen
+
+
 def test_cli_register_all_new_version_writes_nothing(
     tmp_path, capsys, monkeypatch
 ):
@@ -536,6 +581,42 @@ def test_cli_register_all_new_version_writes_nothing(
     try:
         assert lab.get_rule(PROJECT, "band")["version"] == 1
         assert lab.get_rule(PROJECT, "regime") is None
+    finally:
+        lab.close()
+
+
+def test_cli_register_all_first_time_is_all_or_nothing(
+    tmp_path, capsys, monkeypatch
+):
+    db = str(tmp_path / "lab.db")
+    real = LabStore.register_rule
+    calls = {"n": 0}
+
+    def flaky(self, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise cli.LabStoreError("third rule failed")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(LabStore, "register_rule", flaky)
+
+    code = main(["register", "--db", db, "--project-id", PROJECT, "--rule", "all"])
+    captured = capsys.readouterr()
+
+    assert len(RULE_MODULES) >= 4
+    assert calls["n"] == 3
+    assert code != 0
+    assert "third rule failed" in captured.err
+    # Nothing is announced for rules that were rolled back.
+    assert "registered rule" not in captured.out
+
+    monkeypatch.undo()
+    lab = LabStore(db)
+    try:
+        for rule_id in RULE_MODULES:
+            assert lab.get_rule(PROJECT, rule_id) is None, rule_id
+        rows = lab.conn().execute("SELECT COUNT(*) FROM rules").fetchone()[0]
+        assert rows == 0
     finally:
         lab.close()
 

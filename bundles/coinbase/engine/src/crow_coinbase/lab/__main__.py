@@ -583,49 +583,60 @@ def _handle_register(args, moment, candle_client, tiingo_fetch) -> int:
         check_rule_module(module)
     store = LabStore(args.db)
     try:
-        # A new version supersedes the one on file, so a whole `--new-version`
-        # run is settled first: a rule this project has not registered refuses
-        # the run by name and leaves every other rule as it was.
-        versions: dict = {}
-        if args.new_version:
+        # One transaction for the whole run, the `--new-version` read included:
+        # the read and the writes see the same snapshot, a rule that fails
+        # partway rolls every earlier one back, and nothing is announced until
+        # the commit.
+        announcements: list = []
+        with store.tx():
+            # A new version supersedes the one on file, so a whole
+            # `--new-version` run is settled first: a rule this project has not
+            # registered refuses the run by name and leaves every other rule as
+            # it was.  Leaving the transaction here settles nothing, because
+            # nothing has been written into it.
+            versions: dict = {}
+            if args.new_version:
+                for module in modules:
+                    before = store.get_rule(args.project_id, module.RULE_ID)
+                    if before is None:
+                        return _refuse(
+                            f"rule {module.RULE_ID!r} is not registered in project "
+                            f"{args.project_id!r}: there is nothing to supersede"
+                        )
+                    versions[module.RULE_ID] = before["version"]
             for module in modules:
-                before = store.get_rule(args.project_id, module.RULE_ID)
-                if before is None:
-                    return _refuse(
-                        f"rule {module.RULE_ID!r} is not registered in project "
-                        f"{args.project_id!r}: there is nothing to supersede"
+                version = store.register_rule(
+                    args.project_id,
+                    module.RULE_ID,
+                    module.HYPOTHESIS,
+                    module.GRID,
+                    new_version=args.new_version,
+                )
+                if args.new_version and version == versions[module.RULE_ID]:
+                    # The store kept the version on file because the grid is the
+                    # one already registered, so there is no new version to
+                    # announce and no older grid for the trials to have been run
+                    # against.
+                    announcements.append(
+                        f"rule {module.RULE_ID} is unchanged in project "
+                        f"{args.project_id} (version {version}); no new version "
+                        "registered"
                     )
-                versions[module.RULE_ID] = before["version"]
-        for module in modules:
-            version = store.register_rule(
-                args.project_id,
-                module.RULE_ID,
-                module.HYPOTHESIS,
-                module.GRID,
-                new_version=args.new_version,
-            )
-            if args.new_version and version == versions[module.RULE_ID]:
-                # The store kept the version on file because the grid is the one
-                # already registered, so there is no new version to announce and
-                # no older grid for the trials to have been run against.
-                print(
-                    f"rule {module.RULE_ID} is unchanged in project "
-                    f"{args.project_id} (version {version}); no new version "
-                    "registered"
-                )
-            elif version > 1:
-                line = (
-                    f"registered rule {module.RULE_ID} version {version} in "
-                    f"project {args.project_id}"
-                )
-                if args.new_version:
-                    line += "; old-grid trials still count toward N"
-                print(line)
-            else:
-                print(
-                    f"registered rule {module.RULE_ID} in project "
-                    f"{args.project_id}"
-                )
+                elif version > 1:
+                    line = (
+                        f"registered rule {module.RULE_ID} version {version} in "
+                        f"project {args.project_id}"
+                    )
+                    if args.new_version:
+                        line += "; old-grid trials still count toward N"
+                    announcements.append(line)
+                else:
+                    announcements.append(
+                        f"registered rule {module.RULE_ID} in project "
+                        f"{args.project_id}"
+                    )
+        for line in announcements:
+            print(line)
     finally:
         store.close()
     return 0
