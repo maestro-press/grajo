@@ -1,39 +1,51 @@
-// The case-study → dashboard conversion script (plan 64/T7): the shared block builder, the dry run, and the
-// signed-off apply.
+// The case-study → dashboard conversion script (plan 64/T7): the shared block builder and the dry run, plus
+// the apply cases that check apply AGREES with the dry run.
 //
 // Everything here works in a scratch directory on a FIXTURE copy of the two old tables plus the real reports
 // schema (REPORTS_DDL) — no real crow.db is opened, and no test touches ~/.crow. The fixture carries all
 // four chart config shapes `fromCaseStudyConfig` accepts, fractional `sort_order` values, a tie, a map
 // section, a section with no SQL, and an `xCol` of 300 characters beside a numeric `yCol`.
 //
-// What is pinned: the dry run and the apply produce the SAME block list; the order is `sort_order`
-// numerically (fractions included, ties by section id); unmappable sections and `xCol_invalid` /
-// `yCol_invalid` are listed; the two old tables are byte-for-byte unchanged after BOTH modes; the dry run
-// opens the source read only; `--apply` without the sign-off flag refuses and writes nothing; and every
-// produced recipe passes the reports store's own validation.
+// `--apply` is an OWNER CLI on this instance's LIVE `$CROW_HOME/data/crow.db` (see
+// tests/data-dashboard-convert-apply.test.js for its own rails), so a test that really applies builds a fake
+// CROW_HOME whose `data/crow.db` is a COPY of this fixture and points `CROW_HOME` at it for the run. What is
+// pinned here is that both modes produce the SAME block list (`sort_order` numerically, fractions included,
+// ties by section id) AND the same plan digest on the tea-map fixture, that unmappable sections and
+// `xCol_invalid` / `yCol_invalid` are listed, that the two old tables are byte-for-byte unchanged after BOTH
+// modes, that neither script names a write (`INSERT`/`UPDATE`/`DELETE`/`REPLACE`/`DROP`/`ALTER`) against either
+// old table across a line break, that the dry run opens the source read only, that apply never names a database
+// of its own, and that every produced recipe passes the reports store's own validation.
 //
 // Round 1 of T7: the live-database guard FOLLOWS LINKS. A path is resolved with `realpath` before the name
 // check, and the resolved file's `(dev, ino)` is compared against every known live database, so a symlink, a
 // hard link with an innocent name, or a live database whose home is not called `.crow*` (a container's bind
-// mount, named by `CROW_CONVERT_LIVE_DB_EXTRA`) is refused — for `--db` and for `--columns-from` — and
-// `--apply` re-checks the exact path it opens writable. Those tests inject the live-path list
+// mount, named by `CROW_CONVERT_LIVE_DB_EXTRA`) is refused — for `--db` and for `--columns-from` — and a
+// candidate whose own identity cannot be read is refused too (fail closed). Those tests inject the live-path list
 // (`livePaths`), so no test ever looks at a real home.
+//
+// The apply round of T7: APPLY MUST PRODUCE EXACTLY THE PLAN THE OWNER REVIEWED. Every run prints a
+// `Plan digest:` (sha256 over the studies, titles and ordered blocks), apply requires `--plan-digest` equal to
+// its own live plan's, and apply reads chart column names from the LIVE project's own dataset folder
+// (`<home>/data/projects/<id>/databases/<file>`, read only, names only) instead of `--columns-from`'s copy. So
+// a dry run on a COPY and the apply on the LIVE database give the same digest for the same data, one changed
+// section gives a different one, and a stale digest is refused with nothing written and no backup.
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import {
-  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
-  symlinkSync, writeFileSync,
+  chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync,
+  rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { randomBytes } from "node:crypto";
 import Database from "better-sqlite3";
 
 import { REPORTS_COMMENT_WINDOW_COLUMN, REPORTS_DDL } from "../servers/shared/reports-schema.js";
 import { initDataDashboardTables } from "../bundles/data-dashboard/server/init-tables.js";
 import { validateRecipe } from "../servers/gateway/reports/blocks/index.js";
 import {
-  assertNotLiveDatabase, buildPlan, columnsReader, convertSection, formatReport, main, openReadOnly,
-  rowDropStatus, sortSections,
+  assertNotLiveDatabase, buildPlan, columnsReader, convertSection, formatReport, liveColumnsReader,
+  liveDatasetPath, main, openReadOnly, rowDropStatus, sortSections,
 } from "../scripts/data-dashboard/convert-case-studies.mjs";
 
 const dirs = [];
@@ -185,6 +197,16 @@ function reportRow(file, id) {
   }
 }
 
+/** Write through this file's own raw handle (the test's fixture edits, never the product's code). */
+function exec(file, sql, args = []) {
+  const db = new Database(file);
+  try {
+    return db.prepare(sql).run(...args);
+  } finally {
+    db.close();
+  }
+}
+
 function capture() {
   let text = "";
   return {
@@ -194,14 +216,43 @@ function capture() {
 }
 
 /**
+ * A fake `CROW_HOME` whose `data/crow.db` is a COPY of this fixture, plus a keychain key so an owner save can
+ * be sealed. `--apply` writes into THIS file: it names no database of its own and never touches `--db`.
+ */
+function makeFakeHome(fixtureFile) {
+  const home = scratch();
+  mkdirSync(join(home, "data"), { recursive: true });
+  mkdirSync(join(home, "secrets"), { recursive: true, mode: 0o700 });
+  copyFileSync(fixtureFile, join(home, "data", "crow.db"));
+  writeFileSync(
+    join(home, "secrets", "keychain.key"),
+    `${JSON.stringify({ v: 1, id: "0123456789abcdef", key: randomBytes(32).toString("base64") })}\n`,
+    { mode: 0o600 },
+  );
+  return home;
+}
+
+/** The live database a fake home carries. */
+const liveFileOf = (home) => join(home, "data", "crow.db");
+
+/**
  * Run the CLI. `options.livePaths` is the guard's injectable live-database list: a test that names it keeps
  * the guard away from every real home (the guard's own discovery is skipped when a list is injected).
+ * `options.home` points `CROW_HOME` at a fake home for the length of the run (`null` unsets it).
  */
 async function runCli(argv, options = {}) {
   const stdout = capture();
   const stderr = capture();
-  const code = await main({ argv, stdout: stdout.stream, stderr: stderr.stream, ...options });
-  return { code, stdout: stdout.text(), stderr: stderr.text() };
+  const previous = process.env.CROW_HOME;
+  if (options.home === null) delete process.env.CROW_HOME;
+  else if (typeof options.home === "string") process.env.CROW_HOME = options.home;
+  try {
+    const code = await main({ argv, stdout: stdout.stream, stderr: stderr.stream, ...options });
+    return { code, stdout: stdout.text(), stderr: stderr.text() };
+  } finally {
+    if (previous === undefined) delete process.env.CROW_HOME;
+    else process.env.CROW_HOME = previous;
+  }
 }
 
 /** The exact block list a plan carries, as the recipe saves it. */
@@ -284,9 +335,38 @@ test("a live Crow database path is refused, a backup copy is not", () => {
   assert.throws(() => assertNotLiveDatabase(join(backupDir, "missing.db"), { livePaths: [] }), { code: "path_missing" });
 });
 
-test("the script names no write against the two old tables", () => {
-  const source = readFileSync(new URL("../scripts/data-dashboard/convert-case-studies.mjs", import.meta.url), "utf8");
-  assert.equal(/(?:INSERT|UPDATE|DELETE)\b[^\n]{0,80}data_case_stud/i.test(source), false);
+test("the scripts name no write against the two old tables", () => {
+  // A statement keyword and the table name can sit on DIFFERENT LINES inside one SQL string (both scripts lay
+  // their reads out that way, and `readCaseStudies` spans two lines), so the gap has to cross line breaks: a
+  // one-line check cannot see `INSERT INTO\n  data_case_study_sections`. Every write vocabulary the old tables
+  // answer to is covered, not just the three the first version of this check named.
+  const writeAgainstOldTables = /\b(?:INSERT|UPDATE|DELETE|REPLACE|DROP|ALTER)\b[\s\S]{0,300}?data_case_stud/i;
+
+  // The detector really catches what it is looking for, across a line break and inside a string.
+  assert.equal(
+    writeAgainstOldTables.test("const sql = `INSERT INTO\n  data_case_study_sections (id) VALUES (?)`;"),
+    true,
+    "an INSERT split over two lines is caught",
+  );
+  assert.equal(writeAgainstOldTables.test("UPDATE data_case_studies SET title = ?"), true);
+  assert.equal(writeAgainstOldTables.test("REPLACE INTO data_case_studies (id) VALUES (?)"), true);
+  assert.equal(writeAgainstOldTables.test("DROP TABLE data_case_studies"), true);
+  assert.equal(writeAgainstOldTables.test("ALTER TABLE data_case_study_sections ADD COLUMN x"), true);
+  assert.equal(
+    writeAgainstOldTables.test("SELECT id FROM data_case_studies ORDER BY id"),
+    false,
+    "a SELECT is not a write",
+  );
+
+  for (const file of ["convert-case-studies.mjs", "apply-case-studies.mjs"]) {
+    const source = readFileSync(new URL(`../scripts/data-dashboard/${file}`, import.meta.url), "utf8");
+    const found = source.match(writeAgainstOldTables);
+    assert.equal(
+      found,
+      null,
+      `${file} writes neither old table${found ? ` (found: ${found[0].replace(/\s+/g, " ")})` : ""}`,
+    );
+  }
 });
 
 /* -------------------------------------------------------------------------------------- the dry run */
@@ -397,21 +477,26 @@ test("the dry run opens the source read only, and works on a file it cannot writ
 
 test("apply refuses without the sign-off flag and writes nothing", async () => {
   const file = await makeFixture();
-  const before = dumpLegacy(file);
+  const home = makeFakeHome(file);
+  const live = liveFileOf(home);
+  const before = dumpLegacy(live);
   const dir = scratch();
   const jsonPath = join(dir, "plan.json");
 
-  const run = await runCli(["--db", file, "--database", DATASET, "--apply", "--json", jsonPath]);
+  const run = await runCli(["--database", DATASET, "--apply", "--json", jsonPath], { home });
   assert.equal(run.code, 1);
   assert.match(run.stderr, /i-have-kevins-signoff/);
-  assert.equal(dumpLegacy(file), before, "the refusal wrote nothing");
-  assert.equal(reportCount(file), 0, "the refusal created no dashboard");
+  assert.equal(dumpLegacy(live), before, "the refusal wrote nothing");
+  assert.equal(reportCount(live), 0, "the refusal created no dashboard");
+  assert.equal(existsSync(join(home, "backups")), false, "the refusal took no backup");
   assert.equal(existsSync(jsonPath), false, "the refusal wrote no plan file either");
 });
 
 test("apply and the dry run produce the SAME block list, and apply creates one dashboard per study", async () => {
   const file = await makeFixture();
-  const before = dumpLegacy(file);
+  const home = makeFakeHome(file);
+  const live = liveFileOf(home);
+  const before = dumpLegacy(live);
   const dir = scratch();
   const dryPath = join(dir, "dry.json");
   const applyPath = join(dir, "apply.json");
@@ -420,27 +505,32 @@ test("apply and the dry run produce the SAME block list, and apply creates one d
   assert.equal(dry.code, 0, dry.stderr);
   assert.equal(dumpLegacy(file), before, "the dry run left the old tables alone");
   assert.equal(reportCount(file), 0);
+  const dryPlanEarly = JSON.parse(readFileSync(dryPath, "utf8"));
 
   const applied = await runCli([
-    "--db", file, "--database", DATASET, "--apply", "--i-have-kevins-signoff", "--json", applyPath,
-  ]);
+    "--database", DATASET, "--apply", "--i-have-kevins-signoff", "--plan-digest", dryPlanEarly.digest,
+    "--json", applyPath,
+  ], { home });
   assert.equal(applied.code, 0, applied.stderr);
-  assert.equal(dumpLegacy(file), before, "apply never writes data_case_studies or data_case_study_sections");
+  assert.equal(dumpLegacy(live), before, "apply never writes data_case_studies or data_case_study_sections");
+  assert.equal(dumpLegacy(file), before, "and it never writes the --db copy either");
+  assert.equal(reportCount(file), 0, "the --db copy got no dashboard: apply names no database of its own");
 
   const dryPlan = JSON.parse(readFileSync(dryPath, "utf8"));
   const applyPlan = JSON.parse(readFileSync(applyPath, "utf8"));
+  assert.equal(dryPlan.mode, "dry-run");
   assert.equal(applyPlan.mode, "apply");
   assert.deepEqual(applyPlan.studies[0].blocks, dryPlan.studies[0].blocks,
     "one block-building function, so the two modes cannot drift");
   assert.deepEqual(recipeBlocks(applyPlan), recipeBlocks(dryPlan));
 
-  assert.equal(reportCount(file), 1, "one dashboard per study");
+  assert.equal(reportCount(live), 1, "one dashboard per study, in the live database");
   const record = applyPlan.studies[0].apply;
   assert.match(record.reportId, /^rpt-[0-9a-f]{16}$/);
   assert.equal(record.rev, 1);
   assert.equal(record.deliveryMode, "dashboard");
 
-  const row = reportRow(file, record.reportId);
+  const row = reportRow(live, record.reportId);
   assert.equal(row.title, STUDY_TITLE);
   assert.equal(row.project_id, PROJECT);
   assert.equal(row.owner, "owner");
@@ -814,39 +904,173 @@ test("--columns-from refuses a Crow database name", async () => {
   }
 });
 
-test("dry run and apply agree on the tea-map and axis-less-chart blocks, and the old tables stay as they were", async () => {
+test("dry run and apply agree on the tea-map blocks, and the old tables stay as they were", async () => {
   const dataset = makeTeaDataset();
   const file = await makeTeaCaseStudyFixture();
-  const before = dumpLegacy(file);
+  const home = makeFakeHome(file);
+  const live = liveFileOf(home);
+  const before = dumpLegacy(live);
   const dir = scratch();
   const dryPath = join(dir, "dry.json");
+  const dryColumnsPath = join(dir, "dry-columns.json");
   const applyPath = join(dir, "apply.json");
-  const args = [
-    "--db", file, "--database", TEA_DATASET, "--boundary-set", BOUNDARY_SET, "--columns-from", dataset,
-  ];
+  const base = ["--database", TEA_DATASET, "--boundary-set", BOUNDARY_SET];
 
-  const dry = await runCli([...args, "--json", dryPath]);
+  const dry = await runCli(["--db", file, ...base, "--json", dryPath]);
   assert.equal(dry.code, 0, dry.stderr);
   assert.equal(dumpLegacy(file), before, "the dry run left the old tables alone");
-  assert.equal(reportCount(file), 0);
 
-  const applied = await runCli([...args, "--apply", "--i-have-kevins-signoff", "--json", applyPath]);
-  assert.equal(applied.code, 0, applied.stderr);
-  assert.equal(dumpLegacy(file), before, "apply never writes the two old tables");
+  // `--columns-from` is the DRY RUN's: it reads a dataset copy's column names; APPLY reads the live project's
+  // own dataset instead (and demands the plan digest below).
+  const dryWithColumns = await runCli(["--db", file, ...base, "--columns-from", dataset, "--json", dryColumnsPath]);
+  assert.equal(dryWithColumns.code, 0, dryWithColumns.stderr);
+  const columnsPlan = JSON.parse(readFileSync(dryColumnsPath, "utf8"));
+  assert.equal(columnsPlan.studies[0].sections.find((section) => section.id === 3).mapped, true);
 
   const dryPlan = JSON.parse(readFileSync(dryPath, "utf8"));
+  const applied = await runCli([
+    ...base, "--apply", "--i-have-kevins-signoff", "--plan-digest", dryPlan.digest, "--json", applyPath,
+  ], { home });
+  assert.equal(applied.code, 0, applied.stderr);
+  assert.equal(dumpLegacy(live), before, "apply never writes the two old tables");
+
   const applyPlan = JSON.parse(readFileSync(applyPath, "utf8"));
   assert.deepEqual(applyPlan.studies[0].blocks, dryPlan.studies[0].blocks,
     "one block-building function, so the two modes cannot drift");
   assert.deepEqual(recipeBlocks(applyPlan), recipeBlocks(dryPlan));
   assert.deepEqual(applyPlan.studies[0].blocks.map((block) => block.id),
-    ["s1_label", "s1_data", "s1_map", "s2_data", "s2_map", "s3_data", "s3_chart"]);
+    ["s1_label", "s1_data", "s1_map", "s2_data", "s2_map"]);
   for (const blocks of recipeBlocks(applyPlan)) assert.deepEqual(validateRecipe({ blocks }), []);
-  assert.equal(reportCount(file), 1);
+  assert.equal(reportCount(live), 1);
 
   // The report says what the map could not carry, in the reader's words as well as the code word.
   assert.match(dry.stdout, /shaded_subset/);
   assert.match(dry.stdout, /only the filtered districts are shaded/);
+  assert.match(applied.stdout, /Study 1:/, "the apply printed the plan before writing");
+});
+
+/* ------------------------------------------- the plan digest and the live project's dataset (apply round) */
+
+test("apply plans with the LIVE project's columns, so its digest is the dry run the owner reviewed", async () => {
+  const dataset = makeTeaDataset();
+  const file = await makeTeaCaseStudyFixture();
+  const home = makeFakeHome(file);
+  const live = liveFileOf(home);
+  // The live project's own dataset file: what apply reads column names from (`<home>/data/projects/<id>/databases`).
+  const folder = join(home, "data", "projects", String(PROJECT), "databases");
+  mkdirSync(folder, { recursive: true });
+  const liveDataset = join(folder, TEA_DATASET);
+  copyFileSync(dataset, liveDataset);
+  const dir = scratch();
+  const dryPath = join(dir, "dry.json");
+  const applyPath = join(dir, "apply.json");
+  const changedPath = join(dir, "changed.json");
+  const base = ["--database", TEA_DATASET, "--boundary-set", BOUNDARY_SET];
+
+  // The review: a dry run on a COPY of the database, whose columns came from a COPY of the dataset.
+  const dry = await runCli(["--db", file, ...base, "--columns-from", dataset, "--json", dryPath], { livePaths: [] });
+  assert.equal(dry.code, 0, dry.stderr);
+  const dryPlan = JSON.parse(readFileSync(dryPath, "utf8"));
+  assert.match(dryPlan.digest, /^[0-9a-f]{64}$/);
+  assert.equal(dryPlan.studies[0].sections.find((section) => section.id === 3).mapped, true,
+    "the axis-less chart converts with the columns");
+  assert.match(dry.stdout, new RegExp(`Plan digest: ${dryPlan.digest}`), "the dry run prints its digest");
+
+  // Apply reads the LIVE project's own dataset, so it plans the SAME blocks — and its digest is that plan.
+  const applied = await runCli([
+    ...base, "--apply", "--i-have-kevins-signoff", "--plan-digest", dryPlan.digest, "--json", applyPath,
+  ], { home });
+  assert.equal(applied.code, 0, applied.stderr);
+  const applyPlan = JSON.parse(readFileSync(applyPath, "utf8"));
+  assert.equal(applyPlan.digest, dryPlan.digest, "same data, same plan, same digest — a copy and the live file");
+  assert.equal(applyPlan.columnsFrom, "", "apply named no --columns-from; it read the live dataset itself");
+  // EQUAL DIGESTS AND EQUAL BLOCK LISTS: the digest is over the blocks, so the two modes agreeing on one is
+  // only as strong as their block lists agreeing. This is the TEA-MAP fixture (the one the old "tea-map
+  // dry-run/apply agreement" test used), so the equality covers the legacy map statements too.
+  assert.deepEqual(
+    applyPlan.studies.map((study) => study.blocks),
+    dryPlan.studies.map((study) => study.blocks),
+    "apply planned exactly the block list the dry run printed",
+  );
+  assert.deepEqual(recipeBlocks(applyPlan), recipeBlocks(dryPlan));
+  assert.deepEqual(
+    applyPlan.studies[0].blocks.map((block) => block.id),
+    ["s1_label", "s1_data", "s1_map", "s2_data", "s2_map", "s3_data", "s3_chart"],
+    "the tea-map fixture's own block list, the axis-less chart included, in both modes",
+  );
+  assert.ok(
+    applyPlan.studies[0].blocks.some((block) => block.type === "choropleth"),
+    "a converted map is one of them: this is the tea-map fixture, not the generic one",
+  );
+  assert.match(applied.stdout, /this instance's own project dataset/, "the report says where the columns came from");
+  assert.match(applied.stdout, new RegExp(`Plan digest: ${dryPlan.digest}`));
+  assert.equal(reportCount(live), 1);
+
+  // ONE section changed in the live database: the plan (and so its digest) moves.
+  exec(live, "UPDATE data_case_study_sections SET sql = ? WHERE id = 3", ["SELECT month, sales FROM monthly LIMIT 1"]);
+  const changed = await runCli([
+    "--db", live, ...base, "--columns-from", liveDataset, "--json", changedPath,
+  ], { livePaths: [] });
+  assert.equal(changed.code, 0, changed.stderr);
+  const changedPlan = JSON.parse(readFileSync(changedPath, "utf8"));
+  assert.notEqual(changedPlan.digest, dryPlan.digest, "a changed section changes the digest");
+
+  // So the digest the owner reviewed is no longer accepted: nothing is written and no backup is taken.
+  const stale = await runCli([...base, "--apply", "--i-have-kevins-signoff", "--plan-digest", dryPlan.digest], { home });
+  assert.equal(stale.code, 1);
+  assert.match(stale.stderr, /is not the digest of the plan this run built/);
+  assert.ok(stale.stderr.includes(dryPlan.digest), "the digest it was given is printed");
+  assert.ok(stale.stderr.includes(changedPlan.digest), "and the digest of the plan it built is printed beside it");
+  assert.equal(reportCount(live), 1, "the refusal wrote nothing");
+  assert.equal(readdirSync(join(home, "backups")).length, 1, "and took no second backup");
+});
+
+test("apply reads column names from the live project folder only, and never from a link out of it", () => {
+  const home = scratch();
+  const dataset = makeTeaDataset();
+  const folder = join(home, "data", "projects", String(PROJECT), "databases");
+  mkdirSync(folder, { recursive: true });
+  const real = join(folder, TEA_DATASET);
+  copyFileSync(dataset, real);
+
+  // The real file in the project's own folder is what apply may read.
+  assert.equal(liveDatasetPath(home, PROJECT, TEA_DATASET), realpathSync(real));
+  const reader = liveColumnsReader(home, TEA_DATASET);
+  try {
+    assert.deepEqual(reader.columnsFor(PROJECT, "SELECT month, sales, region FROM monthly"), ["month", "sales", "region"]);
+    // A project with no databases folder, and a file that is not there, answer nothing (no guess).
+    assert.equal(reader.columnsFor(999, "SELECT month FROM monthly"), null);
+    assert.equal(reader.columnsFor(PROJECT, "SELECT 1 FROM no_such_table"), null);
+  } finally {
+    reader.close();
+  }
+
+  // A link planted in the folder that points at another project's dataset is refused.
+  const otherFolder = join(home, "data", "projects", "999", "databases");
+  mkdirSync(otherFolder, { recursive: true });
+  const outside = join(otherFolder, "elsewhere.db");
+  copyFileSync(dataset, outside);
+  symlinkSync(outside, join(folder, "linked.db"));
+  assert.equal(liveDatasetPath(home, PROJECT, "linked.db"), null, "a symlink out of the folder is refused");
+
+  // `projects/<id>/databases` being a symlink to another project's folder is refused too, even though both
+  // sides of the file check would resolve to the same place.
+  const swapHome = scratch();
+  const swapProjects = join(swapHome, "data", "projects");
+  mkdirSync(join(swapProjects, "1"), { recursive: true });
+  const otherDatabases = join(swapProjects, "2", "databases");
+  mkdirSync(otherDatabases, { recursive: true });
+  copyFileSync(dataset, join(otherDatabases, TEA_DATASET));
+  symlinkSync(otherDatabases, join(swapProjects, "1", "databases"));
+  assert.equal(liveDatasetPath(swapHome, 1, TEA_DATASET), null, "a symlinked project folder is refused");
+
+  // Crow's own database is never a dataset: not by its name, and not through a hard link either.
+  const own = join(home, "data", "crow.db");
+  writeFileSync(own, "not really a database\n");
+  copyFileSync(own, join(folder, "crow.db"));
+  assert.equal(liveDatasetPath(home, PROJECT, "crow.db"), null, "the live database's name is refused");
+  linkSync(own, join(folder, "innocent.db"));
+  assert.equal(liveDatasetPath(home, PROJECT, "innocent.db"), null, "a hard link to the live database is refused");
 });
 
 /* ------------------------- the live-database guard follows links (round 1 of T7 PR #307, lane B) */
@@ -985,7 +1209,7 @@ test("--columns-from refuses a symlink, a hard link and an env-named live databa
   assert.equal(accepted.code, 0, accepted.stderr);
 });
 
-test("--apply refuses a hard link to a live database and leaves its bytes untouched", async () => {
+test("--apply refuses a --db outright, and the live database's bytes are untouched", async () => {
   const { live, livePaths } = makeLiveHome();
   const before = readFileSync(live);
   const tablesBefore = tableNames(live);
@@ -993,28 +1217,24 @@ test("--apply refuses a hard link to a live database and leaves its bytes untouc
   const hard = join(dir, "case-study-backup.db");
   linkSync(live, hard);
 
-  // The sign-off flag IS given: the only thing that can refuse this run is the live-database guard.
+  // The sign-off flag IS given: the only thing that refuses this run is --apply naming its own database.
   const run = await runCli([
     "--db", hard, "--database", TEA_DATASET, "--apply", "--i-have-kevins-signoff",
   ], { livePaths });
-  assert.equal(run.code, 1, "apply refuses a hard link to a live database");
-  assert.match(run.stderr, /live Crow database/);
+  assert.equal(run.code, 1, "apply refuses a --db");
+  assert.match(run.stderr, /names no database of its own/);
   assert.equal(readFileSync(live).equals(before), true, "not one byte of the live database changed");
   assert.deepEqual(tableNames(live), tablesBefore, "no report table was created in the live database");
 });
 
-test("--apply re-runs the guard on the exact path it hands to createDbClient", () => {
+test("apply mode is the owner CLI on this instance's live crow.db, not the old write-into-the-copy path", () => {
   const source = readFileSync(
     new URL("../scripts/data-dashboard/convert-case-studies.mjs", import.meta.url), "utf8",
   );
-  const start = source.indexOf("if (options.apply && !invalid.length)");
-  assert.notEqual(start, -1, "the apply branch is there");
-  const branch = source.slice(start);
-  const guard = branch.indexOf("assertNotLiveDatabase(options.db");
-  const open = branch.indexOf("createDbClient(");
-  assert.notEqual(guard, -1, "the apply branch guards again, right before it writes");
-  assert.notEqual(open, -1, "the apply branch opens a writable client");
-  assert.ok(guard < open, "the guard runs BEFORE the writable client is opened");
-  // The path that is opened is the one the guard answered, not a second, unguarded `resolve(...)`.
-  assert.match(branch.slice(open, open + 40), /createDbClient\(applyTarget\)/);
+  assert.equal(/applyPlans/.test(source), false, "the old 'write into the --db copy' path is gone");
+  assert.match(source, /await import\("\.\/apply-case-studies\.mjs"\)/,
+    "apply delegates to the live-database owner CLI");
+  assert.equal(/createDbClient\(/.test(source), false, "the dry run opens no writable client");
+  assert.equal(/from\s*["'][^"']*servers\/db\.js["']/.test(source), false,
+    "the dry run imports no database client at all");
 });

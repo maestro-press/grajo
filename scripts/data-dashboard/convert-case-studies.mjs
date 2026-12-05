@@ -41,10 +41,65 @@
  *     chart block itself, unless the authored spec alone already exceeds the block's inline-data limit
  *     (that limit and the `chart_rows_dropped` code word are the CHART BLOCK's own, imported, never a
  *     second number invented here).
- *   - `--apply` builds the SAME block list and creates one dashboard per study through the reports store's
- *     own functions: `createReport` with no bot (the bot-less owner path), the owner's
- *     `delivery_mode = 'dashboard'` write, then `saveRecipe` as an owner save. It refuses to run without
- *     `--i-have-kevins-signoff`, and it still never writes the two old tables.
+ *   - `--apply` builds the SAME block list and creates one draft dashboard per study through the reports
+ *     store's own functions: `createReport` with no bot (the bot-less owner path), born in
+ *     `delivery_mode = 'dashboard'`, then the owner's own recipe save (`ownerSaveRecipe`, which seals the
+ *     revision as the owner's). It refuses to run without `--i-have-kevins-signoff`, and it still never
+ *     writes the two old tables.
+ *
+ * APPLY MUST PRODUCE EXACTLY THE PLAN THE OWNER REVIEWED, so it names that plan:
+ *
+ *   - CHART COLUMNS COME FROM THE LIVE PROJECT'S OWN DATASET. A chart whose config names no axis is only
+ *     convertible when its query's column names are known, and apply may not plan without them (on the
+ *     real data that difference is 296 blocks against 292, and a different x/y on several charts). So apply
+ *     opens `--database`'s file in EACH study's project folder — `<CROW_HOME>/data/projects/<projectId>/`
+ *     `databases/<name>`, resolved by the dataset block's own rule (`servers/gateway/reports/blocks/
+ *     sources/dataset.js`: the real folder must be exactly the one the resolved projects tree names for
+ *     that id, and the file's real parent must be that folder, so a link is refused) — `readonly: true,
+ *     fileMustExist: true`, prepares `SELECT * FROM (<sql>) LIMIT 0` and reads its COLUMN NAMES only. No
+ *     row is read, nothing is written, and the handle is closed before the first write. That handle is
+ *     better-sqlite3 loaded through the SAME module resolution `servers/db.js` uses, so the apply process
+ *     still holds ONE SQLite build: `createRequire` is built from `servers/db.js`'s own URL. `--columns-from`
+ *     stays a DRY RUN option: it names a COPY of the dataset file, and apply reads the live one.
+ *   - THE PLAN DIGEST is printed by every run (`Plan digest: <64 hex>`, sha256 over the canonical JSON of
+ *     `{studies: [{id, title, blocks: [{type, settings}]}]}` — exactly the recipe that would be saved, in
+ *     order, with no path, no mode and no timestamp in it). `--apply` REQUIRES `--plan-digest <hex>` equal to
+ *     the digest of the plan it builds from the live database, and refuses — printing both digests, writing
+ *     nothing and taking no backup — when it is not. So a dry run on a copy and the apply on the live
+ *     database agree on the same data, and anything that moved in between is a refusal, not a silent
+ *     difference.
+ *
+ * APPLY IS AN OWNER CLI ON THIS INSTANCE'S LIVE DATABASE, NOT A SECOND KIND OF DRY RUN. The dry run works on
+ * a BACKUP COPY of crow.db and writes no database at all. `--apply` writes DRAFT DASHBOARDS INTO THE LIVE
+ * `$CROW_HOME/data/crow.db`, under the owner's own keychain seal, with its own safety rails:
+ *
+ *   - it names no database of its own. `--db` in apply mode is an ERROR. The target is
+ *     `$CROW_HOME/data/crow.db`, and `CROW_HOME` must be set: this script never guesses a home. The target is
+ *     resolved with `realpath` and refused when that resolution is anything but the plain path, or when the
+ *     file's `(dev, ino)` cannot be read (fail closed: a file that cannot be identified cannot be pinned).
+ *   - it opens the database with the ONE client every other owner CLI uses (`createDbClient`,
+ *     `servers/db.js`, busy timeout included) and reads the old tables with plain SELECTs. No second SQLite
+ *     build is opened: the read-only handle the DRY RUN uses is loaded lazily, only when a dry run really
+ *     opens one, and apply mode never touches it.
+ *   - before anything is written it proves this instance's keychain seed is readable, through the same seed
+ *     path the approvals deps use (an owner save SILENTLY writes an unsealed revision when the key is
+ *     missing, `authorSealForSave`), takes a `VACUUM INTO` backup of the live database (0600, printed), prints
+ *     the plan it is about to save, and re-checks the target's `realpath` and `(dev, ino)` immediately before
+ *     the first INSERT.
+ *   - per study it writes exactly two things: the `reports` row (`createReport`, `deliveryMode: "dashboard"`,
+ *     `botId: null`) and the owner's recipe save (`ownerSaveRecipe`), and it requires `authorSealed === true`
+ *     in the answer. No settings, no recipients, no schedule, no preview, no go-live, no delivery — and never
+ *     a row in the two old tables.
+ *   - after each study it appends `{studyId, reportId, rev, convertedAt}` to the host ledger
+ *     `<CROW_HOME>/secrets/case-study-conversion.json` (0600, through the shared host-ledger engine and its
+ *     lock) and fsyncs it before the next study starts. A study already in the ledger is SKIPPED (and the
+ *     run REFUSES if its dashboard has since been deleted, never silently recreating it), a corrupt or
+ *     unreadable ledger refuses the whole run, and a partial run resumes on the next one.
+ *
+ * This is an OWNER CLI, Tier A: it is ordinary same-uid code, so a process running as this Crow's own user
+ * (an UNCONTAINED bot, a shell in the same account) could run it too — exactly like the other owner CLIs
+ * (`scripts/cli/bot-def-reapprove.mjs`, `scripts/cli/sync-outbox-review.mjs`). It is not reachable from any
+ * bot surface: no MCP registry entry, no bundle manifest and nothing under `scripts/pi-bots/` names it.
  *
  * The source database is opened READ ONLY (`readonly: true`, `fileMustExist: true`), and a path that IS a
  * live Crow database is refused before it is opened. Everything here expects a BACKUP COPY, so the guard
@@ -60,22 +115,30 @@
  *     whatever `CROW_CONVERT_LIVE_DB_EXTRA` names (a `:`-separated list, for a live database whose home is
  *     not called `.crow*` — a container's bind mount, say; a path in it that does not exist is skipped). That
  *     is what refuses a HARD link, whose own name and folders say nothing at all;
- *   - `--apply` runs the guard again on the exact path it hands to the writable client, immediately before
- *     opening it, so the write path is judged, not only the read-only one.
+ *   - a candidate whose own `(dev, ino)` cannot be read is REFUSED (fail closed): a file that cannot be
+ *     identified cannot be told apart from a live database.
  *
  * `--columns-from` is judged the same way: by the resolved name (its basename may never be `crow.db` or
  * `tasks.db`, Crow's own databases, wherever they sit) AND by `(dev, ino)` against those same live files.
+ * `--columns-from` belongs to the DRY RUN: it names a COPY of a dataset file. Apply mode refuses it, and
+ * reads column names from the LIVE project's own dataset instead (see "APPLY MUST PRODUCE EXACTLY THE PLAN
+ * THE OWNER REVIEWED" above).
  *
  * Usage:
  *   node scripts/data-dashboard/convert-case-studies.mjs --db <backup.db> --database <file.db>
  *        [--boundary-set <id>] [--columns-from <dataset-copy.db>]
- *        [--out <report.md>] [--json <plan.json>] [--dry-run | --apply --i-have-kevins-signoff]
+ *        [--out <report.md>] [--json <plan.json>] [--dry-run]
+ *
+ *   node scripts/data-dashboard/convert-case-studies.mjs --database <file.db>
+ *        [--boundary-set <id>] [--out <report.md>] [--json <plan.json>]
+ *        --apply --plan-digest <hex> --i-have-kevins-signoff
  */
+import { createHash } from "node:crypto";
 import { readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import Database from "better-sqlite3";
 
 import { MAX_COLUMN, chartSpec, fromCaseStudyConfig } from "../../servers/shared/chart-spec.js";
 import { BLOCK_ID_RE, validateRecipe } from "../../servers/gateway/reports/blocks/index.js";
@@ -83,17 +146,63 @@ import { chartBlock, chartInlineData, SPEC_MAX_BYTES } from "../../servers/gatew
 import { choroplethBlock } from "../../servers/gateway/reports/blocks/present/choropleth.js";
 import { datasetBlock } from "../../servers/gateway/reports/blocks/sources/dataset.js";
 import { textBlock } from "../../servers/gateway/reports/blocks/present/text.js";
-import { DASHBOARD_DELIVERY_MODE } from "../../servers/gateway/reports/delivery-mode.js";
-import {
-  createReport, saveRecipe, updateReportColumns,
-} from "../../servers/gateway/reports/store.js";
-import { createDbClient } from "../../servers/db.js";
 
-/** The report's owner: the instance owner's label, never a bot and never a person's name. */
-const OWNER_LABEL = "owner";
+/**
+ * better-sqlite3, loaded ONLY when a read-only handle is really opened (the dry run's `--columns-from`, and
+ * the LIVE project dataset apply reads column names from).
+ *
+ * ONE SQLITE BUILD: `createRequire` is built from `servers/db.js`'s own URL — the module the apply's own
+ * client comes from (`createDbClient`) — so the read-only handle and that client are the SAME package file,
+ * never a second SQLite in the process that writes the owner's live database. Making the import lazy is what
+ * makes that checkable instead of a promise: `tests/data-dashboard-convert-apply.test.js` walks this module's
+ * import graph for it and asserts the two resolved paths are equal.
+ */
+const requireHere = createRequire(new URL("../../servers/db.js", import.meta.url));
+let ReadOnlyDatabase = null;
 
-/** The longest a report title may be; `createReport` only needs a non-empty one, so this is a trim. */
-const TITLE_MAX = 200;
+/** The exact better-sqlite3 FILE this script's read-only handles come from (the one `servers/db.js` resolves). */
+export function readOnlyDatabasePath() {
+  return requireHere.resolve("better-sqlite3");
+}
+
+function readOnlyDatabase() {
+  if (!ReadOnlyDatabase) ReadOnlyDatabase = requireHere("better-sqlite3");
+  return ReadOnlyDatabase;
+}
+
+/**
+ * ONE read-only handle on a dataset file: `readonly` (SQLite refuses every write on it), `fileMustExist` (a
+ * missing file is an error, never a new empty database). Every read-only handle this script opens is made
+ * here, so the lazy loader above is the only place better-sqlite3 is loaded.
+ *
+ * @param {string} resolvedPath an already-checked, resolved dataset path
+ * @returns {object} a better-sqlite3 handle
+ */
+function openDatasetHandle(resolvedPath) {
+  return new (readOnlyDatabase())(resolvedPath, { readonly: true, fileMustExist: true });
+}
+
+/**
+ * The COLUMN NAMES one statement's result carries. The statement is wrapped as
+ * `SELECT * FROM (<sql>) LIMIT 0` and only prepared: `LIMIT 0` means no row is read, no section SQL runs to
+ * produce data, and the handle is read-only either way. `null` when the statement cannot be prepared or
+ * names no usable column.
+ *
+ * @param {object} handle a read-only better-sqlite3 handle
+ * @param {string} sql the section's own statement
+ * @returns {string[]|null}
+ */
+function columnsOf(handle, sql) {
+  if (typeof sql !== "string" || !sql.trim()) return null;
+  try {
+    // A trailing `;` would end the statement inside the wrapper, so it is dropped rather than spliced.
+    const statement = handle.prepare(`SELECT * FROM (${sql.trim().replace(/[;\s]+$/, "")}) LIMIT 0`);
+    const columns = statement.columns().map((column) => column.name).filter(isColumnName);
+    return columns.length ? columns : null;
+  } catch {
+    return null;
+  }
+}
 
 /** The codes the chart block itself uses for a chart that lost rows, and that this script reuses. */
 export const CHART_ROWS_DROPPED = "chart_rows_dropped";
@@ -103,20 +212,34 @@ const USAGE = `Usage:
        [--boundary-set <id>] [--columns-from <dataset-copy.db>]
        [--out <report.md>] [--json <plan.json>]
 
-  --db <path>       a BACKUP COPY of crow.db (opened read only; a live crow.db is refused)
+  node scripts/data-dashboard/convert-case-studies.mjs --database <file.db>
+       [--boundary-set <id>] [--out <report.md>] [--json <plan.json>]
+       --apply --plan-digest <hex> --i-have-kevins-signoff
+
+  --db <path>       a BACKUP COPY of crow.db for the DRY RUN (opened read only; a live crow.db is refused).
+                     --apply takes no --db: it converts this instance's own $CROW_HOME/data/crow.db.
   --database <file> the dataset file name in each study's project databases/ folder, e.g. tea_data.db
   --boundary-set <id>  the boundary set a legacy tea-maps section is drawn on, e.g. tx-school-districts-sy2425
   --columns-from <path>  a COPY of the dataset file, opened READ ONLY, so a chart whose config names no
-                     axis can take its columns from its own query (only column names are read)
+                     axis can take its columns from its own query (only column names are read; dry run only)
+  --plan-digest <hex>  the 64-hex 'Plan digest: ...' line a run printed. REQUIRED by --apply: it refuses,
+                     writing nothing and taking no backup, unless the plan it builds from the live database
+                     hashes to exactly this value - the plan the owner reviewed.
   --out <path>      write the English conversion report to this markdown file
   --json <path>     write the conversion plan (the exact block list) to this JSON file
   --dry-run         read and report only (the default)
-  --apply           create one dashboard per study (needs --i-have-kevins-signoff)
+  --apply           write one DRAFT dashboard per study into this instance's LIVE crow.db (needs CROW_HOME,
+                     --plan-digest and --i-have-kevins-signoff; holds one run lock for the whole run, backs
+                     the database up first and records each study in
+                     $CROW_HOME/secrets/case-study-conversion.json so a re-run resumes)
   --i-have-kevins-signoff  the explicit go-ahead --apply requires
 
-  A symlink or hard link to a live Crow database is refused too, and --apply re-checks the exact path it
-  opens writable. CROW_CONVERT_LIVE_DB_EXTRA is a ':'-separated list of more live database paths (e.g. a
-  container's bind mount); CROW_HOME's own data/{crow,tasks}.db are always checked.`;
+  --database names the file; APPLY reads its column names from the LIVE project's own dataset
+  ($CROW_HOME/data/projects/<id>/databases/<file>, opened read only, column names only), because a chart whose
+  config names no axis can only be planned with them. A symlink or hard link to a live Crow database is
+  refused too, and a guarded file whose (dev, ino) cannot be read is refused.
+  CROW_CONVERT_LIVE_DB_EXTRA is a ':'-separated list of more live database paths (e.g. a container's bind
+  mount); CROW_HOME's own data/{crow,tasks}.db are always checked.`;
 
 /** A refusal this script itself makes: `code` is a fixed word, `message` is the English sentence. */
 function fail(code, message) {
@@ -242,15 +365,21 @@ export function assertNotLiveDatabase(dbPath, options = {}) {
     }
   }
   const identity = fileIdentity(resolved);
-  if (identity) {
-    for (const livePath of liveDatabasePaths(options)) {
-      if (fileIdentity(livePath) !== identity) continue;
-      throw fail(
-        "live_database_refused",
-        `refusing to open ${resolved}: that is the live Crow database at ${livePath} (the same file).`
-        + ` ${backupAdvice(option)}`,
-      );
-    }
+  if (!identity) {
+    // Fail closed: a file whose own identity cannot be read cannot be told apart from a live database.
+    throw fail(
+      "identity_unreadable",
+      `refusing to open ${resolved}: its file identity (dev, ino) could not be read, so it cannot be told`
+      + ` apart from a live Crow database. ${backupAdvice(option)}`,
+    );
+  }
+  for (const livePath of liveDatabasePaths(options)) {
+    if (fileIdentity(livePath) !== identity) continue;
+    throw fail(
+      "live_database_refused",
+      `refusing to open ${resolved}: that is the live Crow database at ${livePath} (the same file).`
+      + ` ${backupAdvice(option)}`,
+    );
   }
   return resolved;
 }
@@ -261,11 +390,11 @@ export function assertNotLiveDatabase(dbPath, options = {}) {
  *
  * @param {string} dbPath
  * @param {{livePaths?: string[]}} [options] the guard's live-database list (`assertNotLiveDatabase`)
- * @returns {import("better-sqlite3").Database}
+ * @returns {object} a better-sqlite3 handle, opened `readonly: true`
  */
 export function openReadOnly(dbPath, options = {}) {
   const resolved = assertNotLiveDatabase(dbPath, options);
-  return new Database(resolved, { readonly: true, fileMustExist: true });
+  return openDatasetHandle(resolved);
 }
 
 /**
@@ -292,7 +421,8 @@ export function assertNotColumnsFile(filePath, options = {}) {
 }
 
 /**
- * A read-only column source: the dataset file opened lazily, only when a chart section really needs columns.
+ * A read-only column source for the DRY RUN: a COPY of the dataset file, opened lazily, only when a chart
+ * section really needs columns.
  *
  * `columnsFor(sql)` prepares the section's own statement wrapped as `SELECT * FROM (<sql>) LIMIT 0` and asks
  * the prepared statement for its COLUMN METADATA — no row is read (`LIMIT 0`), no section SQL runs to
@@ -310,11 +440,8 @@ export function columnsReader(filePath, options = {}) {
     columnsFor(sql) {
       if (typeof sql !== "string" || !sql.trim()) return null;
       try {
-        if (!handle) handle = new Database(resolved, { readonly: true, fileMustExist: true });
-        // A trailing `;` would end the statement inside the wrapper, so it is dropped rather than spliced.
-        const statement = handle.prepare(`SELECT * FROM (${sql.trim().replace(/[;\s]+$/, "")}) LIMIT 0`);
-        const columns = statement.columns().map((column) => column.name).filter(isColumnName);
-        return columns.length ? columns : null;
+        if (!handle) handle = openDatasetHandle(resolved);
+        return columnsOf(handle, sql);
       } catch {
         return null;
       }
@@ -323,6 +450,102 @@ export function columnsReader(filePath, options = {}) {
       if (!handle) return;
       try { handle.close(); } catch { /* already closed */ }
       handle = null;
+    },
+  };
+}
+
+/* ------------------------------------------- the live project's dataset (what APPLY reads columns from) */
+
+/** A dataset file name, exactly what the dataset block's `database` setting accepts (never a path). */
+const DATASET_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+
+/**
+ * The REAL path of `--database`'s file in one study's project folder — the dataset block's own folder rule,
+ * applied to this instance's home instead of the block's `dataDir()`:
+ *
+ *   1. `<home>/data/projects/<projectId>/databases` must exist and resolve (a project's own databases
+ *      folder);
+ *   2. that resolved folder must be EXACTLY `join(realpath(<home>/data/projects), <projectId>, "databases")`,
+ *      so `projects/<id>` or `projects/<id>/databases` being a symlink (to another project's folder, say) is
+ *      refused even though both sides would otherwise resolve to the same place;
+ *   3. the file's resolved path must exist and its real PARENT must be that real folder, so a link planted
+ *      inside the folder and pointing anywhere else is refused;
+ *   4. it may never be one of Crow's own databases — by name (`crow.db`, `tasks.db`) or by `(dev, ino)`
+ *      against this instance's own `data/crow.db` and `data/tasks.db` (a hard link).
+ *
+ * Any of those failing answers `null`: the plan then reports the chart as `columns_unavailable` (as it does
+ * for the dry run), and the plan digest refuses the write rather than letting apply save a plan the owner
+ * did not review.
+ *
+ * @param {string} home this instance's home (the resolved `CROW_HOME`)
+ * @param {number} projectId the study's own project id
+ * @param {string} database the CLI's `--database` file name
+ * @returns {string|null} the resolved dataset path, or null when it may not be read
+ */
+export function liveDatasetPath(home, projectId, database) {
+  const homeDir = typeof home === "string" ? home.trim() : "";
+  const id = Number(projectId);
+  if (!homeDir || !Number.isInteger(id) || id <= 0) return null;
+  if (typeof database !== "string" || !DATASET_NAME.test(database) || database === "." || database === "..") {
+    return null;
+  }
+  const dataRoot = join(homeDir, "data");
+  const folder = join(dataRoot, "projects", String(id), "databases");
+  let realFolder;
+  try { realFolder = realpathSync(folder); } catch { return null; }
+  let realProjects;
+  try { realProjects = realpathSync(join(dataRoot, "projects")); } catch { return null; }
+  if (realFolder !== join(realProjects, String(id), "databases")) return null;
+  let realFile;
+  try { realFile = realpathSync(join(folder, database)); } catch { return null; }
+  if (dirname(realFile) !== realFolder) return null;
+  if (OWN_DATABASE_NAMES.includes(basename(realFile))) return null;
+  const identity = fileIdentity(realFile);
+  if (!identity) return null;
+  for (const own of [join(dataRoot, "crow.db"), join(dataRoot, "tasks.db")]) {
+    if (fileIdentity(own) === identity) return null;
+  }
+  return realFile;
+}
+
+/**
+ * The LIVE project datasets as a column source for APPLY: `<home>/data/projects/<projectId>/databases/`
+ * `<database>`, one lazily-opened read-only handle per project, column names only.
+ *
+ * `columnsFor(projectId, sql)` answers that study's own query's columns, or `null` when the file may not be
+ * read (see `liveDatasetPath`) or the statement cannot be prepared. `close()` closes every handle, and the
+ * apply calls it before the first write: nothing here is still open when the dashboards land.
+ *
+ * @param {string} home this instance's home (the resolved `CROW_HOME`)
+ * @param {string} database the CLI's `--database` file name
+ * @returns {{columnsFor: (projectId: number, sql: string) => string[]|null, close: () => void}}
+ */
+export function liveColumnsReader(home, database) {
+  const resolved = new Map();
+  const handles = new Map();
+  return {
+    columnsFor(projectId, sql) {
+      const key = Number(projectId);
+      if (!resolved.has(key)) resolved.set(key, liveDatasetPath(home, key, database));
+      const file = resolved.get(key);
+      if (!file) return null;
+      if (typeof sql !== "string" || !sql.trim()) return null;
+      try {
+        let handle = handles.get(file);
+        if (!handle) {
+          handle = openDatasetHandle(file);
+          handles.set(file, handle);
+        }
+        return columnsOf(handle, sql);
+      } catch {
+        return null;
+      }
+    },
+    close() {
+      for (const handle of handles.values()) {
+        try { handle.close(); } catch { /* already closed */ }
+      }
+      handles.clear();
     },
   };
 }
@@ -350,7 +573,7 @@ export function sortSections(sections) {
  * Every study with its sections, read through a read-only handle. Nothing is written and no dataset file is
  * opened; the answer is plain data, so the same plan is built here for both modes.
  *
- * @param {import("better-sqlite3").Database} db an `openReadOnly` handle
+ * @param {object} db an `openReadOnly` handle
  * @returns {{id: number, title: string, projectId: number|null, sections: object[]}[]}
  */
 export function readCaseStudies(db) {
@@ -364,6 +587,37 @@ export function readCaseStudies(db) {
     projectId: study.project_id == null ? null : Number(study.project_id),
     sections: sortSections(sectionStmt.all(study.id)),
   }));
+}
+
+/**
+ * The same rows, read through a libsql-shaped client — the LIVE installation's crow.db, in apply mode.
+ *
+ * Two SELECTs per study and nothing else: no statement this module issues against the live database can
+ * write, so the read half of apply cannot touch a row. The answer has exactly the shape `readCaseStudies`
+ * gives a dry run's read-only handle, which is what lets ONE block builder serve both modes.
+ *
+ * @param {{execute: (statement: {sql: string, args?: any[]}) => Promise<{rows: object[]}>}} db
+ * @returns {Promise<{id: number, title: string, projectId: number|null, sections: object[]}[]>}
+ */
+export async function readCaseStudiesLive(db) {
+  const studies = (await db.execute({
+    sql: "SELECT id, project_id, title FROM data_case_studies ORDER BY id",
+  })).rows;
+  const out = [];
+  for (const study of studies) {
+    const sections = (await db.execute({
+      sql: `SELECT id, case_study_id, section_type, sort_order, title, content, sql, config, caption
+              FROM data_case_study_sections WHERE case_study_id = ?`,
+      args: [study.id],
+    })).rows;
+    out.push({
+      id: Number(study.id),
+      title: typeof study.title === "string" ? study.title : "",
+      projectId: study.project_id == null ? null : Number(study.project_id),
+      sections: sortSections(sections),
+    });
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------- one section, one plan */
@@ -922,30 +1176,47 @@ export function buildStudyPlan(study, options) {
  * The whole plan, built from an already-read study list. `mode` is only recorded in the JSON.
  *
  * `columnsFrom` (the CLI's `--columns-from`) is opened READ ONLY here, for as long as the plan is being
- * built, and closed before this returns: only column names are ever read from it.
+ * built, and closed before this returns: only column names are ever read from it. `columnsForOf(study)` is
+ * the APPLY half's seam: it answers the function that reads that study's own project dataset's column names
+ * (see `liveColumnsReader`), so each study can read a different project folder.
+ *
+ * The plan carries its own DIGEST (`planDigest`): it covers the studies, their titles and their ordered
+ * blocks — what would be saved — and nothing else, so the same data gives the same digest in either mode.
  *
  * @param {object[]} studies
  * @param {{database: string, mode?: string, dbPath?: string, boundarySet?: string,
- *   columnsFrom?: string, livePaths?: string[]}} options `livePaths` is the guard's injectable list
+ *   columnsFrom?: string, columnsForOf?: (study: object) => Function|null,
+ *   livePaths?: string[]}} options `livePaths` is the guard's injectable list
  * @returns {object}
  */
 export function buildPlan(studies, {
-  database, mode = "dry-run", dbPath = "", boundarySet = "", columnsFrom = "", livePaths,
+  database, mode = "dry-run", dbPath = "", boundarySet = "", columnsFrom = "", columnsForOf, livePaths,
 } = {}) {
   const guard = livePaths === undefined ? {} : { livePaths };
   const columnsSource = typeof columnsFrom === "string" && columnsFrom
     ? columnsReader(columnsFrom, guard)
     : null;
   try {
-    const options = { database, boundarySet };
-    if (columnsSource) options.columnsFor = columnsSource.columnsFor;
-    return {
+    const plan = {
       mode,
       dbPath: dbPath ? assertNotLiveDatabase(dbPath, guard) : "",
       database,
       columnsFrom: columnsFrom ? assertNotColumnsFile(columnsFrom, guard) : "",
-      studies: studies.map((study) => buildStudyPlan(study, options)),
+      studies: studies.map((study) => {
+        const options = { database, boundarySet };
+        const columnsFor = columnsSource
+          ? columnsSource.columnsFor
+          : (typeof columnsForOf === "function" ? columnsForOf(study) : null);
+        if (typeof columnsFor === "function") options.columnsFor = columnsFor;
+        return buildStudyPlan(study, options);
+      }),
     };
+    if (!plan.columnsFrom && typeof columnsForOf === "function") {
+      // Where the columns came from, for the report: this instance's own project datasets, not a copy.
+      plan.columnsSource = "live-project-datasets";
+    }
+    plan.digest = planDigest(plan);
+    return plan;
   } finally {
     if (columnsSource) columnsSource.close();
   }
@@ -954,6 +1225,49 @@ export function buildPlan(studies, {
 /** The recipe a study's dashboard saves: block id, type and settings only. */
 export function recipeOf(studyPlan) {
   return { blocks: studyPlan.blocks.map(({ id, type, settings }) => ({ id, type, settings })) };
+}
+
+/* ------------------------------------------------------------------------- the plan digest */
+
+/**
+ * Canonical JSON: object keys sorted, arrays in order, `undefined` as `null`. Built here rather than left to
+ * `JSON.stringify`, so two plans holding the same data serialize byte for byte (key order in a settings
+ * object depends on the order the builder wrote it, which is not part of the plan's meaning).
+ *
+ * @param {*} value
+ * @returns {string}
+ */
+function canonicalJson(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value != null && typeof value === "object") {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value === undefined ? null : value);
+}
+
+/**
+ * The digest of a plan: sha256 over the canonical JSON of the studies it would save — per study its id, its
+ * title and its ordered blocks, each block's type and settings. Paths, modes, timestamps, section problems
+ * and per-run bookkeeping are NOT in it, so the dry run on a COPY and the apply on the LIVE database give
+ * the same digest for the same data, and any difference between them is a refusal.
+ *
+ * @param {{studies?: object[]}} plan any plan-shaped object
+ * @returns {string} 64 lower-case hex characters
+ */
+export function planDigest(plan) {
+  const studies = Array.isArray(plan?.studies) ? plan.studies : [];
+  const body = canonicalJson({
+    studies: studies.map((study) => ({
+      id: Number(study.id),
+      title: typeof study.title === "string" ? study.title : "",
+      blocks: (Array.isArray(study.blocks) ? study.blocks : []).map((block) => ({
+        type: block.type,
+        settings: block.settings,
+      })),
+    })),
+  });
+  return createHash("sha256").update(body, "utf8").digest("hex");
 }
 
 /* ------------------------------------------------------------------------------ the report */
@@ -988,13 +1302,19 @@ function noteText(note) {
 export function formatReport(plan) {
   const lines = [];
   lines.push(`Case-study conversion — ${plan.mode === "apply" ? "apply" : "dry run"}`);
-  lines.push(`Source database: ${plan.dbPath || "(not named)"} (opened read only)`);
+  lines.push(plan.mode === "apply"
+    ? `Live database: ${plan.dbPath || "(not named)"} (this instance's own crow.db; opened with the shared client)`
+    : `Source database: ${plan.dbPath || "(not named)"} (opened read only)`);
   lines.push(`Dataset database: ${plan.database}`);
   if (plan.columnsFrom) {
     lines.push(`Chart columns were read from ${plan.columnsFrom} (opened read only; column names only — no row is read and no section SQL runs).`);
+  } else if (plan.columnsSource === "live-project-datasets") {
+    lines.push(`Chart columns come from this instance's own project dataset (${plan.database} in each study's project databases/ folder), opened read only and column names only — no row is read and no section SQL runs.`);
   } else {
     lines.push(`No dataset file is opened here and no section SQL runs. Row drops are checked at apply, when the chart block warns ${CHART_ROWS_DROPPED}.`);
   }
+  // The owner names THIS digest at apply, so every run prints it: the plan, reduced to one line.
+  lines.push(`Plan digest: ${planDigest(plan)}`);
   let totalBlocks = 0;
   let totalUnmapped = 0;
   for (const study of plan.studies) {
@@ -1047,9 +1367,13 @@ export function formatReport(plan) {
     }
 
     if (study.apply) {
-      lines.push(study.apply.reportId
-        ? `  Applied: dashboard ${study.apply.reportId}, revision ${study.apply.rev}`
-        : `  Not applied: ${study.apply.error || "apply_failed"}`);
+      if (study.apply.skipped) {
+        lines.push(`  Already converted (in the ledger): dashboard ${study.apply.reportId}, revision ${study.apply.rev}`);
+      } else {
+        lines.push(study.apply.reportId
+          ? `  Applied: dashboard ${study.apply.reportId}, revision ${study.apply.rev}`
+          : `  Not applied: ${study.apply.error || "apply_failed"}`);
+      }
     }
   }
   lines.push("");
@@ -1060,45 +1384,32 @@ export function formatReport(plan) {
 /* ------------------------------------------------------------------------------- apply */
 
 /**
- * Create one dashboard per study through the reports store's own functions: `createReport` with no bot,
- * the owner's `delivery_mode = 'dashboard'` write, then `saveRecipe` as an owner save. The two old tables
- * are never named here and nothing in this module writes them.
+ * Every study whose recipe the reports store would refuse, as `{study, errors}` (empty when all pass).
  *
- * A study with no `project_id` cannot become a report (a report always names its project), so it is
- * recorded as `missing_project` and the rest still run. A failed study records the store's own `code`; a
- * failure after `createReport` leaves that report as the empty draft it was created as (a draft with no
- * revision is invisible as a dashboard until the owner saves a recipe), never a second, half-built one.
+ * This is the store's OWN validation (`validateRecipe`, the check `saveRecipe` makes) run BEFORE anything is
+ * written, in either mode: a recipe the store would refuse is not written into a copy and not written into
+ * the live database either. `plan` is any plan-shaped object (`{studies}`), so the apply half can hand it
+ * only the studies it would really write.
  *
- * @param {object} plan the plan `buildPlan` answered
- * @param {object} db a libsql-shaped writable client
- * @returns {Promise<object>} the same plan, with each study's `apply` record
+ * @param {{studies: object[]}} plan
+ * @returns {{study: number, errors: string[]}[]}
  */
-export async function applyPlans(plan, db) {
+export function recipeRefusals(plan) {
+  const invalid = [];
   for (const study of plan.studies) {
-    if (study.projectId == null || !Number.isInteger(study.projectId) || study.projectId <= 0) {
-      study.apply = { error: "missing_project" };
-      continue;
-    }
-    const title = (study.title && study.title.trim()) || `Case study ${study.id}`;
-    try {
-      const { id } = await createReport(db, {
-        projectId: study.projectId,
-        owner: OWNER_LABEL,
-        title: title.slice(0, TITLE_MAX),
-      });
-      await updateReportColumns(db, id, { delivery_mode: DASHBOARD_DELIVERY_MODE });
-      const saved = await saveRecipe(db, { reportId: id, recipe: recipeOf(study), authorKind: "owner" });
-      study.apply = {
-        reportId: id,
-        rev: saved.rev,
-        deliveryMode: DASHBOARD_DELIVERY_MODE,
-      };
-    } catch (err) {
-      study.apply = { error: err && typeof err.code === "string" ? err.code : "apply_failed" };
-    }
+    const errors = validateRecipe(recipeOf(study));
+    if (errors.length) invalid.push({ study: study.id, errors });
   }
-  return plan;
+  return invalid;
 }
+
+/**
+ * The apply half itself lives in `apply-case-studies.mjs`: it opens this instance's OWN crow.db through
+ * `createDbClient`, checks the keychain seal, backs the database up, writes one draft dashboard per study and
+ * records each one in the host ledger. It is imported lazily (below) so a dry run never loads the approvals
+ * module, the reports API wiring or the live-database target rules it does not use.
+ */
+
 
 /* ---------------------------------------------------------------------------------- the CLI */
 
@@ -1112,7 +1423,7 @@ export function parseArgs(argv) {
   const options = { apply: false, dryRun: false, signoff: false, help: false };
   const names = new Map([
     ["db", "db"], ["database", "database"], ["out", "out"], ["json", "json"],
-    ["boundary-set", "boundarySet"], ["columns-from", "columnsFrom"],
+    ["boundary-set", "boundarySet"], ["columns-from", "columnsFrom"], ["plan-digest", "planDigest"],
   ]);
   const bare = new Map([
     ["apply", "apply"], ["dry-run", "dryRun"], ["i-have-kevins-signoff", "signoff"],
@@ -1149,14 +1460,16 @@ export function parseArgs(argv) {
  * The command. Returns an exit code and writes only the CLI's own English lines to the given streams.
  *
  * `livePaths` is the live-database guard's injectable list (`assertNotLiveDatabase`): a caller that names it
- * replaces the guard's own discovery, which is how the tests point the guard at a fake home.
+ * replaces the guard's own discovery, which is how the tests point the guard at a fake home. `hooks` is the
+ * apply path's own seam (its two members are test-only: `beforeFirstWrite` runs immediately before the
+ * target is re-checked, `afterStudy` runs after one study has been written and ledgered).
  *
  * @param {{argv?: string[], stdout?: NodeJS.WritableStream, stderr?: NodeJS.WritableStream,
- *   livePaths?: string[]}} [io]
+ *   livePaths?: string[], hooks?: {beforeFirstWrite?: Function, afterStudy?: Function}}} [io]
  * @returns {Promise<number>}
  */
 export async function main({
-  argv = process.argv.slice(2), stdout = process.stdout, stderr = process.stderr, livePaths,
+  argv = process.argv.slice(2), stdout = process.stdout, stderr = process.stderr, livePaths, hooks,
 } = {}) {
   const out = (text) => stdout.write(text);
   const err = (text) => stderr.write(text);
@@ -1173,7 +1486,35 @@ export async function main({
     out(`${USAGE}\n`);
     return 0;
   }
-  if (!options.db) {
+  // APPLY NAMES NO DATABASE OF ITS OWN: it converts this instance's live `$CROW_HOME/data/crow.db`, so a
+  // `--db` given alongside `--apply` is an error, not something to quietly ignore.
+  if (options.apply && options.db) {
+    err("--apply converts this instance's LIVE crow.db and names no database of its own: drop --db (it is for"
+      + " the dry run only). Nothing was written.\n");
+    return 1;
+  }
+  if (options.apply && options.columnsFrom) {
+    err("--columns-from belongs to the dry run: it names a COPY of the dataset file. Apply reads column names"
+      + " from the LIVE file in each study's own project databases/ folder (read only, names only). Run the dry"
+      + " run with --columns-from to see every chart, then apply with --plan-digest. Nothing was written.\n");
+    return 1;
+  }
+  if (options.apply && !options.signoff) {
+    err("--apply writes draft dashboards into this instance's live crow.db and needs --i-have-kevins-signoff."
+      + " Nothing was written.\n");
+    return 1;
+  }
+  if (options.apply && !options.planDigest) {
+    err("--apply needs --plan-digest: the 64-hex 'Plan digest: ...' line printed by the run that built the"
+      + " plan. Apply refuses to write a plan nobody reviewed. Nothing was written.\n");
+    return 1;
+  }
+  if (options.planDigest && !/^[0-9a-f]{64}$/.test(options.planDigest)) {
+    err("--plan-digest must be the 64 lower-case hex characters of a 'Plan digest: ...' line."
+      + " Nothing was written.\n");
+    return 1;
+  }
+  if (!options.apply && !options.db) {
     err(`--db is required: a BACKUP COPY of crow.db\n\n${USAGE}\n`);
     return 1;
   }
@@ -1194,12 +1535,40 @@ export async function main({
       return 1;
     }
   }
-  if (options.apply && !options.signoff) {
-    err("--apply creates dashboards and needs --i-have-kevins-signoff. Nothing was written.\n");
-    return 1;
+
+  if (options.apply) {
+    const { applyLiveConversion } = await import("./apply-case-studies.mjs");
+    const applied = await applyLiveConversion({
+      database: options.database,
+      boundarySet: options.boundarySet,
+      planDigest: options.planDigest,
+      out,
+      err,
+      hooks,
+    });
+    let exitCode = applied.exitCode;
+    if (applied.plan) {
+      const report = formatReport(applied.plan);
+      if (options.out) {
+        try {
+          writeFileSync(resolve(options.out), report);
+        } catch (failure) {
+          err(`could not write --out: ${failure.message}\n`);
+          exitCode = 1;
+        }
+      }
+      if (options.json) {
+        try {
+          writeFileSync(resolve(options.json), `${JSON.stringify(applied.plan, null, 2)}\n`);
+        } catch (failure) {
+          err(`could not write --json: ${failure.message}\n`);
+          exitCode = 1;
+        }
+      }
+    }
+    return exitCode;
   }
 
-  const mode = options.apply ? "apply" : "dry-run";
   let db;
   try {
     db = openReadOnly(options.db, guard);
@@ -1213,7 +1582,7 @@ export async function main({
     const studies = readCaseStudies(db);
     plan = buildPlan(studies, {
       database: options.database,
-      mode,
+      mode: "dry-run",
       dbPath: options.db,
       boundarySet: options.boundarySet,
       columnsFrom: options.columnsFrom,
@@ -1231,39 +1600,12 @@ export async function main({
   // Every recipe this plan would save must pass the reports store's OWN validation before anything is
   // written: the same check `saveRecipe` makes, on the same registry. A recipe it would refuse is not
   // applied at all, and the plan still reports exactly what it would have carried.
-  const invalid = [];
-  for (const study of plan.studies) {
-    const errors = validateRecipe(recipeOf(study));
-    if (errors.length) invalid.push({ study: study.id, errors });
-  }
+  const invalid = recipeRefusals(plan);
   if (invalid.length) {
     for (const entry of invalid) {
       err(`study ${entry.study}: the recipe would be refused (${entry.errors.join(", ")})\n`);
     }
     exitCode = 1;
-  }
-
-  if (options.apply && !invalid.length) {
-    // The guard runs again on the EXACT path this mode hands to the writable client, immediately before it
-    // is opened: `--apply` is the mode that writes, so the path it writes to is the one that must be judged
-    // (a link to a live database is refused here even if a read-only check ever let it through).
-    let applyTarget;
-    try {
-      applyTarget = assertNotLiveDatabase(options.db, guard);
-    } catch (failure) {
-      err(`${failure.message || "--db could not be used"}\nNothing was written.\n`);
-      return 1;
-    }
-    const writable = createDbClient(applyTarget);
-    try {
-      await applyPlans(plan, writable);
-    } catch (failure) {
-      err(`apply failed: ${failure.message || failure.code || "apply_failed"}\n`);
-      exitCode = 1;
-    } finally {
-      try { writable.close(); } catch { /* already closed */ }
-    }
-    if (plan.studies.some((study) => !study.apply || study.apply.error)) exitCode = 1;
   }
 
   const report = formatReport(plan);
