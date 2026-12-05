@@ -27,10 +27,10 @@
  *     from `hw + 1` while `sqlite_sequence` sits at 2^40-1 — which is exactly what ANY AUTOINCREMENT
  *     writer in that table inherits (2^40, 2^40+1, …), i.e. an id the sync window refuses;
  *   - on a box that seeds its ledger for the FIRST time while such a row is already aboard (a pre-S28
- *     box up-grading with an old peer's row, a repaired mark), the boot converter seeds
- *     `min(MAX(id), 2^40)` — the row itself. That is the ordering where the ceiling is reachable by
- *     the OWNER's own allocator; ONE extra test below swaps step 0 and step 1 for `memories` to probe
- *     it, same writer, same pass rule.
+ *     box up-grading with an old peer's row, a repaired mark), the boot converter's seed IGNORES it:
+ *     the mark is `MAX(id)` over the rows at or below `SYNC_ID_NEAR_CAP` (2^39), and 0 when there are
+ *     none — so the OWNER's allocator keeps a full window instead of being seeded AT the ceiling. ONE
+ *     extra test below swaps step 0 and step 1 for `memories` to pin that, same writer, same pass rule.
  *
  * For every write the probe records the id the writer took and its OUTBOUND state:
  *
@@ -282,9 +282,21 @@ async function probe(table, spec, { inboundBeforeBoot = false } = {}) {
     assert.equal(rec.seqAfterInbound, String(PEER_ROW_ID),
       `${table}: accepting id ${PEER_ROW_ID} must leave sqlite_sequence there (got ${rec.seqAfterInbound})`);
     if (inboundBeforeBoot) {
-      // The boot converter seeds `min(MAX(id), 2^40)` on a table it has never seeded: the row IS the mark.
-      assert.equal(Number(rec.hwAfterInbound), PEER_ROW_ID,
-        `${table}: the first boot over a table holding ${PEER_ROW_ID} must seed the mark there (got ${rec.hwAfterInbound})`);
+      // F1: the first seed over a table holding a near-ceiling row IGNORES that row. The mark is the
+      // largest id at or below `SYNC_ID_NEAR_CAP` (2^39) — 0 here, since nothing else is in the table —
+      // never the planted row, which would leave the owner's allocator no id at all. The row is named
+      // by one near-cap notice (the dedupe is `sync-id-bound.js`'s), and stays where it is.
+      assert.ok(Number(rec.hwAfterInbound) <= 2 ** 39,
+        `${table}: the seed must take the largest id at or below 2^39, not ${PEER_ROW_ID} (got ${rec.hwAfterInbound})`);
+      assert.equal(Number(rec.hwAfterInbound), 0,
+        `${table}: nothing here is at or below 2^39, so the first seed is 0 — not ${PEER_ROW_ID} (got ${rec.hwAfterInbound})`);
+      assert.equal(
+        await count(w.db, "SELECT COUNT(*) AS n FROM notifications WHERE source = ?", ["instance-sync:id-near-cap"]),
+        1,
+        `${table}: a row at ${PEER_ROW_ID} must ring ONE near-cap notice`,
+      );
+      rec.plantedRow = await one(w.db, `SELECT * FROM ${table} WHERE id = ?`, [PEER_ROW_ID]);
+      assert.ok(rec.plantedRow, `${table}: the peer's row at ${PEER_ROW_ID} is still in the table`);
     } else {
       // The applier's own ADVANCE (instance-sync.js `_applyInsert` → `advanceHighWaterSealed`) is bounded
       // by the same window rule as every other advance (`advanceHighWaterForRow` → `idInRange`): it only
@@ -316,6 +328,12 @@ async function probe(table, spec, { inboundBeforeBoot = false } = {}) {
       }
       assert.ok(id != null, `${table}: write #${n} through ${spec.file} left no row`);
       rec.writes.push({ n, id, before, after, error: null, ...(await outboundState(w, table, id)) });
+    }
+    if (inboundBeforeBoot) {
+      // The seed works AROUND the peer's row, so the owner's writes must have left it EXACTLY as it
+      // was: same id, same content, same stamps. Removing such a row is the owner's `sync-id-repair`.
+      assert.deepEqual(await one(w.db, `SELECT * FROM ${table} WHERE id = ?`, [PEER_ROW_ID]), rec.plantedRow,
+        `${table}: the planted row at ${PEER_ROW_ID} must be untouched by the owner's writes`);
     }
   } finally {
     try { await writer?.close(); } catch { /* already closed */ }
@@ -534,12 +552,32 @@ test("glasses_note_sessions: the next owner session after a peer row at 2^40-1 �
 // The OTHER legitimate ordering, same table, same writer: a box whose ledger is seeded for the first
 // time AFTER the peer's near-ceiling row is already in the table (a pre-S28 box up-grading with an old
 // peer's row aboard, or a mark left unset by a failed sequence check and then repaired). The boot
-// converter then seeds `min(MAX(id), 2^40)` — the row itself — which is the shape where the ceiling is
-// reachable by the OWNER's own allocator.
-test("memories (peer row present BEFORE the first ledger seed): the owner's first memory fits, the second is refused — servers/memory/memory-write.js", {
-  todo: "F1 seed takes an isolated near-ceiling row (servers/shared/sync-outbox-seal.js seed; allocator cap :527-529) — fixed by the F1-completion PR",
-}, async (t) => {
-  assertTable(t, await probe("memories", SPECS.memories, { inboundBeforeBoot: true }));
+// converter's seed ignores that row, so the mark lands at the largest id at or below 2^39 (0 here) and
+// the OWNER's allocator keeps a full window: the first AND second memory writes take 1 and 2 and reach
+// the outbox, nothing is blocked, and the peer's row is left untouched.
+test("memories: a near-ceiling row present before the first seed does not exhaust the owner's ids", async (t) => {
+  // A box that boots is a fresh process: the near-cap notice's dedupe latch is per process, and the
+  // cases above rang it for their own worlds. Reset it so "one notice" means what a real boot finds.
+  const { _resetSyncIdNoticesForTest } = await import("../servers/sharing/sync-id-bound.js");
+  _resetSyncIdNoticesForTest();
+
+  const rec = await probe("memories", SPECS.memories, { inboundBeforeBoot: true });
+  assertTable(t, rec);
+
+  // The owner's ids come from the seeded mark, never from the planted row or sqlite_sequence.
+  assert.deepEqual(rec.writes.map((wr) => wr.id), [1, 2],
+    `the owner's first two memories must take ids 1 and 2, not ${JSON.stringify(rec.writes.map((wr) => wr.id))}`);
+  assert.deepEqual(rec.writes.filter((wr) => String(wr.error ?? "").includes("SYNC_OUTBOX_ID_RANGE_EXHAUSTED")).map((wr) => wr.n), [],
+    "no owner write may throw SYNC_OUTBOX_ID_RANGE_EXHAUSTED");
+  for (const wr of rec.writes) {
+    assert.ok(wr.inRange, `write #${wr.n} took id ${wr.id}, which is outside this instance's sync window`);
+    assert.ok(wr.state === "emitted" || wr.state === "queued sealed",
+      `write #${wr.n} (id ${wr.id}) must be emitted or queued sealed, got ${wr.state}`);
+    assert.deepEqual(wr.outbox.filter((r) => r.blocked).map((r) => r.blocked), [],
+      `write #${wr.n} (id ${wr.id}) is queued BLOCKED: ${JSON.stringify(wr.outbox)}`);
+  }
+  t.diagnostic(`REPORT the seeded mark is ${rec.hwAfterInbound} (not ${PEER_ROW_ID}); the owner's ids are`
+    + ` ${rec.writes.map((wr) => wr.id).join(", ")}; the planted row at ${PEER_ROW_ID} is untouched`);
 });
 
 // ── F1's intended bot case: a process with no seal keeps AUTOINCREMENT ─────

@@ -35,6 +35,31 @@
  *       IS, and the output says why: lowering it could hand out ids a peer still
  *       holds.
  *
+ *   node scripts/cli/sync-id-repair.mjs --fix <table> --remove-rows-above <n>
+ *                                       [--from-peer <instance_id>] [--yes <count>]
+ *                                       [--force-unverified-holders] [--db <path>]
+ *       Remove deliberately chosen rows ABOVE a near-ceiling number. This is the
+ *       partner of the boot seed's near-cap rule: the seed ignores a row above
+ *       2^39 (SYNC_ID_NEAR_CAP) so the owner's allocator keeps its window, but
+ *       that planted row is still there and its number is one the owner can
+ *       never use. So:
+ *         - <n> must be >= 2^39; below that this refuses (it never touches
+ *           ordinary data);
+ *         - --from-peer only works on a table with an `instance_id` column (only
+ *           memories has one) and restricts the removal to rows that carry that
+ *           origin;
+ *         - without --yes it is a DRY LISTING — id, origin instance and
+ *           created_at per row, plus the count, never the row's content — and it
+ *           writes NOTHING;
+ *         - --yes <count> must equal the count the listing would remove; then the
+ *           same rails as above apply (holder scan, a verified 0600 backup
+ *           first), the rows are deleted in ONE transaction, sqlite_sequence is
+ *           set to the largest REMAINING id (the sequence row is dropped when the
+ *           table is empty), and the ledger's hw.<table> mark is NOT touched —
+ *           raising it is --raise-hw's job, never a removal's.
+ *       The numbers a removal frees can be used again here; if a paired device
+ *       still holds those items, it may send them back (the last line says so).
+ *
  * The database defaults to this instance's (CROW_DB_PATH, else
  * <CROW_HOME>/data/crow.db).
  */
@@ -47,6 +72,7 @@ import { dbHolders, holdersText } from "../restore-db.mjs";
 import {
   SYNC_ID_CEILING,
   SYNC_ID_GAP_WARN,
+  SYNC_ID_NEAR_CAP,
   WIRE_ID_TABLES,
 } from "../../servers/sharing/sync-id-bound.js";
 // The repo's ONE "make untrusted text safe to print" helper (bots can write
@@ -55,15 +81,24 @@ import {
 import { safeText } from "./bot-def-reapprove.mjs";
 
 const CEILING = BigInt(SYNC_ID_CEILING);
+const NEAR_CAP = BigInt(SYNC_ID_NEAR_CAP);
 const GAP_WARN = BigInt(SYNC_ID_GAP_WARN);
 const MAX_GAPS_REPORTED = 20;
 
+/** Printed once, after a removal: the numbers are free again on THIS box. */
+export const REUSABLE_NUMBERS_NOTICE =
+  "The removed numbers can be used again here; if a paired device still holds those items, it may send them back.";
+
 const USAGE = `usage:
   node scripts/cli/sync-id-repair.mjs --check [--db <path>]
-  node scripts/cli/sync-id-repair.mjs --fix <table> [--remove-rows-above-ceiling] [--force-unverified-holders] [--db <path>]`;
+  node scripts/cli/sync-id-repair.mjs --fix <table> [--remove-rows-above-ceiling] [--force-unverified-holders] [--db <path>]
+  node scripts/cli/sync-id-repair.mjs --fix <table> --remove-rows-above <n> [--from-peer <instance_id>] [--yes <count>] [--force-unverified-holders] [--db <path>]`;
 
 function parseArgs(argv) {
-  const out = { mode: null, table: null, db: null, removeRows: false, forceHolders: false };
+  const out = {
+    mode: null, table: null, db: null, removeRows: false, forceHolders: false,
+    removeAbove: null, fromPeer: null, yes: null,
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--check") {
@@ -75,6 +110,9 @@ function parseArgs(argv) {
       out.table = argv[++i] ?? null;
     } else if (a === "--db") out.db = argv[++i] ?? null;
     else if (a === "--remove-rows-above-ceiling") out.removeRows = true;
+    else if (a === "--remove-rows-above") out.removeAbove = argv[++i] ?? null;
+    else if (a === "--from-peer") out.fromPeer = argv[++i] ?? null;
+    else if (a === "--yes") out.yes = argv[++i] ?? null;
     else if (a === "--force-unverified-holders") out.forceHolders = true;
     else return { mode: "bad" };
   }
@@ -226,6 +264,46 @@ function stamp() {
   return new Date().toISOString().replace(/[:.]/g, "-");
 }
 
+/** A table's column names, or [] when it cannot be read. */
+function columnsOf(db, table) {
+  try {
+    return db.prepare(`PRAGMA table_info(${quoteIdent(table)})`).all().map((c) => String(c.name));
+  } catch {
+    return [];
+  }
+}
+
+/** How many rows a removal freed, and the sequence afterwards. */
+const seqOf = (db, table) => {
+  const row = db.prepare("SELECT seq FROM sqlite_sequence WHERE name = ?").safeIntegers().get(table);
+  return row ? BigInt(row.seq) : 0n;
+};
+
+/**
+ * The rows a `--remove-rows-above <n>` run would delete, in id order: the id, the ORIGIN instance
+ * where the table has one, and when the row was created. Never the row's content.
+ */
+function listAbove(db, table, pk, above, fromPeer) {
+  const cols = columnsOf(db, table);
+  const select = [
+    quoteIdent(pk),
+    cols.includes("instance_id") ? "instance_id" : "NULL AS instance_id",
+    cols.includes("created_at") ? "created_at" : "NULL AS created_at",
+  ];
+  let sql = `SELECT ${select.join(", ")} FROM ${quoteIdent(table)} WHERE ${quoteIdent(pk)} > ?`;
+  const args = [above];
+  if (fromPeer) {
+    sql += " AND instance_id = ?";
+    args.push(fromPeer);
+  }
+  sql += ` ORDER BY ${quoteIdent(pk)} ASC`;
+  return db.prepare(sql).safeIntegers().all(...args).map((r) => ({
+    id: BigInt(r[Object.keys(r)[0]]),
+    instance: r.instance_id === null || r.instance_id === undefined ? null : String(r.instance_id),
+    createdAt: r.created_at === null || r.created_at === undefined ? null : String(r.created_at),
+  }));
+}
+
 /* ---------------------------------------------------------------- holders */
 
 function identityOf(file) {
@@ -308,6 +386,55 @@ export function holderScan(dbPath) {
 
 /* -------------------------------------------------------------------- fix */
 
+/**
+ * The same rails every write in this command passes: nobody else holds the database (matched by
+ * device + inode), and no other user's process could be holding it unseen.
+ * @returns {Promise<boolean>} false when the caller must stop (the reason is printed)
+ */
+async function holderRails(dbPath, forceHolders) {
+  const scan = holderScan(dbPath);
+  if (!scan) {
+    console.error("Cannot tell whether another process has the database open on this host; refusing to write.");
+    return false;
+  }
+  if (scan.holders.length > 0) {
+    console.error(`The database is open in another process: ${holdersText(scan.holders)}. Stop Crow first, then run this again.`);
+    return false;
+  }
+  if (scan.unverified > 0 && !forceHolders) {
+    console.error(
+      `Cannot see the open files of ${scan.unverified} process(es) owned by another user; one of them could be ` +
+        "using the database. Stop Crow, then run this again with --force-unverified-holders if you know they are not.",
+    );
+    return false;
+  }
+  return true;
+}
+
+/**
+ * A backup beside the database, created 0600 AT OPEN, written, fsynced and verified (quick_check plus
+ * a row count) BEFORE anything is deleted. Throws when the copy does not verify.
+ */
+async function verifiedBackup(db, dbPath, table) {
+  const dir = path.dirname(dbPath);
+  const backup = path.join(dir, `${path.basename(dbPath, ".db")}.sync-id-repair-${stamp()}.db`);
+  reserveBackup(backup);
+  await db.backup(backup);
+  fsyncFile(backup);
+  const copy = new Database(backup, { readonly: true, fileMustExist: true });
+  try {
+    const qc = copy.pragma("quick_check", { simple: true });
+    if (qc !== "ok") throw new Error(`backup quick_check: ${qc}`);
+    const t = quoteIdent(table);
+    const a = copy.prepare(`SELECT COUNT(*) AS n FROM ${t}`).safeIntegers().get().n;
+    const b = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).safeIntegers().get().n;
+    if (a !== b) throw new Error("backup row count differs from the database");
+  } finally {
+    copy.close();
+  }
+  console.log(`Backup written and verified: ${backup}`);
+  return backup;
+}
 function reserveBackup(file) {
   // Created 0600 AT OPEN: the backup holds every row a bot may have planted,
   // including the poisoned one, and nothing else on the host may read it.
@@ -325,22 +452,7 @@ function fsyncFile(file) {
 }
 
 async function fix(dbPath, table, { removeRows, forceHolders }) {
-  const scan = holderScan(dbPath);
-  if (!scan) {
-    console.error("Cannot tell whether another process has the database open on this host; refusing to write.");
-    return 2;
-  }
-  if (scan.holders.length > 0) {
-    console.error(`The database is open in another process: ${holdersText(scan.holders)}. Stop Crow first, then run this again.`);
-    return 2;
-  }
-  if (scan.unverified > 0 && !forceHolders) {
-    console.error(
-      `Cannot see the open files of ${scan.unverified} process(es) owned by another user; one of them could be ` +
-        "using the database. Stop Crow, then run this again with --force-unverified-holders if you know they are not.",
-    );
-    return 2;
-  }
+  if (!(await holderRails(dbPath, forceHolders))) return 2;
 
   const db = new Database(dbPath, { fileMustExist: true });
   try {
@@ -365,23 +477,7 @@ async function fix(dbPath, table, { removeRows, forceHolders }) {
     }
 
     // A verified backup first: created 0600 at open, written, fsynced, checked.
-    const dir = path.dirname(dbPath);
-    const backup = path.join(dir, `${path.basename(dbPath, ".db")}.sync-id-repair-${stamp()}.db`);
-    reserveBackup(backup);
-    await db.backup(backup);
-    fsyncFile(backup);
-    const copy = new Database(backup, { readonly: true, fileMustExist: true });
-    try {
-      const qc = copy.pragma("quick_check", { simple: true });
-      if (qc !== "ok") throw new Error(`backup quick_check: ${qc}`);
-      const t = quoteIdent(table);
-      const a = copy.prepare(`SELECT COUNT(*) AS n FROM ${t}`).safeIntegers().get().n;
-      const b = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).safeIntegers().get().n;
-      if (a !== b) throw new Error("backup row count differs from the database");
-    } finally {
-      copy.close();
-    }
-    console.log(`Backup written and verified: ${backup}`);
+    await verifiedBackup(db, dbPath, table);
 
     const t = quoteIdent(table);
     const col = quoteIdent(before.pk);
@@ -409,6 +505,106 @@ async function fix(dbPath, table, { removeRows, forceHolders }) {
   }
 }
 
+/* ------------------------------------------------- the near-ceiling removal */
+
+/**
+ * `--remove-rows-above <n>`: remove the rows an owner has deliberately chosen to drop, after listing
+ * them (id, origin, created_at — never content) unless `--yes <count>` matches that listing.
+ *
+ * The sequence follows the largest REMAINING id (the row is dropped when the table is empty), because
+ * AUTOINCREMENT counts the largest row id too. The ledger's `hw.<table>` mark is never touched: it is
+ * the owner's (`--raise-hw`), never a removal's.
+ */
+async function fixAbove(dbPath, table, { above, fromPeer, yesCount, forceHolders }) {
+  if (!WIRE_ID_TABLES.includes(table)) {
+    console.error(`${safeText(table)} is not one of the synced integer-id tables this can repair (${WIRE_ID_TABLES.join(", ")}).`);
+    return 2;
+  }
+
+  // The listing runs on a READ-ONLY connection, so a run with no --yes cannot write by accident.
+  const probe = new Database(dbPath, { readonly: true, fileMustExist: true });
+  let pk;
+  let listed;
+  try {
+    pk = integerPk(probe, table);
+    if (!pk || !hasSequence(probe, table)) {
+      console.error(`${safeText(table)} has no AUTOINCREMENT sequence with an INTEGER PRIMARY KEY here.`);
+      return 2;
+    }
+    if (fromPeer && !columnsOf(probe, table).includes("instance_id")) {
+      console.error(
+        `${safeText(table)} has no instance_id column, so --from-peer cannot pick rows in it ` +
+          "(of the five synced tables, only memories records the instance a row came from).",
+      );
+      return 2;
+    }
+    listed = listAbove(probe, table, pk, above, fromPeer);
+  } finally {
+    probe.close();
+  }
+
+  const where = `above ${above}` + (fromPeer ? ` from ${safeText(fromPeer)}` : "");
+
+  // WITHOUT --yes: the listing, and nothing written.
+  if (yesCount === null) {
+    if (listed.length === 0) {
+      console.log(`${safeText(table)}: no row ${where}.`);
+      return 0;
+    }
+    for (const row of listed) {
+      const origin = row.instance ? ` from ${safeText(row.instance)}` : "";
+      const created = row.createdAt ? ` created ${safeText(row.createdAt)}` : "";
+      console.log(`${safeText(table)}: id ${row.id}${origin}${created}`);
+    }
+    console.log(
+      `${safeText(table)}: ${listed.length} row(s) ${where} would be removed. ` +
+        `Nothing was written; re-run with --yes ${listed.length} to remove them.`,
+    );
+    return 0;
+  }
+
+  // WITH --yes: it must be the count this run would really remove.
+  if (BigInt(yesCount) !== BigInt(listed.length)) {
+    console.error(
+      `${safeText(table)}: --yes ${yesCount} does not match the ${listed.length} row(s) ${where} this run ` +
+        "would remove. Nothing was written; re-run without --yes to list the rows.",
+    );
+    return 1;
+  }
+  if (listed.length === 0) {
+    console.log(`${safeText(table)}: no row ${where}.`);
+    return 0;
+  }
+
+  if (!(await holderRails(dbPath, forceHolders))) return 2;
+
+  const db = new Database(dbPath, { fileMustExist: true });
+  try {
+    await verifiedBackup(db, dbPath, table);
+    const before = seqOf(db, table);
+    const t = quoteIdent(table);
+    const col = quoteIdent(pk);
+    let removed = 0n;
+    db.transaction(() => {
+      const r = fromPeer
+        ? db.prepare(`DELETE FROM ${t} WHERE ${col} > ? AND instance_id = ?`).safeIntegers().run(above, fromPeer)
+        : db.prepare(`DELETE FROM ${t} WHERE ${col} > ?`).safeIntegers().run(above);
+      removed = BigInt(r.changes);
+      const m = db.prepare(`SELECT MAX(${col}) AS m FROM ${t}`).safeIntegers().get().m;
+      // AUTOINCREMENT counts the largest row id as well as the sequence, so the sequence follows what
+      // remains — and an empty table has no sequence row at all.
+      if (m === null) db.prepare("DELETE FROM sqlite_sequence WHERE name = ?").run(table);
+      else db.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = ?").safeIntegers().run(BigInt(m), table);
+    })();
+    const after = seqOf(db, table);
+    console.log(`${safeText(table)}: removed ${removed} row(s) above ${above}; sequence ${before} -> ${after}`);
+    console.log(safeText(REUSABLE_NUMBERS_NOTICE));
+    return 0;
+  } finally {
+    db.close();
+  }
+}
+
 export async function main(argv = process.argv.slice(2)) {
   const args = parseArgs(argv);
   const needsTable = args.mode === "fix";
@@ -416,6 +612,49 @@ export async function main(argv = process.argv.slice(2)) {
     console.error(USAGE);
     return 2;
   }
+
+  // --remove-rows-above is the deliberately-numbered removal; the flags around it belong to it alone.
+  const aboveMode = args.removeAbove !== null;
+  if (aboveMode && args.mode !== "fix") {
+    console.error(`--remove-rows-above belongs to --fix <table>.\n${USAGE}`);
+    return 2;
+  }
+  if (!aboveMode && (args.fromPeer !== null || args.yes !== null)) {
+    console.error(`--from-peer and --yes only apply to --remove-rows-above.\n${USAGE}`);
+    return 2;
+  }
+  let above = null;
+  let yesCount = null;
+  if (aboveMode) {
+    if (args.removeRows) {
+      console.error(`--remove-rows-above and --remove-rows-above-ceiling are two different removals; pick one.\n${USAGE}`);
+      return 2;
+    }
+    if (!/^\d{1,19}$/.test(String(args.removeAbove))) {
+      console.error("--remove-rows-above needs the item number to remove above, as whole digits.");
+      return 2;
+    }
+    above = BigInt(args.removeAbove);
+    if (above < NEAR_CAP) {
+      console.error(
+        `--remove-rows-above ${args.removeAbove} is below 2^39 (${SYNC_ID_NEAR_CAP}): everything up there is ` +
+          "ordinary data, and this command never removes it. Use --check to review the table instead.",
+      );
+      return 2;
+    }
+    if (args.fromPeer !== null && String(args.fromPeer).trim() === "") {
+      console.error("--from-peer needs the instance id whose rows should be removed.");
+      return 2;
+    }
+    if (args.yes !== null) {
+      if (!/^\d{1,9}$/.test(String(args.yes)) || BigInt(args.yes) < 1n) {
+        console.error("--yes needs the count the listing shows (a whole number, at least 1).");
+        return 2;
+      }
+      yesCount = BigInt(args.yes);
+    }
+  }
+
   const dbPath = path.resolve(args.db || resolveDbPath());
   if (!fs.existsSync(dbPath)) {
     console.error(`No database at ${dbPath}`);
@@ -423,6 +662,11 @@ export async function main(argv = process.argv.slice(2)) {
   }
   try {
     if (args.mode === "check") return check(dbPath);
+    if (aboveMode) {
+      return await fixAbove(dbPath, args.table, {
+        above, fromPeer: args.fromPeer, yesCount, forceHolders: args.forceHolders,
+      });
+    }
     return await fix(dbPath, args.table, { removeRows: args.removeRows, forceHolders: args.forceHolders });
   } catch (err) {
     console.error(`sync-id-repair: ${err?.message ?? err}`);

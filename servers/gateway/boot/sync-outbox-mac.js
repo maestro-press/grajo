@@ -11,10 +11,22 @@
  *   2. `ensureSyncTables` (the module-owned `sync_outbox` DDL and its guarded sealed columns — no
  *      `SCHEMA_GENERATION` move);
  *   3. S28's `sqlite_sequence` CHECK and the `hw.<table>` SEED, per integer-id table (§2.4 N1):
- *      `sqlite_sequence.seq` and `MAX(id)` must both be ≤ 2^40, and only then does
- *      `hw = min(MAX(id), 2^40)`. A table that fails stays UNSET, which is fail closed: `allocateId`
- *      refuses (`SYNC_OUTBOX_HW_UNSET`), so every owner insert into that table is refused rather than
- *      guessed from a value a bot controls. One bell names the repair;
+ *      `sqlite_sequence.seq` and `MAX(id)` must both be ≤ 2^40, and only then does the mark get
+ *      seeded. A table that fails stays UNSET, which is fail closed: `allocateId` refuses
+ *      (`SYNC_OUTBOX_HW_UNSET`), so every owner insert into that table is refused rather than
+ *      guessed from a value a bot controls. One bell names the repair.
+ *
+ *      THE SEED IGNORES A NEAR-CEILING OUTLIER. The mark is `MAX(id)` over the rows at or below
+ *      `SYNC_ID_NEAR_CAP` (2^39, the number the near-cap notice uses), and 0 when there are none —
+ *      NOT `MAX(id)` over the whole table. One planted row just under the ceiling (an old peer's row
+ *      on a box that upgrades, a repaired mark, a bot writing crow.db directly) would otherwise seed
+ *      the mark AT the ceiling, leaving the owner's allocator no id at all: the first write after
+ *      boot took the last slot and every one after it threw `SYNC_OUTBOX_ID_RANGE_EXHAUSTED`. A row
+ *      above the near-cap mark contributes nothing to the mark, so the owner keeps a full window;
+ *      such a row is named ONCE per boot by a warn line with its COUNT (never its content), and the
+ *      existing near-cap notice rings once a day through `sync-id-bound.js`'s own dedupe. The row
+ *      itself stays where it is: removing it is the owner's `sync-id-repair --remove-rows-above`.
+ *      An already-set mark is never lowered or re-seeded, so idempotence is unchanged;
  *   4. every existing row WITHOUT a valid MAC is left exactly where it is: an unsealed row is HELD for
  *      owner review by definition (never sealed here, never purged). Prod outboxes are empty;
  *   5. `secrets/sync-outbox-era.json` = `converted`, written LAST — from that moment the drain acts
@@ -43,6 +55,7 @@ import { syncOutboxKeyAtBoot } from "./sync-outbox-key.js";
 import { readOutboxEraState, writeOutboxEraState } from "../../shared/sync-outbox-seal.js";
 import { createNotification } from "../../shared/notifications.js";
 import { ringSyncOutboxBells, ringSyncOutboxSequenceBell } from "../../shared/sync-outbox-bells.js";
+import { SYNC_ID_NEAR_CAP, noticeNearCap } from "../../sharing/sync-id-bound.js";
 
 /** A table's `sqlite_sequence.seq`, or 0 when the table has never taken an autoincrement id. */
 async function sequenceOf(db, table) {
@@ -56,6 +69,23 @@ async function maxIdOf(db, table) {
   const { rows } = await db.execute(`SELECT COALESCE(MAX(id), 0) AS m FROM ${table}`);
   const max = Number(rows?.[0]?.m ?? 0);
   return Number.isFinite(max) ? max : 0;
+}
+
+/**
+ * The value the seed uses, and how many rows sit ABOVE it: `MAX(id)` over the rows at or below
+ * `SYNC_ID_NEAR_CAP` (0 when there are none), plus the count of rows above that mark. A near-ceiling
+ * outlier is counted, never followed — the mark must leave the owner's allocator a window.
+ */
+async function seedIdOf(db, table) {
+  const { rows } = await db.execute({
+    sql: `SELECT COALESCE(MAX(CASE WHEN id <= ? THEN id END), 0) AS m,
+                 COALESCE(SUM(CASE WHEN id > ? THEN 1 ELSE 0 END), 0) AS above
+            FROM ${table}`,
+    args: [SYNC_ID_NEAR_CAP, SYNC_ID_NEAR_CAP],
+  });
+  const seed = Number(rows?.[0]?.m ?? 0);
+  const above = Number(rows?.[0]?.above ?? 0);
+  return { seed: Number.isFinite(seed) ? seed : 0, above: Number.isFinite(above) ? above : 0 };
 }
 
 /**
@@ -97,14 +127,19 @@ export async function runSyncOutboxMacBoot({
   // ── 3. the sequence check, then the seed (per table) ───────────────────
   const seeded = {};
   const sequenceFailed = [];
+  // Tables that hold rows ABOVE the near-cap mark: named once each (never their content), and the
+  // near-cap notice is rung once for them below.
+  const aboveNearCap = [];
   for (const table of SYNC_ID_TABLES) {
     const existing = outboxHighWaterSealed(table, opts);
     if (existing !== null) { seeded[table] = existing; continue; }
     let seq;
     let max;
+    let seedRow;
     try {
       seq = await sequenceOf(db, table);
       max = await maxIdOf(db, table);
+      seedRow = await seedIdOf(db, table);
     } catch (err) {
       // A table we cannot read is a table we cannot judge: leave its mark unset (fail closed).
       sequenceFailed.push(table);
@@ -117,11 +152,29 @@ export async function runSyncOutboxMacBoot({
       warn(`[sync-outbox] ${table}: the id sequence asks for an item number above the safe range, so no high-water mark was set; new items of that kind are refused until it is repaired`);
       continue;
     }
+    if (seedRow.above > 0) {
+      aboveNearCap.push(table);
+      warn(
+        `[sync-outbox] ${table}: ${seedRow.above} row(s) with an item number above the near-cap mark `
+        + `(${SYNC_ID_NEAR_CAP}) are ignored by the seed, so the owner's new items keep the room below it `
+        + "(sync-id-repair --remove-rows-above removes such a row)",
+      );
+    }
     try {
-      seeded[table] = setOutboxHighWaterSealed(table, Math.min(max, SYNC_ID_ABSOLUTE_MAX), opts);
+      seeded[table] = setOutboxHighWaterSealed(table, Math.min(seedRow.seed, SYNC_ID_ABSOLUTE_MAX), opts);
     } catch (err) {
       sequenceFailed.push(table);
       warn(`[sync-outbox] ${table}: the high-water mark could not be written (${err?.message || err})`);
+    }
+  }
+
+  // The near-cap notice (§S28): ONE a day, through the dedupe `sync-id-bound.js` already owns (an
+  // in-process latch plus the notifications table), so a reboot or a second table cannot nag twice.
+  if (aboveNearCap.length > 0) {
+    try {
+      await noticeNearCap(db, aboveNearCap[0]);
+    } catch (err) {
+      warn(`[sync-outbox] the near-cap notice could not be sent (${err?.message || err})`);
     }
   }
 
