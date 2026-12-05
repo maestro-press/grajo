@@ -1826,3 +1826,95 @@ test("T15-7: crash-restore is unconditional — a Normal record and an absent on
       `new tab page, and the saved session goes (${JSON.stringify(problems)})`,
   );
 });
+
+// ---------------------------------------------------------------------------
+// the connection cap: a half-closed client must free its slot, and a refusal
+// over the cap has to say so (one line per minute, never a header)
+// ---------------------------------------------------------------------------
+
+/**
+ * A raw, authenticated WebSocket upgrade whose socket the TEST keeps. Resolves with the socket
+ * and the reply's status code once the head arrives; status 0 means the peer never answered
+ * (the relay destroyed the connection, which is exactly what the cap does).
+ */
+function heldUpgrade(port, { path }) {
+  const key = randomBytes(16).toString("base64");
+  const head = [
+    `GET ${path} HTTP/1.1`,
+    `Host: 127.0.0.1:${port}`,
+    `Authorization: Bearer ${TOKEN}`,
+    "Upgrade: websocket",
+    "Connection: Upgrade",
+    `Sec-WebSocket-Key: ${key}`,
+    "Sec-WebSocket-Version: 13",
+  ].join("\r\n") + "\r\n\r\n";
+  return new Promise((resolve) => {
+    let buf = "";
+    let settled = false;
+    let timer = null;
+    const socket = net.connect(port, "127.0.0.1", () => { try { socket.write(head); } catch { /* gone */ } });
+    const settle = (status) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ socket, status });
+    };
+    timer = setTimeout(() => settle(0), 5000);
+    if (typeof timer.unref === "function") timer.unref();
+    socket.on("data", (d) => {
+      buf += d;
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      settle(Number((buf.slice(0, end).split("\r\n")[0] || "").split(" ")[1] || 0));
+    });
+    socket.on("end", () => settle(0));
+    socket.on("close", () => settle(0));
+    socket.on("error", () => settle(0));
+  });
+}
+
+test("a client that drops its socket without a close frame frees its connection slot", async (t) => {
+  await withRelay(t, { CROW_CDP_MAX_CONNECTIONS: "3" }, async ({ ready, wsUrl }) => {
+    const path = new URL(wsUrl).pathname;
+    await sleep(150); // the /json/version probe's own (Connection: close) socket has gone
+    for (let i = 1; i <= 6; i++) {
+      const { socket, status } = await heldUpgrade(ready.port, { path });
+      assert.equal(status, 101, `connection ${i} of 6 got its upgrade: the cap is 3, and every earlier client only sent a TCP FIN`);
+      socket.end(); // a FIN and nothing else: no WebSocket close frame
+      await sleep(100);
+    }
+    const after = await request(ready.port, { token: TOKEN });
+    assert.equal(
+      after.status,
+      200,
+      `a fresh client is still served after 6 half-closed ones: ${JSON.stringify(after.raw.slice(0, 200))}`,
+    );
+  });
+});
+
+test("a refused connection over the cap is logged, without any header", async (t) => {
+  await withRelay(t, { CROW_CDP_MAX_CONNECTIONS: "2" }, async ({ ctx, ready, wsUrl }) => {
+    const path = new URL(wsUrl).pathname;
+    await sleep(150); // the /json/version probe's own (Connection: close) socket has gone
+    const held = [];
+    try {
+      for (let i = 1; i <= 2; i++) {
+        const { socket, status } = await heldUpgrade(ready.port, { path });
+        assert.equal(status, 101, `held connection ${i} of 2 upgraded, so the cap is full`);
+        held.push(socket);
+      }
+      // The 3rd: over the cap, so the relay destroys it before any reply goes out.
+      const third = await rawUpgrade(ready.port, { path, token: TOKEN });
+      assert.equal(third.status, 0, `over the cap the connection is dropped without a reply: ${JSON.stringify(third.raw.slice(0, 200))}`);
+
+      const deadline = Date.now() + 1000;
+      while (Date.now() < deadline && !ctx.logs().includes("refused")) await sleep(25);
+      const logs = ctx.logs();
+      assert.match(logs, /refused \d+ connection\(s\): the relay already holds 2 \(cap 2\)/, `the refusal is logged, once, with the cap: ${logs}`);
+      assert.ok(logs.includes("cap 2"), "the line names the cap");
+      assert.equal(logs.includes(TOKEN), false, "the line never carries the bearer token (nor any header)");
+    } finally {
+      for (const socket of held) { try { socket.destroy(); } catch { /* gone */ } }
+    }
+  });
+});

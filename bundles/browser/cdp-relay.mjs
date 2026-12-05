@@ -82,6 +82,8 @@ export const MAX_HEADER_BYTES = 16 * 1024;
 export const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** Concurrent connections, HTTP and WebSocket together. */
 export const MAX_CONNECTIONS = 32;
+/** How often, at most, a refusal over that cap writes its one line (the line carries a count). */
+const REFUSED_LOG_INTERVAL_MS = 60_000;
 /** Largest frame in either direction: one CDP message, from a client or from Chromium. The
  *  pipe framer closes (and so the browser stops) past it, so it matches Playwright's own
  *  client limit: a page cannot make one message big enough to stop the browser below that. */
@@ -370,7 +372,18 @@ function createWsConnection(socket, head, { maxFrameBytes, onText, onClose, onTo
     }
   }
 
-  function onEnd() { finish("socket_end"); }
+  /**
+   * The peer ended, closed or errored the socket. `finish` runs the drop, and the `close` it
+   * owes goes through `sendClose` — which returns at once because `finish` has already set
+   * `closed`, so the relay's own side would stay open forever: a client that sends a TCP FIN
+   * with no WebSocket close frame (a script that just closes its socket, or exits) would leave
+   * this socket half-open (CLOSE-WAIT) and holding its connection slot for the life of the
+   * process. The peer is gone, so there is nothing left to send: destroy our side here.
+   */
+  function onEnd() {
+    finish("socket_end");
+    try { socket.destroy(); } catch { /* gone */ }
+  }
 
   socket.on("data", onData);
   socket.once("end", onEnd);
@@ -3159,12 +3172,30 @@ export async function createRelay(config) {
     try { socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch { /* gone */ }
   });
   const sockets = new Set();
+  /**
+   * Refusals over the connection cap since the last line was logged, and when that line went
+   * out. The cap branch is silent otherwise, so a relay that is full for an hour looks like a
+   * relay that is down; one line a minute names the count and the cap. Never a header, a path
+   * or a token: a refused connection has sent nothing this relay may copy into its log.
+   */
+  let refusedSinceLog = 0;
+  let refusedLoggedAt = 0;
   // Sockets that have delivered a complete request head. Node's own headersTimeout only
   // expires connections on a coarse interval (and not at all before any byte arrives), so
   // the handshake deadline is enforced here too: no head within handshakeTimeoutMs, gone.
   const headSeen = new WeakSet();
   server.on("connection", (socket) => {
-    if (sockets.size >= maxConnections) { stats.refused++; try { socket.destroy(); } catch { /* gone */ } return; }
+    if (sockets.size >= maxConnections) {
+      stats.refused++;
+      refusedSinceLog++;
+      if (Date.now() - refusedLoggedAt >= REFUSED_LOG_INTERVAL_MS) {
+        log(`refused ${refusedSinceLog} connection(s): the relay already holds ${sockets.size} (cap ${maxConnections})`);
+        refusedLoggedAt = Date.now();
+        refusedSinceLog = 0;
+      }
+      try { socket.destroy(); } catch { /* gone */ }
+      return;
+    }
     sockets.add(socket);
     const timer = setTimeout(() => { if (!headSeen.has(socket)) { try { socket.destroy(); } catch { /* gone */ } } }, handshakeTimeoutMs);
     if (typeof timer.unref === "function") timer.unref();
