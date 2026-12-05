@@ -7,7 +7,7 @@
  */
 
 import { randomUUID, createHash } from "node:crypto";
-import { InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { createDbClient, auditLog } from "../db.js";
 import { createPendingAuthorization } from "./oauth-consent.js";
 import {
@@ -195,10 +195,13 @@ export class CrowOAuthProvider {
       extraArgs: [client.client_id],
     });
 
-    if (!row) throw new Error("Invalid refresh token");
+    // Every refusal below is an OAuth `invalid_grant` (400), never a plain Error: the SDK's
+    // token handler turns an unknown error into a 500 `server_error`, which clients retry, and
+    // a retry storm against a dead refresh token exhausted the shared auth rate limiter.
+    if (!row) throw new InvalidGrantError("Invalid refresh token");
     if (!(dbTimeMs(row.expires_at) > Date.now())) {
       await deleteTokenRow(this.db, OAUTH_REFRESH_FAMILY, refreshToken);
-      throw new Error("Refresh token expired");
+      throw new InvalidGrantError("Refresh token expired");
     }
 
     // Absolute session expiration — reject if token was created more than 30 days ago
@@ -207,13 +210,20 @@ export class CrowOAuthProvider {
       const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
       if (Date.now() - createdAt.getTime() > thirtyDaysMs) {
         await deleteTokenRow(this.db, OAUTH_REFRESH_FAMILY, refreshToken);
-        throw new Error("Session expired — please re-authenticate");
+        throw new InvalidGrantError("Session expired — please re-authenticate");
       }
     }
 
     // Issue new access token
     const newAccessToken = randomUUID();
     const expiresIn = 86400;
+
+    // `resource` arrives as a URL INSTANCE from the SDK's token handler (`new URL(resource)` in
+    // handlers/token.js), and better-sqlite3 only binds numbers, strings, bigints, buffers and
+    // null — binding the object threw a TypeError that came out as a 500 on every client's
+    // refresh. Convert it to text exactly as exchangeAuthorizationCode does; a string passes
+    // through unchanged. This column is never given an object.
+    const resourceText = resource ? resource.toString() : null;
 
     await this.db.execute({
       sql: `INSERT INTO oauth_tokens (token, token_type, client_id, scopes, expires_at, resource)
@@ -223,7 +233,7 @@ export class CrowOAuthProvider {
         client.client_id,
         row.scopes,
         expiresIn,
-        resource || row.resource,
+        resourceText || row.resource || null,
       ],
     });
 
