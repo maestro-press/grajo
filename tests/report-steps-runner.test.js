@@ -19,7 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
-  NO_WALL_TEXT, OUTPUT_MAX_BYTES, probeWall, relayOptionsFor, runCustomStep,
+  NO_WALL_TEXT, OUTPUT_MAX_BYTES, normalizeStepOutput, probeWall, relayOptionsFor, runCustomStep,
 } from "../scripts/report-steps/runner.mjs";
 import { STEP_PROXY_PORT } from "../scripts/report-steps/plan.mjs";
 import { SECRET_NAME_RE } from "../servers/shared/bot-env.js";
@@ -579,4 +579,35 @@ test("the no-wall sentence and the proxy port are the plan's", () => {
   assert.equal(STEP_PROXY_PORT, 39080);
   assert.equal(existsSync(join(PY_ENV, "bin", "python")), true, "the env is where the plan expects it");
   assert.equal(readFileSync(join(ASSETS, ASSET_SHA), "utf8").includes("Kuykendahl"), true);
+});
+
+/* --------------------------------------------------- the sixth output key: a step's marks */
+
+// Fix for #317: the custom block reads `output.marks` (the layered map's pins), but the runner's key
+// list did not carry it, so every step that answered marks was refused as `bad_output` and no pin could
+// ever arrive. The runner now passes `marks` through as an ARRAY and judges nothing inside it: the
+// entries (`{key, shape, label}`) are the custom block's to check (tests/reports-custom-marks.test.js).
+
+test("a step's answer may carry marks, and it is handed on unchanged", () => {
+  const answer = {
+    email: { html: "<p>x</p>" },
+    sections: [],
+    state: {},
+    marks: [{ key: "u", shape: "new", label: "N1" }],
+  };
+  const out = normalizeStepOutput(answer);
+  assert.equal(out, answer, "the answer itself is returned, not a copy");
+  assert.deepEqual(out.marks, [{ key: "u", shape: "new", label: "N1" }]);
+});
+
+test("marks that is not an array is bad_output, and an unknown key still is too", () => {
+  assert.equal(normalizeStepOutput({ marks: {} }), null, "an object is not a list of marks");
+  assert.equal(normalizeStepOutput({ marks: "x" }), null, "a string is not a list of marks");
+  assert.equal(normalizeStepOutput({ marks: null }), null, "null is not a list of marks");
+  assert.equal(normalizeStepOutput({ items: [], pins: [] }), null, "a sixth key is not a licence for a seventh");
+  assert.deepEqual(
+    normalizeStepOutput({ marks: [] }),
+    { marks: [] },
+    "an empty list is a list: the block sees no marks, not a refused step",
+  );
 });

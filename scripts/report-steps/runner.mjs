@@ -60,8 +60,8 @@ export const BYTES_PER_MB = 1024 * 1024;
 export const NODE_ADDRESS_SPACE_FACTOR = 4;
 /** bwrap reads the seccomp program from this fd. */
 const SECCOMP_CHILD_FD = 3;
-/** The keys a step's stdout object may carry, and nothing else. */
-const OUTPUT_KEYS = Object.freeze(["items", "data", "sections", "email", "state"]);
+/** The keys a step's stdout object may carry, and nothing else: six, `marks` included. */
+const OUTPUT_KEYS = Object.freeze(["items", "data", "sections", "email", "state", "marks"]);
 /** `prlimit` is what makes an address-space cap possible without a user unit. */
 const PRLIMIT_CANDIDATES = ["/usr/bin/prlimit", "/bin/prlimit"];
 const PRLIMIT = process.platform === "linux"
@@ -187,9 +187,14 @@ function openSeccompProgram(build, tmpdirFn) {
 }
 
 /**
- * One JSON object, or null. The contract is exact: the five keys below, with `items` and `sections` as
- * arrays, `data` and `email` as objects and `state` as an object. Anything else is `bad_output`, so a
- * step cannot invent a field a later stage would trust.
+ * One JSON object, or null. The contract is exact: the six keys below, with `items`, `sections` and
+ * `marks` as arrays, `data`, `email` and `state` as objects. Anything else is `bad_output`, so a step
+ * cannot invent a field a later stage would trust.
+ *
+ * `marks` is checked as an ARRAY here and no further: its entries (`{key, shape, label}` pins for a
+ * layered map) are the custom block's to judge (`servers/gateway/reports/blocks/custom.js`, which owns
+ * the shape list, the label regex and the 300 cap), so a bad entry is dropped there as a note rather
+ * than failing the whole step here.
  */
 export function normalizeStepOutput(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
@@ -200,6 +205,7 @@ export function normalizeStepOutput(value) {
   if (value.data !== undefined && !isObject(value.data)) return null;
   if (value.email !== undefined && !isObject(value.email)) return null;
   if (value.state !== undefined && !isObject(value.state)) return null;
+  if (value.marks !== undefined && !Array.isArray(value.marks)) return null;
   return value;
 }
 
