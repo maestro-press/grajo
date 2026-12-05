@@ -290,17 +290,29 @@ async function* readParts(body, buffer, partSize, expected, hash, counter, idleM
   if (fill > 0) yield buffer.subarray(0, fill);
 }
 
-/** sha256 + byte count of a body without keeping it. */
-async function hashBody(body, idleMs = DEFAULT_IDLE_TIMEOUT_MS) {
+/**
+ * sha256 + byte count of a body without keeping it. With `prefixBytes`, the
+ * SAME single pass also hashes the first `prefixBytes` bytes (an object shorter
+ * than that has the same prefix hash as its whole-object hash).
+ */
+async function hashBody(body, idleMs = DEFAULT_IDLE_TIMEOUT_MS, prefixBytes = 0) {
   const h = createHash("sha256");
+  const hp = prefixBytes > 0 ? createHash("sha256") : null;
   let bytes = 0;
   let timer = null;
   const arm = () => { clearTimeout(timer); timer = setTimeout(() => body.destroy(new Error(`stream idle for ${idleMs} ms`)), idleMs); timer.unref?.(); };
   arm();
   try {
-    for await (const c of body) { arm(); bytes += c.length; h.update(c); }
+    for await (const raw of body) {
+      arm();
+      const c = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      const room = hp ? prefixBytes - bytes : 0;
+      bytes += c.length;
+      h.update(c);
+      if (hp && room > 0) hp.update(room >= c.length ? c : c.subarray(0, room));
+    }
   } finally { clearTimeout(timer); }
-  return { sha256: h.digest("hex"), bytes };
+  return { sha256: h.digest("hex"), bytes, prefix_sha256: hp ? hp.digest("hex") : null };
 }
 
 async function runPool(items, n, fn, ctl) {
@@ -556,10 +568,14 @@ export function parseChecksums(text, label = "checksums") {
  *  - ETags compared only when neither side is multipart ("-N")
  *  - x-amz-meta-sha256, where present, equals the computed hash on both sides
  *  - optional per-bucket checksum lists (e.g. Funkwhale's DB) must all match
+ *  - `checksumPrefix[bucket] = N` compares that list against the hash of only
+ *    the first N bytes (Funkwhale's music_upload.checksum covers the first
+ *    102400 bytes), taken from the same single read of the destination body;
+ *    every other check still uses the whole-object hash
  * The report's ok is true only if every set is empty, at least one bucket
  * was verified and every common object was hashed.
  */
-export async function verifyAll({ src, dst, state, buckets = null, checksums = {}, rereadSource = false, concurrency = DEFAULT_CONCURRENCY, ctl = { stopped: false }, log = () => {}, idleMs = DEFAULT_IDLE_TIMEOUT_MS }) {
+export async function verifyAll({ src, dst, state, buckets = null, checksums = {}, checksumPrefix = {}, rereadSource = false, concurrency = DEFAULT_CONCURRENCY, ctl = { stopped: false }, log = () => {}, idleMs = DEFAULT_IDLE_TIMEOUT_MS }) {
   const t0 = Date.now();
   const srcBuckets = await src.listBuckets();
   const list = buckets || srcBuckets;
@@ -572,7 +588,7 @@ export async function verifyAll({ src, dst, state, buckets = null, checksums = {
     if (ctl.stopped) break;
     const sets = Object.fromEntries(SETS.map((s) => [s, []]));
     const add = (set, item) => sets[set].push(item);
-    const r = { source_count: 0, dest_count: 0, hashed: 0, bytes_hashed: 0, etag_compared: 0, etag_skipped_multipart: 0, checksum_covered: 0, checksum_unreferenced: 0 };
+    const r = { source_count: 0, dest_count: 0, hashed: 0, bytes_hashed: 0, etag_compared: 0, etag_skipped_multipart: 0, checksum_covered: 0, checksum_unreferenced: 0, checksum_prefix_bytes: 0 };
     const sl = await src.list(bucket);
     const dl = destBuckets.includes(bucket) ? await dst.list(bucket) : new Map();
     r.source_count = sl.size; r.dest_count = dl.size;
@@ -592,12 +608,20 @@ export async function verifyAll({ src, dst, state, buckets = null, checksums = {
       common.push({ key, s, d, rec });
     }
     for (const key of dl.keys()) if (!sl.has(key)) add("extra", key);
+    // An independent list may cover only the first N bytes of each object; that
+    // hash comes from the same single read of the destination body, never a
+    // second download.
+    const prefRaw = Number(checksumPrefix[bucket]);
+    const prefixBytes = Number.isSafeInteger(prefRaw) && prefRaw > 0 ? prefRaw : 0;
+    r.checksum_prefix_bytes = prefixBytes;
     const destHash = new Map();
+    const prefixHash = new Map();
     await runPool(common, conc, async ({ key, d, rec }) => {
       try {
         const { headers: dh, body } = await dst.get(bucket, key);
-        const { sha256, bytes } = await hashBody(body, idleMs);
+        const { sha256, bytes, prefix_sha256 } = await hashBody(body, idleMs, prefixBytes);
         destHash.set(key, sha256);
+        if (prefixBytes > 0) prefixHash.set(key, prefix_sha256 ?? sha256);
         r.hashed++; r.bytes_hashed += bytes;
         if (bytes !== d.size) add("content_short", { key, bytes, size: d.size });
         if (rec && rec.done && rec.sha256 !== sha256) add("content_mismatch", { key, state: rec.sha256, dest: sha256 });
@@ -624,7 +648,7 @@ export async function verifyAll({ src, dst, state, buckets = null, checksums = {
     if (ck) {
       for (const [key, hex] of ck) {
         if (!dl.has(key)) { add("checksum_missing", key); continue; }
-        const got = destHash.get(key);
+        const got = prefixBytes > 0 ? prefixHash.get(key) : destHash.get(key);
         if (got == null) continue; // already in read_errors or missing at source (extra)
         if (got !== hex) add("checksum_mismatch", { key, expected: hex, dest: got }); else r.checksum_covered++;
       }

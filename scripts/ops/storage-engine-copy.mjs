@@ -15,7 +15,10 @@
  *   reverse  --from GARAGE_URL --to MINIO_URL (--all | --bucket a,b) --state FORWARD_STATE
  *            --reverse-state FILE [--max-delete-pct 1] [--max-delete-keys 100] [--dry-run]
  *   verify   --from URL --to URL (--all | --bucket a,b) --state FILE --report FILE
- *            [--checksums BUCKET=FILE ...] [--reread-source] [--concurrency 8]
+ *            [--checksums BUCKET=FILE[@prefix=N] ...] [--reread-source] [--concurrency 8]
+ *            BUCKET=FILE compares the list against the whole object's sha256;
+ *            BUCKET=FILE@prefix=N against the sha256 of only its first N bytes
+ *            (Funkwhale's music_upload.checksum covers the first 102400 bytes).
  *   abort-incomplete --state FILE [--from URL] [--to URL]
  *            aborts exactly the multipart uploads this tool opened and left open
  *            (read from FILE.uploads.jsonl); for the deadman.
@@ -64,6 +67,32 @@ function bucketsArg(a) {
   if (a.all) return null;
   if (!a.bucket) throw new Error("--all or --bucket is required");
   return a.bucket.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+/**
+ * Parse one --checksums value: "BUCKET=FILE" (the whole object's hash) or
+ * "BUCKET=FILE@prefix=<N>" (the hash of only the first N bytes, e.g.
+ * Funkwhale's 102400-byte music_upload.checksum). A malformed value, or an N
+ * that is not a positive safe integer, throws.
+ */
+export function parseChecksumSpec(spec) {
+  const eq = spec.indexOf("=");
+  if (eq <= 0) throw new Error(`--checksums BUCKET=FILE[@prefix=N], got ${spec}`);
+  const bucket = spec.slice(0, eq);
+  let file = spec.slice(eq + 1);
+  let prefixBytes = null;
+  const at = file.lastIndexOf("@prefix=");
+  if (at >= 0) {
+    const raw = file.slice(at + "@prefix=".length);
+    const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+    if (!Number.isSafeInteger(n) || n <= 0) {
+      throw new Error(`--checksums ${spec}: a prefix must be a positive whole number of bytes`);
+    }
+    prefixBytes = n;
+    file = file.slice(0, at);
+  }
+  if (!file) throw new Error(`--checksums BUCKET=FILE[@prefix=N], got ${spec}`);
+  return { bucket, file, prefixBytes };
 }
 
 const num = (v, d) => (v == null ? d : Number(v));
@@ -129,15 +158,15 @@ export async function main(argv = process.argv.slice(2)) {
     if (a.cmd === "verify") {
       if (!a.report) throw new Error("--report FILE is required");
       const checksums = {};
+      const checksumPrefix = {};
       for (const spec of a.checksums) {
-        const eq = spec.indexOf("=");
-        if (eq <= 0) throw new Error(`--checksums BUCKET=FILE, got ${spec}`);
-        const bucket = spec.slice(0, eq);
-        checksums[bucket] = parseChecksums(readFileSync(spec.slice(eq + 1), "utf8"), spec);
+        const { bucket, file, prefixBytes } = parseChecksumSpec(spec);
+        checksums[bucket] = parseChecksums(readFileSync(file, "utf8"), spec);
+        if (prefixBytes != null) checksumPrefix[bucket] = prefixBytes;
       }
       const state = new StateLog(a.state, { readOnly: true });
       if (state.size === 0) throw new Error(`state file ${a.state} has no records; nothing to verify against`);
-      const report = await verifyAll({ ...common, state, checksums, rereadSource: !!a["reread-source"] });
+      const report = await verifyAll({ ...common, state, checksums, checksumPrefix, rereadSource: !!a["reread-source"] });
       writeJsonAtomic(a.report, report);
       log(`verify ${report.ok ? "PASSED" : "FAILED"}: ${report.totals.hashed} objects, ${(report.totals.bytes_hashed / 1e9).toFixed(2)} GB hashed, report ${a.report}`);
       return report.interrupted ? 3 : report.ok ? 0 : 1;
