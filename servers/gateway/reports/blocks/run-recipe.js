@@ -460,6 +460,8 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
     extraStepClaim: claimExtraStep,
     extraStepClaimToken: CLAIMED_BY_EXECUTOR,
     sources: new Map(),
+    // Per-run, in-memory request pacing for source blocks (`minIntervalMs`): never stored, never read from the db.
+    pacing: { lastStart: new Map(), waited: 0 },
   };
 
   const warnings = [];

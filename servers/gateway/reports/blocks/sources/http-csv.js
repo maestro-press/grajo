@@ -51,6 +51,10 @@ import {
   isPlainObject,
   MAX_RESPONSE_BYTES,
   prepareCredential,
+  minIntervalOk,
+  notePacedFinalHost,
+  PACING_TOTAL_WAIT_MS,
+  paceHost,
   REQUEST_TIMEOUT_MS,
   redactWith,
   sourceHostApproved,
@@ -58,7 +62,7 @@ import {
   userAgentOk,
 } from "./http-json.js";
 
-const SETTING_KEYS = new Set(["url", "method", "userAgent", "credential", "tiles", "dedupeColumn"]);
+const SETTING_KEYS = new Set(["url", "method", "userAgent", "credential", "tiles", "dedupeColumn", "minIntervalMs"]);
 
 export const MAX_TILES = 64;
 export const TILE_GAP_MS = 1000;
@@ -88,6 +92,15 @@ function tilesOk(tiles) {
       && Number(tile.min_lat.toFixed(4)) < Number(tile.max_lat.toFixed(4))
       && Number(tile.min_long.toFixed(4)) < Number(tile.max_long.toFixed(4));
   });
+}
+
+/**
+ * Tiles paced wider than the tile gap would spend more than the run's whole pacing budget: refuse it at
+ * save instead of failing the block at run time. `tiles x max(0, minIntervalMs - TILE_GAP_MS)` is the bound.
+ */
+function tilePacingTooLong(settings) {
+  return Array.isArray(settings.tiles) && Number.isFinite(settings.minIntervalMs)
+    && settings.tiles.length * Math.max(0, settings.minIntervalMs - TILE_GAP_MS) > PACING_TOTAL_WAIT_MS;
 }
 
 function dedupeColumnOk(value) {
@@ -161,6 +174,8 @@ function validate(settings) {
     errors.push(...credentialErrors(settings.credential));
     if (settings.tiles !== undefined) errors.push("credential.tiles");
   }
+  if (settings.minIntervalMs !== undefined && !minIntervalOk(settings.minIntervalMs)
+    || tilePacingTooLong(settings)) errors.push("minIntervalMs");
   for (const key of tileErrors(settings, httpUrlOf(settings.url))) if (!errors.includes(key)) errors.push(key);
   return errors;
 }
@@ -184,6 +199,9 @@ async function run(ctx, input) {
 
   if (tileErrors(settings, url).length) return refuse("bad_settings");
   if (settings.credential !== undefined && settings.tiles !== undefined) return refuse("bad_settings");
+  if (settings.minIntervalMs !== undefined && (!minIntervalOk(settings.minIntervalMs) || tilePacingTooLong(settings))) {
+    return refuse("bad_settings");
+  }
 
   const tiles = settings.tiles;
   const tileUrls = tiles === undefined ? [url] : tiles.map((tile) => tileUrlOf(url, tile));
@@ -191,6 +209,19 @@ async function run(ctx, input) {
     return refuse("bad_settings");
   }
   for (const tileUrl of tileUrls) if (!hostOk(tileUrl)) return refuse("host_unapproved");
+
+  // A test's fake clock counts only under the run engine's `testSeams` flag, like `testFetch`.
+  const seam = ctx.deps?.testSeams === true ? ctx.deps.tileClock : null;
+  const clock = seam && typeof seam.now === "function" && typeof seam.sleep === "function" ? seam : realClock;
+  const deadline = clock.now() + TILE_BLOCK_DEADLINE_MS;
+  // A credential naming another host is refused for free, before any wait.
+  if (settings.credential !== undefined
+    && (!isPlainObject(settings.credential) || settings.credential.host !== url.hostname.replace(/^\[|\]$/g, ""))) {
+    return refuse("credential_not_allowed");
+  }
+  // The first request is paced BEFORE prepareCredential, which takes the extra-step claim: a block the
+  // run's wait budget refuses spends nothing. (A credentialed block has no tiles, so this is its only request.)
+  if (!(await paceHost(ctx, url.hostname.replace(/^\[|\]$/g, ""), settings.minIntervalMs, clock))) return refuse("pacing_limit");
 
   // The credential, resolved once and on the first request only (no tiles can follow it, see above).
   let requestUrl = null;
@@ -207,10 +238,6 @@ async function run(ctx, input) {
   const echoed = echoFormsOf(credential);
   const onHop = credentialHopRule(hostOk, url, credential);
 
-  // A test's fake clock counts only under the run engine's `testSeams` flag, like `testFetch`.
-  const seam = ctx.deps?.testSeams === true ? ctx.deps.tileClock : null;
-  const clock = seam && typeof seam.now === "function" && typeof seam.sleep === "function" ? seam : realClock;
-  const deadline = clock.now() + TILE_BLOCK_DEADLINE_MS;
   const items = [];
   const warnings = [];
   const seenValues = new Set();
@@ -223,7 +250,12 @@ async function run(ctx, input) {
       const wait = lastStart + TILE_GAP_MS - clock.now();
       if (wait > 0) await clock.sleep(wait);
     }
-    // The gap sleep counts against the deadline; a tile that cannot start in time fails the block.
+    // The per-host gap (`minIntervalMs`, and the earlier blocks of this run) comes after the tile gap and
+    // before the deadline check, so both sleeps count against the block's deadline; a tile that cannot
+    // start in time fails the block. Tile 0 was paced above, before the credential step.
+    if (index > 0 && !(await paceHost(ctx, url.hostname.replace(/^\[|\]$/g, ""), settings.minIntervalMs, clock))) {
+      return refuse("pacing_limit");
+    }
     if (tiles !== undefined && deadline - clock.now() <= 0) return refuse("fetch_failed");
     lastStart = clock.now();
 
@@ -240,10 +272,12 @@ async function run(ctx, input) {
     }
 
     const status = Number(response?.http_status);
+    if (status === 429) return refuse("rate_limited");
     if (!Number.isFinite(status) || status < 200 || status >= 300) return refuse("http_error");
 
     const finalUrl = httpUrlOf(text(response?.final_url));
     if (!finalUrl || !(await sourceHostApproved(ctx, finalUrl))) return refuse("host_unapproved");
+    notePacedFinalHost(ctx, finalUrl, url.hostname);
 
     if (NOT_CSV_TYPE.test(text(response?.content_type))) return refuse("bad_response");
 

@@ -19,6 +19,8 @@
  *     `itemsPath` are mutually exclusive (a settings error). Like every setting it is inside the sealed
  *     `sourcesHash`. An object that is not there, or holds no array, is `columns_not_found`. A path
  *     segment or key named `__proto__`, `constructor` or `prototype` is a settings error.
+ *   - `minIntervalMs` (integer, 250 to 10000) spaces this request from the run's last request to the same
+ *     host (see `paceHost`). An HTTP 429 answers `rate_limited`, with no retry.
  *   - `credential: {host}` names the site the report's approved credential binding belongs to. It sends
  *     a secret, so it is also the block's strictest path (below).
  *   - `userAgent` is the `User-Agent` this request sends instead of the guarded request's own default. It
@@ -108,7 +110,76 @@ export const REQUEST_TIMEOUT_MS = 15000;
 /** How many column keys one `columns` setting may name. */
 export const MAX_COLUMN_KEYS = 64;
 
-const SETTING_KEYS = new Set(["url", "method", "itemsPath", "columns", "credential", "userAgent"]);
+const SETTING_KEYS = new Set(["url", "method", "itemsPath", "columns", "credential", "userAgent", "minIntervalMs"]);
+
+export const MIN_INTERVAL_MIN_MS = 250;
+export const MIN_INTERVAL_MAX_MS = 10000;
+/** The most one run may sleep for pacing, all hosts and blocks together; past it a block fails `pacing_limit`. */
+export const PACING_TOTAL_WAIT_MS = 60000;
+
+const paceClock = {
+  now: () => Date.now(),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+};
+
+/** `minIntervalMs` is an integer from MIN_INTERVAL_MIN_MS to MIN_INTERVAL_MAX_MS. */
+export function minIntervalOk(value) {
+  return Number.isInteger(value) && value >= MIN_INTERVAL_MIN_MS && value <= MIN_INTERVAL_MAX_MS;
+}
+
+/**
+ * The run's clock: a test's fake `deps.tileClock` only under the run engine's `testSeams` flag (like
+ * `testFetch`), the real one otherwise.
+ */
+export function sourceClock(ctx) {
+  const seam = ctx?.deps?.testSeams === true ? ctx.deps.tileClock : null;
+  return seam && typeof seam.now === "function" && typeof seam.sleep === "function" ? seam : paceClock;
+}
+
+/**
+ * Space this request from the last one this run sent to the same host. The state is `ctx.pacing`, in
+ * memory and per run (runRecipe makes it; nothing is read from or written to the database). Every
+ * request records its start, so a block with `minIntervalMs` also waits on an earlier block of the host
+ * that set none. The wait is at most `minIntervalMs`, and a run's waits total at most PACING_TOTAL_WAIT_MS:
+ * a wait past that returns false and sleeps nothing, so the block fails before it sends anything.
+ *
+ * @returns {Promise<boolean>} false when the run's wait budget cannot cover the gap
+ */
+export async function paceHost(ctx, host, minIntervalMs, clock = sourceClock(ctx)) {
+  const state = paceState(ctx);
+  const key = paceKey(host);
+  if (minIntervalMs !== undefined) {
+    const last = state.lastStart.get(key);
+    const wait = last === undefined ? 0 : last + minIntervalMs - clock.now();
+    if (wait > 0) {
+      if (state.waited + wait > PACING_TOTAL_WAIT_MS) return false;
+      state.waited += wait;
+      await clock.sleep(wait);
+    }
+  }
+  state.lastStart.set(key, clock.now());
+  return true;
+}
+
+/** The pacing key of a host: brackets off an IPv6 literal, one trailing dot off, lower case. */
+function paceKey(host) {
+  return String(host).replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
+}
+
+function paceState(ctx) {
+  if (!ctx.pacing || typeof ctx.pacing !== "object") ctx.pacing = { lastStart: new Map(), waited: 0 };
+  return ctx.pacing;
+}
+
+/**
+ * A response came from `finalUrl`: when that is another host than the one asked, the redirect target
+ * counts as a request to it, so a later block of this run is spaced from it. Never sleeps.
+ */
+export function notePacedFinalHost(ctx, finalUrl, askedHost, clock = sourceClock(ctx)) {
+  if (!(finalUrl instanceof URL)) return;
+  const key = paceKey(finalUrl.hostname);
+  if (key !== paceKey(askedHost)) paceState(ctx).lastStart.set(key, clock.now());
+}
 
 const UNSAFE_NAMES = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -497,6 +568,7 @@ function validate(settings) {
   if (!httpUrlOf(settings.url)) errors.push("url");
   if (settings.method !== undefined && settings.method !== "GET") errors.push("method");
   if (settings.itemsPath !== undefined && typeof settings.itemsPath !== "string") errors.push("itemsPath");
+  if (settings.minIntervalMs !== undefined && !minIntervalOk(settings.minIntervalMs)) errors.push("minIntervalMs");
   if (settings.columns !== undefined) {
     errors.push(...columnsErrors(settings.columns));
     if (settings.itemsPath !== undefined) errors.push("columns.itemsPath");
@@ -622,11 +694,21 @@ async function run(ctx, input) {
     && (settings.itemsPath !== undefined || columnsErrors(settings.columns).length)) {
     return refuse("bad_settings");
   }
+  if (settings.minIntervalMs !== undefined && !minIntervalOk(settings.minIntervalMs)) return refuse("bad_settings");
 
   // The host is checked before anything reaches the network, and the same list narrows every hop.
   const hostOk = await approvedHostRule(ctx);
   if (!hostOk(url)) return refuse("host_unapproved");
 
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  // A credential naming another host is refused for free, before any wait (prepareCredential repeats it).
+  if (settings.credential !== undefined
+    && (!isPlainObject(settings.credential) || settings.credential.host !== host)) {
+    return refuse("credential_not_allowed");
+  }
+  // Paced BEFORE prepareCredential, which takes the extra-step claim: a block the run's wait budget
+  // refuses spends nothing.
+  if (!(await paceHost(ctx, host, settings.minIntervalMs))) return refuse("pacing_limit");
   const userAgent = typeof settings.userAgent === "string" ? settings.userAgent : "";
   let requestUrl = url;
   let headers = null;
@@ -658,11 +740,14 @@ async function run(ctx, input) {
   }
 
   const status = Number(response?.http_status);
+  // A site asking us to slow down fails the block, with no retry: a report never hammers a site.
+  if (status === 429) return refuse("rate_limited");
   if (!Number.isFinite(status) || status < 200 || status >= 300) return refuse("http_error");
 
   // The host the response really came from, after any redirect it followed.
   const finalUrl = httpUrlOf(text(response?.final_url));
   if (!finalUrl || !(await sourceHostApproved(ctx, finalUrl))) return refuse("host_unapproved");
+  notePacedFinalHost(ctx, finalUrl, host);
 
   const body = bodyTextOf(response);
   if (!body) return refuse("bad_response");
