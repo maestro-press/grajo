@@ -2,6 +2,8 @@
 # Nightly Crow Workspace backup (crow-workspace-backup.timer, 03:55).
 #  maintenance on → (dump | gpg) + (in-container tar | gpg) → maintenance off →
 #  (.env | gpg) → one plain tar of the three .gpg members to staging, then the drive.
+#  Nextcloud's own log files are left out of the files tar: they change while the
+#  copy runs (tar would fail) and a restore does not need them.
 # No plaintext ever touches disk. Maintenance is held for the dump+snapshot only,
 # bounded by HOLD_S; the trap turns it off (timeout 60) on any exit it can catch, and
 # ExecStopPost=ops/backup-stoppost.sh does it after anything else (SIGKILL, OOM).
@@ -67,7 +69,7 @@ log "maintenance mode on"
 check_left
 (cd "$BUNDLE_DIR" && timeout --kill-after=10 "$LEFT" $DC exec -T nextcloud-db sh -c 'MYSQL_PWD="$MARIADB_ROOT_PASSWORD" exec mariadb-dump --single-transaction --default-character-set=utf8mb4 -uroot nextcloud') | enc "$WORK/db.sql.gpg"
 check_left
-(cd "$BUNDLE_DIR" && timeout --kill-after=10 "$LEFT" $DC exec -T -u root nextcloud tar -C /var/www/html -cf - .) | enc "$WORK/files.tar.gpg"
+(cd "$BUNDLE_DIR" && timeout --kill-after=10 "$LEFT" $DC exec -T -u root nextcloud tar -C /var/www/html --exclude=./data/nextcloud.log --exclude='./data/nextcloud.log.*' --exclude=./data/flow.log --exclude=./data/audit.log --exclude='./data/audit.log.*' -cf - .) | enc "$WORK/files.tar.gpg"
 (cd "$BUNDLE_DIR" && timeout 60 $DC exec -T -u www-data nextcloud php occ maintenance:mode --off) >/dev/null
 MAINT=0
 log "maintenance mode off (dump + snapshot encrypted)"
