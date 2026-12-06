@@ -1846,3 +1846,72 @@ test("23b I1: a write_paths entry naming <crowHome>/perch-scratch or perch-brief
     assert.ok(plan.refused.some((r) => r.path === p && /protected path/.test(r.reason)), p + ": " + JSON.stringify(plan.refused));
   }
 });
+
+// ---- .env scan depth, entry and time caps --------------------------------
+
+import { scanEnvMasks, ENV_SCAN_MAX_DEPTH, ENV_SCAN_MAX_ENTRIES, ENV_SCAN_MAX_MS } from "../scripts/pi-bots/pi_contain.mjs";
+
+/** A chain of `n` nested folders under `label`; returns its root and its deepest folder. */
+function chain(label, n) {
+  const root = mk(T, "envscan", label);
+  let cur = root;
+  for (let i = 0; i < n - 1; i++) cur = mk(cur, "d" + i);
+  return { root, deepest: cur };
+}
+
+/** The ro/rw maps one bind root needs, and a fresh mask list. */
+const scanOf = (root, over = {}) => {
+  const rw = new Map([[root, { label: "workspace" }]]);
+  const ro = new Map();
+  const masks = [];
+  const refused = [];
+  return { rw, ro, masks, refused, run: (extra = {}) => scanEnvMasks({ ro, rw, masks, refused, ...over, ...extra }) };
+};
+
+test("env scan: a tree 20 levels deep with no .env binds (depth cap is 32)", () => {
+  const { root, deepest } = chain("deep20", 20);
+  writeFileSync(join(deepest, "plain.txt"), "");
+  const s = scanOf(root);
+  s.run();
+  assert.deepEqual(s.masks, [], "nothing to mask, nothing refused");
+});
+
+test("env scan: a .env at depth 20 is found and masked", () => {
+  const { root, deepest } = chain("deep20env", 20);
+  const env = join(deepest, ".env");
+  writeFileSync(env, "S=1");
+  const s = scanOf(root);
+  s.run();
+  assert.deepEqual(s.masks, [[env, "file"]], "masked at depth 20");
+});
+
+test("env scan: deeper than 32 is still refused unscanned", () => {
+  const { root } = chain("deep34", 34);
+  const s = scanOf(root);
+  assert.throws(() => s.run(), (e) => e instanceof ContainRefused && /depth 32/.test(e.message), "past the depth cap fails closed");
+});
+
+test("env scan: a walk over its time budget is refused unscanned", () => {
+  const { root } = chain("slow", 3);
+  const s = scanOf(root);
+  let t = 0;
+  const now = () => (t += 1000);
+  assert.throws(() => s.run({ maxMs: 1500, now }),
+    (e) => e instanceof ContainRefused && /took longer than 1500 ms/.test(e.message), "out of time fails closed");
+});
+
+test("env scan: a policy dir over the time budget is dropped with a refused entry, not thrown", () => {
+  const { root } = chain("slowpolicy", 3);
+  const s = scanOf(root, { policyDirs: new Set([root]) });
+  let t = 0;
+  const now = () => (t += 1000);
+  s.run({ maxMs: 1500, now });
+  assert.ok(!s.ro.has(root) && !s.rw.has(root), "the policy dir is not bound");
+  assert.ok(s.refused.some((r) => r.path === root && /took longer than 1500 ms/.test(r.reason)), JSON.stringify(s.refused));
+});
+
+test("env scan: the defaults are depth 32, 100000 entries, 5000 ms", () => {
+  assert.equal(ENV_SCAN_MAX_DEPTH, 32);
+  assert.equal(ENV_SCAN_MAX_ENTRIES, 100000);
+  assert.equal(ENV_SCAN_MAX_MS, 5000);
+});

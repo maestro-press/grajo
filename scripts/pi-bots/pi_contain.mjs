@@ -267,7 +267,7 @@ export const NET_RELAY_MOUNT = "/run/crow-net";
 /** .env scan (masking): names, skipped dirs, caps. */
 export const ENV_NAME_RE = /^\.env(\..*)?$/;
 export const ENV_SCAN_SKIP = new Set(["node_modules", ".git", ".venv", "__pycache__"]);
-export const ENV_SCAN_MAX_DEPTH = 16;
+export const ENV_SCAN_MAX_DEPTH = 32;
 /** Most directories one bind root will have bound as mount roots to make nested .env masks structural;
  *  past it, the first-level folders holding a real .env are masked whole instead (never a refusal). */
 export const ENV_CHAIN_MAX = 64;
@@ -275,7 +275,9 @@ export const ENV_CHAIN_MAX = 64;
  *  counted (a misplaced mask on a template exposes only a template; a monorepo's many `.env.example` must
  *  not cost mounts). A symlink never qualifies, and `.env.dist`/`.env.template` often hold real values. */
 export const ENV_TEMPLATE_RE = /^\.env\.(example|sample)$/;
-export const ENV_SCAN_MAX_ENTRIES = 50000;
+export const ENV_SCAN_MAX_ENTRIES = 100000;
+/** Wall-clock budget, in ms, for one bind root's walk. */
+export const ENV_SCAN_MAX_MS = 5000;
 
 /** Data-dir entries a contained bot keeps: the DB files and their journals. */
 export const DB_FILE_RE = /^(crow|tasks)\.db(-wal|-shm|-journal)?$/;
@@ -865,13 +867,13 @@ function tailBelow(base, p) {
  * gateway's secrets; bundle .env files hold extension secrets, at any depth).
  * Every bound dir is walked (no symlinked dirs followed; package code under
  * node_modules/, .venv/, __pycache__/ and .git/ skipped; masked dirs skipped)
- * with a depth and entry cap. Hitting the cap FAILS CLOSED: a policy path is
- * not bound at all; any other bound dir refuses the spawn.
+ * with a depth, entry and wall-clock cap. Hitting a cap FAILS CLOSED: a policy
+ * path is not bound at all; any other bound dir refuses the spawn.
  *
  * `keep` is an optional Set of exact file paths (lexical or resolved) that stay
  * readable: an add-on's own `bundles/<id>/.env`, and nothing at all for a bot.
  */
-export function scanEnvMasks({ ro, rw, masks, policyDirs = new Set(), maxDepth = ENV_SCAN_MAX_DEPTH, maxEntries = ENV_SCAN_MAX_ENTRIES, exists = existsSync, home = null, refused = [], keep = null, chainParents = false } = {}) {
+export function scanEnvMasks({ ro, rw, masks, policyDirs = new Set(), maxDepth = ENV_SCAN_MAX_DEPTH, maxEntries = ENV_SCAN_MAX_ENTRIES, maxMs = ENV_SCAN_MAX_MS, now = Date.now, exists = existsSync, home = null, refused = [], keep = null, chainParents = false } = {}) {
   // H1 (a mask placed by DESTINATION path is only sound when the .env's parent is a mount point):
   // a .env that is a DIRECT child of a bind root is safe in a running sandbox (its mask is a
   // mount point, and the root itself cannot be renamed). One nested deeper under a bot-WRITABLE
@@ -899,13 +901,22 @@ export function scanEnvMasks({ ro, rw, masks, policyDirs = new Set(), maxDepth =
   const allFound = [];
   for (const d of boundDirs()) {
     const found = [];
-    let seen = 0, capped = false;
+    let seen = 0, capped = false, timedOut = false;
+    const started = now();
+    // The same fail-closed outcome as a cap, for a walk that runs out of time.
+    const overTime = () => {
+      if (now() - started <= maxMs) return false;
+      capped = timedOut = true;
+      return true;
+    };
     const walk = (dir, depth) => {
       if (capped) return;
+      if (overTime()) return;
       let names = [];
       try { names = readdirSync(dir); } catch { return; }
       for (const n of names) {
         if (++seen > maxEntries) { capped = true; return; }
+        if (seen % 256 === 0 && overTime()) return;
         const p = join(dir, n);
         let st; try { st = lstatSync(p); } catch { continue; }
         if (ENV_NAME_RE.test(n)) {
@@ -924,10 +935,14 @@ export function scanEnvMasks({ ro, rw, masks, policyDirs = new Set(), maxDepth =
     if (capped) {
       if (policyDirs.has(d)) {
         ro.delete(d); rw.delete(d);
-        refused.push({ path: d, reason: "too large to scan for .env files (cap " + maxEntries + " entries / depth " + maxDepth + "); not bound" });
+        refused.push({ path: d, reason: timedOut
+          ? "took longer than " + maxMs + " ms to scan for .env files; not bound"
+          : "too large to scan for .env files (cap " + maxEntries + " entries / depth " + maxDepth + "); not bound" });
         continue;
       }
-      throw new ContainRefused(d + " is too large to scan for .env files (cap " + maxEntries + " entries / depth " + maxDepth + "); refusing to bind it unscanned");
+      throw new ContainRefused(d + (timedOut
+        ? " took longer than " + maxMs + " ms to scan for .env files; refusing to bind it unscanned"
+        : " is too large to scan for .env files (cap " + maxEntries + " entries / depth " + maxDepth + "); refusing to bind it unscanned"));
     }
     for (const f of found) allFound.push(f);
   }
@@ -1576,6 +1591,8 @@ export function buildContainPlan(o) {
     ro, rw, masks, policyDirs,
     maxDepth: o.envScanMaxDepth ?? ENV_SCAN_MAX_DEPTH,
     maxEntries: o.envScanMaxEntries ?? ENV_SCAN_MAX_ENTRIES,
+    maxMs: o.envScanMaxMs ?? ENV_SCAN_MAX_MS,
+    now: o.envScanNow ?? Date.now,
     exists, home, refused, chainParents: true,
   });
 

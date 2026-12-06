@@ -51,6 +51,7 @@ import {
   ENV_NAME_RE,
   ENV_SCAN_MAX_DEPTH,
   ENV_SCAN_MAX_ENTRIES,
+  ENV_SCAN_MAX_MS,
   ENV_SCAN_SKIP,
   NET_RELAY_MOUNT,
   assembleBindArgs,
@@ -334,6 +335,8 @@ export function buildAddonPlan(o = {}) {
     // readable. The same names, skips and caps are walked here instead.
     const envScanMaxDepth = Number.isInteger(o.envScanMaxDepth) ? o.envScanMaxDepth : ENV_SCAN_MAX_DEPTH;
     const envScanMaxEntries = Number.isInteger(o.envScanMaxEntries) ? o.envScanMaxEntries : ENV_SCAN_MAX_ENTRIES;
+    const envScanMaxMs = Number.isInteger(o.envScanMaxMs) ? o.envScanMaxMs : ENV_SCAN_MAX_MS;
+    const envScanNow = o.envScanNow ?? Date.now;
     const envScanCapReason = "too large to scan for .env files (cap " + envScanMaxEntries + " entries / depth " + envScanMaxDepth + "); not bound";
 
     /** Every `.env` file inside `root`, or null when the folder is too large to scan. */
@@ -342,12 +345,21 @@ export function buildAddonPlan(o = {}) {
       const maskedDirs = new Set(masks.filter(([, k]) => k === "dir").map(([d]) => d));
       let seen = 0;
       let capped = false;
+      const started = envScanNow();
+      // Out of time is the same outcome as over a cap.
+      const overTime = () => {
+        if (envScanNow() - started <= envScanMaxMs) return false;
+        capped = true;
+        return true;
+      };
       const walk = (dir, depth) => {
         if (capped) return;
+        if (overTime()) return;
         let names = [];
         try { names = readdirSync(dir); } catch { return; }
         for (const n of names) {
           if (++seen > envScanMaxEntries) { capped = true; return; }
+          if (seen % 256 === 0 && overTime()) return;
           const p = join(dir, n);
           let st;
           try { st = lstatSync(p); } catch { continue; }
@@ -650,6 +662,8 @@ export function buildAddonPlan(o = {}) {
       // defaults), so a tree it accepted is walked to the end here too.
       const secretScanMaxDepth = Number.isInteger(o.secretScanMaxDepth) ? o.secretScanMaxDepth : ENV_SCAN_MAX_DEPTH;
       const secretScanMaxEntries = Number.isInteger(o.secretScanMaxEntries) ? o.secretScanMaxEntries : ENV_SCAN_MAX_ENTRIES;
+      const secretScanMaxMs = Number.isInteger(o.secretScanMaxMs) ? o.secretScanMaxMs : ENV_SCAN_MAX_MS;
+      const secretScanNow = o.envScanNow ?? Date.now;
       const maskedDirs = new Set(masks.filter(([, k]) => k === "dir").map(([d]) => d));
       const boundDirs = [...ro.keys(), ...rw.keys()].filter((p) => {
         try { return statSync(p).isDirectory(); } catch { return false; }
@@ -659,12 +673,21 @@ export function buildAddonPlan(o = {}) {
         for (const name of ADDON_SECRET_NAMES) if (exists(join(root, name))) maskPathInto(masks, join(root, name));
         let seen = 0;
         let capped = false;
+        const started = secretScanNow();
+        // Out of time is the same outcome as over a cap.
+        const overTime = () => {
+          if (secretScanNow() - started <= secretScanMaxMs) return false;
+          capped = true;
+          return true;
+        };
         const walk = (at, depth) => {
           if (capped) return;
+          if (overTime()) return;
           let names = [];
           try { names = readdirSync(at); } catch { return; }
           for (const name of names) {
             if (++seen > secretScanMaxEntries) { capped = true; return; }
+            if (seen % 256 === 0 && overTime()) return;
             const p = join(at, name);
             let st;
             try { st = lstatSync(p); } catch { continue; }

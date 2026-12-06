@@ -4732,7 +4732,7 @@
       "refused": [
         {
           "path": "<T>/plans/big/tree",
-          "reason": "too large to scan for .env files (cap 25 entries / depth 16); not bound"
+          "reason": "too large to scan for .env files (cap 25 entries / depth 32); not bound"
         }
       ],
       "net": null
@@ -4814,7 +4814,7 @@
       "refused": [
         {
           "path": "<T>/plans/deep2",
-          "reason": "too large to scan for .env files (cap 50000 entries / depth 2); not bound"
+          "reason": "too large to scan for .env files (cap 100000 entries / depth 2); not bound"
         }
       ],
       "net": null
@@ -4822,7 +4822,7 @@
   },
   {
     "name": "scan cap: a policy path too large to scan is not bound; an engine dir too large refuses the spawn #3",
-    "refused": "<T>/plans/home/alice/.nvm/versions/node/v24.0.0 is too large to scan for .env files (cap 3 entries / depth 16); refusing to bind it unscanned"
+    "refused": "<T>/plans/home/alice/.nvm/versions/node/v24.0.0 is too large to scan for .env files (cap 3 entries / depth 32); refusing to bind it unscanned"
   },
   {
     "name": "the Crow home is never a read-write bind, and a data folder that is the Crow home is refused #1",

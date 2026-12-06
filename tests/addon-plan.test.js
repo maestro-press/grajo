@@ -1455,3 +1455,29 @@ test("doorTokenFd -1 is accepted as the caller's placeholder and still plans the
     assert.ok(bindAt > 0 && ops[bindAt - 1][0] === "--perms" && ops[bindAt - 1][1] === "0400", "0400 precedes it");
   } finally { closePlan(plan); }
 });
+
+// ---- the .env walk's time budget ----------------------------------------
+
+test("an fd folder whose .env walk runs out of time is not bound, like the over-cap case", () => {
+  const sub = mk(STATE, "sub-slow");
+  writeFileSync(join(sub, "f"), "");
+  const before = scratchFds();
+  // One walk out of budget: the first walk reads 0, every check after it reads far ahead.
+  let calls = 0;
+  const now = () => (calls++ === 0 ? 0 : 1e9);
+  let plan;
+  try {
+    plan = planOf({
+      envScanMaxMs: 1500,
+      envScanNow: now,
+      profile: profileOf({ files: { read: [], write: [], oauthDir: null, state: ["browser-sessions"] } }),
+    });
+    assert.ok(plan.refused.some((r) => r.path === STATE && /too large to scan for .env files/.test(r.reason)),
+      "the state folder is refused: " + JSON.stringify(plan.refused));
+    assert.ok(!fdOps(plan.args).some((q) => q[2] === STATE), "the state folder is not bound");
+  } finally {
+    if (plan) closePlan(plan);
+    rmSync(sub, { recursive: true, force: true });
+  }
+  assert.deepEqual(scratchFds(), before, "the dropped fd was closed by the plan");
+});
