@@ -8,10 +8,18 @@
  * slug handler also has a belt-and-suspenders guard for 'api', 'figures',
  * 'feed.xml', etc.
  *
- * Authorization: the ONLY gate is that the section belongs to a blog post
- * with status='published' AND visibility='public'. If the owner flips a
- * post back to private, these endpoints immediately return 404 for that
- * post's sections.
+ * Authorization: there are TWO rules, and each reads its OWN name space:
+ * (1) a case-study section (the /blog/api/* endpoints, and a figure named
+ * `<sectionId>-<hash>.png`) must belong to a blog post with status='published'
+ * AND visibility='public'; (2) a figure named `p<postId>-<hash>.png` is granted
+ * by a published+public POST whose own `content` names that exact file
+ * (`/blog/figures/<filename>` — the shape the data-dashboard republish writes).
+ * The two name spaces exist so neither rule can grant the other's figures: a
+ * bare `<digits>-…` name is judged by the SECTION rule ONLY, and a `p<digits>-…`
+ * name by the POST rule ONLY, so a private section's figure can never be served
+ * because a same-numbered post is public. If the owner flips a post back to
+ * private, these endpoints immediately return 404 for that post's sections and
+ * figures.
  *
  * Rate limits (tieredRateLimit, 60s window). First matching tier wins:
  *   - Tailscale-User-Login header present → 600 req/min per login
@@ -86,6 +94,31 @@ async function loadPublishedSection(db, sectionId) {
   return row;
 }
 
+/**
+ * The second figure rule: the filename is a POST's own figure — `p<digits>-<hash>.png` — the digits are
+ * that blog POST's id, the post is published+public, and its own body names THIS file. The republish names
+ * a figure after its post (`p<postId>-<hash>.png`) and the post carries `/blog/figures/<name>`, so this is
+ * the grant that makes the published post's own images load — and it can never expose a figure the body
+ * does not name. It is reached for `p…` names ONLY: a bare `<digits>-…` name is a case-study SECTION's and
+ * is judged by the section rule alone (see the route below).
+ *
+ * One parameterized query, `instr(content, ?) > 0` rather than LIKE: a `%`
+ * or `_` in an artifact name would be a wildcard under LIKE and mean nothing
+ * here. The filename itself is already constrained by the route's regex.
+ */
+async function loadPublishedPostNamingFigure(db, postId, filename) {
+  const { rows } = await db.execute({
+    sql: `SELECT id
+            FROM blog_posts
+           WHERE id = ?
+             AND status = 'published'
+             AND visibility = 'public'
+             AND instr(content, ?) > 0`,
+    args: [postId, `/blog/figures/${filename}`],
+  });
+  return rows.length > 0;
+}
+
 async function resolveBackendPath(db, backendId) {
   const { rows } = await db.execute({
     sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
@@ -114,13 +147,18 @@ function parseConfig(configStr) {
   try { return JSON.parse(configStr); } catch { return {}; }
 }
 
-export function blogEmbedApiRouter() {
+export function blogEmbedApiRouter({ storage = {} } = {}) {
   const router = Router();
+  // Test seam for the object store (the same one routes/blog-public.js takes):
+  // production passes nothing and the storage client is used as-is.
+  const storageGetObject = storage.getObject || getObject;
 
   router.use("/blog/api", embedLimiter);
   // /blog/figures/* is NOT rate-limited: the PNGs are immutable,
-  // hash-keyed, cache-control=immutable, and only reachable for
-  // published+public posts (loadPublishedSection gate runs per request).
+  // hash-keyed, cache-control=immutable, and only reachable for a
+  // published+public gate (a case-study section of one, for a bare `<id>-…` name,
+  // OR a published+public post whose own body names a `p<id>-…` file) checked
+  // per request.
   // A single Ch 4D page load embeds 35 figures; a 60/min ceiling
   // broke cross-chapter navigation entirely.
 
@@ -223,18 +261,32 @@ export function blogEmbedApiRouter() {
 
   router.get("/blog/figures/:filename", async (req, res) => {
     const filename = String(req.params.filename || "");
-    const match = /^(\d+)-[0-9a-f]{8,64}\.png$/.exec(filename);
-    if (!match) return res.status(400).json({ error: "bad_filename" });
-    const sectionId = Number(match[1]);
+    // TWO NAME SPACES, ONE RULE EACH. A bare `<digits>-<8..64 hex>.png` is a case-study SECTION's
+    // figure and is judged by the section rule ONLY; `p<digits>-<8..64 hex>.png` is a POST's own
+    // figure and is judged by the post rule ONLY. Reading the digits as "either id" was a confused-id
+    // grant: a private section S's `S-<h>.png` was served whenever post S happened to be published,
+    // public and naming that file in its body. Anything else is the same 400 as before.
+    const sectionMatch = /^(\d+)-[0-9a-f]{8,64}\.png$/.exec(filename);
+    const postMatch = /^p(\d+)-[0-9a-f]{8,64}\.png$/.exec(filename);
+    if (!sectionMatch && !postMatch) return res.status(400).json({ error: "bad_filename" });
 
     const db = createDbClient();
     try {
-      const section = await loadPublishedSection(db, sectionId);
-      if (!section) return res.status(404).json({ error: "not_found" });
+      //  (1) `<digits>-<hash>.png`: the digits name a case-study SECTION whose case study belongs to a
+      //      published+public post (unchanged), and nothing else is consulted.
+      //  (2) `p<digits>-<hash>.png`: the digits name a published+public blog POST whose own body names
+      //      this exact filename — what the data-dashboard republish writes. The section rule is never
+      //      consulted for a `p…` name.
+      // A private/draft post, a post that names another figure, or a name in the wrong space is the
+      // same 404 as before.
+      const granted = sectionMatch
+        ? (await loadPublishedSection(db, Number(sectionMatch[1]))) != null
+        : await loadPublishedPostNamingFigure(db, Number(postMatch[1]), filename);
+      if (!granted) return res.status(404).json({ error: "not_found" });
 
       const s3Key = `figures/${filename}`;
       try {
-        const { stream, stat } = await getObject(s3Key, { bucket: figuresBucket() });
+        const { stream, stat } = await storageGetObject(s3Key, { bucket: figuresBucket() });
         res.set("Content-Type", stat.metaData?.["content-type"] || "image/png");
         res.set("Cache-Control", "public, max-age=31536000, immutable");
         stream.on("error", (err) => {

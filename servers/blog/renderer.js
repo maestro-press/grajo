@@ -20,7 +20,7 @@ marked.setOptions({ gfm: true, breaks: true });
  * same image rule a bot reply does (see `isAllowedImageSrc`), with five owner
  * exceptions: a URL on the instance's storage origin (presigned object URLs),
  * an inline `data:image/…;base64,`, a published case-study figure under
- * `/blog/figures/` in the one filename shape its read-only route serves (see
+ * `/blog/figures/` in the two filename shapes its read-only route serves (see
  * OWNER_FIGURE_PREFIX), a knowledge-base media file under `/kb/media/` (see
  * OWNER_KB_MEDIA_PREFIX), and a meta-glasses note photo on disk under
  * `/api/meta-glasses/photo/` (see OWNER_PHOTO_PREFIX). None of the five can hit
@@ -1311,17 +1311,27 @@ export const OWNER_MEDIA_BASE = "/dashboard/media/";
  * A published case-study figure — one of the OWNER path's read-only
  * same-origin paths, and NEVER one a bot reply may use.
  *
- * `bundles/data-dashboard` writes `<img src="/blog/figures/<section>-<hash>.png">`
- * into a post's markdown (buildFigureHtml, server.js), and the read-only route
- * that serves it (servers/gateway/routes/blog-embed-api.js,
- * `GET /blog/figures/:filename`) accepts exactly ONE filename shape:
- * `<digits>-<8..64 lowercase hex>.png`. This is that same regex, so a src that
- * passes here can never 400 there — and nothing else under `/blog/figures/`
- * passes: the character class admits no `/`, `?`, `#`, `%` or `\`, so there is
- * no second segment, no query string and no encoded character.
+ * TWO NAME SPACES, because the digits of the two mean different things, and the
+ * read-only route (servers/gateway/routes/blog-embed-api.js,
+ * `GET /blog/figures/:filename`) judges each by its OWN rule and by nothing else:
+ *   - `<digits>-<8..64 lowercase hex>.png` is a case-study SECTION's figure. Its
+ *     digits are a `data_case_study_sections.id`, and the route serves it only
+ *     when that section's case study belongs to a published+public post.
+ *   - `p<digits>-<8..64 lowercase hex>.png` is a POST's own figure, which the
+ *     data-dashboard republish writes (`servers/blog/dashboard-publish.js`,
+ *     figureNameOf). Its digits are a `blog_posts.id`, and the route serves it
+ *     only when that post is published+public AND its own body names the file.
+ * One name space per rule is what keeps a private section's figure from being
+ * granted by a same-numbered public post (a confused-id grant on a public
+ * route), and a post's figure from being granted by a section.
+ *
+ * These are the route's own two regexes, so a src that passes here can never 400
+ * there — and nothing else under `/blog/figures/` passes: the character class
+ * admits no `/`, `?`, `#`, `%` or `\`, so there is no second segment, no query
+ * string and no encoded character.
  */
 const OWNER_FIGURE_PREFIX = "/blog/figures/";
-const OWNER_FIGURE_NAME = /^\d+-[0-9a-f]{8,64}\.png$/;
+const OWNER_FIGURE_NAME = /^(?:\d+|p\d+)-[0-9a-f]{8,64}\.png$/;
 /**
  * Knowledge-base media — the images extracted from a guide, which a KB
  * article's markdown refers to as `<img src="/kb/media/<sha1>.jpg" alt="…">`.
@@ -1493,8 +1503,9 @@ export function isAllowedBotImageSrc(src) {
 
 /**
  * True when `path` is a same-origin absolute path to a published case-study
- * figure and nothing else — `/blog/figures/` plus one filename matching the
- * route's own regex (OWNER_FIGURE_NAME).
+ * figure and nothing else — `/blog/figures/` plus one filename matching one of
+ * the route's own two name shapes (OWNER_FIGURE_NAME: a section's `<digits>-…`
+ * or a post's `p<digits>-…`).
  * @param {string} path
  * @returns {boolean}
  */

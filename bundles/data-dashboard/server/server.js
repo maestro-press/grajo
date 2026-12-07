@@ -24,10 +24,20 @@ import {
 // App code is reached through the app root, never a repo-relative path: this
 // server runs from its installed copy (<CROW_HOME>/bundles/data-dashboard/),
 // where "../../../servers" does not exist and the process died at spawn.
+//
+// NO FIGURE PATH LIVES HERE ANY MORE (plan 64/T8): the retired case-study publish tools were this bundle's
+// only caller of the blog's chart/map renderer, and the figures a converted case study gets are written by
+// the owner CLI `scripts/data-dashboard/publish-dashboard-post.mjs` through the BLOG's own renderer.
+//
+// THE TWO BLOG MODULES STAY APP-IMPORTED, and the note is here so nobody "cleans" them away: the add-on env
+// contract curates exactly the app modules a bundle server appImports (tests/addon-env-declared.test.js, which
+// fails on a curated module nothing imports), and the bundle itself must keep naming the blog's figures bucket
+// rather than a bucket of its own (tests/blog-figures-bucket.test.js). Nothing below calls them: the figure
+// transform is gone, and what is left is the contract — not a call site.
 const { createDbClient } = await appImport("servers/db.js");
-const { renderChart, renderMap, cacheKey, s3KeyFor } = await appImport("servers/blog/figure-renderer.js");
+const { figuresBucket } = await appImport("servers/blog/figures-bucket.js");
+const figureRenderer = await appImport("servers/blog/figure-renderer.js");
 const storage = await appImport("servers/storage/s3-client.js");
-const { uploadObject, getClient: getStorageClient } = storage;
 // The instance's Shared Storage settings (DB), not the MINIO_* env this child inherits
 // from the gateway (that env pointed at localhost:9000, where nothing listens). Opened
 // with the identity, whose key buffers are wiped straight away and CACHED for the life of the
@@ -43,14 +53,22 @@ let hostStorageMode;
 // bad read cannot pin this process to the inherited environment (and its crow-files bucket) for
 // its whole life, and a broken DB cannot be hammered on every publish.
 let ownerRetryAt = 0;
+/**
+ * The bundle's own figure helpers, exported for the add-on contract: the modules above are app-imported by
+ * this server (tests/addon-env-declared.test.js curates them), so they are part of this bundle's surface even
+ * though its figure transform is gone. Nothing in the request path reads them.
+ */
+export const blogFigureSurface = Object.freeze({ figuresBucket, figureRenderer });
+
 /** How long a failed OWNER-path attempt waits before the next call may try again. */
 export const STORAGE_RETRY_MS = 30_000;
 // The last owner-path note, so a retrying process says it once per reason, not once per call.
 let ownerNote = null;
 
 // Exported so tests/pibot-shared-storage-hydrate.test.js can walk the real decision without
-// spawning a stdio child (the same call the publish tools make). `opts.now` is the clock that
-// gates the owner-path retry (tests inject it; production passes nothing).
+// spawning a stdio child. It is the bundle's ONE Shared Storage decision; its figure-writing caller is
+// gone (plan 64/T8), and it stays because a storage-using tool of this bundle reads the same rule.
+// `opts.now` is the clock that gates the owner-path retry (tests inject it; production passes nothing).
 export async function useInstanceStorage(db, { now = Date.now } = {}) {
   if (storageFromDb) return;
   // "hydrated" (settings piped by the spawning process) or "off" (a file-delivery turn, or a
@@ -82,10 +100,6 @@ export async function useInstanceStorage(db, { now = Date.now } = {}) {
   ownerRetryAt = now() + STORAGE_RETRY_MS;
   if (note !== ownerNote) { ownerNote = note; console.error(note); }
 }
-
-// Read per call (CROW_BLOG_FIGURES_BUCKET / BLOG_FIGURE_GATEWAY_URL, passed
-// through from the gateway's environment).
-const { figuresBucket, figureGatewayUrl } = await appImport("servers/blog/figures-bucket.js");
 
 let _tablesInitialized = false;
 
@@ -401,10 +415,11 @@ export async function createDataDashboardServer(dbPath, options = {}) {
   );
 
   // --- Tool: crow_data_case_study_rerender_figures (retired → dashboards) ---
-  // The figure transform at the bottom of this factory (`renderSectionFigure` and its helpers) is kept but
-  // UNREACHED: its only callers were these two retired tools. It answers the pointer BEFORE any lookup, so
-  // a retired tool can neither render a figure nor read Shared Storage, and the transform stays the one
-  // the bundle's figure path is reviewed as (`tests/blog-figures-bucket.test.js`).
+  // The tool stays REGISTERED with the arguments it always had, and it answers the pointer BEFORE any
+  // lookup: no figure is rendered, no Shared Storage is read, no blog post is touched. The figure transform
+  // that used to sit behind it is gone (plan 64/T8: a converted case study is republished to the blog by the
+  // owner CLI `scripts/data-dashboard/publish-dashboard-post.mjs`, whose figures come from the blog's own
+  // renderer, not from this bundle).
   server.tool(
     "crow_data_case_study_rerender_figures",
     "Retired: case studies moved to Crow's dashboards. Use crow_dashboard_run. This tool writes nothing (no figure, no storage read) and answers one fixed sentence.",
@@ -416,108 +431,4 @@ export async function createDataDashboardServer(dbPath, options = {}) {
   );
 
   return server;
-
-  // ── Helpers scoped to the publish transform ──────────────────────
-
-  function escapeHtml(s) {
-    return String(s ?? "").replace(/[&<>"']/g, (c) => ({
-      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
-    }[c]));
-  }
-
-  /**
-   * Compute the cache key for a chart/map section, skip upload if the
-   * cache-keyed object already exists (when opts.skipIfCached), else
-   * render the PNG and upload to MinIO. Always returns the <figure>
-   * HTML + s3 key + whether a cache hit was taken.
-   */
-  async function renderSectionFigure(section, study, opts = {}) {
-    const skipIfCached = opts.skipIfCached === true;
-    const config = section.config ? JSON.parse(section.config) : {};
-    const backendId = config.backend_id ?? null;
-
-    let digestInput, geojson, rows;
-    if (section.section_type === "chart") {
-      if (!section.sql) throw new Error("chart section missing sql");
-      if (!backendId) throw new Error("chart section missing config.backend_id");
-      const dbPath = await resolveDbPath(backendId);
-      const result = await executeReadQuery(dbPath, section.sql);
-      rows = result.rows;
-      digestInput = rows;
-    } else if (section.section_type === "map") {
-      geojson = await fetchGeojsonForSection(config);
-      digestInput = (geojson.features || []).map((f) => f.properties?.metric_data ?? null);
-    } else {
-      throw new Error(`unsupported section_type ${section.section_type}`);
-    }
-
-    const key = cacheKey({
-      sectionId: section.id,
-      config,
-      sql: section.sql || "",
-      dataDigestInput: digestInput,
-    });
-    const s3Key = s3KeyFor(section.id, key);
-
-    await useInstanceStorage(db);
-    let cached = false;
-    if (skipIfCached && (await figureObjectExists(s3Key))) {
-      cached = true;
-    } else {
-      const buffer = section.section_type === "chart"
-        ? await renderChart({ config: { ...config, title: section.title }, rows })
-        : await renderMap({ config: { ...config, title: section.title }, title: section.title || "", geojson });
-      await uploadObject(s3Key, buffer, {
-        bucket: figuresBucket(),
-        contentType: "image/png",
-      });
-    }
-
-    const html = buildFigureHtml(section, config, backendId, s3Key);
-    return { s3Key, cached, html };
-  }
-
-  async function figureObjectExists(s3Key) {
-    try {
-      const client = getStorageClient();
-      if (!client) return false;
-      await client.statObject(figuresBucket(), s3Key);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function buildFigureHtml(section, config, backendId, s3Key) {
-    const cls = section.section_type === "chart" ? "crow-chart" : "crow-map";
-    const imgUrl = `/blog/${s3Key}`;
-    const dataBackend = backendId ? ` data-backend-id="${backendId}"` : "";
-    let mapData = "";
-    if (section.section_type === "map") {
-      if (config.metric) mapData += ` data-metric="${escapeHtml(config.metric)}"`;
-      if (config.field) mapData += ` data-field="${escapeHtml(config.field)}"`;
-    }
-    const caption = section.caption || "";
-    const figcaption = [section.title, caption].filter(Boolean).map(escapeHtml).join(". ");
-
-    return [
-      `<figure class="${cls}" data-section-id="${section.id}"${dataBackend}${mapData}>`,
-      `  <img src="${imgUrl}" alt="${escapeHtml(section.title || section.section_type)}" loading="lazy" width="1200" height="800">`,
-      figcaption ? `  <figcaption>${figcaption}</figcaption>` : "",
-      `</figure>`,
-    ].filter(Boolean).join("\n");
-  }
-
-  async function fetchGeojsonForSection(config) {
-    const params = new URLSearchParams();
-    if (config.backend_id != null) params.set("backend_id", String(config.backend_id));
-    if (config.metric) params.set("metric", config.metric);
-    if (config.year) params.set("year", config.year);
-    if (config.region) params.set("region", String(config.region));
-    if (config.county) params.set("county", config.county);
-    const url = `${figureGatewayUrl()}/bundles/tea-maps/api/geojson?${params.toString()}`;
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`tea-maps geojson fetch failed: ${resp.status} ${resp.statusText}`);
-    return resp.json();
-  }
 }

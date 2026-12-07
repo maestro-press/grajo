@@ -17,6 +17,7 @@ import { parseChordPro, transposeAst, renderChordProHtml, extractChords, isChord
 import { getChordDiagram } from "./chord-diagrams.js";
 import { actorFromEnv } from "../research/actor.js";
 import { guardBlogServer } from "./bot-owner-only.js";
+import { editBlogPost, uniqueSlug } from "./post-edit.js";
 
 export function createBlogServer(dbPath, options = {}) {
   const server = new McpServer(
@@ -39,24 +40,8 @@ export function createBlogServer(dbPath, options = {}) {
   // registration, so the order below stays the contract it is.
   guardBlogServer(server, { baseActor, onCallActor: options.onCallActor });
 
-  /**
-   * Ensure slug is unique, appending -2, -3, etc. if needed.
-   */
-  async function uniqueSlug(slug, excludeId) {
-    let candidate = slug;
-    let suffix = 2;
-    while (true) {
-      const existing = await db.execute({
-        sql: excludeId
-          ? "SELECT id FROM blog_posts WHERE slug = ? AND id != ?"
-          : "SELECT id FROM blog_posts WHERE slug = ?",
-        args: excludeId ? [candidate, excludeId] : [candidate],
-      });
-      if (existing.rows.length === 0) return candidate;
-      candidate = `${slug}-${suffix++}`;
-    }
-  }
-
+  // The slug uniquifier is the edit path's own (`servers/blog/post-edit.js`), shared with
+  // `crow_edit_post` and the owner CLI that republishes a converted case study: one rule, one place.
   // --- crow_create_post ---
   server.tool(
     "crow_create_post",
@@ -73,7 +58,7 @@ export function createBlogServer(dbPath, options = {}) {
     },
     async ({ title, content, slug, excerpt, author, tags, cover_image_key, visibility }) => {
       const baseSlug = slug || generateSlug(title);
-      const finalSlug = await uniqueSlug(baseSlug);
+      const finalSlug = await uniqueSlug(db, baseSlug);
       const finalExcerpt = excerpt || generateExcerpt(content);
 
       // Author fallback: explicit param > blog_author setting > null
@@ -119,57 +104,23 @@ export function createBlogServer(dbPath, options = {}) {
       visibility: z.enum(["private", "public", "peers"]).optional(),
     },
     async ({ id, title, content, slug, excerpt, author, tags, cover_image_key, visibility }) => {
-      const existing = await db.execute({ sql: "SELECT * FROM blog_posts WHERE id = ?", args: [id] });
-      if (existing.rows.length === 0) {
-        return { content: [{ type: "text", text: `Post ${id} not found. Use crow_list_posts to see available posts.` }], isError: true };
-      }
-
-      const updates = [];
-      const args = [];
-
-      if (title !== undefined) { updates.push("title = ?"); args.push(title); }
-      if (content !== undefined) {
-        updates.push("content = ?");
-        args.push(content);
-        if (!excerpt) {
-          updates.push("excerpt = ?");
-          args.push(generateExcerpt(content));
-        }
-      }
-      if (slug !== undefined) {
-        const finalSlug = await uniqueSlug(slug, id);
-        updates.push("slug = ?");
-        args.push(finalSlug);
-      }
-      if (excerpt !== undefined) { updates.push("excerpt = ?"); args.push(excerpt); }
-      if (author !== undefined) { updates.push("author = ?"); args.push(author); }
-      if (tags !== undefined) { updates.push("tags = ?"); args.push(tags); }
-      if (cover_image_key !== undefined) { updates.push("cover_image_key = ?"); args.push(cover_image_key); }
-      if (visibility !== undefined) { updates.push("visibility = ?"); args.push(visibility); }
-
-      if (updates.length === 0) {
-        return { content: [{ type: "text", text: "No changes provided. Pass at least one field to update (title, content, tags, slug, excerpt, author, visibility, cover_image_key)." }] };
-      }
-
-      updates.push("updated_at = datetime('now')");
-      args.push(id);
-
-      await db.execute({
-        sql: `UPDATE blog_posts SET ${updates.join(", ")} WHERE id = ?`,
-        args,
+      // The write itself is `servers/blog/post-edit.js`, shared with the owner CLI that republishes a
+      // converted case study: the same UPDATE, the same excerpt rule, the same answer. That CLI asks for the
+      // `refusePublished` guard (it must never touch a published post); this tool's behaviour is unchanged.
+      const edited = await editBlogPost(db, {
+        id, title, content, slug, excerpt, author, tags, cover_image_key, visibility,
       });
+      if (!edited.ok) {
+        if (edited.reason === "not_found") {
+          return { content: [{ type: "text", text: `Post ${id} not found. Use crow_list_posts to see available posts.` }], isError: true };
+        }
+        if (edited.reason === "no_changes") {
+          return { content: [{ type: "text", text: "No changes provided. Pass at least one field to update (title, content, tags, slug, excerpt, author, visibility, cover_image_key)." }] };
+        }
+        return { content: [{ type: "text", text: `Post ${id} was not updated (${edited.reason}).` }], isError: true };
+      }
 
-      const changedFields = [];
-      if (title !== undefined) changedFields.push("title");
-      if (content !== undefined) changedFields.push("content");
-      if (slug !== undefined) changedFields.push("slug");
-      if (excerpt !== undefined) changedFields.push("excerpt");
-      if (author !== undefined) changedFields.push("author");
-      if (tags !== undefined) changedFields.push("tags");
-      if (cover_image_key !== undefined) changedFields.push("cover_image_key");
-      if (visibility !== undefined) changedFields.push("visibility");
-
-      return { content: [{ type: "text", text: `Updated post ${id}: ${changedFields.join(", ")}.` }] };
+      return { content: [{ type: "text", text: `Updated post ${id}: ${edited.changedFields.join(", ")}.` }] };
     }
   );
 
