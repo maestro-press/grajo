@@ -36,6 +36,7 @@ import { composeRaw as composeRawMessage } from "../adapter/compose.js";
 import { hashOf, getDraft, listRevisions, revisionToInput, transition } from "../drafts/store.js";
 import { preflight, sealFromAddress } from "../drafts/preflight.js";
 import { newTapId, sealFor, verifySeal } from "../drafts/seal.js";
+import { TapLedgerError, consumeTap } from "../drafts/tap-ledger.js";
 import { loadKeychainKey } from "../../keychain/key.js";
 
 /** The undo window: a tapped message waits this long before the provider sees it. */
@@ -83,6 +84,7 @@ export const SEND_FAIL_REASONS = Object.freeze({
   attachment_changed: "An attachment changed after the draft was tapped, so nothing was sent.",
   keychain_key_missing: "This Crow has no keychain key, so no tap can be sealed and nothing is sent.",
   supervisor_missing: "Mail isn't connected right now. Try again in a minute.",
+  tap_ledger_unavailable: "Crow could not check this send against its record of finished sends, so nothing was sent yet.",
   account_removed: "The account this message was written from is no longer set up, so nothing was sent.",
   auth_failed: "The mail server did not accept the account's sign-in, so nothing was sent.",
   tls: "The mail server's certificate could not be trusted, so nothing was sent.",
@@ -504,7 +506,15 @@ export async function requestSend(db, deps, options = {}) {
     tap_action: "send",
     attach_digest: checked.attachDigest,
   };
-  const moved = await transition(db, row.id, from, "holding", fields, { now, expectHash: hash });
+  let moved;
+  try {
+    moved = await transition(db, row.id, from, "holding", fields, { now, expectHash: hash });
+  } catch (err) {
+    if (err instanceof TapLedgerError && err.code === "TAP_LEDGER") {
+      return { ok: false, code: "not_sendable", reason: "tap_ledger_unavailable" };
+    }
+    throw err;
+  }
   if (!moved) return { ok: false, code: "changed" };
 
   // The hold's own timer: the tick sweep is the recovery path, not the primary one. A timer that fires
@@ -640,6 +650,20 @@ export async function deliver(db, deps, draftId, options = {}) {
   if (adapterMissing(d)) {
     return { outcome: "not_sendable", reason: "supervisor_missing", state: row.state };
   }
+
+  // ---- (0b) the live-tap ledger: the row's tap must be the one this Crow armed for this draft (tap id,
+  // action and time, written by the owner route outside crow.db), and it is taken in one atomic step
+  // before the claim. A tap that was undone, cancelled, edited away or already sent is not armed, so a
+  // row a bot revived from copied columns stops here and is left as it is (a legitimate delivery racing
+  // it is never undone; past the grace window the tick marks it missed). An unusable ledger sends
+  // nothing and leaves the row for the next tick.
+  let taken;
+  try {
+    taken = consumeTap(row.id, { tapId: row.tapId, action, when });
+  } catch {
+    return { outcome: "not_sendable", reason: "tap_ledger_unavailable", state: row.state };
+  }
+  if (!taken.ok) return { outcome: "tap_spent", state: row.state };
 
   // ---- (1) the claim: one guarded UPDATE, and only this one may start the socket. The attempt is
   // fresh: the previous one (and any reconcile pointing at it) belonged to an earlier try.

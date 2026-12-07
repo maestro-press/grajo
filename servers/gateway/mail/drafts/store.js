@@ -31,6 +31,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { canonicalSnapshot, contentHash, parseSingleAddressList } from "../../staged/canonical.js";
 import { MailError } from "../errors.js";
 import { getAccount } from "../store/accounts.js";
+import { armTap, dropArm, revokeEpoch, revokeTap, settleArm } from "./tap-ledger.js";
 
 /** How a draft was started. */
 export const DRAFT_MODES = Object.freeze(["new", "reply", "reply_all", "forward"]);
@@ -617,6 +618,8 @@ function transitionPlan(id, from, to, fields, options) {
     for (const column of SEAL_COLUMNS) {
       if (typeof fields?.[column] !== "string" || !fields[column]) throw bad(column);
     }
+    // the shape newTapId() makes; anything else is never armed in the live-tap ledger (tap-ledger.js)
+    if (!/^[0-9a-f]{32}$/.test(fields.tap_id)) throw bad("tap_id");
     const action = requireMember(fields.tap_action, TAP_ACTIONS, "tap_action");
     if (action !== TAP_ACTION_FOR_STATE[to]) throw bad("tap_action");
   }
@@ -656,8 +659,52 @@ function transitionPlan(id, from, to, fields, options) {
  */
 export async function transition(db, id, from, to, fields = {}, options = {}) {
   const plan = transitionPlan(id, from, to, fields, options);
+  // The live-tap ledger (tap-ledger.js), keyed by the id this call was given, never by the row:
+  // - into holding/scheduled: arm the tap this call seals, before the UPDATE (a ledger that cannot be
+  //   written throws TAP_LEDGER and nothing moves); then it is the draft's only tap if the UPDATE
+  //   happened, and only this call's own entry is dropped if it did not (a double tap keeps the winner);
+  // - any other move: end every armed tap of the draft first, with no rollback. Whether the row "is" in a
+  //   tap state is not asked: a bot can write the state.
+  const entering = TAP_STATES.includes(to);
+  let revoked;
+  const since = revokeEpoch(id);
+  if (entering) {
+    armTap(id, {
+      tapId: fields.tap_id,
+      action: fields.tap_action,
+      when: Number(to === "scheduled" ? fields.due_at : fields.hold_until),
+      now: stamp(clockOf(options)),
+    });
+  } else {
+    revoked = revokeTap(id);
+  }
   const result = await db.execute(plan);
-  return result.rowsAffected === 1;
+  const moved = result.rowsAffected === 1;
+  if (entering) {
+    if (moved) settleArm(id, fields.tap_id, { since });
+    else dropArm(id, fields.tap_id);
+  } else if (!moved && revoked) {
+    await failEndedTap(db, id, clockOf(options));
+  }
+  return moved;
+}
+
+/** What a card says when its tap was ended but the row did not leave holding/scheduled. */
+export const ENDED_TAP_REASON = "This send was stopped before it went out. Send or schedule it again.";
+
+/**
+ * A tap was ended but the move that ended it did not happen: the row may still say holding/scheduled while
+ * nothing can deliver it. Move it to `failed` now (seal columns nulled) so the card tells the truth at once
+ * instead of at due time plus the grace window. Only ever moves a row OUT of the tap states.
+ */
+export async function failEndedTap(db, id, clock) {
+  // a tap armed since the revoke must not outlive a card that says the send was stopped
+  revokeTap(id);
+  try {
+    await db.execute(transitionPlan(id, TAP_STATES, "failed", { fail_reason: ENDED_TAP_REASON }, { now: clock }));
+  } catch {
+    // the row is undeliverable either way; the tick marks it missed
+  }
 }
 
 /* ------------------------------------------------------------------------- drafts */
@@ -848,6 +895,17 @@ export async function addRevision(db, draftId, input, options = {}) {
   const revision = canonicalRevisionInput(input, fromOfAccount(account));
   const hash = hashOf(revision, { mode });
 
+  // An edit by the person ends every armed tap of this draft first, keyed by its id, whatever state the
+  // row claims (tap-ledger.js): an edit moves the head, so no earlier tap may deliver. No rollback; if the
+  // edit is then refused while the row still says holding/scheduled, the row is failed (failEndedTap).
+  // Edits that will be refused end no tap: a stale expectHash ("changed"), or a state the person cannot
+  // edit ("frozen"), such as a scheduled draft without cancelSchedule; those leave the row whole. A bot
+  // that fakes head_hash or the state to land in this branch gains nothing: the person's edit is refused
+  // (and a faked head_hash also breaks the seal), and every edit that does move the head revokes below.
+  const willBeRefused = head.headHash !== expectHash
+    || (!EDITABLE_STATES.includes(head.state) && !(head.state === "scheduled" && cancelSchedule));
+  const revokedByEdit = author === "user" && !willBeRefused ? revokeTap(id) : false;
+
   let outcome;
   try {
     outcome = await db.runTransaction((run) => {
@@ -883,7 +941,12 @@ export async function addRevision(db, draftId, input, options = {}) {
     outcome = err.result;
   }
   if (outcome.refused === "missing") throw missing("draft");
-  if (outcome.refused) return outcome;
+  if (outcome.refused) {
+    if (revokedByEdit) await failEndedTap(db, id, clock);
+    return outcome;
+  }
+  // the head moved: no tap sealed over an earlier head may deliver
+  revokeTap(id);
   await notifyRevisionAdded({ draftId: id, rev: outcome.rev, hash: outcome.hash, author });
   return outcome;
 }

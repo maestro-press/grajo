@@ -122,7 +122,7 @@ function scheduleSeal() {
   return {
     due_at: T0 + 3_600_000,
     tap_seal: "seal-1",
-    tap_id: "tap-1",
+    tap_id: "11111111111111111111111111111111",
     tap_action: "schedule",
     attach_digest: "digest-1",
   };

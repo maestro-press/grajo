@@ -43,6 +43,7 @@ import { claimedElsewhereSentence, makeIsClaimedElsewhere } from "../claims.js";
 import { getDraft, listRevisions, transition, ACCOUNT_REMOVED_REASON } from "../drafts/store.js";
 import { preflight } from "../drafts/preflight.js";
 import { newTapId, sealFor } from "../drafts/seal.js";
+import { TapLedgerError, pruneTapLedger, retryRevokes } from "../drafts/tap-ledger.js";
 import { loadKeychainKey } from "../../keychain/key.js";
 import { createNotification } from "../../../shared/notifications.js";
 import { instanceZone } from "../../../shared/schedule-store.js";
@@ -512,13 +513,21 @@ export async function scheduleDraft(db, deps, options = {}) {
     fromAddress: checked.fromAddress,
     tapId,
   }, seed);
-  const moved = await transition(db, row.id, [row.state], "scheduled", {
-    due_at: dueAt,
-    tap_seal: seal,
-    tap_id: tapId,
-    tap_action: "schedule",
-    attach_digest: checked.attachDigest,
-  }, { now, expectHash: hash });
+  let moved;
+  try {
+    moved = await transition(db, row.id, [row.state], "scheduled", {
+      due_at: dueAt,
+      tap_seal: seal,
+      tap_id: tapId,
+      tap_action: "schedule",
+      attach_digest: checked.attachDigest,
+    }, { now, expectHash: hash });
+  } catch (err) {
+    if (err instanceof TapLedgerError && err.code === "TAP_LEDGER") {
+      return { ok: false, code: "not_sendable", reason: "tap_ledger_unavailable" };
+    }
+    throw err;
+  }
   if (!moved) return { ok: false, code: "changed" };
   return { ok: true, dueAt };
 }
@@ -571,6 +580,7 @@ export async function _drainForTests() {
 /** Forget the started deliveries: what a restarted process's tick would see. */
 export function _resetSweepForTests() {
   sweepInFlight.clear();
+  lastLedgerPrune = -Infinity;
 }
 
 /** One bell, created through the injected creator; a creator that throws rings nothing. */
@@ -701,7 +711,12 @@ export async function sweepMailSends(db, deps, options = {}) {
     const created = await ringMissed(d, db, when, zone);
     if (created != null) {
       // Only a bell that really exists is recorded: the missed card state is the primary signal.
-      await transition(db, row.id, ["missed"], "missed", { notified_at: now }, { now });
+      // bookkeeping only (the state does not change), so a direct guarded UPDATE: a transition would end
+      // the armed tap of a Send now the person tapped while the bell rang
+      await db.execute({
+        sql: "UPDATE mail_drafts SET notified_at = ?, updated_at = ? WHERE id = ? AND state = 'missed'",
+        args: [now, now, row.id],
+      });
     }
   }
 
@@ -760,8 +775,19 @@ export async function sweepMailSends(db, deps, options = {}) {
     logCode("prune_failed", err instanceof MailError ? err.code : "unknown");
   }
 
+  // ---- (6) the spent-tap ledger, at most once an hour: entries no seal can deliver any more.
+  if (now - lastLedgerPrune >= LEDGER_PRUNE_INTERVAL_MS || now < lastLedgerPrune) {
+    lastLedgerPrune = now;
+    counts.ledgerPruned = pruneTapLedger({ now, graceMs: GRACE_MS, maxAheadMs: SCHEDULE_MAX_AHEAD_MS });
+  }
+  // revokes that could not remove their entries are retried on every tick (normally none)
+  counts.revokesPending = retryRevokes();
   return counts;
 }
+
+/** How often the sweep prunes the spent-tap ledger, and when it last did (module state). */
+const LEDGER_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+let lastLedgerPrune = -Infinity;
 
 /**
  * The daily prune of old drafts, their revisions, their voice notes and their comments (Q5: ninety

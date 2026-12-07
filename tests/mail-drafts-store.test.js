@@ -107,7 +107,7 @@ function seal(state, overrides = {}) {
   return {
     ...(state === "holding" ? { hold_until: T0 + 10_000 } : { due_at: T0 + 60_000 }),
     tap_seal: "seal-1",
-    tap_id: "tap-1",
+    tap_id: "11111111111111111111111111111111",
     tap_action: state === "holding" ? "send" : "schedule",
     attach_digest: "digest-1",
     ...overrides,
@@ -434,7 +434,7 @@ test("a user edit on a scheduled draft without cancelSchedule is refused and lea
   const head = await draftRow(db, draft.id);
   assert.equal(head.state, "scheduled");
   assert.equal(head.tap_seal, "seal-1");
-  assert.equal(head.tap_id, "tap-1");
+  assert.equal(head.tap_id, "11111111111111111111111111111111");
   assert.equal(head.tap_action, "schedule");
   assert.equal(head.attach_digest, "digest-1");
   assert.equal(head.head_rev, 1);
@@ -618,7 +618,7 @@ test("every transition out of holding or scheduled nulls tap_seal, tap_id, tap_a
       const draft = await sealedDraft(db, from);
       const before = await draftRow(db, draft.id);
       assert.equal(before.tap_seal, "seal-1", `${from} carries a seal`);
-      assert.equal(before.tap_id, "tap-1");
+      assert.equal(before.tap_id, "11111111111111111111111111111111");
       assert.equal(before.tap_action, from === "holding" ? "send" : "schedule");
       assert.equal(before.attach_digest, "digest-1");
 
@@ -639,12 +639,12 @@ test("a move into holding or scheduled is the only one that may write the seal",
   const db = await freshDb();
   const { draft } = await makeDraft(db);
   assert.equal(await transition(db, draft.id, ["draft"], "holding", {
-    hold_until: T0 + 10_000, tap_seal: "seal-2", tap_id: "tap-2", tap_action: "send",
+    hold_until: T0 + 10_000, tap_seal: "seal-2", tap_id: "22222222222222222222222222222222", tap_action: "send",
     attach_digest: "digest-2",
   }, { now: () => T0 }), true);
   const row = await draftRow(db, draft.id);
   assert.equal(row.tap_seal, "seal-2");
-  assert.equal(row.tap_id, "tap-2");
+  assert.equal(row.tap_id, "22222222222222222222222222222222");
   assert.equal(row.tap_action, "send");
   assert.equal(row.attach_digest, "digest-2");
   assert.equal(row.hold_until, T0 + 10_000);
@@ -785,7 +785,7 @@ test("a move between holding and scheduled needs a fresh seal, and a full one re
   let row = await draftRow(db, draft.id);
   assert.equal(row.state, "holding", "the refused move left the state alone");
   assert.equal(row.tap_seal, "seal-1");
-  assert.equal(row.tap_id, "tap-1");
+  assert.equal(row.tap_id, "11111111111111111111111111111111");
   assert.equal(row.tap_action, "send");
   assert.equal(row.attach_digest, "digest-1");
   assert.equal(row.due_at, null);
@@ -793,7 +793,7 @@ test("a move between holding and scheduled needs a fresh seal, and a full one re
 
   // A partial seal (one column missing) and a seal word for the other target are refused too.
   await assert.rejects(() => transition(db, draft.id, ["holding"], "scheduled", {
-    due_at: T0 + 90_000, tap_seal: "seal-2", tap_id: "tap-2", tap_action: "schedule",
+    due_at: T0 + 90_000, tap_seal: "seal-2", tap_id: "22222222222222222222222222222222", tap_action: "schedule",
   }, { now: () => T0 + 100 }), badInput());
   await assert.rejects(() => transition(db, draft.id, ["holding"], "scheduled", seal("scheduled", {
     tap_action: "send",
@@ -805,12 +805,12 @@ test("a move between holding and scheduled needs a fresh seal, and a full one re
 
   // A full new seal replaces every old value in the same UPDATE.
   assert.equal(await transition(db, draft.id, ["holding"], "scheduled", seal("scheduled", {
-    due_at: T0 + 90_000, tap_seal: "seal-2", tap_id: "tap-2", attach_digest: "digest-2",
+    due_at: T0 + 90_000, tap_seal: "seal-2", tap_id: "22222222222222222222222222222222", attach_digest: "digest-2",
   }), { now: () => T0 + 200 }), true);
   row = await draftRow(db, draft.id);
   assert.equal(row.state, "scheduled");
   assert.equal(row.tap_seal, "seal-2");
-  assert.equal(row.tap_id, "tap-2");
+  assert.equal(row.tap_id, "22222222222222222222222222222222");
   assert.equal(row.tap_action, "schedule");
   assert.equal(row.attach_digest, "digest-2");
   assert.equal(row.updated_at, T0 + 200);
@@ -821,12 +821,12 @@ test("a move between holding and scheduled needs a fresh seal, and a full one re
     badInput(),
   );
   assert.equal(await transition(db, draft.id, ["scheduled"], "holding", seal("holding", {
-    hold_until: T0 + 20_000, tap_seal: "seal-3", tap_id: "tap-3", attach_digest: "digest-3",
+    hold_until: T0 + 20_000, tap_seal: "seal-3", tap_id: "33333333333333333333333333333333", attach_digest: "digest-3",
   }), { now: () => T0 + 400 }), true);
   row = await draftRow(db, draft.id);
   assert.equal(row.state, "holding");
   assert.equal(row.tap_seal, "seal-3");
-  assert.equal(row.tap_id, "tap-3");
+  assert.equal(row.tap_id, "33333333333333333333333333333333");
   assert.equal(row.tap_action, "send");
   assert.equal(row.attach_digest, "digest-3");
 });

@@ -213,7 +213,7 @@ async function makeDraft({ account, botId = "draftbot", state = "draft", now = 1
   }, { now: () => now });
   if (state === "scheduled") {
     const ok = await transition(mailDb, draft.id, ["draft"], "scheduled", {
-      due_at: now + 3_600_000, tap_seal: "seal-1", tap_id: "tap-1", tap_action: "schedule", attach_digest: "digest-1",
+      due_at: now + 3_600_000, tap_seal: "seal-1", tap_id: "11111111111111111111111111111111", tap_action: "schedule", attach_digest: "digest-1",
     }, { now: () => now });
     assert.equal(ok, true, "precondition: the draft is scheduled");
     return getDraft(mailDb, draft.id);
