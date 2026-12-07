@@ -432,3 +432,71 @@ test("the block's advisory notes keep their order and none is lost", async () =>
     { message: "custom_state_invalid" },
   ]);
 });
+
+/* -------------------------------- a failed step says WHY: `detail` on the entry the block records */
+
+// Backlog 114: a failed step used to be recorded as the bare code word `exit_nonzero`, so the run's block
+// log said nothing about why. `custom-step.js` keeps the redacted tail of the step's stderr and hands it
+// back as `detail`; this block carries it onto the failure entry (`sourceError.detail`) the executor turns
+// into the run's block-log entry, and nowhere else (never a section, never the document, never a mail
+// body). The stub below is a failing runner: the block's own success harness above cannot express one.
+const STEP_SECRET = "rpt_step_stderr_placeholder_7Hn3VpLk9";
+
+/** The block, run once against a runner that fails and says `stderr`. */
+async function runFailingBlock(stderr) {
+  const fixture = await ensureStep();
+  const ctx = {
+    db: fixture.db,
+    deps: {
+      ...deps(fixture),
+      getSecrets: () => [STEP_SECRET],
+      runStep: async () => ({ ok: false, code: "exit_nonzero", error: "exit_nonzero", stderr }),
+    },
+    report: { id: fixture.reportId },
+    run: { trigger: "schedule" },
+    block: { id: "c1", type: "custom", settings: { step: "fetch" } },
+    blockId: "c1",
+    getState: async () => null,
+    writeStepState: () => {},
+  };
+  return customBlock.run(ctx, { items: [], sections: [] });
+}
+
+test("a failed step's entry carries its redacted stderr tail as detail, and adds nothing to the flow", async () => {
+  const out = await runFailingBlock(
+    `Traceback (most recent call last):\n  File "/bundle/run.py", line 2\nKeyError: '${STEP_SECRET}'\n`,
+  );
+  assert.equal(out.items, undefined, "a failed step adds no items to the flow");
+  assert.equal(out.sections, undefined, "and no document section");
+  assert.equal(out.email, undefined, "and no mail body");
+  assert.equal(out.sourceError.message, "exit_nonzero", "the entry still names the failure code");
+  const detail = out.sourceError.detail;
+  assert.equal(typeof detail, "string");
+  assert.match(detail, /^Traceback \(most recent call last\): File "\/bundle\/run\.py", line 2 KeyError/,
+    "the traceback is one flattened line: " + detail);
+  assert.equal(detail.includes(STEP_SECRET), false, "the credential never reaches the run's log");
+  assert.match(detail, /\[redacted\]/, "it is in the log as the redaction marker");
+  assert.equal(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(detail), false, "no control character survives");
+  assert.equal(detail, detail.replace(/\s+/g, " "), "no run of whitespace survives");
+});
+
+test("the block carries the TAIL of the stderr, at most 600 characters", async () => {
+  const out = await runFailingBlock("y".repeat(5000) + "\n\n  the last words\n");
+  const detail = out.sourceError.detail;
+  assert.equal(detail.length, 600, "the cap is 600 characters: " + detail.length);
+  assert.ok(detail.endsWith("the last words"), "and it is the tail, where the reason is: " + detail.slice(-40));
+  assert.equal(detail.startsWith("y"), true);
+});
+
+test("a failing step that says nothing answers exactly as it always did", async () => {
+  const quiet = await runFailingBlock("");
+  assert.deepEqual(quiet, { sourceError: { message: "exit_nonzero" } }, "no stderr, no detail key");
+  const blank = await runFailingBlock("\n\t \n");
+  assert.deepEqual(blank, { sourceError: { message: "exit_nonzero" } }, "whitespace alone is no detail");
+});
+
+test("a success carries no detail at all", async () => {
+  const out = await runBlock({ flowItems: [], answer: { items: [] } });
+  assert.equal("sourceError" in out, false, "a success has no failure entry");
+  assert.equal(JSON.stringify(out).includes("detail"), false, "and nothing of the sort anywhere in its answer");
+});

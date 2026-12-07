@@ -26,6 +26,16 @@
  * and `NODE_PATH` name read-only mounts above; `PYTHONDONTWRITEBYTECODE=1` keeps the read-only bundle
  * read-only.
  *
+ * STDIO IS PUT BACK IN BLOCKING MODE FOR A PYTHON STEP. The step is started through the in-namespace
+ * Node entry, which hands it fds 0, 1 and 2 BY NUMBER, so the step shares those open file descriptions
+ * with the entry's own stdio — and Node (libuv) has already put `O_NONBLOCK` on its stdio. Python inherits
+ * that: a step whose answer is large (a ~150 KB JSON object) dies with `BlockingIOError: [Errno 11]` on
+ * ONE `sys.stdout.write`, because Python's `BufferedWriter` treats `EAGAIN` as an error and not as "write
+ * less and retry". So a Python step runs under `PYTHON_STDIO_BOOTSTRAP` (`python -c <bootstrap> <entry>`),
+ * which sets the three fds blocking before running the entry exactly as `python <entry>` would. A NODE
+ * step is left on the bare entry: libuv retries a short write on `EAGAIN` itself, so the flag costs it
+ * nothing.
+ *
  * A plan this module will not build is a `StepPlanRefused` with a `code`, never a weaker plan: an env,
  * bundle, work or asset mount that is not the thing it names keeps the step from running at all.
  */
@@ -56,6 +66,47 @@ export const STEP_PROXY_PORT = 39080;
 export const SYSTEM_PYTHON = "/usr/bin/python3";
 export const STEP_PATH = "/usr/local/bin:/usr/bin:/bin";
 export const STEP_LANG = "C.UTF-8";
+
+/**
+ * The `-c` program a Python step is started with, and the reason it exists (see the header): the step is
+ * handed fds 0, 1 and 2 by the Node entry that forwarded them, and Node/libuv left `O_NONBLOCK` on its
+ * own stdio, so a large single write from Python raised `BlockingIOError: [Errno 11]`.
+ *
+ * The program puts the three stdio fds back in blocking mode (an fd that cannot be asked is ignored: it
+ * is not this bootstrap's job to refuse a step over it) and then runs the entry the way `python <entry>`
+ * would — `sys.argv[0]` is the entry path, and the entry's own directory is on `sys.path`, which
+ * `runpy.run_path` does not do by itself for a plain file.
+ *
+ * AND IT DROPS THE CURRENT DIRECTORY `python -c` PUTS ON `sys.path`. `python -c` prepends `''` (the
+ * current directory, resolved at import time) to `sys.path`; `python <entry>` does not. Left in, a module
+ * the step itself wrote into its working directory could shadow a real import — a `json.py` beside the
+ * step would answer `import json` with itself — and a step's own output would decide what its imports
+ * mean. So the program filters `''` (and an explicit current-directory entry) out of `sys.path` BEFORE it
+ * inserts the entry's own directory, which is the one path this bootstrap means to add. `os.getcwd()` is
+ * read inside its own guard: a working directory that is gone (`OSError`) must cost only the `''` filter,
+ * never the step.
+ *
+ * It is one fixed string with no caller input in it, run by the fixed interpreter under every other rule
+ * of this plan (no shell, `PYTHONDONTWRITEBYTECODE=1`, the read-only mounts).
+ */
+export const PYTHON_STDIO_BOOTSTRAP = [
+  "import os, sys, runpy",
+  "for _fd in (0, 1, 2):",
+  "    try:",
+  "        os.set_blocking(_fd, True)",
+  "    except OSError:",
+  "        pass",
+  "_path = sys.argv[1]",
+  "sys.argv = [_path]",
+  "try:",
+  "    _cwd = os.getcwd()",
+  "except OSError:",
+  '    _cwd = ""',
+  'sys.path[:] = [_p for _p in sys.path if _p not in ("", _cwd)]',
+  "sys.path.insert(0, os.path.dirname(_path))",
+  'runpy.run_path(_path, run_name="__main__")',
+  "",
+].join("\n");
 
 /** A step key, a report id and an asset name as this module accepts them on their way into a path. */
 const STEP_KEY_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -305,12 +356,17 @@ export function buildStepPlan(o = {}) {
   /** The interpreter and its own arguments, never a shell. */
   let command;
   let commandArgs;
+  const entryPath = STEP_MOUNTS.bundle + "/" + entry;
   if (language === "python") {
+    // Python gets the fixed `-c` bootstrap first so its stdio is BLOCKING (the entry forwarded fds 0, 1
+    // and 2 from Node, which had put O_NONBLOCK on them), then the entry path as `sys.argv[1]`.
     command = STEP_MOUNTS.env + "/bin/python";
-    commandArgs = [STEP_MOUNTS.bundle + "/" + entry];
+    commandArgs = ["-c", PYTHON_STDIO_BOOTSTRAP, entryPath];
   } else {
+    // A Node step runs the entry on its own: libuv retries a short write on EAGAIN itself, so the
+    // non-blocking flag the entry leaves on the fds costs a node step nothing to keep.
     command = node.real;
-    commandArgs = [STEP_MOUNTS.bundle + "/" + entry];
+    commandArgs = [entryPath];
   }
   const runtimeArgs = Array.isArray(o.runtimeArgs) ? o.runtimeArgs : [];
   for (const arg of runtimeArgs) {

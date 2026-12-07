@@ -7,8 +7,14 @@
  *   - `items` is what the last block left (a source block's items, filtered and sorted by the shape
  *     blocks after it); the run engine counts it for the run's status and the block log.
  *   - `sourceErrors` is one `{source: <block id>, message: <code word>}` per source or custom block that
- *     could not read. The run engine's own rule turns any of them into a failed run; a source error does
- *     not stop the blocks after it, so one unreachable feed still records what the others gave.
+ *     could not read, and `{source, message, detail}` when that block had something to say about why: a
+ *     custom block carries a failed step's own redacted stderr tail as `sourceError.detail`
+ *     (blocks/custom.js), which is recorded here as `detail` so the run's block log says more than
+ *     `exit_nonzero`. Nothing is cut or redacted here — the run engine redacts and caps it into
+ *     `block_log_json`, and a block that says nothing leaves the entry with the exact shape it always
+ *     had. The run engine's own rule turns any source error into a failed run, from the source and the
+ *     message only: a `detail` never reaches the run's one-line error text. A source error does not stop
+ *     the blocks after it, so one unreachable feed still records what the others gave.
  *   - `warnings` is the same shape for a shape block that failed. A shape block only arranges data the
  *     sources already produced, so its failure is recorded and the run goes on. A block may also answer
  *     an advisory `warnings: [{message}]` list beside its own section (the chart block's
@@ -563,8 +569,15 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
         source: blockId,
         message: message(output.sourceError.message || output.sourceError.code || "block_failed"),
       };
-      if (entry.kind === "shape" || entry.kind === "present") warnings.push(failure);
-      else sourceErrors.push(failure);
+      if (entry.kind === "shape" || entry.kind === "present") {
+        warnings.push(failure);
+      } else {
+        // A block that says WHY keeps it beside the code word: a custom block answers the redacted tail
+        // of a failed step's stderr as `detail` (see the header). The run engine redacts and caps it into
+        // the block log; a block that carries no `detail` answers exactly the entry shape it always did.
+        if (typeof output.sourceError.detail === "string") failure.detail = output.sourceError.detail;
+        sourceErrors.push(failure);
+      }
       continue;
     }
 

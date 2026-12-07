@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-import { buildStepPlan, StepPlanRefused, STEP_MOUNTS, STEP_NETNS_ENTRY, SYSTEM_PYTHON } from "../scripts/report-steps/plan.mjs";
+import { buildStepPlan, PYTHON_STDIO_BOOTSTRAP, StepPlanRefused, STEP_MOUNTS, STEP_NETNS_ENTRY, SYSTEM_PYTHON } from "../scripts/report-steps/plan.mjs";
 import { addressSpaceBytes, addressSpacePrefix, BYTES_PER_MB } from "../scripts/report-steps/runner.mjs";
 import { buildWarmupPlan, warmupStepsFor, WARMUP_HOSTS } from "../scripts/report-steps/warmup.mjs";
 import {
@@ -227,8 +227,12 @@ test("a command prefix runs before the interpreter, inside the wall", () => {
   const { args } = planOf(f, { commandPrefix: prefix });
   const sep = args.indexOf("--fds") + 2; // the "--" the entry's command follows
   assert.equal(args[sep], "--");
+  // A python step runs `python -c <bootstrap> <entry>`: the bootstrap puts the stdio fds back in blocking
+  // mode (backlog 114 — a 150 KB answer raised BlockingIOError on a non-blocking fd), and the cap is still
+  // on the step's own command, after the prlimit prefix.
   assert.deepEqual(args.slice(sep + 1), [
-    "/usr/bin/prlimit", "--as=" + memoryMb * 1048576, "--", "/env/bin/python", "/bundle/run.py",
+    "/usr/bin/prlimit", "--as=" + memoryMb * 1048576, "--", "/env/bin/python",
+    "-c", PYTHON_STDIO_BOOTSTRAP, "/bundle/run.py",
   ]);
   // The wall's own processes are never under the step's cap: the prefix is inside the entry's command.
   assert.equal(args[0] !== "/usr/bin/prlimit", true);

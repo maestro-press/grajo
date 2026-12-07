@@ -7,9 +7,14 @@
  *     `email` (when present) is carried as the run's own mail BODY, narrowed to `{html, text}` (see
  *     A STEP'S SECTIONS, AND ITS `email`). Output items must be an array of plain objects, capped so one
  *     step cannot make a run the size of a database.
- *   - `{ok: false, code, error}`: a source error carrying the step's own `error` text. That text is
- *     already redacted by custom-step.js, and for `step_waiting` it is the one sentence the owner reads.
- *     This block does not throw for it: a throw would replace the sentence with a code word.
+ *   - `{ok: false, code, error, detail?}`: a source error carrying the step's own `error` text. That text
+ *     is already redacted by custom-step.js, and for `step_waiting` it is the one sentence the owner reads.
+ *     This block does not throw for it: a throw would replace the sentence with a code word. When the
+ *     runner had anything to say, `detail` is the REDACTED and flattened TAIL of the step's stderr
+ *     (custom-step.js keeps at most 600 characters, its own `STEP_STDERR_TAIL_CHARS`), and it is carried
+ *     onto the entry this block records (`sourceError.detail`) so the run's block log says why the step
+ *     failed instead of only `exit_nonzero`. It goes to the LOG and nowhere else: never into a section,
+ *     never into the document, never into a mail body.
  *
  * A STEP'S SECTIONS, AND ITS `email` (M10, security): a custom step is bot-approved code, so whatever it
  * answers with is untrusted text, and this block is the one place it becomes a document section:
@@ -115,6 +120,12 @@ export const MAX_EMAIL_TEXT_BYTES = 64 * 1024;
 /** The item field a mark's `key` is matched against when the block's settings name none. */
 export const DEFAULT_MARKS_KEY_FIELD = "URL";
 
+/** How much of a failed step's stderr tail this block carries on (custom-step.js keeps 600). */
+export const MAX_STEP_DETAIL_CHARS = 600;
+
+/** Every control character: a log line never carries one, whatever a runner answered with. */
+const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+
 /** How long the block's `marksKeyField` setting may be, in characters. */
 export const MAX_MARKS_KEY_FIELD = 200;
 
@@ -128,6 +139,26 @@ export const MARK_SHAPES = Object.freeze(["new", "cut", "removed", "other"]);
 
 function isPlainObject(value) {
   return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * A failed step's `detail` as the block log may carry it: the tail of the answer's detail, control
+ * characters turned into spaces and whitespace collapsed, never longer than `MAX_STEP_DETAIL_CHARS`.
+ * custom-step.js already does this; it is done ONCE MORE here because this block is the last place the
+ * value passes before it is recorded, and a runner seam in a test can answer anything at all.
+ *
+ * @param {*} value the answer's `detail`
+ * @returns {string|null} one line, or null when there is nothing to carry
+ */
+function stepDetailOf(value) {
+  if (typeof value !== "string" || value === "") return null;
+  const text = value
+    .replace(CONTROL_CHARS_ALL, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(-MAX_STEP_DETAIL_CHARS)
+    .trim();
+  return text || null;
 }
 
 function fail(code) {
@@ -316,7 +347,11 @@ async function run(ctx, input) {
     const message = typeof answer?.error === "string" && answer.error
       ? answer.error
       : (typeof answer?.code === "string" && answer.code ? answer.code : "custom_step_failed");
-    return { sourceError: { message } };
+    // The reason the step failed, when the runner had one: carried onto the entry recorded for this block
+    // (the run's block log) as `detail`, and NOWHERE else — a source error is a log line, not a document
+    // section and not a mail body. A step that says nothing answers exactly as it always did.
+    const detail = stepDetailOf(answer?.detail);
+    return detail ? { sourceError: { message, detail } } : { sourceError: { message } };
   }
   const output = isPlainObject(answer.output) ? answer.output : {};
   const carried = Array.isArray(input?.items) ? input.items : [];

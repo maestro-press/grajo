@@ -690,3 +690,79 @@ test("the runner itself reads only lookup and local unless a test harness sets t
   assert.equal(second.ok, true, JSON.stringify(second));
   assert.equal(typeof harness[0]._connectOverride, "function", "a test harness keeps its seam");
 });
+
+/* ------------------------------- a failed step says WHY: the stderr tail, redacted, as `detail` */
+
+// Backlog 114: a failed step answered only a code word, so a run logged `exit_nonzero` with no reason.
+// The runner already keeps a redacted stderr tail (its `STDERR_MAX_BYTES`); this module keeps the LAST
+// 600 characters of it as `detail`, redacted AGAIN with the same `redact`, with control characters turned
+// into spaces and whitespace collapsed, and a SUCCESS never carries one.
+const STEP_SECRET = "rpt_step_stderr_placeholder_7Hn3VpLk9";
+
+/** One run of the real `runCustomStepForReport`, with the runner stubbed to answer `answer`. */
+async function answerRuns({ answer } = {}) {
+  const db = await freshDb();
+  const { reportId, runDeps } = await approvedFixture(db);
+  const runs = [];
+  runDeps.runStep = async (args) => { runs.push(args); return answer; };
+  const seam = { ...runDeps, getSecrets: () => [STEP_SECRET] };
+  const result = await runCustomStepForReport(db, seam, {
+    report: { id: reportId }, stepKey: "fetch", trigger: "manual",
+  });
+  return { result, runs };
+}
+
+test("a failed step carries the redacted tail of its stderr as detail", async () => {
+  const { result } = await answerRuns({
+    answer: {
+      ok: false,
+      code: "exit_nonzero",
+      error: "exit_nonzero",
+      stderr: `Traceback (most recent call last):\n  File "/bundle/run.py", line 3\nValueError: bad data ${STEP_SECRET}\n`,
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "exit_nonzero", "the code word is still the code word");
+  assert.equal(result.error, "exit_nonzero");
+  assert.equal(typeof result.detail, "string", "and the reason rides beside it: " + JSON.stringify(result));
+  const detail = result.detail;
+  assert.match(detail, /^Traceback \(most recent call last\): File "\/bundle\/run\.py", line 3 ValueError/);
+  assert.equal(detail.includes(STEP_SECRET), false, "the credential never reaches the run's log");
+  assert.match(detail, /\[redacted\]/, "it is recorded as the redaction marker instead");
+  assert.equal(JSON.stringify(result).includes(STEP_SECRET), false, "nowhere in the answer at all");
+  assert.equal(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(detail), false,
+    "no control character survives into the log: an escape sequence cannot ride in on a stack trace");
+  assert.equal(detail, detail.replace(/\s+/g, " ").trim(), "runs of whitespace are one space, nothing padded");
+  assert.ok(detail.length <= 600, String(detail.length));
+});
+
+test("the detail is the TAIL of the stderr: the last 600 characters", async () => {
+  const { result } = await answerRuns({
+    answer: {
+      ok: false, code: "exit_nonzero", error: "exit_nonzero",
+      stderr: "x".repeat(5000) + "\n\n  the reason is at the end\n",
+    },
+  });
+  assert.equal(result.detail.length, 600, "cut to the cap, not past it: " + result.detail.length);
+  assert.ok(result.detail.endsWith("the reason is at the end"), "and the END is what is kept");
+  assert.equal(result.detail.includes("  "), false, "collapsed, so no run of spaces");
+});
+
+test("a failure with no stderr, or only whitespace, carries no detail at all", async () => {
+  for (const stderr of [undefined, null, "", "\n\t \n", 42]) {
+    const { result } = await answerRuns({
+      answer: { ok: false, code: "exit_nonzero", error: "exit_nonzero", stderr },
+    });
+    assert.deepEqual(result, { ok: false, code: "exit_nonzero", error: "exit_nonzero" },
+      "stderr=" + JSON.stringify(stderr) + " adds no detail key");
+  }
+});
+
+test("a success never carries a detail, and no stderr either", async () => {
+  const { result } = await answerRuns({
+    answer: { ok: true, output: { items: [{ title: "one" }] }, stderr: "chatter " + STEP_SECRET },
+  });
+  assert.deepEqual(result, { ok: true, output: { items: [{ title: "one" }] } });
+  assert.equal("detail" in result, false);
+  assert.equal(JSON.stringify(result).includes(STEP_SECRET), false);
+});

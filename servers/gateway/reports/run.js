@@ -30,7 +30,10 @@
  *
  * Every reason text and the block log pass through `redactSecrets` with this instance's secret values
  * (`deps.getSecrets`, the same reader the approvals module uses) and are capped: a source that echoes a
- * credential into an error message cannot put it in the database.
+ * credential into an error message cannot put it in the database. A source error's entry may also carry a
+ * `detail` — a custom block's failed step's redacted stderr tail — which is redacted and capped on its own
+ * (`DETAIL_MAX`) and dropped when nothing of it is left, so an entry that never had one keeps its shape.
+ * The run's one-line `errorText` is built from the source and the message only, never the detail.
  *
  * STATE IS THE RECIPE'S MEMORY, AND A RUN WRITES IT LAST: a block that dedupes across runs
  * (`dedupe_seen`, `diff_last`) buffers a `report_state` value as it works; this module applies those
@@ -112,6 +115,9 @@ const TEXT_MAX = 2000;
 
 /** How long one source error's message may be before the block log would be a wall of text. */
 const MESSAGE_MAX = 300;
+
+/** How long a failed step's `detail` (the redacted tail of its stderr) may be in the block log. */
+const DETAIL_MAX = 600;
 
 const RUN_COLUMNS = `id, report_id, "trigger", requested_by, scheduled_for, late, started_at, ended_at,
   status, recipe_rev, artifact_version, block_log_json, error_text, gateway_run_id, created_at`;
@@ -616,10 +622,20 @@ async function runClaimed(db, d, runId, processRunId, expected) {
     if (status === "ok") {
       const items = Array.isArray(result?.items) ? result.items : [];
       const sourceErrors = (Array.isArray(result?.sourceErrors) ? result.sourceErrors : [])
-        .map((entry) => ({
-          source: redactedText(entry?.source, secrets, MESSAGE_MAX),
-          message: redactedText(entry?.message, secrets, MESSAGE_MAX),
-        }))
+        .map((entry) => {
+          const mapped = {
+            source: redactedText(entry?.source, secrets, MESSAGE_MAX),
+            message: redactedText(entry?.message, secrets, MESSAGE_MAX),
+          };
+          // A failed step's own reason (the redacted stderr tail a custom block carries): recorded beside
+          // the code word, capped on its own, and left out entirely when nothing of it survives. The
+          // error text below never reads it, and an entry that carries none keeps its exact shape.
+          const detail = typeof entry?.detail === "string"
+            ? redactedText(entry.detail, secrets, DETAIL_MAX)
+            : "";
+          if (detail) mapped.detail = detail;
+          return mapped;
+        })
         .filter((entry) => entry.source || entry.message);
       // A block's own advisory note (`chart_rows_dropped`, a model block's `ai_fallback`) is recorded
       // beside the source errors and never as one: an advisory note fails no run. The key is absent on a
@@ -862,13 +878,28 @@ async function answerFor(db, runId) {
 }
 
 /**
- * The block log as JSON text: every string already redacted, the source-error list trimmed from the end
- * until the text fits, so the result is always valid JSON (a truncated JSON body would be worse than a
- * shorter list).
+ * The block log as JSON text: every string already redacted, and the log shortened until it fits, so the
+ * result is always valid JSON (a truncated JSON body would be worse than a shorter log).
+ *
+ * A failed step's `detail` goes FIRST: it is the longest thing an entry can carry and the least essential
+ * (the source and the code word are what say which block failed and why in one word), so dropping details
+ * keeps more entries — including the ones that failed. Whole source errors are dropped from the END only
+ * when the log is still over the cap with no detail left to drop.
  */
 function cappedBlockLog(blockLog, secrets) {
   let current = blockLog;
   let json = redactSecrets(JSON.stringify(current), secrets);
+  while (json.length > TEXT_MAX && current.sourceErrors.some((entry) => entry.detail)) {
+    current = {
+      ...current,
+      sourceErrors: current.sourceErrors.map((entry) => {
+        if (!entry.detail) return entry;
+        const { detail: _dropped, ...rest } = entry;
+        return rest;
+      }),
+    };
+    json = redactSecrets(JSON.stringify(current), secrets);
+  }
   while (json.length > TEXT_MAX && current.sourceErrors.length) {
     current = { ...current, sourceErrors: current.sourceErrors.slice(0, -1) };
     json = redactSecrets(JSON.stringify(current), secrets);

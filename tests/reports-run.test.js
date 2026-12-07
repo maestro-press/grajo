@@ -935,3 +935,110 @@ test("run.js imports neither the delivery module, the reports door, nor anything
     new URL("../servers/gateway/reports/run-requests.js", import.meta.url), "utf8");
   assert.doesNotMatch(requests, /from\s+["'][^"']*run\.js["']/);
 });
+
+/* ------------------------------------- a failed step's own reason, in the block log (backlog 114) */
+
+// A custom block answers a failed step's redacted stderr tail as `sourceError.detail` (blocks/custom.js),
+// and the recipe executor carries it onto the entry it records (blocks/run-recipe.js). These pin what the
+// RUN ENGINE does with it: stored in the block log, redacted and capped again, never in the run's own
+// one-line error text, absent when there is nothing to say, and never past the log's size cap.
+
+test("a source error's detail is stored in the block log, redacted, and never in the error text", async () => {
+  const { db, report, deps } = await liveReport();
+  const SECRET = "swordfish-value";
+  const runId = await queueRun(db, report.id);
+  const out = await runWithExpected(db, runDeps({
+    approvals: deps,
+    getSecrets: () => [SECRET],
+    runBlocks: async () => ({
+      items: [],
+      sourceErrors: [{
+        source: "fetch",
+        message: "exit_nonzero",
+        detail: `Traceback (most recent call last): File "/bundle/run.py", line 3 ValueError: bad ${SECRET}`,
+      }],
+    }),
+  }), runId);
+  assert.deepEqual(out, { status: "failed", artifactVersion: null });
+
+  const row = await getRun(db, runId);
+  const [entry] = row.blockLog.sourceErrors;
+  assert.equal(entry.source, "fetch");
+  assert.equal(entry.message, "exit_nonzero");
+  assert.equal(typeof entry.detail, "string", JSON.stringify(row.blockLog));
+  assert.match(entry.detail, /^Traceback \(most recent call last\)/);
+  assert.equal(entry.detail.includes(SECRET), false, "the credential is redacted on the way in");
+  assert.match(entry.detail, /\[redacted\]/);
+  assert.equal(row.errorText, "Couldn't reach fetch.", "the one-line text is the source, not the reason");
+  assert.equal(row.errorText.includes("Traceback"), false, "no detail in the run's sentence either");
+});
+
+test("an entry with no detail — or one with nothing in it — carries no detail key at all", async () => {
+  const { db, report, deps } = await liveReport();
+  const runId = await queueRun(db, report.id);
+  await runWithExpected(db, runDeps({
+    approvals: deps,
+    runBlocks: async () => ({
+      items: [],
+      sourceErrors: [
+        { source: "Mail", message: "connection refused" },
+        { source: "RSS feed", message: "404", detail: "" },
+        { source: "FTP", message: "500", detail: 42 },
+      ],
+    }),
+  }), runId);
+  const row = await getRun(db, runId);
+  assert.deepEqual(row.blockLog.sourceErrors, [
+    { source: "Mail", message: "connection refused" },
+    { source: "RSS feed", message: "404" },
+    { source: "FTP", message: "500" },
+  ]);
+  for (const entry of row.blockLog.sourceErrors) assert.equal("detail" in entry, false);
+});
+
+test("the block log still fits its cap with long details, and details go before entries do", async () => {
+  const { db, report, deps } = await liveReport();
+  const readLog = async (id) => {
+    const { rows } = await db.execute({
+      sql: "SELECT block_log_json FROM report_runs WHERE id = ?",
+      args: [id],
+    });
+    const text = rows[0].block_log_json;
+    assert.ok(text.length <= 2000, `the cap held (${text.length})`);
+    return JSON.parse(text);
+  };
+
+  // Six entries whose details alone are far over the cap: the details go, every failing block stays named.
+  const withDetails = await queueRun(db, report.id);
+  await runWithExpected(db, runDeps({
+    approvals: deps,
+    runBlocks: async () => ({
+      items: [],
+      sourceErrors: Array.from({ length: 6 }, (_v, i) => ({
+        source: `source${i}`, message: "exit_nonzero", detail: `${"e".repeat(600)} ended at ${i}`,
+      })),
+    }),
+  }), withDetails);
+  const trimmed = await readLog(withDetails);
+  assert.equal(trimmed.sourceErrors.length, 6, "the details went, not the entries");
+  assert.deepEqual(trimmed.sourceErrors.map((entry) => entry.source),
+    ["source0", "source1", "source2", "source3", "source4", "source5"]);
+  assert.ok(trimmed.sourceErrors.every((entry) => !("detail" in entry)), "every detail is gone");
+
+  // Over the cap even with no detail left: entries go, from the END, and the text is still valid JSON.
+  const crowded = await queueRun(db, report.id);
+  await runWithExpected(db, runDeps({
+    approvals: deps,
+    runBlocks: async () => ({
+      items: [],
+      sourceErrors: Array.from({ length: 80 }, (_v, i) => ({
+        source: `source${i}`, message: "exit_nonzero", detail: "x".repeat(600),
+      })),
+    }),
+  }), crowded);
+  const shortened = await readLog(crowded);
+  assert.ok(shortened.sourceErrors.length > 0 && shortened.sourceErrors.length < 80,
+    `the list was trimmed (${shortened.sourceErrors.length})`);
+  assert.equal(shortened.sourceErrors[0].source, "source0", "the first failures are the ones kept");
+  assert.ok(shortened.sourceErrors.every((entry) => !("detail" in entry)));
+});

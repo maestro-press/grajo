@@ -1235,3 +1235,52 @@ test("sourcesHash ignores a filter change and moves on a custom settings change"
   });
   assert.notEqual(customEdit.sourcesHash, base.sourcesHash, "a custom block's settings need the owner's tap");
 });
+
+/* ----------------------- a failed step's own reason reaches the stored block log (backlog 114) */
+
+// The whole path: custom-step.js keeps a failed step's redacted stderr tail, blocks/custom.js carries it
+// as `sourceError.detail`, blocks/run-recipe.js records it on the entry, and run.js redacts and caps it
+// into `report_runs.block_log_json`. The run's one-line `error_text` is built from the source and the
+// message only, so the reason never becomes the run's sentence.
+const RUN_DETAIL_SECRET = "rpt_run_stderr_placeholder_4Bq8Ws2Z";
+
+test("a failed custom step's stderr tail is stored as the block log's detail, not in the error text", async () => {
+  const { db, report, deps } = await liveReport();
+  const runId = await queueRun(db, report.id);
+  const out = await runWithExpected(db, runDeps({
+    approvals: deps,
+    getSecrets: () => [RUN_DETAIL_SECRET],
+    runStep: async () => ({
+      ok: false,
+      code: "exit_nonzero",
+      error: "exit_nonzero",
+      stderr: `Traceback (most recent call last):\n  File "/bundle/run.py", line 3\n`
+        + `ValueError: bad data ${RUN_DETAIL_SECRET}\n`,
+    }),
+  }), runId);
+  assert.deepEqual(out, { status: "failed", artifactVersion: null });
+
+  const row = await getRun(db, runId);
+  const [entry] = row.blockLog.sourceErrors;
+  assert.equal(entry.source, "fetch");
+  assert.equal(entry.message, "exit_nonzero", "the code word is still the code word");
+  assert.equal(typeof entry.detail, "string", JSON.stringify(row.blockLog));
+  assert.match(entry.detail, /ValueError: bad data/);
+  assert.equal(entry.detail.includes(RUN_DETAIL_SECRET), false, "no credential in the stored log");
+  assert.match(entry.detail, /\[redacted\]/);
+  assert.ok(entry.detail.length <= 600, String(entry.detail.length));
+  assert.equal(row.errorText, "Couldn't reach fetch.", "the reason is the log's, not the run's sentence");
+  assert.equal(row.errorText.includes("ValueError"), false);
+});
+
+test("a failed custom step that says nothing stores an entry with no detail key", async () => {
+  const { db, report, deps } = await liveReport();
+  const runId = await queueRun(db, report.id);
+  await runWithExpected(db, runDeps({
+    approvals: deps,
+    runStep: async () => ({ ok: false, code: "exit_nonzero", error: "exit_nonzero" }),
+  }), runId);
+  const row = await getRun(db, runId);
+  assert.deepEqual(row.blockLog.sourceErrors, [{ source: "fetch", message: "exit_nonzero" }]);
+  assert.equal("detail" in row.blockLog.sourceErrors[0], false);
+});

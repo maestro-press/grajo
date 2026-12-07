@@ -42,6 +42,15 @@
  *
  * Every error text this module returns passes through `redactSecrets` with this instance's secret
  * values, and no branch of it ever answers with a message from a child process.
+ *
+ * THE ONE THING A FAILED STEP MAY SAY ABOUT ITSELF (`detail`): a failed run used to be a bare code word
+ * (`exit_nonzero`), which told an owner nothing about why. The runner already keeps a redacted stderr
+ * tail (`STDERR_MAX_BYTES`), so a failure answer carries the LAST `STEP_STDERR_TAIL_CHARS` (600)
+ * characters of it as `detail`, redacted AGAIN here with the same `redact`, with every control character
+ * turned into a space and runs of whitespace collapsed to one: a stack trace becomes one readable line
+ * that cannot carry an escape sequence into a log. `detail` is for the run's block log only (the custom
+ * block carries it onto the entry it records); it is never a document section and never a mail body, and
+ * a SUCCESS never carries one at all.
  */
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir as osTmpdir } from "node:os";
@@ -65,6 +74,33 @@ import { NO_WALL_CODE, NO_WALL_TEXT, runCustomStep } from "../../../scripts/repo
 
 /** The sentence an owner reads while a step's newest revision is not approved (the plan's words). */
 export const stepWaitingText = (stepKey) => `Step ${stepKey} is waiting for your OK`;
+
+/** How much of a failed step's stderr tail the run's block log keeps. */
+export const STEP_STDERR_TAIL_CHARS = 600;
+
+/** Every control character: C0, DEL, C1 and the two separators that break a log line. */
+const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
+
+/**
+ * A step's stderr as a block log may carry it: redacted again with this module's `redact`, every control
+ * character turned into a space, whitespace collapsed to single spaces, and only the LAST
+ * `STEP_STDERR_TAIL_CHARS` characters kept (the tail is where the reason is; the head is usually the
+ * step's own chatter). A value that is not a string, or that is only whitespace, is no detail at all.
+ *
+ * @param {*} value the runner's already-redacted `stderr`
+ * @param {(text: string) => string} [redact] this module's redactor for the values in play
+ * @returns {string} one line, at most `STEP_STDERR_TAIL_CHARS` characters, or `""`
+ */
+export function stderrTailOf(value, redact) {
+  if (typeof value !== "string" || value === "") return "";
+  const scrubbed = typeof redact === "function" ? String(redact(value)) : value;
+  return scrubbed
+    .replace(CONTROL_CHARS_ALL, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(-STEP_STDERR_TAIL_CHARS)
+    .trim();
+}
 
 /** A file path inside a bundle: relative, POSIX, no `..`, no leading `/`, no control character. */
 const CONTROL_CHARS = /[\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029]/;
@@ -205,7 +241,10 @@ function executorClaimOf(claimToken, claimExtraStep) {
  * @param {{report: object, stepKey: string, input?: any, params?: any, trigger?: string, state?: any,
  *   claimToken?: symbol|object, claimExtraStep?: function}} run `claimToken` counts only as
  *   `CLAIMED_BY_EXECUTOR`, and only together with `claimExtraStep`
- * @returns {Promise<{ok: true, output: object}|{ok: false, code: string, error: string}>}
+ * @returns {Promise<{ok: true, output: object}|
+ *   {ok: false, code: string, error: string, detail?: string}>} `detail` is the kept, redacted stderr
+ *   tail of a FAILED step: one flattened line of at most `STEP_STDERR_TAIL_CHARS` characters, for the
+ *   run's block log and never for a document, a mail body or a success answer
  */
 export async function runCustomStepForReport(db, deps = {}, {
   report, stepKey, input, params, trigger, claimToken, claimExtraStep, state,
@@ -340,7 +379,13 @@ export async function runCustomStepForReport(db, deps = {}, {
         await notifyNoWallOnce(db, seam, reportId, day, now);
         return { ok: false, code: NO_WALL_CODE, error: NO_WALL_TEXT };
       }
-      return { ok: false, code, error: redact(code) };
+      const failure = { ok: false, code, error: redact(code) };
+      // Why it failed: the runner's already-redacted stderr, redacted AGAIN here, cut to its tail and
+      // flattened to one line. The custom block carries it onto the run's block-log entry; a success
+      // answer never carries one (the branch above returns `{ok: true, output}` and nothing else).
+      const detail = stderrTailOf(result && result.stderr, redact);
+      if (detail) failure.detail = detail;
+      return failure;
     }
     return { ok: true, output: result.output };
   } catch (err) {
