@@ -116,7 +116,8 @@ test("discoverMigrations sorts it right after the bot-def-mac migration", () => 
   const at = found.indexOf("0042-reports-pickup.mjs");
   assert.ok(at > 0, `0042 is discovered; found ${JSON.stringify(found.slice(-3))}`);
   assert.equal(found[at - 1], "0041-bot-def-mac.mjs", "0042 sorts immediately after 0041");
-  assert.equal(found[at + 1], undefined, "0042 is the newest migration");
+  // Later migrations may follow (lanes number them independently), but none may sort before 0042.
+  assert.ok(found.slice(at + 1).every((n) => n > "0042-reports-pickup.mjs"), "everything after 0042 is newer");
 });
 
 test("on an empty DB the migration creates the table and its index", () => {

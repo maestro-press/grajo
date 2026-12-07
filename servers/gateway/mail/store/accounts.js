@@ -461,6 +461,13 @@ export async function deleteAccount(db, id) {
     run({ sql: "DELETE FROM mail_folders WHERE account_id = ?", args: [id] });
     run({ sql: "DELETE FROM mail_image_allow WHERE account_id = ?", args: [id] });
     run({ sql: "DELETE FROM mail_sync_state WHERE account_id = ?", args: [id] });
+    // The bot mail watch's rows (#61) name this account's correspondents. A store that predates
+    // 0044-mail-bot-watch has no such tables, and that must not stop a removal.
+    const watchTables = run({
+      sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('mail_bot_inbound', 'mail_bot_watch_cursor')",
+      args: [],
+    }).rows.map((r) => r.name);
+    for (const table of watchTables) run({ sql: `DELETE FROM ${table} WHERE account_id = ?`, args: [id] });
     run({ sql: "DELETE FROM mail_accounts WHERE id = ?", args: [id] });
     return { messages };
   });

@@ -12,7 +12,7 @@ import {
   SERVICE_CONNECTIONS_DDL, CHAT_PROJECT_COLUMN, KEYCHAIN_CONNECTION_COLUMN, KEYCHAIN_SERVICE_INDEX_DDL,
 } from "../servers/shared/project-services-schema.js";
 import { SATELLITE_DDL } from "../servers/shared/satellite-schema.js";
-import { MAIL_DDL, MAIL_ACCOUNT_SEND_COLUMNS, MAIL_DRAFTS_DDL } from "../servers/shared/mail-schema.js";
+import { MAIL_DDL, MAIL_ACCOUNT_SEND_COLUMNS, MAIL_DRAFTS_DDL, MAIL_BOT_WATCH_DDL } from "../servers/shared/mail-schema.js";
 import {
   REPORTS_DDL, REPORTS_RUNS_DDL, REPORTS_VERSIONS_DDL, REPORTS_SEND_DDL, REPORTS_STEPS_DDL,
   REPORTS_LINKS_DDL, REPORTS_COMMENT_WINDOW_COLUMN, REPORTS_PICKUP_DDL,
@@ -3117,6 +3117,11 @@ await initTable("voice_handoffs table", `
 // servers/shared/mail-schema.js, which scripts/migrations/0027-mail-store.mjs also runs — one shape,
 // two rails; additive, no SCHEMA_GENERATION bump.
 await initTable("mail tables", MAIL_DDL);
+
+// mail bot watch tables (#61 PR 1): the watch's per-gateway cursor and its inbound work list
+// (servers/gateway/mail/bot-watch/watch.js). LOCAL ONLY. Same DDL as MAIL_BOT_WATCH_DDL, which
+// scripts/migrations/0044-mail-bot-watch.mjs also runs; additive, no SCHEMA_GENERATION bump.
+await initTable("mail bot watch tables", MAIL_BOT_WATCH_DDL);
 
 // mail_accounts' send columns (plan 3 A3): display_name (the name on From), aliases_json (the
 // account's other addresses, for reply-all) and sent_copy ('provider' | 'append'). ADD COLUMN only,

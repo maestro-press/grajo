@@ -242,6 +242,7 @@ export const LOCAL_ONLY_TABLES = Object.freeze([
   "mail_accounts", "mail_folders", "mail_threads", "mail_messages", "mail_messages_fts",
   "mail_sync_state", "mail_image_allow",
   "mail_drafts", "mail_draft_revisions", "mail_draft_comments", "mail_draft_voice",
+  "mail_bot_watch_cursor", "mail_bot_inbound",
   "reports", "report_recipe_revisions", "report_state", "report_usage", "report_approvals_audit",
   "report_runs", "report_run_requests", "report_versions",
   "report_recipients", "report_sends", "report_link_tokens", "report_recipient_comments",

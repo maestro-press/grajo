@@ -67,7 +67,8 @@ import { createMailCredentials, createRotationWriter } from "../mail/credentials
 import { createTokenProviderRegistry } from "../mail/oauth/registry.js";
 import { registerOauthWatchHook } from "../mail/oauth/watch.js";
 import { ACCOUNT_REMOVED_REASON, transition } from "../mail/drafts/store.js";
-import { mailEnabled } from "../mail/flag.js";
+import { botWatchEnabled, mailEnabled } from "../mail/flag.js";
+import { registerBotWatchHook } from "../mail/bot-watch/watch.js";
 import { MailError, toMailError } from "../mail/errors.js";
 import { onAccountDeleting } from "../mail/store/accounts.js";
 import { createMailSupervisor, shouldRunMailSync } from "../mail/sync/supervisor.js";
@@ -106,6 +107,13 @@ let currentMailSendHook = null;
  */
 let currentOauthWatchHook = null;
 
+/**
+ * The bot mail watch's scheduler hook (#61 PR 1), or null. Registered only when botWatchEnabled(env)
+ * (CROW_MAIL=1 and CROW_MAIL_BOT_WATCH=1, from the environment, never from crow.db). It records inbound
+ * mail for bots' mail gateways and sends nothing.
+ */
+let currentBotWatchHook = null;
+
 /** Take back the scheduler hook this module registered, if any. Idempotent, and never a reason to fail. */
 function stopMailSendHook() {
   const hook = currentMailSendHook;
@@ -122,6 +130,18 @@ function stopMailSendHook() {
 function stopOauthWatchHook() {
   const hook = currentOauthWatchHook;
   currentOauthWatchHook = null;
+  if (hook == null) return;
+  try {
+    hook.unregister();
+  } catch {
+    // As above.
+  }
+}
+
+/** Take back the bot mail watch's hook, if any. Idempotent. */
+function stopBotWatchHook() {
+  const hook = currentBotWatchHook;
+  currentBotWatchHook = null;
   if (hook == null) return;
   try {
     hook.unregister();
@@ -624,6 +644,16 @@ async function beginStart(options) {
           say({ event: "hook_failed", code: toMailError(err).code });
         }
       }
+      // The bot mail watch (#61 PR 1): off unless the environment also says CROW_MAIL_BOT_WATCH=1.
+      if (botWatchEnabled(env)) {
+        if (currentBotWatchHook == null) {
+          try {
+            currentBotWatchHook = registerBotWatchHook(db, { env });
+          } catch (err) {
+            say({ event: "hook_failed", code: toMailError(err).code });
+          }
+        }
+      }
     }
 
     say({ event: "started" });
@@ -637,6 +667,7 @@ async function beginStart(options) {
       // The hook first: no tick may reach a supervisor this stop is taking away, or a db it closes.
       stopMailSendHook();
       stopOauthWatchHook();
+      stopBotWatchHook();
       stopAccountRemovalHook();
       try {
         if (typeof supervisor.stop === "function") await supervisor.stop();
@@ -684,6 +715,7 @@ export async function stopMailSync() {
     // Nothing was started, so nothing may still point at a supervisor or a hook.
     stopMailSendHook();
     stopOauthWatchHook();
+    stopBotWatchHook();
     stopAccountRemovalHook();
     setMailSendSupervisor(null);
     return false;

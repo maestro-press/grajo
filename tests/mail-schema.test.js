@@ -11,8 +11,9 @@ import Database from "better-sqlite3";
 import * as mod from "../scripts/migrations/0027-mail-store.mjs";
 import * as accountColumns from "../scripts/migrations/0029-mail-account-send-columns.mjs";
 import * as draftTables from "../scripts/migrations/0030-mail-drafts.mjs";
+import * as botWatchTables from "../scripts/migrations/0044-mail-bot-watch.mjs";
 import { discoverMigrations } from "../scripts/migrations/runner.mjs";
-import { MAIL_DDL, MAIL_TABLES, MAIL_DRAFT_TABLES } from "../servers/shared/mail-schema.js";
+import { MAIL_DDL, MAIL_TABLES, MAIL_DRAFT_TABLES, MAIL_BOT_WATCH_TABLES } from "../servers/shared/mail-schema.js";
 
 const { run, id } = mod;
 const REPO = new URL("..", import.meta.url).pathname;
@@ -127,6 +128,8 @@ test("the shape matches what init-db produces", () => {
   // are compared.
   assert.equal(accountColumns.run({ dbPath, log: () => {} }).applied, true);
   assert.equal(draftTables.run({ dbPath, log: () => {} }).applied, true);
+  // ... and the bot mail watch's tables (0044, #61).
+  assert.equal(botWatchTables.run({ dbPath, log: () => {} }).applied, true);
   const got = mailObjects(dbPath);
 
   const names = want.map((o) => o.name);
@@ -198,9 +201,9 @@ test("run is idempotent and keeps a row", () => {
 
 test("every mail table is local-only and none is synced", () => {
   const tables = mailTableNames(join(initDbDir(), "crow.db")).filter((n) => !isFtsShadow(n));
-  assert.deepEqual(tables, [...MAIL_TABLES, ...MAIL_DRAFT_TABLES].sort(),
-    "sqlite_master's mail tables are exactly MAIL_TABLES plus the draft tables");
-  for (const t of [...new Set([...MAIL_TABLES, ...MAIL_DRAFT_TABLES, ...tables])]) {
+  assert.deepEqual(tables, [...MAIL_TABLES, ...MAIL_DRAFT_TABLES, ...MAIL_BOT_WATCH_TABLES].sort(),
+    "sqlite_master's mail tables are exactly MAIL_TABLES plus the draft and bot-watch tables");
+  for (const t of [...new Set([...MAIL_TABLES, ...MAIL_DRAFT_TABLES, ...MAIL_BOT_WATCH_TABLES, ...tables])]) {
     assert.ok(SYNC.LOCAL_ONLY_TABLES.includes(t), `${t} is in LOCAL_ONLY_TABLES`);
     assert.ok(!SYNC.SYNCED_TABLES.includes(t), `${t} is not in SYNCED_TABLES`);
   }

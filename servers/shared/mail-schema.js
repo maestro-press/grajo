@@ -276,3 +276,50 @@ export const MAIL_DRAFT_TABLES = Object.freeze([
   "mail_draft_voice",
   "mail_draft_comments",
 ]);
+
+/**
+ * #61 PR 1: the bot mail watch's two tables (servers/gateway/mail/bot-watch/watch.js). LOCAL ONLY, like
+ * every mail table: they name the user's correspondents.
+ *
+ * mail_bot_watch_cursor — per (bot, account, gateway address): the last mail_messages.id the watch has
+ *   looked at and when the watch first saw this gateway (`started_at`; mail dated before it is history,
+ *   not inbound, so a resync that re-inserts old rows does not replay them).
+ * mail_bot_inbound — one row per inbound message per bot gateway, keyed by (bot, account, gateway
+ *   address, RFC Message-ID) (row ids change on a resync; the Message-ID does not): `held` for an
+ *   allowlisted sender, `refused` otherwise, with a short reason code. No body is copied.
+ *
+ * A HELD ROW IS A HINT, NEVER EVIDENCE. A contained bot has crow.db bound read-write, so it can write
+ * these two tables AND mail_messages and mail_folders themselves: it can forge a whole inbound message
+ * from an allowlisted sender. Re-reading crow.db therefore proves nothing. Whatever answers a held row
+ * (#61 PR 2) must confirm the message against the mail SERVER (folder, UIDVALIDITY/UID, Message-ID,
+ * From) and the bot's VERIFIED definition before it acts, and must answer only that verified From,
+ * never a Reply-To. Note also that the allowlist is matched against the From header only: Crow stores no
+ * SPF/DKIM/DMARC result, so a spoofed From that gets past the provider's filtering is "allowlisted".
+ */
+export const MAIL_BOT_WATCH_DDL = `
+  CREATE TABLE IF NOT EXISTS mail_bot_watch_cursor (
+    bot_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    last_id INTEGER NOT NULL DEFAULT 0,
+    started_at INTEGER NOT NULL,
+    scanned_at INTEGER,
+    PRIMARY KEY (bot_id, account_id, address)
+  );
+  CREATE TABLE IF NOT EXISTS mail_bot_inbound (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    address TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    mail_row_id INTEGER NOT NULL,
+    from_addr TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    seen_at INTEGER NOT NULL,
+    UNIQUE (bot_id, account_id, address, message_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_mail_bot_inbound_status ON mail_bot_inbound(bot_id, status, id);
+`;
+
+export const MAIL_BOT_WATCH_TABLES = Object.freeze(["mail_bot_watch_cursor", "mail_bot_inbound"]);
