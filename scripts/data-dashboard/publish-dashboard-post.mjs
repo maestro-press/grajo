@@ -214,13 +214,16 @@ async function realFigureSink(db) {
 
 /** The renderers a run draws with: what the caller injected, else the blog's and the reports' own. */
 async function resolvedRenderers(deps) {
-  const renderChart = typeof deps.renderChart === "function"
-    ? deps.renderChart
-    : (await import("../../servers/blog/figure-renderer.js")).renderChart;
+  // `blogRenderer` is the module itself when the blog's own renderer is in use, so the publish can ask it
+  // the one question that decides whether ANY figure can be drawn on this box (see step 4b).
+  const blogRenderer = typeof deps.renderChart === "function"
+    ? null
+    : await import("../../servers/blog/figure-renderer.js");
+  const renderChart = blogRenderer ? blogRenderer.renderChart : deps.renderChart;
   const svgToPng = typeof deps.svgToPng === "function"
     ? deps.svgToPng
     : (await import("../../servers/gateway/reports/render/svg-png.js")).svgToPng;
-  return { renderChart, svgToPng };
+  return { renderChart, svgToPng, blogRenderer };
 }
 
 /** The clock a run reads, as epoch ms. */
@@ -319,6 +322,19 @@ export async function publishDashboardPost({
       };
     }
     const renderers = await resolvedRenderers(deps);
+
+    // 4b. THE FIGURES' FONT, ASKED BEFORE ANY RECIPE RUNS OR ANY FIGURE IS WRITTEN. The blog renderer draws
+    // its text with a family it resolved from the box's OWN installed fonts (`figureFontFamily`), and
+    // refuses with `NO_FIGURE_FONT` when none of its preference list is there — drawing instead would ship
+    // charts whose every label is an empty box. Asked here, once, so a box that cannot draw text refuses the
+    // WHOLE publish with the reason, before the first figure is uploaded (never mid-study).
+    if (renderers.blogRenderer) {
+      try {
+        renderers.blogRenderer.figureFontFamily();
+      } catch (failure) {
+        return refusal(failure?.message || "no figure font is installed");
+      }
+    }
 
     line(`Study ${studyId} "${study.title ?? ""}"`);
     line(`Post: ${post.id} (slug ${post.slug}, status ${post.status})`);

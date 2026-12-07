@@ -28,10 +28,123 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
 import Chart from "chart.js/auto";
-import { createCanvas } from "@napi-rs/canvas";
+import { createCanvas, GlobalFonts } from "@napi-rs/canvas";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const COLORS = JSON.parse(readFileSync(join(__dirname, "figure-colors.json"), "utf8"));
+
+// ── Fonts ────────────────────────────────────────────────────────────
+//
+// THE BUG THIS BLOCK EXISTS FOR (live evidence, 2026-12-07): every figure the case-study republish wrote
+// (94 PNGs) showed ALL of its text — axis ticks, category labels, the legend, the title — as rows of empty
+// boxes. Not a chart.js problem: on the same host a direct canvas test drew boxes for chart.js's default
+// family string (`"Helvetica Neue", "Helvetica", "Arial", sans-serif`), for `24px sans-serif` and for
+// `24px Arial`, while `24px Liberation Sans` and `24px DejaVu Sans` drew correct text. skia resolves the
+// generic/alias name to a family WITHOUT Latin glyphs, and `GlobalFonts.families` (220 families on that
+// host) is the only reliable answer to "is this family really here?". So: pick a family by exact name
+// from a fixed preference list, name it explicitly everywhere text is drawn, and REFUSE (`NO_FIGURE_FONT`)
+// rather than silently ship boxes when none of the list is installed.
+
+/** The families a figure may be drawn with, best Latin coverage first. */
+export const FIGURE_FONT_PREFERENCES = Object.freeze([
+  "Liberation Sans",
+  "DejaVu Sans",
+  "Noto Sans",
+  "Arial",
+  "Helvetica",
+]);
+
+/** The installed family names, as plain strings. A TEST SEAM overrides this (see setFigureFontFamilies). */
+let installedFigureFamilies = () => GlobalFonts.families.map((entry) => entry.family);
+
+/** The family chosen on first use, cached: the font list does not change at runtime. */
+let chosenFigureFamily = null;
+
+/**
+ * The refusal: the box has no font a figure can be drawn with, so drawing one would mean drawing boxes.
+ *
+ * @returns {Error & {code: "NO_FIGURE_FONT"}}
+ */
+function noFigureFontError() {
+  const error = new Error(
+    "No figure font is installed: blog figures need one of "
+      + `${FIGURE_FONT_PREFERENCES.join(", ")} in @napi-rs/canvas's own font list, and none is there.`
+      + " Drawing now would render every label as empty boxes.",
+  );
+  error.code = "NO_FIGURE_FONT";
+  return error;
+}
+
+/**
+ * The family every figure's text is drawn with: the FIRST preference present in `GlobalFonts.families`
+ * (exact family-name match), computed once and cached.
+ *
+ * @returns {string}
+ * @throws {Error & {code: "NO_FIGURE_FONT"}} when none of FIGURE_FONT_PREFERENCES is installed
+ */
+export function figureFontFamily() {
+  if (chosenFigureFamily !== null) return chosenFigureFamily;
+  const installed = new Set(installedFigureFamilies().map((name) => String(name)));
+  const found = FIGURE_FONT_PREFERENCES.find((name) => installed.has(name));
+  if (!found) throw noFigureFontError();
+  chosenFigureFamily = found;
+  return found;
+}
+
+/**
+ * The chosen family as a CSS font string names it — QUOTED, because a family name with a space is only a
+ * family name inside quotes (`bold 32px "Liberation Sans"`).
+ *
+ * @returns {string} e.g. `"Liberation Sans"`
+ */
+export function figureFontFamilyCss() {
+  return `"${figureFontFamily()}"`;
+}
+
+/**
+ * A TEST SEAM over the installed-family lookup, for the two things a test cannot arrange on a real box: no
+ * preferred font at all, and a different preference winning. Production never calls this.
+ *
+ * @param {string[]|null} families the family names to pretend are installed; null/undefined restores the
+ *   real @napi-rs/canvas list
+ * @returns {() => void} restores the lookup and the cached choice that were in force before the call
+ */
+export function setFigureFontFamilies(families) {
+  const previousSource = installedFigureFamilies;
+  const previousChoice = chosenFigureFamily;
+  if (families == null) {
+    installedFigureFamilies = () => GlobalFonts.families.map((entry) => entry.family);
+  } else {
+    const list = [...families].map((name) => String(name));
+    installedFigureFamilies = () => list;
+  }
+  chosenFigureFamily = null;
+  return () => {
+    installedFigureFamilies = previousSource;
+    chosenFigureFamily = previousChoice;
+  };
+}
+
+/**
+ * Set chart.js's OWN default family once (its built-in default is the alias string that drew the boxes).
+ * The explicit `font` objects below are what really matters; this covers anything chart.js draws that the
+ * renderer did not configure itself. Called at module load, but never allowed to throw: a box with no
+ * figure font fails LOUDLY in renderChart/renderMap/the placeholder instead of at import time.
+ */
+let chartFontDefaultSet = false;
+function applyChartFontDefault() {
+  const family = figureFontFamily();
+  if (!chartFontDefaultSet) {
+    Chart.defaults.font.family = family;
+    chartFontDefaultSet = true;
+  }
+  return family;
+}
+try {
+  applyChartFontDefault();
+} catch {
+  // No usable font on this box: every render path below refuses with NO_FIGURE_FONT.
+}
 
 const DEFAULT_W = 1200;
 const DEFAULT_H = 800;
@@ -62,7 +175,10 @@ const PY_BIN = (() => {
 // with Cache-Control: immutable for a year, so without a new filename
 // readers keep seeing stale PNGs. Changing this string forces a new
 // cacheKey → new s3 filename → fresh fetch.
-const RENDERER_VERSION = "v3-colorfield-2026-04-24";
+// v4-figure-font-2026-12-07: figures now draw text with an installed family (see the font block above).
+// The output changes for every existing config, so the key must change too — otherwise a figure rendered
+// with empty boxes would keep being served from the immutable browser cache under its old name.
+const RENDERER_VERSION = "v4-figure-font-2026-12-07";
 
 export function cacheKey({ sectionId, config, sql, dataDigestInput }) {
   const h = createHash("sha256");
@@ -253,13 +369,16 @@ export function buildChartJsConfig(sectionConfig, rows) {
 }
 
 function buildChartOptions(sectionConfig, flags) {
+  // The family is named on every `font` object (and chart.js's default is set to it as well): an alias
+  // string like `sans-serif` is resolved by skia to a family with no Latin glyphs on some hosts.
+  const family = applyChartFontDefault();
   const horizontal = flags?.horizontal === true;
   const xScale = {
-    ticks: { color: COLORS.chart_text, maxRotation: 45, autoSkip: true },
+    ticks: { color: COLORS.chart_text, maxRotation: 45, autoSkip: true, font: { family } },
     grid: { color: COLORS.chart_grid },
   };
   const yScale = {
-    ticks: { color: COLORS.chart_text },
+    ticks: { color: COLORS.chart_text, font: { family } },
     grid: { color: COLORS.chart_grid },
   };
   // The zero baseline belongs on the VALUE axis: y, unless the chart lies down (then x holds the values,
@@ -270,9 +389,14 @@ function buildChartOptions(sectionConfig, flags) {
     responsive: false,
     animation: false,
     plugins: {
-      legend: { labels: { color: COLORS.chart_text } },
+      legend: { labels: { color: COLORS.chart_text, font: { family } } },
       title: sectionConfig?.title
-        ? { display: true, text: String(sectionConfig.title).slice(0, 120), color: COLORS.chart_text, font: { size: 18 } }
+        ? {
+          display: true,
+          text: String(sectionConfig.title).slice(0, 120),
+          color: COLORS.chart_text,
+          font: { size: 18, family },
+        }
         : { display: false },
     },
     scales: { x: xScale, y: yScale },
@@ -316,6 +440,9 @@ const BG_PLUGIN = {
  * @returns {Promise<Buffer>}
  */
 export async function renderChart({ config, rows, width = DEFAULT_W, height = DEFAULT_H }) {
+  // Before anything is drawn (the placeholder draws text too): a box with no figure font gets a refusal,
+  // never a picture whose labels are empty boxes.
+  figureFontFamily();
   if (!Array.isArray(rows) || rows.length === 0) {
     return placeholderPng(width, height, "No data", COLORS.chart_panel, COLORS.chart_text);
   }
@@ -347,6 +474,9 @@ export async function renderChart({ config, rows, width = DEFAULT_W, height = DE
  * @returns {Promise<Buffer>}
  */
 export async function renderMap({ config, geojson, title, width = DEFAULT_W, height = DEFAULT_H }) {
+  // The map's labels are drawn by matplotlib, which has its own font handling — but the placeholder drawn
+  // HERE (no features) is canvas text, and so is every chart. Refuse before shelling out either way.
+  figureFontFamily();
   if (!geojson || !Array.isArray(geojson.features) || geojson.features.length === 0) {
     return placeholderPng(width, height, "No map data", COLORS.chart_panel, COLORS.chart_text);
   }
@@ -399,7 +529,9 @@ function placeholderPng(w, h, text, bg, fg) {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, w, h);
   ctx.fillStyle = fg;
-  ctx.font = "bold 32px sans-serif";
+  // Quoted, and an INSTALLED family: `bold 32px sans-serif` drew empty boxes on the host this bug was
+  // found on (see the font block at the top of this module).
+  ctx.font = `bold 32px ${figureFontFamilyCss()}`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText(text, w / 2, h / 2);
