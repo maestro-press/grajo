@@ -60,14 +60,20 @@
  * text). A fresh Message-ID of 128 random bits under the sender's own domain is made here and stored,
  * so a later matching pass can look for either it or the id the provider reports.
  *
- * THE ONE INLINE PICTURE. `inlineImage` is the report email's map drawing (`reports/email/map-image.js`
- * approved the bytes against the version's manifest): `{cid, png}`, with the cid exactly
- * `INLINE_IMAGE_CID_RE` and the bytes a PNG under 300 KB. It becomes ONE attachment — `map.png`,
- * `image/png`, `cid`, `contentDisposition: "inline"` — and this door is the one caller in Crow that
- * passes `validateOutgoing`'s `inlineImage` option (and the adapters' own), which is what makes those two
- * attachment fields legal at all: every other path keeps today's attachment keys and refuses them. The
- * bytes are checked for the PNG magic before the claim, because `validateOutgoing` judges the shape of
- * the part and not which picture is worth mailing.
+ * THE INLINE PICTURES. `inlineImages` is the report email's page of map drawings (`reports/email/map-image.js`
+ * approved each one's bytes against the version's manifest): an ARRAY of `{cid, png}`, at most
+ * `MAX_EMAIL_IMAGES` of them and at most `MAX_EMAIL_IMAGES_BYTES` together (both caps are the mail layer's
+ * own, `adapter/interface.js`), every cid exactly
+ * `INLINE_IMAGE_CID_RE` and every buffer a PNG under 300 KB. Each becomes ONE attachment — `map.png`,
+ * `image/png`, `cid`, `contentDisposition: "inline"` — and they all land in the ONE `multipart/related`
+ * node the html sits in, which is what makes the layout's `cid:` references a page of pictures. The single
+ * `inlineImage` (`{cid, png}`) is the same thing with one picture, and is still accepted as it was. This
+ * door is the one caller in Crow that passes `validateOutgoing`'s inline option (and the adapters' own),
+ * which is what makes those two attachment fields legal at all: every other path keeps today's attachment
+ * keys and refuses them. The bytes are checked for the PNG magic before the claim, because
+ * `validateOutgoing` judges the shape of the part and not which picture is worth mailing; the caps are
+ * judged here too, so an array of 14 pictures, a picture that is not a png, a cid of another shape and a
+ * total over the cap are all the CALLER's `bad_input`, refused before a row is read.
  *
  * Nothing here writes prose a person reads: `reason` is one of `SEND_REASONS`, and it is redacted
  * before it is stored. Adapter error text (which can quote a server reply or a username) is never read.
@@ -76,7 +82,7 @@ import { randomBytes } from "node:crypto";
 import { MailError, toMailError } from "./errors.js";
 import { getAccount } from "./store/accounts.js";
 import { makeIsClaimedElsewhere } from "./claims.js";
-import { validateOutgoing, INLINE_IMAGE_CID_RE } from "./adapter/interface.js";
+import { validateOutgoing, INLINE_IMAGE_CID_RE, MAX_EMAIL_IMAGES, MAX_EMAIL_IMAGES_BYTES } from "./adapter/interface.js";
 import { claimEmailSlot, dayInTz, getCaps, getUsage } from "../reports/caps.js";
 import { isLive, verifyRecipient } from "../reports/approvals.js";
 import { getReport } from "../reports/store.js";
@@ -115,9 +121,11 @@ export const SEND_REASONS = Object.freeze([
 /** The only keys a caller may pass. Anything else is a caller trying to name its own message. */
 // `fromName` is the run's own title (the in-memory one on a first send, the sealed one on a resend):
 // the door never reads `reports.title` for the From name, because a contained bot can rewrite that row.
-// `inlineImage` is the report email's one map picture (`{cid, png}`), and the one thing in Crow that makes
-// the adapter's `cid`/`contentDisposition` fields legal (see THE ONE INLINE PICTURE).
-const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers", "fromName", "inlineImage"]);
+// `inlineImages` is the report email's page of map pictures (`[{cid, png}]`, at most `MAX_EMAIL_IMAGES`
+// and at most `MAX_EMAIL_IMAGES_BYTES` together) and `inlineImage` is the same thing with one picture
+// (`{cid, png}`): together they are the one thing in Crow that makes the adapter's `cid`/
+// `contentDisposition` fields legal (see THE INLINE PICTURES).
+const SEND_KEYS = new Set(["sendId", "subject", "html", "text", "headers", "fromName", "inlineImage", "inlineImages"]);
 
 /** The only headers a report mail may carry: the two a reply needs. */
 const HEADER_KEYS = new Set(["inReplyTo", "references"]);
@@ -151,9 +159,8 @@ const DISPLAY_NAME_MAX = 80;
 /** C0 controls, DEL, C1 controls and the Unicode line and paragraph separators. */
 const CONTROL_CHARS_ALL = /[\u0000-\u001f\u007f\u0080-\u009f\u2028\u2029]+/g;
 
-/** The most bytes the one inline picture may carry: the plan's 300 KB, the block's own rendering cap. */
+/** The most bytes ONE inline picture may carry: the plan's 300 KB, the block's own rendering cap. */
 export const INLINE_IMAGE_MAX_BYTES = 300_000;
-
 /** The eight bytes every PNG starts with: the door checks the picture itself, not only its part. */
 const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
@@ -317,10 +324,10 @@ function displayNameFor(name) {
 }
 
 /**
- * The one inline picture a report mail may carry, or null. `{cid, png}` and nothing else: the cid in the
+ * One inline picture, exactly as the adapter's gate admits it: `{cid, png}` and nothing else. The cid in the
  * one report shape, the bytes a PNG (`Uint8Array`) at most 300 KB long. A key other than those two, a cid
- * of another shape, no bytes or bytes that are not a PNG is `bad_input`, before the row is even read:
- * this is the CALLER's mistake, not the recipient's.
+ * of another shape, no bytes or bytes that are not a PNG is `bad_input`, before the row is even read: this
+ * is the CALLER's mistake, not the recipient's.
  *
  * @param {unknown} value
  * @returns {{cid: string, png: Buffer}|null}
@@ -344,6 +351,35 @@ function inlineImageOf(value) {
   return { cid: value.cid, png };
 }
 
+/**
+ * The page of inline pictures a report mail may carry, or null: an array of 1..`MAX_EMAIL_IMAGES` entries,
+ * each held to every rule one picture passes, and all of them together to `MAX_EMAIL_IMAGES_BYTES`. An
+ * empty array, a 14th picture, a repeated cid, one entry that is not a PNG of the report's shape and a
+ * total over the cap are `bad_input` before the row is read, like a bad single picture.
+ *
+ * @param {unknown} value
+ * @returns {{cid: string, png: Buffer}[]|null}
+ * @throws {Error} `bad_input`
+ */
+function inlineImagesOf(value) {
+  if (value == null) return null;
+  if (!Array.isArray(value)) throw fail("bad_input", "inlineImages");
+  if (value.length < 1 || value.length > MAX_EMAIL_IMAGES) throw fail("bad_input", "inlineImages");
+  const out = [];
+  const seen = new Set();
+  let total = 0;
+  for (const entry of value) {
+    const picture = inlineImageOf(entry);
+    if (picture == null) throw fail("bad_input", "inlineImages");
+    if (seen.has(picture.cid)) throw fail("bad_input", "inlineImages");
+    seen.add(picture.cid);
+    total += picture.png.length;
+    if (total > MAX_EMAIL_IMAGES_BYTES) throw fail("bad_input", "inlineImages");
+    out.push(picture);
+  }
+  return out;
+}
+
 /** The headers the caller passed, refused unless both keys and their shapes are the two allowed. */
 function headersOf(input) {
   const headers = input == null ? null : input;
@@ -363,13 +399,16 @@ function headersOf(input) {
  *   `getSecrets`, `now`, `localInstanceId`
  * @param {{sendId: string, subject: string, html?: string|null, text?: string|null, fromName?: string|null,
  *   inlineImage?: {cid: string, png: Buffer|Uint8Array}|null,
+ *   inlineImages?: {cid: string, png: Buffer|Uint8Array}[]|null,
  *   headers?: {inReplyTo?: string|null, references?: string[]|null}}} input `fromName` is the run's own
  *   title for the From display name (cleaned here: control characters out, one line, bounded); a
- *   missing one sends with no display name. The door never reads `reports.title` for it. `inlineImage`
- *   is the one inline map picture (`{cid, png}`, at most 300 KB, PNG magic checked here), which becomes
- *   one `multipart/related` part for the html's own `cid:` reference
+ *   missing one sends with no display name. The door never reads `reports.title` for it. `inlineImages`
+ *   is the mail's page of inline map pictures (`[{cid, png}]`, 1..`MAX_EMAIL_IMAGES`, at most 300 KB and
+ *   PNG magic each, at most `MAX_EMAIL_IMAGES_BYTES` together) and `inlineImage` is the same thing with
+ *   one picture: together they become that many `multipart/related` parts for the html's own `cid:`
+ *   references
  * @returns {Promise<{status: string, messageId?: string|null, reason?: string}>}
- * @throws {Error} `bad_input` for an unknown key, a bad `headers` shape or a missing `sendId`
+ * @throws {Error} `bad_input` for an unknown key, a bad `headers` shape, a bad picture or a missing `sendId`
  */
 export async function sendReportMail(db, deps, input) {
   if (input == null || typeof input !== "object" || Array.isArray(input)) {
@@ -381,6 +420,10 @@ export async function sendReportMail(db, deps, input) {
   if (typeof input.sendId !== "string" || !input.sendId) throw fail("bad_input", "sendId");
   const headers = headersOf(input.headers);
   const inlineImage = inlineImageOf(input.inlineImage);
+  const inlineImages = inlineImagesOf(input.inlineImages);
+  // Both shapes name the same parts: a caller passes one or the other, never both.
+  if (inlineImage != null && inlineImages != null) throw fail("bad_input", "inlineImages");
+  const pictures = inlineImages ?? (inlineImage == null ? [] : [inlineImage]);
 
   const d = resolveDeps(db, deps);
   const now = Number(d.now());
@@ -489,16 +532,22 @@ export async function sendReportMail(db, deps, input) {
   /* ---- the message, built from the row and nothing a caller said about its addresses. */
   const messageId = `<${randomBytes(16).toString("hex")}@${domainOf(account.address)}>`;
   const subject = text(input.subject).slice(0, SUBJECT_MAX);
-  // The one inline picture: ONE attachment, `cid` and `inline`, which only this door's own `inlineImage`
+  // The inline pictures: one attachment each, `cid` and `inline`, which only this door's own inline
   // option makes legal in `validateOutgoing` and again in the adapter's own read of the message.
-  const attachments = inlineImage == null ? [] : [{
+  const attachments = pictures.map((picture) => ({
     filename: INLINE_IMAGE_FILENAME,
     contentType: INLINE_IMAGE_TYPE,
-    content: inlineImage.png,
-    cid: inlineImage.cid,
+    content: picture.png,
+    cid: picture.cid,
     contentDisposition: "inline",
-  }];
-  const inlineOption = { inlineImage: inlineImage != null };
+  }));
+  // One picture keeps the single-picture option (the adapters' original gate); several take the page's own,
+  // which admits up to `MAX_EMAIL_IMAGES` parts in the one `multipart/related` node.
+  const inlineOption = pictures.length === 0
+    ? { inlineImage: false }
+    : pictures.length === 1
+      ? { inlineImage: true }
+      : { inlineImages: true };
   let message;
   try {
     message = validateOutgoing({

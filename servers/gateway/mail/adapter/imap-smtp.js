@@ -1408,12 +1408,17 @@ export function createImapSmtpAdapter(options = {}) {
    * `transporter.close()` below only releases the transport's own listeners.
    *
    * @param {OutgoingMessage} message
-   * @param {{inlineImage?: boolean}} [options] `inlineImage: true` is the one inline picture part's own
-   *   option (`validateOutgoing`), set by the report delivery path's send door and by nothing else
+   * @param {{inlineImage?: boolean, inlineImages?: boolean}} [options] `inlineImage: true` is the one inline
+   *   picture part's own option and `inlineImages: true` the page of them (`validateOutgoing`'s options),
+   *   passed by the report delivery path's send door and by nothing else
    * @returns {Promise<AdapterSendResult>}
    */
   async function send(message, options = {}) {
-    const outgoing = validateOutgoing(message, { inlineImage: options != null && options.inlineImage === true });
+    const given = options == null ? {} : options;
+    const outgoing = validateOutgoing(message, {
+      inlineImage: given.inlineImage === true,
+      inlineImages: given.inlineImages === true,
+    });
     const endpoint = endpointFor(account, "smtp");
     const messageId = outgoing.messageId ?? messageIdFor(outgoing.from.address);
     const deadline = AbortSignal.timeout(timeouts.sendMs);

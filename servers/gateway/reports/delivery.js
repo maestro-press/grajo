@@ -39,12 +39,12 @@
  *      read back: a lost insert race is a skip.
  *   6. The mail is built by `email/default-layout.js` (which owns the sanitiser, the honest line and the
  *      footer that cannot be removed) and handed to the door, which owns the claim, the recipient's seal
- *      check and the outcome. The map picture, when there is one, is decided ONCE per run/delivery pass
+ *      check and the outcome. The map pictures, when there are any, are decided ONCE per run/delivery pass
  *      (`email/map-image.js` over the version's own manifest) and handed to the same two places: the
- *      layout writes the `cid:` paragraph, and the door carries the bytes as the mail's one inline part
- *      (`reports/email/default-layout.js`), the body's own map picture, and the bytes as the mail's one
- *      inline part (the door's `inlineImage`), for exactly the mails the layout put the picture in. A
- *      throw from one recipient counts as `failed` for that recipient and never stops the others.
+ *      layout places each by its marker (or writes it after the body), and the door carries the bytes of
+ *      exactly the pictures the layout wrote as the mail's inline parts (the door's `inlineImages`), for
+ *      exactly the mails the layout put a picture in. A throw from one recipient counts as `failed` for
+ *      that recipient and never stops the others.
  *   7. A send that ended `sent` or `unknown` HOLDS the pinned version for `reports.link_days` (default
  *      180 days), through the artifacts store's `holdVersion`, so retention never deletes what a mail
  *      still points at. A hold that fails changes no count and is not thrown: the mail already went. A
@@ -104,13 +104,15 @@
  * grace. A custom step's own email template is not replayed there, because the run-to-version row keeps
  * the document and the links and no template.
  *
- * THE MAP PICTURE is the version's own, never a re-render: on a FIRST send it comes from the document the
- * run assembled (its assets) checked against the exact `files_json` the artifacts store handed back from
- * its own INSERT (`run.js` passes it down as the delivery payload's `filesJson`); on a RESEND it comes from
- * the manifest the run's mail seal verified, read out of the content-addressed blob store at the entry's
- * key. Either way `emailImageOf` re-hashes the bytes and compares them with that key, so a picture that
- * no longer matches the manifest is no picture: the mail goes with the fixed line and no part. It is
- * decided once per delivery (one picture per mail, the first `layered-map-*.png` in manifest order).
+ * THE MAP PICTURES are the version's own, never a re-render: on a FIRST send they come from the document
+ * the run assembled (its assets) checked against the exact `files_json` the artifacts store handed back
+ * from its own INSERT (`run.js` passes it down as the delivery payload's `filesJson`); on a RESEND they
+ * come from the manifest the run's mail seal verified, each picture's bytes read out of the
+ * content-addressed blob store at ITS OWN entry's key. Either way `emailImagesOf` re-hashes every picture
+ * and compares it with that key, so a picture that no longer matches the manifest is left out of the mail
+ * while the others still go: the mail carries the drawings that verify, and the fixed line in its text
+ * half. It is decided once per delivery, in manifest order, at most `MAX_EMAIL_IMAGES` drawings and at most
+ * `MAX_EMAIL_IMAGES_BYTES` together.
  *
  * NOTHING HERE THROWS OUT for a per-recipient problem, and every string this module stores or shows is
  * passed through `redactSecrets` first. The deps are the whole seam, and each falls back to the real thing
@@ -130,7 +132,7 @@ import {
   isRecipientSafeVersion, latestRecipientVersion, loadArtifactsRuntime,
 } from "./artifact-bridge.js";
 import { defaultLayout } from "./email/default-layout.js";
-import { emailImageOf, mapImageEntries } from "./email/map-image.js";
+import { emailImagesOf, mapImageEntries } from "./email/map-image.js";
 import {
   PRIVATE_FULL_EMAIL, PRIVATE_LIST_UNUSABLE, PRIVATE_PUBLIC_TIER, privateCodeFor, privateListFault, privateViolation, reportIsPrivate,
 } from "./private-only.js";
@@ -495,42 +497,56 @@ async function claimSendRow(db, { report, run, recipient, now }) {
 }
 
 /**
- * The one picture this delivery's mails may carry, verified against the version's own manifest, or null.
+ * Every picture this delivery's mails may carry, verified against the version's own manifest, in manifest
+ * order (empty when there is none).
  *
  * `document` is the document the mail is built from: the run's own result on a first send (its assets are
  * the bytes the block rendered), the SEALED document on a resend (markdown only, no assets). `filesJson`
  * is the manifest the artifacts store returned from its own INSERT on a first send, and the one the mail
  * seal verified on a resend — never a re-read of the row.
  *
- * A first send is judged with the bytes in hand. A resend reads them from the content-addressed store at
- * the manifest entry's key, and `emailImageOf` still hashes what it got: a blob that changed under its
- * key, a missing blob, a store that cannot be loaded or a picture over the cap is no picture at all, and
- * the mail goes without one.
+ * A first send is judged with the bytes in hand. A resend reads EVERY candidate picture from the
+ * content-addressed store at its own manifest entry's key, and `emailImagesOf` still hashes what it got:
+ * a blob that changed under its key, a missing blob, a store that cannot be loaded or a picture over the
+ * cap leaves THAT picture out and the others still go.
  *
  * @param {object} db
  * @param {object} d the resolved deps (`artifacts` is the runtime a resend reads blobs through)
  * @param {{document: object|null, filesJson: string|null}} input
- * @returns {Promise<{cid: string, png: Buffer, alt: string}|null>} never rejects
+ * @returns {Promise<{cid: string, png: Buffer, alt: string, path: string, group: string|null}[]>}
+ *   never rejects
  */
-async function mailImageOf(db, d, { document, filesJson }) {
-  if (document == null || typeof document !== "object" || typeof filesJson !== "string") return null;
+async function mailImagesOf(db, d, { document, filesJson }) {
+  if (document == null || typeof document !== "object" || typeof filesJson !== "string") return [];
   if (Array.isArray(document.assets) && document.assets.length) {
-    return emailImageOf(document, filesJson);
+    return emailImagesOf(document, filesJson);
   }
-  const [entry] = mapImageEntries(filesJson);
-  if (!entry) return null;
+  const entries = mapImageEntries(filesJson);
+  if (!entries.length) return [];
+  let rt;
   try {
-    const rt = await loadArtifactsRuntime({ artifacts: d.artifacts, db });
-    const stored = await rt.blobs.get(entry.key);
-    if (stored == null) return null;
-    const png = Buffer.isBuffer(stored) ? stored : Buffer.from(stored);
-    return emailImageOf({
-      markdown: typeof document.markdown === "string" ? document.markdown : "",
-      assets: [{ path: entry.path, contentType: entry.contentType, base64: png.toString("base64") }],
-    }, filesJson);
+    rt = await loadArtifactsRuntime({ artifacts: d.artifacts, db });
   } catch {
-    return null;
+    return [];
   }
+  // Each picture's bytes come from ITS OWN sealed key; one that cannot be read is simply not carried (the
+  // manifest still names it, so its absence is the same answer as bytes that do not match it).
+  const assets = [];
+  for (const entry of entries) {
+    try {
+      const stored = await rt.blobs.get(entry.key);
+      if (stored == null) continue;
+      const png = Buffer.isBuffer(stored) ? stored : Buffer.from(stored);
+      assets.push({ path: entry.path, contentType: entry.contentType, base64: png.toString("base64") });
+    } catch {
+      // A store that refuses one key answers for that picture only.
+    }
+  }
+  if (!assets.length) return [];
+  return emailImagesOf({
+    markdown: typeof document.markdown === "string" ? document.markdown : "",
+    assets,
+  }, filesJson);
 }
 
 /**
@@ -546,8 +562,9 @@ async function mailImageOf(db, d, { document, filesJson }) {
  */
 async function sendOne(db, deps, {
   report, run, status, recipient, link, sendId, document, allowedLinks, override, privateMail = null,
-  dashboardUnset = false, image = null,
+  dashboardUnset = false, images = [],
 }) {
+  const pictures = Array.isArray(images) ? images : [];
   let mail;
   try {
     mail = defaultLayout({
@@ -564,18 +581,21 @@ async function sendOne(db, deps, {
       privateItems: privateMail == null ? [] : privateMail.items,
       // Only a dashboard link (tier c) can carry an item anchor; the layout checks the tier as well.
       itemAnchors: link != null && link.kind === "dashboard" && document != null ? document.itemAnchors : [],
-      // The map picture (already verified against the version's manifest): the layout decides whether this
-      // mail carries it at all, and the MIME part below follows the layout's own answer.
-      image: image == null ? null : { cid: image.cid, alt: image.alt },
+      // The map pictures (already verified against the version's manifest): the layout decides which of them
+      // this mail carries, and where. Each group one is placed by its `[[map:<value>]]` marker; the rest go
+      // after the body. The MIME parts below follow the layout's own answer.
+      images: pictures.map((picture) => ({
+        cid: picture.cid, alt: picture.alt, group: picture.group ?? null,
+      })),
     });
   } catch {
     return "failed";
   }
-  // The inline part is added for exactly the mail that carries the picture: the layout writes its `cid:`
-  // paragraph itself, so the html that came back is the answer, and the door gets the verified bytes.
-  const inline = image != null && mail.html.includes(`src="cid:${image.cid}"`)
-    ? { cid: image.cid, png: image.png }
-    : null;
+  // The inline parts are added for exactly the pictures the layout wrote: it places each `cid:` reference
+  // itself, so the html that came back is the answer, and the door gets the verified bytes of those.
+  const inline = pictures
+    .filter((picture) => mail.html.includes(`src="cid:${picture.cid}"`))
+    .map((picture) => ({ cid: picture.cid, png: picture.png }));
   try {
     const answer = await deps.sendMail(db, {
       adapterFor: deps.adapterFor,
@@ -588,7 +608,7 @@ async function sendOne(db, deps, {
       // The From name is the run's own title (the caller's report object: the in-memory one on a first
       // send, the sealed one on a resend), never a door-side re-read of `reports.title`.
       fromName: report == null || report.title == null ? null : text(report.title),
-      ...(inline ? { inlineImage: inline } : {}),
+      ...(inline.length ? { inlineImages: inline } : {}),
     });
     const outcome = text(answer == null ? "" : answer.status);
     return DELIVERY_OUTCOMES.includes(outcome) ? outcome : "failed";
@@ -621,7 +641,7 @@ async function sendOne(db, deps, {
  */
 async function deliverToRecipient(db, d, {
   report, run, status, recipient, document, allowedLinks, override, artifactId, pinned, now, linkDays,
-  sendId = null, privateMail: gatePrivateMail = null, wroteVersion = false, image = null,
+  sendId = null, privateMail: gatePrivateMail = null, wroteVersion = false, images = [],
 }) {
   // The private rule is judged again for THIS recipient, right before its mail: the project may have
   // become private since the gate ran, and one recipient's tier is its own.
@@ -697,7 +717,7 @@ async function deliverToRecipient(db, d, {
 
   const outcome = await sendOne(db, d, {
     report, run, status, recipient, link: dashboardUnset ? null : mailLink, sendId: rowId, document,
-    allowedLinks, override, privateMail, dashboardUnset, image,
+    allowedLinks, override, privateMail, dashboardUnset, images,
   });
   if (dashboardUnset && (outcome === "sent" || outcome === "unknown")) await ringDashboardUnsetOnce(db, d, link.fault);
 
@@ -800,9 +820,9 @@ export async function deliver(db, deps, payload = {}) {
 
   const now = Number(d.now());
   const linkDays = await linkDaysOf(db);
-  // The map picture, decided once for this run: from the document the run assembled, checked against the
+  // The map pictures, decided once for this run: from the document the run assembled, checked against the
   // manifest the artifacts store returned from its own INSERT (never a re-read of the row).
-  const image = await mailImageOf(db, d, {
+  const images = await mailImagesOf(db, d, {
     document, filesJson: typeof given.filesJson === "string" ? given.filesJson : null,
   });
 
@@ -853,7 +873,7 @@ export async function deliver(db, deps, payload = {}) {
 
     const outcome = await deliverToRecipient(db, d, {
       report, run, status, recipient, document, allowedLinks, override, artifactId, pinned,
-      now, linkDays, privateMail, image,
+      now, linkDays, privateMail, images,
       wroteVersion: Number.isInteger(Number(given.artifactVersion)) && Number(given.artifactVersion) > 0,
     });
     // A recipient with no absolute link owns no row: the owner hears about it in its own notice below.
@@ -1136,10 +1156,11 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
   // answered (`itemAnchors`, verified against the sealed digest): the tier `c` layout links them, so they
   // ride WITH the document and are never read from `source_json` a second time here.
   const document = sealed.document == null ? null : { ...sealed.document, itemAnchors: itemAnchors ?? [] };
-  // The map picture of the version the seal verified, decided once for this pass: the sealed document has
-  // no assets, so `mailImageOf` reads the picture's bytes from the content-addressed store at the
-  // manifest's own key and re-hashes them. Tampered bytes (or a missing blob) are no picture at all.
-  const image = await mailImageOf(db, d, { document, filesJson: sealed.filesJson ?? null });
+  // The map pictures of the version the seal verified, decided once for this pass: the sealed document has
+  // no assets, so `mailImagesOf` reads each picture's bytes from the content-addressed store at the
+  // manifest's own key and re-hashes them. Tampered bytes (or a missing blob) leave that picture out; the
+  // others still go.
+  const images = await mailImagesOf(db, d, { document, filesJson: sealed.filesJson ?? null });
 
   // THE OWNER'S TAP (mail-seal.js `tappedRowIds`): only a `pending` row a "Send to the rest" tap wrote is
   // sent. A contained bot can INSERT a `pending` row, and the hook's tick would otherwise send it; such a
@@ -1198,7 +1219,7 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
 
     const outcome = await deliverToRecipient(db, d, {
       report: mailReport, run: mailRun, status, recipient, document, allowedLinks, override: null,
-      artifactId, pinned, now, linkDays, sendId: rowId, privateMail, image, wroteVersion: pinned != null,
+      artifactId, pinned, now, linkDays, sendId: rowId, privateMail, images, wroteVersion: pinned != null,
     });
     if (outcome === "nolink") {
       // Nothing was claimed and nothing was mailed: the row settles `failed` / `no_link`, so it stops

@@ -23,16 +23,39 @@
  * the default body, so an empty template can never empty the email. A FAILED run's body is the honest
  * line and nothing else, so neither the override nor the document replaces it there.
  *
- * THE MAP PICTURE. A mail that carries the document may carry one inline image (`image: {cid, alt}`,
- * approved by `reports/email/map-image.js`). It is written HERE, after the body has been sanitised and
- * before the footer, as `<p><img src="cid:…" alt="…" width="640"></p>` — after sanitising because the
- * sanitiser keeps no `cid:` source and no `alt`, and before the footer because the footer is Crow's own
- * and stays last. The picture goes only where the document itself goes (a run in `email_full` or `both`
+ * THE MAP PICTURES. A mail that carries the document may carry inline map pictures (`images: [{cid, alt,
+ * group}]`, each approved by `reports/email/map-image.js`): one ungrouped drawing and up to a page of group
+ * drawings. A group's picture is placed by the marker a step's own email body carries where that group's
+ * map belongs (`[[map:<value>]]`), and every picture no marker placed is written after the body. All of it
+ * happens AFTER sanitising (the sanitiser keeps no `cid:` source and no `alt`, and it leaves the marker's
+ * plain text alone, which is why the marker can be found here at all) and before the footer (the footer is
+ * Crow's own and stays last). Because it happens after the body was judged, a marker NEVER edits the text
+ * the judge read, and the rules hold it there:
+ *   - IN THE HTML HALF A MARKER IS TOUCHED ONLY WHEN IT IS THE WHOLE CONTENT OF ITS OWN PARAGRAPH. The
+ *     sanitiser writes a paragraph with no attribute as `<p>…</p>`, so the one shape a marker may replace
+ *     is a `<p>` holding optional whitespace, exactly one marker and optional whitespace
+ *     (`MAP_MARKER_PARAGRAPH`). Such a paragraph with a picture of that group becomes
+ *     `<p><img src="cid:…" alt="…" width="320"></p>`; with no picture of that group, and on a mail that
+ *     carries no picture at all, the whole `<p>…</p>` is removed.
+ *   - EVERY OTHER occurrence of `[[map:…]]` IN THE HTML — inside an attribute value, mixed into a
+ *     paragraph's words — is left BYTE-IDENTICAL. It is harmless visible text, and leaving it alone is
+ *     what keeps the html exactly the half the sanitiser and the link judge saw. The sanitiser keeps an
+ *     allowed `href` verbatim, so `<a href="https://example.com/[[map:77001]]">` survives sanitising with
+ *     the marker in its URL; a rule anchored on `>`/`<` (or one that blanks every marker) would rewrite
+ *     that URL and edit a judged link, so no such rule is used.
+ *   - THE TEXT HALF places nothing: every marker there is replaced with ONE SPACE, never with nothing.
+ *     Deleting it would join the text on either side into a run the link judge never read (`evil.co` +
+ *     marker + `m/p` is `evil.com/p` to a mail client), and a space changes no word a reader reads. So a
+ *     reader of the text half never sees marker text, and no marker there can create or break a link.
+ * A picture whose group has no marker (and every ungrouped picture) is written after the body as
+ * `<p><img src="cid:…" alt="…" width="640"></p>` for an ungrouped one and `width="320"` for a grouped
+ * one, in list order. The pictures go only where the document itself goes (a run in `email_full` or `both`
  * mode that did not fail and left a body): a failed run, an `email_link` mail and a private-only mail
- * carry no picture, and the caller then adds no MIME part for one. The plain-text half carries one fixed
- * line in its place (`MAP_IMAGE_LINE`), on its own, after the body and before the footer; both are Crow's
- * own words, so neither is judged as body text. A cid that is not exactly the report shape
- * (`INLINE_IMAGE_CID_RE`) is no image at all.
+ * carry none, and the caller then adds no MIME part for any. The plain-text half carries markers become
+ * that one space and ONE fixed line (`MAP_IMAGE_LINE`), on its own, after the body and before the footer,
+ * when any picture exists; the line is Crow's own words, so it is never judged as body text. A cid that is
+ * not exactly the report shape (`INLINE_IMAGE_CID_RE`) is no image at all. `image` (one picture) is still
+ * accepted.
  *
  * THE FOOTER IS ADDED AFTER SANITISING and is never removable: "Open this report: <link>", on its own
  * line, then the one comment line the recipient's tier earns. The link is Crow's own, made for this one
@@ -296,23 +319,95 @@ function footerText(link, tier) {
 /** The width the inline map picture is drawn at in a mail: the block's own 640 px rendering width. */
 export const MAP_IMAGE_WIDTH = 640;
 
+/** The width a group drawing is drawn at in a mail: the block's own group rendering width. */
+export const MAP_GROUP_IMAGE_WIDTH = 320;
+
+/** A group value as a marker names it (`blocks/present/layered-map.js` `GROUP_VALUE_RE`). */
+const MAP_GROUP_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
 /**
- * The one paragraph a mail's map picture is: the `cid:` the send door's inline part answers to, and the
- * map's own title as its alt text. Written after `sanitizeOutgoing` (which keeps no `cid:` source and no
- * `alt` at all), so the cid is checked first and the alt is escaped here.
+ * The marker a step's own email body carries where a group's map belongs: `[[map:<value>]]`. The sanitiser
+ * keeps it as plain text (it is not a tag, an attribute or a URL), which is what lets the layout find it
+ * after the body has been judged. This is the TEXT half's pattern: there every marker becomes one space.
  */
-function mapImageHtml(cid, alt) {
-  return `<p><img src="cid:${cid}" alt="${escapeHtml(alt)}" width="${MAP_IMAGE_WIDTH}"></p>`;
+const MAP_MARKER = /\[\[map:([A-Za-z0-9_-]{1,32})\]\]/g;
+
+/**
+ * A marker that is the WHOLE CONTENT OF ITS OWN PARAGRAPH: a `<p>` the sanitiser wrote (no attribute at
+ * all — see `sanitizeOutgoing`'s allow-list, which keeps none on a paragraph), then optional whitespace,
+ * exactly one marker, optional whitespace, then that paragraph's own closing tag. Nothing else in the html
+ * half is ever touched: a marker mixed into a paragraph's words, and a marker inside an allowed `href`
+ * (the sanitiser keeps that value verbatim), are left byte-identical.
+ */
+const MAP_MARKER_PARAGRAPH = /<p>\s*\[\[map:([A-Za-z0-9_-]{1,32})\]\]\s*<\/p>/g;
+
+/**
+ * The paragraph a mail's map picture is: the `cid:` the send door's inline part answers to, and the map's
+ * own title as its alt text. Written after `sanitizeOutgoing` (which keeps no `cid:` source and no `alt`
+ * at all), so the cid is checked first and the alt is escaped here.
+ */
+function mapImageHtml(cid, alt, width = MAP_IMAGE_WIDTH) {
+  return `<p><img src="cid:${cid}" alt="${escapeHtml(alt)}" width="${width}"></p>`;
 }
 
 /**
- * The map picture this mail may carry, as `{cid, alt}`, or null when it carries none: a cid that is not
- * exactly the report shape is no picture, and `alt` is one line (the map's own title, or nothing).
+ * The map pictures this mail may carry, as `{cid, alt, group}`, in list order: a cid that is not exactly
+ * the report shape is no picture, `alt` is one line (the map's own title, or nothing), and a group that is
+ * not a group value's shape is no group (so no marker can claim that picture).
  */
-function placedImage(image) {
-  if (image == null || typeof image !== "object") return null;
-  const cid = typeof image.cid === "string" && INLINE_IMAGE_CID_RE.test(image.cid) ? image.cid : "";
-  return cid ? { cid, alt: oneLine(image.alt) } : null;
+function placedImages(image, images) {
+  const candidates = Array.isArray(images) ? images.slice() : [];
+  if (image != null) candidates.push(image);
+  const out = [];
+  const seen = new Set();
+  for (const candidate of candidates) {
+    if (candidate == null || typeof candidate !== "object") continue;
+    const cid = typeof candidate.cid === "string" && INLINE_IMAGE_CID_RE.test(candidate.cid) ? candidate.cid : "";
+    if (!cid || seen.has(cid)) continue;
+    seen.add(cid);
+    const group = typeof candidate.group === "string" && MAP_GROUP_RE.test(candidate.group)
+      ? candidate.group
+      : null;
+    out.push({ cid, alt: oneLine(candidate.alt), group });
+  }
+  return out;
+}
+
+/**
+ * The body html with each marker-only paragraph become its group's picture (or removed), and the indexes
+ * of the pictures that were placed that way.
+ *
+ * The rule is the block one, and nothing else in the html is ever edited:
+ *   - a `<p>` whose whole content is one marker is the ONLY shape touched. With a picture of that group it
+ *     becomes `<p><img src="cid:…" alt="…" width="320"></p>`; with no such picture — and on a mail that
+ *     carries no picture at all — the paragraph goes whole, so a reader is never shown the syntax;
+ *   - EVERY other occurrence of `[[map:…]]` is left BYTE-IDENTICAL, so a marker inside an allowed `href`
+ *     keeps that URL exactly as the sanitiser wrote it, and a marker a step mixed into its words stays the
+ *     visible text it is. Nothing is blanked here: blanking a marker inside a link value would edit a
+ *     judged link, which is the one thing this pass must never do.
+ *
+ * A `value` that is not a group value's shape is not a marker at all: no picture can be named by it.
+ */
+function placeMapMarkers(html, pictures) {
+  const source = typeof html === "string" ? html : "";
+  const used = new Set();
+  const out = source.replace(MAP_MARKER_PARAGRAPH, (_paragraph, value) => {
+    const index = pictures.findIndex((picture, at) => !used.has(at) && picture.group === value);
+    if (index < 0) return "";
+    used.add(index);
+    return mapImageHtml(pictures[index].cid, pictures[index].alt, MAP_GROUP_IMAGE_WIDTH);
+  });
+  return { html: out, used };
+}
+
+/**
+ * The text half with every marker become ONE SPACE, never nothing: the text half places no picture, and
+ * deleting a marker there would join the text on either side into a run the link judge already read into
+ * one it never did (`evil.com/p` out of `evil.co` + marker + `m/p`). A space changes no word a reader
+ * reads, and it is the only replacement that can neither join words nor end a tag.
+ */
+function blankMapMarkers(text) {
+  return (typeof text === "string" ? text : "").replace(MAP_MARKER, " ");
 }
 
 /**
@@ -334,8 +429,12 @@ function placedImage(image) {
  *   links ONLY for a tier `c` reader (the owner's own dashboard run page) and a mail that carries the
  *   document. A public tier (`a`, `b`) never gets them: the anchor targets a page only the owner can open
  * @param {{cid: string, alt?: string}|null} [input.image] the one inline map picture the mail may carry
- *   (`reports/email/map-image.js`): written after the body, before the footer, and only on a mail that
- *   carries the document. The caller adds the matching MIME part, and adds none when this is null
+ *   (`reports/email/map-image.js`): placed by its marker, else written after the body, and only on a mail
+ *   that carries the document. The caller adds the matching MIME part, and adds none when this is null
+ * @param {{cid: string, alt?: string, group?: string|null}[]} [input.images] the map pictures a mail may
+ *   carry (the version's own page of drawings). Each is placed by its group's `[[map:<value>]]` marker when
+ *   that marker is the whole content of its own paragraph, and every one no marker placed is written after
+ *   the body, in list order
  * @returns {{subject: string, html: string, text: string}}
  * @throws {Error} `bad_input` when the link is empty (on a run that did not fail) or the delivery mode is
  *   not one this layout builds
@@ -345,7 +444,7 @@ export function defaultLayout(input) {
   const {
     report = null, run = null, document = null, link = "", deliveryMode, tier = null, allowedLinks = [],
     override = null, private: privateOnly = false, privateItems = [], dashboardUnset = false,
-    itemAnchors = [], image = null,
+    itemAnchors = [], image = null, images = [],
   } = given;
   const status = run != null && typeof run.status === "string" ? run.status : "";
   const url = typeof link === "string" ? link.trim() : "";
@@ -398,15 +497,29 @@ export function defaultLayout(input) {
   // body half was, its text goes through the one rule; the footer lines below are Crow's own and are never
   // judged.
   bodyText = neutralizeTextRuns(bodyText, allowedLinks);
-  // The map picture, on a mail that carries the document and nowhere else: the image paragraph after the
-  // body (it is Crow's own, so it goes on after the body was judged, like the footer) and the one fixed
-  // line in its place in the text half. A failed run, an email_link mail, a private-only mail and a mail
-  // with no document body never carry either.
-  const picture = withDocument && !failed && markdown ? placedImage(image) : null;
-  if (picture) {
-    const figure = mapImageHtml(picture.cid, picture.alt);
-    bodyHtml = bodyHtml ? `${bodyHtml}\n${figure}` : figure;
+  // The map pictures, on a mail that carries the document and nowhere else: each marker replaced by its
+  // group's picture, then every picture no marker placed written after the body (it is Crow's own, so it
+  // goes on after the body was judged, like the footer), and ONE fixed line in the text half. A failed run,
+  // an email_link mail, a private-only mail and a mail with no document body never carry either.
+  const pictures = withDocument && !failed && markdown ? placedImages(image, images) : [];
+  // The html half: a marker-only paragraph becomes its group's picture, or (with no such picture, and on a
+  // mail that carries no picture at all) is removed whole. Every other marker in the html is left exactly
+  // as the sanitised body has it, so the half the judge read is never edited.
+  const placed = placeMapMarkers(bodyHtml, pictures);
+  bodyHtml = placed.html;
+  if (pictures.length) {
+    const figures = pictures
+      .filter((_picture, at) => !placed.used.has(at))
+      .map((picture) => mapImageHtml(picture.cid, picture.alt,
+        picture.group ? MAP_GROUP_IMAGE_WIDTH : MAP_IMAGE_WIDTH));
+    if (figures.length) bodyHtml = bodyHtml ? `${bodyHtml}\n${figures.join("\n")}` : figures.join("\n");
+    bodyText = blankMapMarkers(bodyText);
     bodyText = bodyText ? `${bodyText}\n\n${MAP_IMAGE_LINE}` : MAP_IMAGE_LINE;
+  } else {
+    // A mail that carries no picture at all places nothing, and its text half still never shows a reader a
+    // marker: one space where each marker was, never nothing, so no word is joined into a run the judge
+    // above never read.
+    bodyText = blankMapMarkers(bodyText);
   }
   // The footer goes on after the body is sanitised, so nothing in the body can drop it or pass for it.
   // A linkless failed-run mail has no footer at all: no link line, and no comment line pointing at a page

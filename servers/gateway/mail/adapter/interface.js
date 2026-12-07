@@ -45,17 +45,20 @@
  * Crow has no other flag of its own — and both calls take at most 100 UIDs, so one action is one
  * command line.
  *
- * THE ONE INLINE IMAGE. A mail client strips a `data:` image, so the report email's map picture travels as
- * one inline part that the html refers to by `cid:` — nodemailer builds `multipart/related` for it. Two
- * attachment fields exist for it and for nothing else: `cid` and `contentDisposition`. They are accepted
- * ONLY when the caller passes the explicit option (`validateOutgoing(message, { inlineImage: true })`),
- * and on the report delivery path the reports send door is the one caller that does. Without it the
- * attachment key set is exactly what it always was, so the generic send service, a draft, a staged send
- * and every bot-reachable path refuse both fields. With it: at most ONE such part per mail, its media
- * type exactly `image/png`, its content bytes rather than text, its `cid` the fixed report shape
- * (`INLINE_IMAGE_CID_RE`), and `contentDisposition` only ever the word `inline` and only beside a `cid`.
- * The PNG's own magic bytes are the send door's check, not this one: this gate decides the shape of the
- * part, not which picture is worth mailing.
+ * THE INLINE IMAGES. A mail client strips a `data:` image, so the report email's map pictures travel as
+ * inline parts that the html refers to by `cid:` — nodemailer builds `multipart/related` for them. Two
+ * attachment fields exist for them and for nothing else: `cid` and `contentDisposition`. They are accepted
+ * ONLY when the caller passes an explicit option — `validateOutgoing(message, { inlineImage: true })` for
+ * the ONE picture (`MAX_INLINE_IMAGES`), the shape the report delivery path has always used, or
+ * `validateOutgoing(message, { inlineImages: true })` for a PAGE of them (1..`MAX_EMAIL_IMAGES` pictures, the
+ * report mail's own cap, defined and exported here). On the report delivery path the reports send door is
+ * the one caller that passes either. Without one the attachment key set is exactly what it always was,
+ * so the generic send service, a draft, a staged send and every bot-reachable path refuse both fields.
+ * With one: no more than the option's own count of such parts per mail, each media type exactly
+ * `image/png`, its content bytes rather than text, its `cid` the fixed report shape
+ * (`INLINE_IMAGE_CID_RE`), and `contentDisposition` only ever the word `inline` and only beside a `cid`;
+ * and, for all of them together, at most `MAX_EMAIL_IMAGES_BYTES`. The PNG's own magic bytes are the send
+ * door's check, not this one: this gate decides the shape of the parts, not which picture is worth mailing.
  *
  * The two appends are the contract's writes that create a message rather than change one. `saveDraft`
  * files the caller's bytes as a `\Draft` in the `\Drafts` folder; `appendToSent` files a copy of a
@@ -130,8 +133,17 @@ const INLINE_IMAGE_TYPE = "image/png";
 /** The one disposition an inline image part may carry. */
 const INLINE_IMAGE_DISPOSITION = "inline";
 
-/** How many inline image parts one mail may carry: one picture, one part. */
+/** How many inline image parts one mail may carry under the single-picture option: one picture, one part. */
 export const MAX_INLINE_IMAGES = 1;
+
+/**
+ * The report mail's caps on a page of pictures, held HERE because they belong to the mail layer (the gate
+ * that enforces them), and re-exported under the same names by `reports/email/map-image.js`, which approves
+ * the bytes, so the two can never drift apart: at most this many inline parts per mail, and at most
+ * `MAX_EMAIL_IMAGES_BYTES` bytes between them. This module imports nothing from `servers/gateway/reports/`.
+ */
+export const MAX_EMAIL_IMAGES = 13;
+export const MAX_EMAIL_IMAGES_BYTES = 1_200_000;
 
 /** A message id header entry: one angle-bracketed token, no whitespace and no second bracket. */
 const MESSAGE_ID_RE = /^<[^<>\s]{1,250}>$/;
@@ -276,18 +288,22 @@ function bodyPart(value, detail) {
 }
 
 /**
- * The attachments, each reduced to the fields it may carry. Without `inlineImage` the key set is the one
- * it has always been and a `cid` or a `contentDisposition` is an unknown field. With it, ONE part may be
- * the report's inline picture: a png, bytes, the fixed Content-ID shape, and no disposition but `inline`.
+ * The attachments, each reduced to the fields it may carry. Without an inline option the key set is the one
+ * it has always been and a `cid` or a `contentDisposition` is an unknown field. With one, up to
+ * `maxInlineImages` parts may be the report's inline pictures: a png, bytes, the fixed Content-ID shape,
+ * and no disposition but `inline` — and, all of them together, at most `MAX_EMAIL_IMAGES_BYTES`.
  *
  * @param {*} value
- * @param {{inlineImage?: boolean}} [options]
+ * @param {{maxInlineImages?: number}} [options] 0 refuses the inline fields entire; `MAX_INLINE_IMAGES` is
+ *   the single-picture option's own count and `MAX_EMAIL_IMAGES` the page's
  */
-function attachmentList(value, { inlineImage = false } = {}) {
+function attachmentList(value, { maxInlineImages = 0 } = {}) {
   if (value == null) return [];
   if (!Array.isArray(value)) fail("attachments");
-  const keys = inlineImage ? INLINE_ATTACHMENT_KEYS : ATTACHMENT_KEYS;
+  const inline = maxInlineImages > 0;
+  const keys = inline ? INLINE_ATTACHMENT_KEYS : ATTACHMENT_KEYS;
   let inlineParts = 0;
+  let inlineBytes = 0;
   return value.map((entry) => {
     if (entry == null || typeof entry !== "object") fail("attachments");
     for (const key of Object.keys(entry)) {
@@ -308,16 +324,18 @@ function attachmentList(value, { inlineImage = false } = {}) {
     const carriesCid = Object.hasOwn(entry, "cid");
     const carriesDisposition = Object.hasOwn(entry, "contentDisposition");
     if (!carriesCid && !carriesDisposition) return validated;
-    // The inline picture, and nothing else, may carry either field: never without the caller's own
-    // option (the report delivery path's), never on a second part, never as a type but a png, never as
-    // text, and never as a disposition but the one word.
-    if (!inlineImage) fail("attachments");
+    // The inline pictures, and nothing else, may carry either field: never without the caller's own
+    // option, never past the option's own count, never as a type but a png, never as text, and never as a
+    // disposition but the one word.
+    if (!inline) fail("attachments");
     if (typeof entry.cid !== "string" || !INLINE_IMAGE_CID_RE.test(entry.cid)) fail("attachments");
     if (contentType !== INLINE_IMAGE_TYPE) fail("attachments");
     if (typeof content === "string") fail("attachments");
     if (carriesDisposition && entry.contentDisposition !== INLINE_IMAGE_DISPOSITION) fail("attachments");
     inlineParts += 1;
-    if (inlineParts > MAX_INLINE_IMAGES) fail("attachments");
+    if (inlineParts > maxInlineImages) fail("attachments");
+    inlineBytes += content.byteLength;
+    if (inlineBytes > MAX_EMAIL_IMAGES_BYTES) fail("attachments");
     validated.cid = entry.cid;
     if (carriesDisposition) validated.contentDisposition = INLINE_IMAGE_DISPOSITION;
     return validated;
@@ -330,13 +348,17 @@ function attachmentList(value, { inlineImage = false } = {}) {
  * it is the specific mistake the gate exists for; any other unknown key is a plain field refusal.
  *
  * @param {OutgoingMessage} message
- * @param {{inlineImage?: boolean}} [options] `inlineImage: true` (the report delivery path's own, set by
- *   the report delivery path's own send door alone) admits the one inline picture part; without it `cid` and
- *   `contentDisposition` are unknown fields and are refused
+ * @param {{inlineImage?: boolean, inlineImages?: boolean}} [options] `inlineImage: true` (the report
+ *   delivery path's own) admits the ONE inline picture part; `inlineImages: true` admits the page of them
+ *   (1..`MAX_EMAIL_IMAGES`). Without either, `cid` and `contentDisposition` are unknown fields and are
+ *   refused
  * @returns {OutgoingMessage}
  */
 export function validateOutgoing(message, options = {}) {
-  const inlineImage = options != null && options.inlineImage === true;
+  const given = options == null ? {} : options;
+  const maxInlineImages = given.inlineImages === true
+    ? MAX_EMAIL_IMAGES
+    : (given.inlineImage === true ? MAX_INLINE_IMAGES : 0);
   if (message == null || typeof message !== "object" || Array.isArray(message)) fail("message");
   for (const key of Object.keys(message)) {
     if (!OUTGOING_KEYS.has(key)) fail(key === "envelope" ? "envelope" : "field");
@@ -360,7 +382,7 @@ export function validateOutgoing(message, options = {}) {
     references: idList(message.references, "references", MAX_REFERENCES),
     // Absent leaves the implementation's own id in place, which is what a first message wants.
     messageId: message.messageId == null ? null : oneMessageId(message.messageId, "messageId"),
-    attachments: attachmentList(message.attachments, { inlineImage }),
+    attachments: attachmentList(message.attachments, { maxInlineImages }),
   };
   if (!validated.text && !validated.html) fail("body");
   return validated;

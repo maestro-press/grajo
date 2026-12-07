@@ -38,10 +38,12 @@ function contentBytes(content) {
 }
 
 /**
- * One attachment as the composer takes it: its bytes, its filename, its media type — plus, for the ONE
- * inline picture part the report delivery path may add, the `cid` the html refers to and the `inline`
- * disposition. Those two keys exist on a validated attachment only when `validateOutgoing` admitted them
- * (the caller's `inlineImage` option), so nothing else can be mapped through here.
+ * One attachment as the composer takes it: its bytes, its filename, its media type — plus, for the report
+ * delivery path's inline pictures, the `cid` the html refers to and the `inline` disposition. Those two
+ * keys exist on a validated attachment only when `validateOutgoing` admitted them (the caller's inline
+ * option), so nothing else can be mapped through here. nodemailer puts every attachment carrying a `cid`
+ * into the ONE `multipart/related` node beside the html, in the order it was handed them: the html part
+ * first, then one image part per picture, each with its own `Content-ID: <cid>`.
  */
 function composerAttachment(attachment) {
   const part = {
@@ -92,14 +94,18 @@ function composerMessage(outgoing) {
  * attachment naming a file or a URL is refused with `BAD_INPUT` before a composer exists.
  *
  * @param {import("./interface.js").OutgoingMessage} message
- * @param {{keepBcc?: boolean, inlineImage?: boolean}} [options] `keepBcc: true` writes the Bcc header —
- *   for a Sent copy only; `inlineImage: true` is the one inline picture part (see `validateOutgoing`'s
- *   option), and it is the same option the caller had to pass to build such a message at all
+ * @param {{keepBcc?: boolean, inlineImage?: boolean, inlineImages?: boolean}} [options] `keepBcc: true`
+ *   writes the Bcc header — for a Sent copy only; `inlineImage: true` is the one inline picture part and
+ *   `inlineImages: true` the page of them (see `validateOutgoing`'s options), and they are the same options
+ *   the caller had to pass to build such a message at all
  * @returns {Promise<Buffer>} the message as bytes
  */
 export async function composeRaw(message, options = {}) {
   const given = options == null ? {} : options;
-  const outgoing = validateOutgoing(message, { inlineImage: given.inlineImage === true });
+  const outgoing = validateOutgoing(message, {
+    inlineImage: given.inlineImage === true,
+    inlineImages: given.inlineImages === true,
+  });
   const keepBcc = given.keepBcc === true;
 
   const compiled = new MailComposer(composerMessage(outgoing)).compile();

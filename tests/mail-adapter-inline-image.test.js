@@ -291,3 +291,201 @@ test("only the reports door passes the inline-image option, and only the mail la
   assert.equal(passing.some((file) => file.startsWith("bundles/")), false,
     "no bundle passes the option");
 });
+
+/* ---------------------------------------- the page's own option: `inlineImages`, which the scan must see */
+//
+// The scan above reads `/inlineImage(?![A-Za-z])/` and `/inlineImage\s*:\s*true/`, and NEITHER of them sees
+// `inlineImages`: the option named with an `s` slips past the option-name pattern (the `s` is a letter) and
+// past the passing pattern (there is no `: true` right after `inlineImage`). So the page option — the one that
+// admits up to `MAX_EMAIL_IMAGES` parts — needs its own scan over the same file set, and the answer must be
+// the same one: only the reports send door passes either option as true, and the adapter layer only defines
+// and reads them.
+
+test("only the reports door passes either inline-image option as true, plural included", () => {
+  const REPO = new URL("..", import.meta.url).pathname;
+  // The files allowed to DEFINE or READ the option: the adapter's gate, its two message builders, the send
+  // door (the one caller), and the delivery seam that hands the door `{cid, png}`.
+  const allowed = new Set([
+    "servers/gateway/mail/adapter/interface.js",
+    "servers/gateway/mail/adapter/compose.js",
+    "servers/gateway/mail/adapter/imap-smtp.js",
+    "servers/gateway/mail/reports-door.js",
+    "servers/gateway/reports/delivery.js",
+  ]);
+  // The files that only define or read the option, never pass it themselves.
+  const adapter = new Set([
+    "servers/gateway/mail/adapter/interface.js",
+    "servers/gateway/mail/adapter/compose.js",
+    "servers/gateway/mail/adapter/imap-smtp.js",
+  ]);
+  const DOOR = "servers/gateway/mail/reports-door.js";
+  // Files that NAME the word without naming the mail option: `reports/recipient-view.js` has its own
+  // `inlineImages(html, …)` helper that inlines a drawing into the recipient's web page (a `data:` URL, not
+  // a mail part), so it neither defines nor reads the option, and it passes nothing.
+  const notTheOption = new Set(["servers/gateway/reports/recipient-view.js"]);
+  const files = [
+    ...walk(join(REPO, "servers")),
+    ...walk(join(REPO, "scripts")),
+    ...bundleSources(join(REPO, "bundles")),
+  ];
+  assert.ok(files.length > 100, `the server, script and bundle trees were really walked (${files.length} files)`);
+  // The option's NAME, either spelling: nothing outside the report delivery path names it at all.
+  const naming = files
+    .filter((file) => /inlineImages?(?![A-Za-z])/.test(readFileSync(file, "utf8")))
+    .map((file) => relative(REPO, file));
+  for (const file of naming) {
+    assert.ok(allowed.has(file) || notTheOption.has(file), `${file} names the inline-image option`);
+  }
+  for (const file of notTheOption) assert.equal(naming.includes(file), true, `${file} is really scanned`);
+  // Passing it as `true`, either spelling. The adapters' own reads (`inlineImages: given.inlineImages ===
+  // true`) do not look like a pass, so what is left is the one caller in product code.
+  const passing = files
+    .filter((file) => /inlineImages?\s*:\s*true/.test(readFileSync(file, "utf8")))
+    .map((file) => relative(REPO, file));
+  for (const file of passing) {
+    assert.ok(allowed.has(file), `${file} passes the inline-image option`);
+  }
+  assert.ok(passing.includes(DOOR), "the reports send door passes the option");
+  assert.deepEqual(passing.filter((file) => !adapter.has(file)), [DOOR],
+    "the reports send door is the one caller of either option as true");
+  assert.ok(!passing.includes("servers/gateway/mail/send/send-service.js"),
+    "the generic send service never passes either option");
+  assert.equal(passing.some((file) => file.startsWith("bundles/")), false,
+    "no bundle passes either option");
+  // The plural really is there to be scanned, and the old single-option pattern really does miss it.
+  assert.match(readFileSync(join(REPO, DOOR), "utf8"), /inlineImages\s*:\s*true/,
+    "the door passes the page's own option");
+  assert.equal(/inlineImage\s*:\s*true/.test("{ inlineImages: true }"), false,
+    "the single-picture passing pattern cannot see the plural");
+  assert.equal(/inlineImage(?![A-Za-z])/.test("inlineImages"), false,
+    "the single-picture name pattern cannot see the plural either");
+});
+
+/* ------------------------------------ a PAGE of pictures: several inline parts in one related node */
+
+/** Three distinct Content-IDs of the one report shape, and a message carrying one part per picture. */
+const MANY_CIDS = [
+  "map-aaaaaaaaaaaaaaaa@crow.invalid",
+  "map-bbbbbbbbbbbbbbbb@crow.invalid",
+  "map-cccccccccccccccc@crow.invalid",
+];
+
+/** `count` distinct cids of the report's own shape (the shape is all this gate judges, not the hash). */
+function cidList(count) {
+  return Array.from({ length: count }, (_unused, index) => `map-${String(index).padStart(16, "0")}@crow.invalid`);
+}
+
+/** An outgoing message whose inline parts are the cids given, one part each, and the html pointing at them. */
+function outgoingMany(cids = MANY_CIDS, content = PNG) {
+  return outgoing({
+    html: cids.map((cid) => `<p><img src="cid:${cid}" alt="Zone A" width="320"></p>`).join("\n"),
+    attachments: cids.map((cid) => ({
+      filename: "map.png", contentType: "image/png", content, cid, contentDisposition: "inline",
+    })),
+  });
+}
+
+test("several inline pictures compose as ONE multipart/related, the html first and a part per cid", async () => {
+  const raw = (await composeRaw(outgoingMany(), { inlineImages: true })).toString("utf8");
+  const all = entitiesOf(parseMime(raw));
+  const related = all.filter((entity) => /^multipart\/related/i.test(entity.type));
+  assert.equal(related.length, 1, "every picture sits in the ONE related node");
+  const [htmlPart, ...pictureParts] = related[0].children;
+  assert.match(htmlPart.type, /^text\/html/i, "the html part comes first in the related node");
+  assert.equal(pictureParts.length, 3, "one image part per picture, and nothing else");
+  assert.deepEqual(pictureParts.map((part) => part.headers["content-id"]), MANY_CIDS.map((cid) => `<${cid}>`),
+    "each part carries its own Content-ID, in order");
+  for (const part of pictureParts) {
+    assert.match(part.type, /^image\/png/i);
+    assert.match(part.headers["content-disposition"], /^inline/im, "a picture is inline, never an attachment");
+    assert.match(part.headers["content-transfer-encoding"], /^base64/i);
+  }
+  const htmlText = decodeQuotedPrintable(htmlPart.body);
+  for (const cid of MANY_CIDS) assert.ok(htmlText.includes(`cid:${cid}`), `the html points at ${cid}`);
+  assert.equal(raw.match(/Content-ID:/gi).length, 3, "three Content-IDs in the whole message");
+  const text = all.find((entity) => /^text\/plain/i.test(entity.type));
+  assert.ok(text, "the message still carries a plain-text part");
+  assert.ok(decodeQuotedPrintable(text.body).includes("Map: open the report to see it."));
+});
+
+test("the single-picture option is unchanged, and the page's own option admits its own count", async () => {
+  const { MAX_EMAIL_IMAGES, MAX_EMAIL_IMAGES_BYTES, MAX_INLINE_IMAGES } =
+    await import("../servers/gateway/mail/adapter/interface.js");
+  assert.equal(MAX_INLINE_IMAGES, 1, "one picture, one part, as it always was");
+  assert.equal(MAX_EMAIL_IMAGES, 13, "the report's own page cap");
+  assert.equal(MAX_EMAIL_IMAGES_BYTES, 1_200_000, "the report's own total cap");
+  // A page of pictures is refused under the single-picture option and admitted under the page's own.
+  assert.throws(() => validateOutgoing(outgoingMany(cidList(2)), { inlineImage: true }), badInput("attachments"));
+  assert.equal(validateOutgoing(outgoingMany(cidList(2)), { inlineImages: true }).attachments.length, 2);
+  assert.equal(validateOutgoing(outgoingMany(cidList(MAX_EMAIL_IMAGES)), { inlineImages: true }).attachments.length,
+    MAX_EMAIL_IMAGES);
+  assert.throws(() => validateOutgoing(outgoingMany(cidList(MAX_EMAIL_IMAGES + 1)), { inlineImages: true }),
+    badInput("attachments"), "one picture past the cap is refused whole");
+  // The page's option does not widen anything else: a bad cid, a non-png part and text content stay out.
+  assert.throws(() => validateOutgoing(outgoingMany(["map-not-the-shape@crow.invalid"]), { inlineImages: true }),
+    badInput("attachments"));
+  assert.throws(() => validateOutgoing(outgoing({
+    attachments: [{ filename: "map.png", contentType: "image/jpeg", content: PNG, cid: MANY_CIDS[0] }],
+  }), { inlineImages: true }), badInput("attachments"));
+  assert.throws(() => validateOutgoing(outgoing({
+    attachments: [{ filename: "map.png", contentType: "image/png", content: "not bytes", cid: MANY_CIDS[0] }],
+  }), { inlineImages: true }), badInput("attachments"));
+  // A disposition that is not the one word stays refused on any part of the page.
+  assert.throws(() => validateOutgoing(outgoing({
+    attachments: [{
+      filename: "map.png", contentType: "image/png", content: PNG, cid: MANY_CIDS[0], contentDisposition: "attachment",
+    }],
+  }), { inlineImages: true }), badInput("attachments"));
+});
+
+test("the page of pictures is capped in total bytes", async () => {
+  const { MAX_EMAIL_IMAGES_BYTES } = await import("../servers/gateway/mail/adapter/interface.js");
+  // Every part is under the per-picture cap the send door judges, and together they are over the total.
+  const big = Buffer.concat([PNG, Buffer.alloc(300_000)]);
+  const fits = Math.floor(MAX_EMAIL_IMAGES_BYTES / big.length);
+  assert.ok(fits >= 1, "at least one picture of that size fits");
+  const ok = validateOutgoing(outgoingMany(cidList(fits), big), { inlineImages: true });
+  assert.equal(ok.attachments.length, fits, "pictures that fit the total are admitted");
+  assert.throws(() => validateOutgoing(outgoingMany(cidList(fits + 1), big), { inlineImages: true }),
+    badInput("attachments"), "one picture past the total is refused");
+});
+
+/* ------------------------------------------- the caps belong to the mail layer, not to the reports tree */
+//
+// `MAX_EMAIL_IMAGES` and `MAX_EMAIL_IMAGES_BYTES` are the gate's own numbers, so they live in
+// `mail/adapter/interface.js`; `reports/email/map-image.js` approves the bytes and re-exports them, which is
+// why the caps can never drift apart. The direction matters: the interface imports nothing from
+// `servers/gateway/reports/`, so the mail layer never depends on the reports tree (and no import cycle is
+// possible between the two).
+
+test("the caps live in the mail layer, and the interface imports nothing from the reports tree", async () => {
+  const REPO = new URL("..", import.meta.url).pathname;
+  const INTERFACE = join(REPO, "servers/gateway/mail/adapter/interface.js");
+  const MAP_IMAGE = join(REPO, "servers/gateway/reports/email/map-image.js");
+  const interfaceSource = readFileSync(INTERFACE, "utf8");
+  const mapImageSource = readFileSync(MAP_IMAGE, "utf8");
+  // The numbers are DEFINED here (a `const`), not imported and re-exported.
+  assert.match(interfaceSource, /export const MAX_EMAIL_IMAGES = 13;/, "the per-mail cap is defined here");
+  assert.match(interfaceSource, /export const MAX_EMAIL_IMAGES_BYTES = 1_200_000;/, "the byte cap is defined here");
+  // Every import specifier in the interface stays out of the reports tree.
+  const specifiers = [...interfaceSource.matchAll(/^\s*(?:import|export)\s[^;]*?from\s+["']([^"']+)["']/gm)]
+    .map((match) => match[1]);
+  assert.ok(specifiers.length >= 2, `the interface's imports were really read (${specifiers.length})`);
+  for (const specifier of specifiers) {
+    assert.equal(/reports\//.test(specifier), false,
+      `mail/adapter/interface.js imports ${specifier}, never from the reports tree`);
+  }
+  // map-image takes the two numbers from the mail layer and re-exports the same names, so the reports code
+  // that imports them from there keeps working and reads the gate's own values.
+  assert.match(mapImageSource, /import\s*\{[^}]*MAX_EMAIL_IMAGES[^}]*\}\s*from\s+"[^"]*mail\/adapter\/interface\.js"/,
+    "map-image.js imports the caps from the mail layer");
+  assert.match(mapImageSource, /export\s*\{\s*MAX_EMAIL_IMAGES,\s*MAX_EMAIL_IMAGES_BYTES\s*\};/,
+    "map-image.js re-exports both caps under the same names");
+  const mailInterface = await import("../servers/gateway/mail/adapter/interface.js");
+  const mapImage = await import("../servers/gateway/reports/email/map-image.js");
+  for (const name of ["MAX_EMAIL_IMAGES", "MAX_EMAIL_IMAGES_BYTES"]) {
+    assert.equal(mapImage[name], mailInterface[name], `${name} is the mail layer's own value`);
+  }
+  assert.equal(mailInterface.MAX_EMAIL_IMAGES, 13);
+  assert.equal(mailInterface.MAX_EMAIL_IMAGES_BYTES, 1_200_000);
+});

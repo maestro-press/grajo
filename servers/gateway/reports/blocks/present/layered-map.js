@@ -42,11 +42,37 @@
  * ties it back. The pin LIST under the image names every drawn pin whatever the drawing did, so a crowded
  * map still reads.
  *
+ * GROUPS draw one small map per value of an item field (`groupBy`), which is what a report that lists homes
+ * ZIP by ZIP wants: that ZIP's own outline, the flood and district layers CLIPPED to it, and only that ZIP's
+ * pins. `groupBy.field` is an ITEM field, read by `readItemField` like every other field name; `frameSet` is
+ * a boundary set id, checked against `BOUNDARY_SET_ID_RE` and read through `ctx.boundaryDir` exactly the way
+ * a layer's set is (same seams, same refusal codes), and `frameKey` is the feature PROPERTY in it whose value
+ * equals the group (a plain property name, as `labelField`/`styleField` are). Pins are grouped by
+ * `String(value).trim()`; a value must match `GROUP_VALUE_RE` (`[A-Za-z0-9_-]`, 1–32 characters) because it
+ * becomes a drawing id and an asset file name, so a pin whose value does not is left out of EVERY group map
+ * and counted once (`group_value_refused:<n>`). Groups keep the order their first pin appears in, at most
+ * `groupBy.max` of them (`MAX_GROUP_MAPS`, 12, and the default); the rest are counted once
+ * (`groups_capped:<n>`). A group whose value matches no feature's `frameKey`, or a feature with no
+ * measurable box, is skipped with its own code (`group_frame_missing:<value>`). Each drawn group is its own
+ * 320×240 drawing (`GROUP_WIDTH`/`GROUP_HEIGHT`) fitted to that feature's own widened box (`widenBox`):
+ * every configured layer clipped to it by the path above, then the frame feature's own OUTLINE painted after
+ * the layers (so a hatch pattern never hides the edge that frames the group), then ONLY that group's pins —
+ * a pin outside its own frame is dropped and counted in the one `points_dropped:<n>`. The pixel metrics are
+ * shared with the full map: the only constants that depend on the width are the plot's usable box and its
+ * edge test, so the smaller box is a tighter fit and nothing in the label collision changes. Every group
+ * drawing carries its own id part (`lm-<idPart>-<value>-…`, so two drawings in one document never share a
+ * pattern id) and its own asset pair `layered-map-<idPart>--<value>.svg`/`.png`, the PNG rendered at
+ * `GROUP_WIDTH` through the same seam and kept only within `MAX_GROUP_PNG_BYTES`. The block still leaves ONE
+ * section: one `#### <value>` heading, its image line and its pin list per drawn group, then the ONE key
+ * (pin shapes and layer patterns) after them all, plus an `outline: <label>` line for the frame outline only
+ * when the owner set `groupBy.label`.
+ *
  * IT CANNOT FAIL A RUN. Every refusal is a warning with a code word — the codes are `choropleth`'s own
  * where the meaning is the same (`bad_settings`, `workspace_not_available`, `file_not_found`,
  * `path_refused`, `not_a_file`, `too_large`, `bad_json`, `bad_shape`, `read_failed`,
- * `choropleth_regions_dropped:<n>`), plus `layer_out_of_view:<boundarySet>`, `points_dropped:<n>` and
- * `png_not_drawn:<code>` — and the section still goes into the document, carrying ONE honest sentence
+ * `choropleth_regions_dropped:<n>`), plus `layer_out_of_view:<boundarySet>`, `points_dropped:<n>`,
+ * `png_not_drawn:<code>`, and the group codes `group_value_refused:<n>`, `groups_capped:<n>` and
+ * `group_frame_missing:<value>` — and the section still goes into the document, carrying ONE honest sentence
  * (`map_not_drawn`) when nothing at all could be drawn, so a reader learns the map is missing instead of
  * the map quietly being absent. A layer that cannot be loaded is left out and its code warned; the layers
  * that did load are still drawn.
@@ -63,13 +89,15 @@
  * dashed outlines, then the pins on top. Every attribute value is written BY THIS MODULE; every text node
  * and data-bearing attribute goes through `escXml`. There is no `<script>`, no `<a>`, no
  * `href`/`xlink:href`, no `<image>`, no `<foreignObject>`, no `<!ENTITY>`, no event attribute, no font or
- * CSS import, and no `url(...)` but a `url(#lm-<blockId>-…)` pattern of the drawing's own — which is what
- * `render/svg-png.js` checks before it renders. The key and the pin list are markdown: every owner string
- * goes through `escapeRecipeText`, so a bare host in an address stays text instead of becoming a link the
- * recipe never named.
+ * CSS import, and no `url(...)` but a `url(#lm-…)` pattern of the drawing's own — which is what
+ * `render/svg-png.js` checks before it renders (a group drawing's id carries the group's value,
+ * `lm-<idPart>-<value>-hatch`, so two drawings in one document never share a pattern id). The key and the
+ * pin list are markdown: every owner string goes through `escapeRecipeText`, so a bare host in an address
+ * stays text instead of becoming a link the recipe never named.
  *
  * THE PNG. Mail clients strip an inline SVG, so the drawing is also rendered through `render/svg-png.js`
- * (at most 640 px wide and 300 KB) and carried as `layered-map-<blockId>.png`; the document's image line
+ * (at most 640 px wide and 300 KB, and 320 px and `MAX_GROUP_PNG_BYTES` for a group drawing) and carried as
+ * `layered-map-<blockId>.png` (`layered-map-<idPart>--<value>.png` for a group's); the document's image line
  * names the PNG when it was drawn and the SVG when it was not, and a refusal is one warning,
  * `png_not_drawn:<code>`. The report still goes out with its SVG.
  *
@@ -91,10 +119,24 @@ import { escXml, n2, numberOf } from "./svg-common.js";
 const WIDTH = 640;
 const HEIGHT = 400;
 
+/** One group drawing's box: a small map per group, so a dozen of them still read on one page. */
+export const GROUP_WIDTH = 320;
+export const GROUP_HEIGHT = 240;
+
+/** The most group drawings one block draws: `groupBy.max`, and what a `groupBy` without one gets. */
+export const MAX_GROUP_MAPS = 12;
+
+/** One group drawing's PNG budget: a small bitmap, so a page of group maps still fits an email. */
+export const MAX_GROUP_PNG_BYTES = 80_000;
+
+/** A group's value becomes a drawing id and an asset name, so it is letters, digits, `_` and `-` only. */
+const GROUP_VALUE_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
 /** The frame's padding, as a fraction of each dimension (the plan's 4%). */
 const PAD_FRAC = 0.04;
-const USABLE_W = WIDTH * (1 - 2 * PAD_FRAC);
-const USABLE_H = HEIGHT * (1 - 2 * PAD_FRAC);
+
+/** The full map's plot: the box an ungrouped drawing is fitted to. */
+const PLOT = Object.freeze({ width: WIDTH, height: HEIGHT });
 
 /** The most layers one map draws (the plan's cap). */
 export const MAX_LAYERS = 8;
@@ -209,7 +251,10 @@ export const LAYERED_MAP_COPY = Object.freeze({
 const COPY = LAYERED_MAP_COPY.en;
 
 /** The settings this block knows; anything else is `bad_settings` at run time and its own name at save. */
-const KNOWN_SETTINGS = Object.freeze(["title", "layers", "points", "frame", "attribution"]);
+const KNOWN_SETTINGS = Object.freeze(["title", "layers", "points", "frame", "attribution", "groupBy"]);
+
+/** The keys `groupBy` knows: the item field, the frame set and its property, the cap, and a key label. */
+const KNOWN_GROUP_SETTINGS = Object.freeze(["field", "frameSet", "frameKey", "max", "label"]);
 
 /** The keys a layer entry knows. */
 const KNOWN_LAYER_SETTINGS = Object.freeze([
@@ -344,6 +389,32 @@ function validate(settings) {
     && (typeof settings.attribution !== "string" || settings.attribution.length > MAX_ATTRIBUTION)) {
     errors.push("attribution");
   }
+
+  if (Object.hasOwn(settings, "groupBy")) {
+    const group = settings.groupBy;
+    if (!isPlainObject(group)) {
+      errors.push("groupBy");
+    } else {
+      for (const key of Object.keys(group)) {
+        if (!KNOWN_GROUP_SETTINGS.includes(key)) errors.push(`groupBy.${key}`);
+      }
+      if (!fieldName(group.field)) errors.push("groupBy.field");
+      // The frame set is an ID and its property a plain property name: the same rules layers already obey.
+      if (typeof group.frameSet !== "string" || !BOUNDARY_SET_ID_RE.test(group.frameSet)) {
+        errors.push("groupBy.frameSet");
+      }
+      if (!propertyName(group.frameKey)) errors.push("groupBy.frameKey");
+      if (Object.hasOwn(group, "max")
+        && !(Number.isInteger(group.max) && group.max >= 1 && group.max <= MAX_GROUP_MAPS)) {
+        errors.push("groupBy.max");
+      }
+      if (Object.hasOwn(group, "label")
+        && (typeof group.label !== "string" || !group.label.trim()
+          || group.label.length > MAX_LAYER_LABEL)) {
+        errors.push("groupBy.label");
+      }
+    }
+  }
   return [...new Set(errors)];
 }
 
@@ -457,19 +528,25 @@ function widenBox(box) {
  * longitude is not drawn as long as a degree of latitude. A flat range cannot happen (the box is widened
  * first), so every division here is by a positive number.
  *
+ * `plot` is the box the drawing is fitted to: the full map, or one group's small one. It is the only thing a
+ * group drawing changes about the fit — the padding stays the same fraction of each dimension.
+ *
  * @param {{minLon: number, minLat: number, maxLon: number, maxLat: number}} box
+ * @param {{width: number, height: number}} [plot]
  * @returns {(lat: number, lon: number) => {x: number, y: number}}
  */
-function makeProjector(box) {
+function makeProjector(box, plot = PLOT) {
+  const usableW = plot.width * (1 - 2 * PAD_FRAC);
+  const usableH = plot.height * (1 - 2 * PAD_FRAC);
   const midLat = (box.minLat + box.maxLat) / 2;
   const lonK = Math.max(Math.abs(Math.cos((midLat * Math.PI) / 180)), 1e-6);
   const effW = (box.maxLon - box.minLon) * lonK;
   const effH = box.maxLat - box.minLat;
-  const scale = Math.min(USABLE_W / Math.max(effW, 1e-9), USABLE_H / Math.max(effH, 1e-9));
+  const scale = Math.min(usableW / Math.max(effW, 1e-9), usableH / Math.max(effH, 1e-9));
   const mapW = effW * scale;
   const mapH = effH * scale;
-  const offX = (WIDTH - mapW) / 2;
-  const offY = (HEIGHT - mapH) / 2;
+  const offX = (plot.width - mapW) / 2;
+  const offY = (plot.height - mapH) / 2;
   return (lat, lon) => ({
     x: offX + (lon - box.minLon) * lonK * scale,
     y: offY + (box.maxLat - lat) * scale,
@@ -711,12 +788,17 @@ export function prepareLayer(layer, set, box) {
  * `_map_label` must match `^[A-Z]{1,3}[0-9]{1,4}$`: an item without a usable label is NOT drawn (the
  * label is the pin's whole text), nor is one without a finite position in range, nor one past `MAX_POINTS`.
  *
+ * `groupField` is the one optional extra: when the settings name a `groupBy.field`, each pin carries that
+ * item's value as `group` (its text, trimmed), and a pin read without one carries no `group` key at all — so
+ * an ungrouped map's pins are exactly what they were.
+ *
  * @param {*[]} items
  * @param {{latField: string, lonField: string, shapeField: string, labelField: string,
  *   addressField: string}} fields
+ * @param {string} [groupField] the item field a grouped map groups by
  * @returns {{pins: object[], dropped: number}}
  */
-export function readPins(items, fields) {
+export function readPins(items, fields, groupField = "") {
   const pins = [];
   let dropped = 0;
   for (const item of items) {
@@ -738,13 +820,19 @@ export function readPins(items, fields) {
     const rawShape = readItemField(item, fields.shapeField);
     const shape = typeof rawShape === "string" && MARK_SHAPES.includes(rawShape) ? rawShape : "other";
     const rawAddress = fields.addressField ? readItemField(item, fields.addressField) : undefined;
-    pins.push({
+    const pin = {
       label: rawLabel,
       shape,
       lat,
       lon,
       address: rawAddress == null ? "" : String(rawAddress).trim(),
-    });
+    };
+    if (groupField) {
+      // A missing value is NOT the text "undefined": it is no group at all, and is counted as refused.
+      const rawGroup = readItemField(item, groupField);
+      pin.group = rawGroup == null ? "" : String(rawGroup).trim();
+    }
+    pins.push(pin);
   }
   return { pins, dropped };
 }
@@ -863,8 +951,8 @@ function boxesOverlap(a, b) {
 }
 
 /** Is a box fully inside the plot, clear of its edge? */
-function insidePlot(box) {
-  return box.x0 >= 2 && box.y0 >= 2 && box.x1 <= WIDTH - 2 && box.y1 <= HEIGHT - 2;
+function insidePlot(box, plot = PLOT) {
+  return box.x0 >= 2 && box.y0 >= 2 && box.x1 <= plot.width - 2 && box.y1 <= plot.height - 2;
 }
 
 /** The eight offsets a pin's label is tried at first, as unit directions. */
@@ -883,11 +971,11 @@ const LABEL_RING_ANGLES = 24;
  *
  * @returns {{x: number, y: number, box: object, leader: boolean, radius: number}}
  */
-export function placeLabel(at, text, occupied, owner) {
+export function placeLabel(at, text, occupied, owner, plot = PLOT) {
   const width = labelWidth(text);
   const tryAt = (x, y) => {
     const box = labelBox(x, y, width);
-    if (!insidePlot(box)) return null;
+    if (!insidePlot(box, plot)) return null;
     for (const other of occupied) {
       if (other.owner === owner) continue;
       if (boxesOverlap(box, other)) return null;
@@ -920,23 +1008,33 @@ function textNode(x, y, text, { size = 10, weight = 600, fill = LABEL_INK } = {}
 
 /**
  * The whole map as one `<svg>`: a background, one group per drawn layer (in the fixed draw order), one
- * path per feature, the layers' own labels, then the pins in their own last group, each with its marker
- * and its placed label, then the attribution small at the foot of the image.
+ * path per feature, the layers' own labels, then — for a group drawing — the frame feature's own outline,
+ * then the pins in their own last group, each with its marker and its placed label, then the attribution
+ * small at the foot of the image.
+ *
+ * `width`/`height` are the plot's box: the full map's by default, and one group drawing's small one. Nothing
+ * else about the drawing changes with them (see `makeProjector`). `frameLayer` is that group drawing's own
+ * frame feature (`{title, features}`); it is painted after EVERY layer, so a hatch pattern never hides the
+ * boundary that frames the group, and it carries its own class so the run pages' layer switches never read
+ * it as one of the owner's layers.
  *
  * Every attribute value here is this module's own; every text node and data-bearing attribute is escaped.
  *
  * @param {{layers: object[], pins: object[], frameBox: object, id: string, title: string,
- *   attribution: string}} input
+ *   attribution: string, width?: number, height?: number, frameLayer?: object|null}} input
  * @returns {string}
  */
-export function drawSvg({ layers, pins, frameBox, id, title, attribution }) {
-  const project = makeProjector(frameBox);
+export function drawSvg({
+  layers, pins, frameBox, id, title, attribution, width = WIDTH, height = HEIGHT, frameLayer = null,
+}) {
+  const plot = width === WIDTH && height === HEIGHT ? PLOT : { width, height };
+  const project = makeProjector(frameBox, plot);
   const prefix = `lm-${idPart(id)}`;
   const parts = [];
   const accessible = escXml(title || "Map");
 
-  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${WIDTH} ${HEIGHT}"`
-    + ` width="${WIDTH}" height="${HEIGHT}" role="img" aria-label="${accessible}">`);
+  parts.push(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${plot.width} ${plot.height}"`
+    + ` width="${plot.width}" height="${plot.height}" role="img" aria-label="${accessible}">`);
   parts.push(`<title>${accessible}</title>`);
 
   const styles = new Set();
@@ -950,7 +1048,7 @@ export function drawSvg({ layers, pins, frameBox, id, title, attribution }) {
     parts.push("</defs>");
   }
 
-  parts.push(`<rect x="0" y="0" width="${WIDTH}" height="${HEIGHT}" fill="#ffffff"`
+  parts.push(`<rect x="0" y="0" width="${plot.width}" height="${plot.height}" fill="#ffffff"`
     + ` stroke="${FRAME_INK}" stroke-width="1"/>`);
 
   // The boxes every later label must keep clear of: the layer labels placed so far, then the pin markers.
@@ -973,9 +1071,22 @@ export function drawSvg({ layers, pins, frameBox, id, title, attribution }) {
       if (!feature.label || !feature.centroid) continue;
       const at = project(feature.centroid.lat, feature.centroid.lon);
       const box = labelBox(at.x, at.y, labelWidth(feature.label));
-      if (!insidePlot(box)) continue;
+      if (!insidePlot(box, plot)) continue;
       occupied.push(box);
       parts.push(textNode(at.x, at.y, feature.label));
+    }
+    parts.push("</g>");
+  }
+
+  // A group drawing's own frame feature, painted after EVERY layer so no pattern hides the group's edge.
+  if (frameLayer) {
+    parts.push('<g class="lm-frame">');
+    if (frameLayer.title) parts.push(`<title>${escXml(frameLayer.title)}</title>`);
+    const paint = paintFor("outline", prefix);
+    for (const feature of frameLayer.features) {
+      parts.push(`<path d="${pathData(feature.geometry, project)}" fill-rule="evenodd"`
+        + ` fill="${paint.fill}" stroke="${paint.stroke}" stroke-width="${paint.width}"`
+        + `${paint.dash} stroke-linejoin="round"/>`);
     }
     parts.push("</g>");
   }
@@ -989,7 +1100,7 @@ export function drawSvg({ layers, pins, frameBox, id, title, attribution }) {
   parts.push('<g class="lm-pins">');
   for (const entry of placed) parts.push(pinMarker(entry.pin, entry.at));
   placed.forEach((entry, index) => {
-    const spot = placeLabel(entry.at, entry.pin.label, occupied, index);
+    const spot = placeLabel(entry.at, entry.pin.label, occupied, index, plot);
     occupied.push(spot.box);
     if (spot.leader) {
       const dx = spot.x - entry.at.x;
@@ -1006,7 +1117,7 @@ export function drawSvg({ layers, pins, frameBox, id, title, attribution }) {
   parts.push("</g>");
 
   if (attribution) {
-    parts.push(`<text x="12" y="${HEIGHT - 6}" font-family="sans-serif" font-size="9" fill="#4b5563"`
+    parts.push(`<text x="12" y="${plot.height - 6}" font-family="sans-serif" font-size="9" fill="#4b5563"`
       + ` stroke="#ffffff" stroke-width="2.6" paint-order="stroke">`
       + `${escXml(imageText(attribution))}</text>`);
   }
@@ -1121,6 +1232,247 @@ function refusal(ctx, unchanged, code) {
   };
 }
 
+/* ---------------------------------------------------------------------------------- the groups */
+
+/** The one feature of the frame set whose `frameKey` property equals a group's value (first match), or null. */
+function frameFeatureOf(set, frameKey, value) {
+  for (const feature of set.features) {
+    const raw = isPlainObject(feature.properties) ? feature.properties[frameKey] : undefined;
+    if (raw == null) continue;
+    if (String(raw).trim() === value) return feature;
+  }
+  return null;
+}
+
+/**
+ * The key of a grouped block, written ONCE after every group's drawing: only the shapes actually drawn, in
+ * the copy's order, one line per layer pattern used in ANY group (so a layer one group had no part in is
+ * still named once), then the frame outline's own line when the owner named it, and the attribution last.
+ */
+function groupKeyLines(groups, frameLabel, attribution) {
+  const shapes = new Set();
+  const layers = new Map();
+  for (const entry of groups) {
+    for (const pin of entry.pins) shapes.add(pin.shape);
+    for (const layer of entry.layers) {
+      let seen = layers.get(layer.index);
+      if (!seen) {
+        seen = { index: layer.index, label: layer.label, styleLabels: layer.styleLabels, styles: new Set() };
+        layers.set(layer.index, seen);
+      }
+      for (const style of layer.styles) seen.styles.add(style);
+    }
+  }
+  const lines = [];
+  for (const shape of MARK_SHAPES) if (shapes.has(shape)) lines.push(COPY[shape]);
+  for (const layer of [...layers.values()].sort((a, b) => a.index - b.index)) {
+    for (const style of LIST_ORDER) {
+      if (!layer.styles.has(style)) continue;
+      // A style the owner named reads that name; every other one keeps the layer's own label.
+      const label = isPlainObject(layer.styleLabels) && Object.hasOwn(layer.styleLabels, style)
+        ? layer.styleLabels[style] : layer.label;
+      lines.push(`${COPY[STYLE_COPY[style]]}: ${escapeRecipeText(label)}`);
+    }
+  }
+  // The frame outline is keyed only when the owner named it: an unnamed one is simply the group's box.
+  if (frameLabel) lines.push(`${COPY[STYLE_COPY.outline]}: ${escapeRecipeText(frameLabel)}`);
+  if (attribution) lines.push(escapeRecipeText(attribution));
+  return lines;
+}
+
+/**
+ * The grouped section: per drawn group its `#### <value>` heading, its image line and its pin list, then the
+ * one key for the whole block. Nothing here is a new fixed sentence: the heading is the group's own value
+ * and every other line is the copy the ungrouped key already writes.
+ */
+function groupSectionMarkdown({ title, groups, frameLabel, attribution }) {
+  const lines = [];
+  for (const entry of groups) {
+    if (lines.length) lines.push("");
+    lines.push(`#### ${escapeRecipeText(entry.value)}`, "");
+    lines.push(`![${escapeRecipeText(`${title} — ${entry.value}`)}](${entry.imagePath})`);
+    if (entry.pins.length) {
+      lines.push("");
+      for (const pin of entry.pins) lines.push(pinLine(pin));
+    }
+  }
+  const key = groupKeyLines(groups, frameLabel, attribution);
+  if (key.length) lines.push("", ...key);
+  return lines.join("\n");
+}
+
+/**
+ * The grouped pass: one small drawn map per value of `groupBy.field`, each fitted to its own frame feature
+ * and carrying only its own pins, and ONE section that names them all.
+ *
+ * Every refusal is a code word, never a failed run: a pin whose group value cannot be an asset name is left
+ * out (`group_value_refused:<n>`), the groups past `groupBy.max` are left out (`groups_capped:<n>`), a group
+ * with no frame feature is skipped (`group_frame_missing:<value>`), and a group whose PNG is refused keeps
+ * its SVG (`png_not_drawn:<code>`).
+ */
+async function groupedRun(ctx, {
+  items, sections, title, attribution, group, loaded, pins, dropped, codes, warn, boundaryDir,
+}) {
+  const max = Number.isInteger(group.max) ? group.max : MAX_GROUP_MAPS;
+  const base = `layered-map-${idPart(ctx.blockId)}`;
+
+  // The groups, in the order their first pin appears in the items.
+  const byValue = new Map();
+  let refusedValues = 0;
+  for (const pin of pins) {
+    const value = typeof pin.group === "string" ? pin.group : "";
+    if (!GROUP_VALUE_RE.test(value)) {
+      refusedValues += 1;
+      continue;
+    }
+    if (!byValue.has(value)) byValue.set(value, { value, pins: [] });
+    byValue.get(value).pins.push(pin);
+  }
+  if (refusedValues > 0) warn(`group_value_refused:${refusedValues}`);
+  let groups = [...byValue.values()];
+  if (groups.length > max) {
+    warn(`groups_capped:${groups.length - max}`);
+    groups = groups.slice(0, max);
+  }
+
+  // The frame set: read from the report's own project folder, through the same seam and the same codes a
+  // layer's set is read through. A set that could not be read is that one code, never one missing-frame code
+  // per group: the set's own refusal already says why no group can be framed.
+  let frameSet = null;
+  let framesUnreadable = false;
+  if (!boundaryDir) {
+    warn("workspace_not_available");
+    framesUnreadable = true;
+  } else if (groups.length) {
+    const load = seamOf(ctx, "loadBoundarySet", loadBoundarySet);
+    try {
+      frameSet = load(boundaryDir, group.frameSet);
+    } catch (err) {
+      warn(err && typeof err.code === "string" ? err.code : "read_failed");
+      framesUnreadable = true;
+    }
+  }
+
+  const render = seamOf(ctx, "svgToPng", svgToPng);
+  const drawn = [];
+  let droppedTotal = dropped;
+  let regionsDropped = 0;
+
+  for (const entry of groups) {
+    const feature = frameSet ? frameFeatureOf(frameSet, group.frameKey, entry.value) : null;
+    const natural = feature ? featureBox(feature.geometry) : null;
+    if (!natural) {
+      if (!framesUnreadable) warn(`group_frame_missing:${entry.value}`);
+      continue;
+    }
+    const box = widenBox(natural);
+
+    // Every configured layer, clipped to THIS group's box by the path the ungrouped map uses.
+    const groupLayers = [];
+    for (const layerEntry of loaded) {
+      const { features } = prepareLayer(layerEntry.layer, layerEntry.set, box);
+      if (!features.length) {
+        warn(`layer_out_of_view:${layerEntry.layer.boundarySet}`);
+        continue;
+      }
+      groupLayers.push({
+        index: layerEntry.index,
+        label: layerEntry.layer.label,
+        style: layerEntry.layer.style,
+        styleLabels: isPlainObject(layerEntry.layer.styleLabels) ? layerEntry.layer.styleLabels : null,
+        features,
+      });
+    }
+
+    const inside = entry.pins.filter((pin) => insideBox(box, pin.lon, pin.lat));
+    droppedTotal += entry.pins.length - inside.length;
+    const groupPins = inside.slice().sort(comparePins);
+
+    const rendered = drawWithinBudget({
+      layers: groupLayers,
+      pins: groupPins,
+      frameBox: box,
+      frameLayer: {
+        title: typeof group.label === "string" && group.label.trim() ? group.label.trim() : entry.value,
+        features: [{ geometry: feature.geometry }],
+      },
+      id: `${idPart(ctx.blockId)}-${entry.value}`,
+      title: `${title} — ${entry.value}`,
+      attribution,
+      width: GROUP_WIDTH,
+      height: GROUP_HEIGHT,
+    });
+    regionsDropped += rendered.dropped;
+
+    const assetBase = `${base}--${entry.value}`;
+    const assets = [{
+      path: `${assetBase}.svg`,
+      contentType: "image/svg+xml",
+      base64: Buffer.from(rendered.svg, "utf8").toString("base64"),
+    }];
+    let imagePath = `${assetBase}.svg`;
+
+    // The PNG is what a mail client shows; a small one is all a group drawing may spend, and a refusal of
+    // any kind ships that group's SVG alone and says so once.
+    let png = null;
+    try {
+      png = await render(rendered.svg, { width: GROUP_WIDTH, maxBytes: MAX_GROUP_PNG_BYTES });
+    } catch {
+      png = { ok: false, code: "render_failed" };
+    }
+    if (png && png.ok === true && Buffer.isBuffer(png.png) && png.png.length <= MAX_GROUP_PNG_BYTES) {
+      assets.push({
+        path: `${assetBase}.png`,
+        contentType: "image/png",
+        base64: png.png.toString("base64"),
+      });
+      imagePath = `${assetBase}.png`;
+    } else {
+      let code = "render_failed";
+      if (png && png.ok === true && Buffer.isBuffer(png.png)) code = "too_large";
+      else if (png && typeof png.code === "string" && png.code) code = png.code;
+      warn(`png_not_drawn:${code}`);
+    }
+
+    drawn.push({
+      value: entry.value,
+      imagePath,
+      assets,
+      pins: groupPins,
+      layers: rendered.layers.map((layer) => ({
+        index: layer.index,
+        label: layer.label,
+        styleLabels: layer.styleLabels,
+        styles: stylesUsed(layer),
+      })),
+    });
+  }
+
+  if (!drawn.length) {
+    const out = {
+      items,
+      sections: [...sections, { type: "layered_map", blockId: ctx.blockId, markdown: COPY.map_not_drawn }],
+    };
+    if (droppedTotal > 0) warn(`points_dropped:${droppedTotal}`);
+    if (codes.length) out.warnings = codes.map((code) => ({ code }));
+    return out;
+  }
+
+  if (droppedTotal > 0) warn(`points_dropped:${droppedTotal}`);
+  if (regionsDropped > 0) warn(`choropleth_regions_dropped:${regionsDropped}`);
+
+  const frameLabel = typeof group.label === "string" && group.label.trim() ? group.label.trim() : "";
+  const section = {
+    type: "layered_map",
+    blockId: ctx.blockId,
+    markdown: groupSectionMarkdown({ title, groups: drawn, frameLabel, attribution }),
+    assets: drawn.flatMap((entry) => entry.assets),
+  };
+  const out = { items, sections: [...sections, section] };
+  if (codes.length) out.warnings = codes.map((code) => ({ code }));
+  return out;
+}
+
 /** The block's run: read the layers and the pins, draw, render the PNG, compose. */
 async function run(ctx, input) {
   const items = Array.isArray(input?.items) ? input.items : [];
@@ -1138,6 +1490,9 @@ async function run(ctx, input) {
   const layerSettings = Array.isArray(settings.layers) ? settings.layers : [];
   const pointSettings = isPlainObject(settings.points) ? settings.points : null;
   const frameMode = settings.frame === "layers" ? "layers" : DEFAULT_FRAME;
+  // `groupBy` asks for one small drawing per value of an item field; without it the map is drawn as it is.
+  const group = isPlainObject(settings.groupBy) ? settings.groupBy : null;
+  const boundaryDir = typeof ctx?.boundaryDir === "string" ? ctx.boundaryDir : "";
 
   /** The warning codes, in the order they were noticed, each one once. */
   const codes = [];
@@ -1156,14 +1511,15 @@ async function run(ctx, input) {
     addressField: typeof pointSettings.addressField === "string" && pointSettings.addressField.trim()
       ? pointSettings.addressField : "",
   } : null;
-  const read = pointSettings ? readPins(items, fields) : { pins: [], dropped: 0 };
+  const read = pointSettings
+    ? readPins(items, fields, group ? group.field : "")
+    : { pins: [], dropped: 0 };
   let dropped = read.dropped;
   let pins = read.pins.slice().sort(comparePins);
 
   // The layers: read each set from the report's own project folder, the way `choropleth` reads one.
   const loaded = [];
   if (layerSettings.length) {
-    const boundaryDir = typeof ctx?.boundaryDir === "string" ? ctx.boundaryDir : "";
     if (!boundaryDir) {
       warn("workspace_not_available");
     } else {
@@ -1176,6 +1532,24 @@ async function run(ctx, input) {
         }
       }
     }
+  }
+
+  // A grouped map draws one small drawing per group, each fitted to its own frame feature, and leaves one
+  // section carrying them all: it never goes through the whole-map frame below.
+  if (group) {
+    return groupedRun(ctx, {
+      items,
+      sections,
+      title,
+      attribution,
+      group,
+      loaded,
+      pins: read.pins,
+      dropped,
+      codes,
+      warn,
+      boundaryDir,
+    });
   }
 
   // The frame: the pins' own box by default, every layer's by the settings' choice; one missing source

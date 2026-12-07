@@ -521,3 +521,457 @@ test("a run whose only asset is the SVG carries no image", async () => {
   assert.equal(message.html.includes("cid:"), false);
   assert.equal(message.text.includes(MAP_IMAGE_LINE), false);
 });
+
+/* ============================ A PAGE OF PICTURES: several drawings, placed by their markers */
+
+const {
+  MAX_EMAIL_IMAGES, MAX_EMAIL_IMAGES_BYTES, emailImagesOf, mapImageGroup,
+} = await import("../servers/gateway/reports/email/map-image.js");
+
+/** A group drawing's PNG and the asset name the block writes for it (`--<value>` before `.png`). */
+const GROUP_A_BYTES = pngOf("group-77381");
+const GROUP_B_BYTES = pngOf("group-77002");
+const GROUP_A_PATH = "layered-map-b1--77381.png";
+const GROUP_B_PATH = "layered-map-b1--77002.png";
+
+/** The Content-ID a picture's own bytes earn it (the adapter's one shape). */
+const cidOf = (bytes) => `map-${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}@crow.invalid`;
+const CID_A = cidOf(GROUP_A_BYTES);
+const CID_B = cidOf(GROUP_B_BYTES);
+
+/** The document a grouped layered map block writes: one ungrouped drawing and one per group. */
+function groupDocument() {
+  return {
+    markdown: [
+      `![${MAP_TITLE}](${MAP_PATH})`,
+      "",
+      "ZIP 77381 map:",
+      "",
+      "[[map:77381]]",
+      "",
+      "#### 77381",
+      "",
+      `![${MAP_TITLE} 77381](${GROUP_A_PATH})`,
+      "",
+      "#### 77002",
+      "",
+      `![${MAP_TITLE} 77002](${GROUP_B_PATH})`,
+      "",
+      "hatched: Zone A",
+    ].join("\n"),
+    assets: [
+      ...mapDocument().assets,
+      { path: GROUP_A_PATH, contentType: "image/png", base64: GROUP_A_BYTES.toString("base64") },
+      { path: GROUP_B_PATH, contentType: "image/png", base64: GROUP_B_BYTES.toString("base64") },
+    ],
+  };
+}
+
+/** The manifest a grouped version's own write produces, in the order the block wrote the assets. */
+function groupManifest() {
+  return manifestOf(
+    manifestEntry(PNG),
+    manifestEntry(GROUP_A_BYTES, GROUP_A_PATH),
+    manifestEntry(GROUP_B_BYTES, GROUP_B_PATH),
+  );
+}
+
+/** A manifest of `count` distinct pictures of `size` bytes each, named as an ungrouped map's assets. */
+function pageOfPictures(count, size = 0) {
+  const assets = [];
+  const entries = [];
+  for (let index = 0; index < count; index += 1) {
+    const head = Buffer.concat([pngOf(`page-${index}`), Buffer.from(`page-${index}`)]);
+    const bytes = size > head.length
+      ? Buffer.concat([head, Buffer.alloc(size - head.length, 0x2d)])
+      : head;
+    const path = `layered-map-p${index}.png`;
+    assets.push({ path, contentType: "image/png", base64: bytes.toString("base64") });
+    entries.push(manifestEntry(bytes, path));
+  }
+  return { document: { markdown: "", assets }, filesJson: manifestOf(...entries), entries };
+}
+
+test("a page of pictures: the ungrouped drawing and both group drawings are approved, in manifest order", () => {
+  const images = emailImagesOf(groupDocument(), groupManifest());
+  assert.equal(images.length, 3);
+  assert.deepEqual(images.map((image) => image.path), [MAP_PATH, GROUP_A_PATH, GROUP_B_PATH]);
+  assert.deepEqual(images.map((image) => image.group), [null, "77381", "77002"]);
+  assert.equal(images[0].cid, CID, "the ungrouped drawing keeps its own cid");
+  assert.equal(images[1].cid, CID_A);
+  assert.deepEqual(images[2].png, GROUP_B_BYTES, "each picture's bytes are its own");
+  assert.equal(images[1].alt, `${MAP_TITLE} 77381`, "the alt text is read from that picture's own line");
+  // The group is the value after `--`, and an ungrouped path has none.
+  assert.equal(mapImageGroup(GROUP_A_PATH), "77381");
+  assert.equal(mapImageGroup(MAP_PATH), null);
+});
+
+test("a picture whose bytes do not hash to its own manifest key is skipped, and the others survive", () => {
+  const other = pngOf("not-the-group-picture");
+  const tampered = JSON.parse(groupManifest()).map((entry) => (entry.path === GROUP_A_PATH
+    ? { ...entry, key: `sha256/${createHash("sha256").update(other).digest("hex")}` }
+    : entry));
+  const images = emailImagesOf(groupDocument(), JSON.stringify(tampered));
+  assert.deepEqual(images.map((image) => image.path), [MAP_PATH, GROUP_B_PATH],
+    "one refused drawing costs that drawing only");
+  // A picture that is not a png is skipped the same way, and the walk still goes on.
+  const notPng = Buffer.from("GIF89a-not-a-png");
+  const document = groupDocument();
+  document.assets = document.assets.map((asset) => (asset.path === GROUP_B_PATH
+    ? { ...asset, base64: notPng.toString("base64") }
+    : asset));
+  const manifest = JSON.parse(groupManifest()).map((entry) => (entry.path === GROUP_B_PATH
+    ? { ...entry, key: `sha256/${createHash("sha256").update(notPng).digest("hex")}` }
+    : entry));
+  assert.deepEqual(emailImagesOf(document, JSON.stringify(manifest)).map((image) => image.path),
+    [MAP_PATH, GROUP_A_PATH]);
+});
+
+test("a mail's pictures stop at the total byte cap, the per-mail cap and one part per png", () => {
+  assert.equal(MAX_EMAIL_IMAGES, 13);
+  assert.equal(MAX_EMAIL_IMAGES_BYTES, 1_200_000);
+  // Twelve 100 KB drawings fill the total exactly; the thirteenth would pass it, so it stops there.
+  const sized = pageOfPictures(13, 100_000);
+  assert.equal(emailImagesOf(sized.document, sized.filesJson).length, 12);
+  // Fourteen small drawings are cut at the per-mail cap, not at the total.
+  const many = pageOfPictures(MAX_EMAIL_IMAGES + 1);
+  assert.equal(emailImagesOf(many.document, many.filesJson).length, MAX_EMAIL_IMAGES);
+  // Two identical PNGs share a content address: the first one is kept, and only it.
+  const duplicate = {
+    markdown: "",
+    assets: [
+      { path: MAP_PATH, contentType: "image/png", base64: PNG.toString("base64") },
+      { path: "layered-map-b2.png", contentType: "image/png", base64: PNG.toString("base64") },
+    ],
+  };
+  const same = emailImagesOf(duplicate, manifestOf(manifestEntry(PNG), manifestEntry(PNG, "layered-map-b2.png")));
+  assert.equal(same.length, 1);
+  assert.equal(same[0].cid, CID);
+});
+
+test("the sanitiser keeps a [[map:<value>]] marker as plain text, which is what the layout reads", async () => {
+  const { sanitizeOutgoing } = await import("../servers/gateway/reports/email/sanitize-outgoing.js");
+  const clean = sanitizeOutgoing({ html: "<p>ZIP 77381: [[map:77381]]</p>", text: "ZIP 77381: [[map:77381]]" }, []);
+  assert.ok(clean.html.includes("[[map:77381]]"), clean.html);
+  assert.ok(clean.text.includes("[[map:77381]]"), clean.text);
+});
+
+const GROUP_A_IMAGE = { cid: CID_A, alt: "Zone A 77381", group: "77381" };
+const GROUP_B_IMAGE = { cid: CID_B, alt: "Zone A 77002", group: "77002" };
+const UNGROUPED_IMAGE = { cid: CID, alt: MAP_TITLE };
+
+test("a marker's paragraph places its picture inline, an unplaced picture follows the body, a mixed-in one stays text", () => {
+  const mail = layout({
+    images: [UNGROUPED_IMAGE, GROUP_A_IMAGE, GROUP_B_IMAGE],
+    override: {
+      html: "<p>ZIP 77381:</p>\n<p>[[map:77381]]</p>\n<p>Nothing here: [[map:55555]]</p>",
+      text: "ZIP 77381:\n\n[[map:77381]]\n\nNothing here: [[map:55555]]",
+    },
+  });
+  // No marker survives in the TEXT half; in the html half only the marker-only paragraph is touched, so the
+  // one mixed into a sentence stays the visible text it was (the html is never edited anywhere else).
+  assert.equal(mail.text.includes("[[map:"), false, mail.text);
+  assert.equal(mail.text.includes("55555"), false);
+  assert.ok(mail.html.includes("<p>Nothing here: [[map:55555]]</p>"), mail.html);
+  // The marker's paragraph is that picture's own: it stood alone in it, so the picture is the paragraph's
+  // whole content, at the group width.
+  assert.ok(mail.html.includes(`<p><img src="cid:${CID_A}" alt="Zone A 77381" width="320"></p>`), mail.html);
+  assert.equal(mail.html.split(`cid:${CID_A}`).length - 1, 1, "a placed picture is never written twice");
+  // The rest follow the body: the ungrouped drawing at 640, the unmarked group drawing at 320, in order.
+  const ungrouped = `<p><img src="cid:${CID}" alt="${MAP_TITLE}" width="640"></p>`;
+  const grouped = `<p><img src="cid:${CID_B}" alt="Zone A 77002" width="320"></p>`;
+  assert.ok(mail.html.includes(ungrouped), mail.html);
+  assert.ok(mail.html.includes(grouped), mail.html);
+  assert.ok(mail.html.indexOf(`cid:${CID_A}`) < mail.html.indexOf(ungrouped), "after the body");
+  assert.ok(mail.html.indexOf(ungrouped) < mail.html.indexOf(grouped), "in list order");
+  assert.ok(mail.html.indexOf(grouped) < mail.html.indexOf(FOOTER), "before the footer");
+  // One fixed line in the text half, once, whatever the number of pictures.
+  assert.equal(mail.text.split(MAP_IMAGE_LINE).length - 1, 1, mail.text);
+  assert.ok(mail.text.indexOf(MAP_IMAGE_LINE) < mail.text.indexOf(FOOTER));
+});
+
+test("pictures with no marker at all are all written after the body, as today's one picture was", () => {
+  const mail = layout({ images: [UNGROUPED_IMAGE, GROUP_A_IMAGE, GROUP_B_IMAGE] });
+  for (const image of [UNGROUPED_IMAGE, GROUP_A_IMAGE, GROUP_B_IMAGE]) {
+    assert.equal(mail.html.split(`cid:${image.cid}`).length - 1, 1, `${image.cid} is written once`);
+  }
+  assert.ok(mail.html.includes(`<img src="cid:${CID}" alt="${MAP_TITLE}" width="640">`));
+  assert.ok(mail.html.includes(`<img src="cid:${CID_A}" alt="Zone A 77381" width="320">`));
+  assert.ok(mail.html.indexOf("One new listing.") < mail.html.indexOf(`cid:${CID}`));
+  assert.ok(mail.html.indexOf(`cid:${CID}`) < mail.html.indexOf(`cid:${CID_A}`));
+  assert.ok(mail.html.indexOf(`cid:${CID_B}`) < mail.html.indexOf(FOOTER));
+  assert.equal(mail.text.split(MAP_IMAGE_LINE).length - 1, 1);
+  // An `image` (one picture) is still accepted exactly as it was, and a bad cid is still no picture.
+  const single = layout({ image: UNGROUPED_IMAGE });
+  assert.ok(single.html.includes(`<p><img src="cid:${CID}" alt="${MAP_TITLE}" width="640"></p>`));
+  const refused = layout({ images: [UNGROUPED_IMAGE, { cid: "map-not-the-shape@crow.invalid", alt: "x" }] });
+  assert.equal(refused.html.split("cid:").length - 1, 1, "only the report shape is ever written");
+  assert.equal(refused.text.split(MAP_IMAGE_LINE).length - 1, 1);
+});
+
+test("the send door refuses a 14th picture, a non-png, a bad cid, a repeated cid and a total over the cap", async () => {
+  const { sendReportMail } = await import("../servers/gateway/mail/reports-door.js");
+  const db = await freshDb();
+  const deps = { approvals: approvalsDeps(), getSecrets: () => [], now: () => T0 };
+  const cidAt = (index) => `map-${String(index).padStart(16, "0")}@crow.invalid`;
+  const call = (extra) => sendReportMail(db, deps, {
+    sendId: "rsd-not-there", subject: "Weekly listings", html: "<p>x</p>", text: "x", ...extra,
+  });
+  const badInput = (err) => {
+    assert.equal(err.code, "bad_input", err.message);
+    return true;
+  };
+  const pictures = (count, bytes = PNG) => Array.from({ length: count },
+    (_unused, index) => ({ cid: cidAt(index), png: bytes }));
+  await assert.rejects(() => call({ inlineImages: pictures(MAX_EMAIL_IMAGES + 1) }), badInput,
+    "one picture past the per-mail cap is the caller's mistake");
+  await assert.rejects(() => call({ inlineImages: pictures(1).map((one) => ({ ...one, png: Buffer.from("not a png") })) }),
+    badInput, "a part that is not a png");
+  await assert.rejects(() => call({ inlineImages: [{ cid: "map-short@crow.invalid", png: PNG }] }), badInput,
+    "a cid of another shape");
+  await assert.rejects(() => call({ inlineImages: [{ cid: cidAt(0), png: PNG }, { cid: cidAt(0), png: PNG }] }), badInput,
+    "the same cid twice is one part too many");
+  await assert.rejects(() => call({ inlineImages: [] }), badInput, "an empty page is no page");
+  await assert.rejects(() => call({ inlineImages: pictures(4, Buffer.concat([PNG, Buffer.alloc(300_000)])) }), badInput,
+    "more bytes than one mail may carry");
+  // The single picture's own shape is unchanged: it reaches the row read (and answers not_found here).
+  await assert.rejects(() => call({ inlineImage: { cid: cidAt(0), png: PNG } }), (err) => err.code === "not_found");
+  await assert.rejects(() => call({ inlineImages: pictures(1) }), (err) => err.code === "not_found",
+    "a page of one picture is accepted like the single one");
+});
+
+/* ================================ the run, the real door, and a mail with a page of pictures */
+
+test("a first send carries every approved picture, one part each, the marked one in place", async () => {
+  const w = await ranWorld({
+    blocks: {
+      items: [{ title: "One new listing" }],
+      sections: [],
+      warnings: [],
+      sourceErrors: [],
+      stateWrites: [],
+      document: groupDocument(),
+      allowedLinks: [],
+    },
+  });
+  assert.equal(w.out.status, "ok", JSON.stringify(w.out).slice(0, 2000));
+  assert.equal(w.firstMessages.length, 1, "the first recipient was mailed through the real door");
+  const { message, options } = w.firstMessages[0];
+  assert.deepEqual(options, { inlineImages: true }, "three pictures take the page's own option");
+  assert.equal(message.attachments.length, 3, "one part per approved picture");
+  // The artifacts store sorts a version's manifest by path, which is the order the mail reads them in:
+  // `layered-map-b1--77002.png`, `layered-map-b1--77381.png`, then the ungrouped `layered-map-b1.png`.
+  assert.deepEqual(message.attachments.map((part) => part.cid), [CID_B, CID_A, CID], "in manifest order");
+  for (const part of message.attachments) {
+    assert.equal(part.contentType, "image/png");
+    assert.equal(part.contentDisposition, "inline");
+    assert.equal(part.filename, "map.png");
+  }
+  assert.deepEqual(Buffer.from(message.attachments[1].content), GROUP_A_BYTES);
+  // The marked group drawing sits where its marker was; the rest follow the body.
+  assert.ok(message.html.includes(`<p><img src="cid:${CID_A}" alt="Zone A: flood map 77381" width="320"></p>`),
+    message.html);
+  assert.ok(message.html.includes(`<img src="cid:${CID}" alt="${MAP_TITLE}" width="640">`), message.html);
+  assert.equal(message.html.includes("[[map:"), false, "no marker text reaches the reader");
+  assert.equal(message.text.includes("[[map:"), false);
+  for (const cid of [CID, CID_A, CID_B]) {
+    assert.equal(message.html.split(`cid:${cid}`).length - 1, 1, `${cid} is referenced once`);
+  }
+  assert.equal(message.text.split(MAP_IMAGE_LINE).length - 1, 1);
+  // The RFC 822 of that message: three Content-ID parts, all inline, in the one related node.
+  const raw = (await composeRaw(message, options)).toString("utf8");
+  assert.equal(raw.match(/Content-ID:/gi).length, 3);
+  assert.equal(raw.match(/Content-Disposition:\s*inline/gi).length, 3);
+});
+
+test("a resend carries the same page, each picture read from its own sealed key", async () => {
+  const w = await ranWorld({
+    blocks: {
+      items: [{ title: "One new listing" }],
+      sections: [],
+      warnings: [],
+      sourceErrors: [],
+      stateWrites: [],
+      document: groupDocument(),
+      allowedLinks: [],
+    },
+  });
+  const adapter = recordingAdapter();
+  const counts = await deliverPending(w.db, deliveryDeps(w.rt, { adapterFor: adapter.adapterFor }), {
+    reportId: w.reportId, runId: w.runId,
+  });
+  assert.equal(counts.sent, 1, JSON.stringify(counts));
+  assert.equal(adapter.messages.length, 1);
+  const { message } = adapter.messages[0];
+  assert.equal(message.attachments.length, 3, "the resend carries every picture the seal names");
+  assert.deepEqual(message.attachments.map((part) => part.cid), [CID_B, CID_A, CID]);
+  assert.deepEqual(Buffer.from(message.attachments[0].content), GROUP_B_BYTES, "the stored bytes are the picture");
+  assert.equal(w.firstMessages.length, 1, "the first send is not repeated");
+});
+
+test("a resend whose stored bytes no longer hash leaves that picture out and keeps the others", async () => {
+  const w = await ranWorld({
+    blocks: {
+      items: [{ title: "One new listing" }],
+      sections: [],
+      warnings: [],
+      sourceErrors: [],
+      stateWrites: [],
+      document: groupDocument(),
+      allowedLinks: [],
+    },
+  });
+  // A blob swapped under its content-address key: still a png, still the right size, other bytes.
+  const swapped = pngOf("swapped-group-picture");
+  const key = `sha256/${createHash("sha256").update(GROUP_A_BYTES).digest("hex")}`;
+  const tampered = {
+    ...w.rt,
+    blobs: { ...w.rt.blobs, get: async (name) => (name === key ? swapped : w.rt.blobs.get(name)) },
+  };
+  const adapter = recordingAdapter();
+  const counts = await deliverPending(w.db, deliveryDeps(tampered, { adapterFor: adapter.adapterFor }), {
+    reportId: w.reportId, runId: w.runId,
+  });
+  assert.equal(counts.sent, 1, "the mail still goes");
+  const { message, options } = adapter.messages[0];
+  assert.deepEqual(message.attachments.map((part) => part.cid), [CID_B, CID]);
+  assert.deepEqual(options, { inlineImages: true });
+  assert.equal(message.html.includes(`cid:${CID_A}`), false, "the refused picture is not referenced");
+  assert.equal(message.text.split(MAP_IMAGE_LINE).length - 1, 1, "the map line is still written");
+  assert.ok(message.text.includes("hatched: Zone A"), "the report itself still went");
+});
+
+/* ====== A MARKER IS BLOCK-ONLY: the html half is never edited outside a marker's own paragraph ====== */
+//
+// The html is edited AFTER it was sanitised and after its links were judged, and only ONE shape is touched
+// there: a `<p>` whose whole content is one marker. Everything else a marker can sit in — a paragraph's
+// words, the `href` the sanitiser keeps verbatim — is left BYTE-IDENTICAL, so the half the judge read is the
+// half the reader gets. The text half is the one that blanks markers, with ONE space each: deleting them
+// there would join `evil.co` + `m/p` into `evil.com/p` (a run no judge saw).
+
+const MARKED_WORD = "evil.co[[map:77381]]m/p";
+
+test("a marker mixed into a paragraph's words is never placed, and the picture goes after the body", () => {
+  const mail = layout({ images: [GROUP_A_IMAGE], override: { html: `<p>${MARKED_WORD}</p>`, text: MARKED_WORD } });
+  // The html half is byte-identical: the marker stays the visible text it is, and `evil.com` is never formed.
+  assert.ok(mail.html.includes(`<p>${MARKED_WORD}</p>`), mail.html);
+  assert.equal(mail.html.includes("evil.com"), false, mail.html);
+  // ONE space in the text half: the two pieces of the word stay two words a client never joins.
+  assert.equal(mail.text.includes("[[map:"), false, mail.text);
+  assert.equal(mail.text.includes("evil.com"), false, mail.text);
+  assert.ok(mail.text.includes("evil.co m/p"), mail.text);
+  // No picture is placed there: the group's picture went after the body, where every unplaced picture goes.
+  assert.equal(mail.html.includes("evil.co <img"), false, mail.html);
+  assert.ok(mail.html.includes(`<p><img src="cid:${CID_A}" alt="Zone A 77381" width="320"></p>`), mail.html);
+  assert.ok(mail.html.indexOf(`</p>`) < mail.html.indexOf(`cid:${CID_A}`), mail.html);
+});
+
+test("a marker inside an attribute value is never placed and never edited: the tag stays whole", () => {
+  // The one value the sanitiser keeps verbatim is an anchor's href (a `title`/`alt` is not kept at all),
+  // so a marker can only reach the sanitised html from inside a URL — and that URL is never rewritten.
+  const target = `https://good.example/x[[map:77381]]`;
+  const mail = layout({
+    images: [GROUP_A_IMAGE],
+    allowedLinks: [target],
+    override: {
+      html: `<p><a href="${target}" title="[[map:77381]] x">Zone map</a></p>`,
+      text: "Zone map",
+    },
+  });
+  const tag = /<a[^>]*>/.exec(mail.html);
+  assert.ok(tag, mail.html);
+  // The allowed href is byte-identical: no space where the marker was, no `<img` in or after it inside the
+  // tag, and the value still ends where its own `>` is. (A `"` of an `<img ...>` written in there would have
+  // ended it early, and a blanked marker would have edited a link the judge passed.)
+  assert.ok(mail.html.includes(`<a href="${target}">Zone map</a>`), mail.html);
+  assert.equal(tag[0].includes("<img"), false, tag[0]);
+  assert.equal(/href="([^"]*)"/.exec(tag[0])[1], target, "the allowed href is byte-identical");
+  assert.match(mail.html, /<a href="[^"<>]*">Zone map<\/a>/);
+  // A `title` is words a reader reads, and the sanitiser keeps neither it nor any other free-text value
+  // on a tag, so a marker written there never reaches this layout at all.
+  assert.equal(mail.html.includes("title="), false, mail.html);
+  // The group's picture, unplaced, went after the body — never into that tag.
+  assert.ok(mail.html.indexOf(`<p><img src="cid:${CID_A}`) > mail.html.indexOf("</a>"), mail.html);
+  // The same holds for a marker naming no group this mail carries at all: an allowed href is never edited.
+  const other = layout({
+    images: [GROUP_A_IMAGE],
+    allowedLinks: ["https://example.com/[[map:77001]]"],
+    override: { html: '<p><a href="https://example.com/[[map:77001]]">Zone</a></p>', text: "Zone" },
+  });
+  assert.ok(other.html.includes('<a href="https://example.com/[[map:77001]]">Zone</a>'), other.html);
+  assert.equal(/<a[^>]*>/.exec(other.html)[0].includes("<img"), false, "no <img in or after it inside the tag");
+});
+
+test("the sanitiser keeps no markup characters in a value, which is what makes a run between tags text", async () => {
+  const { sanitizeOutgoing } = await import("../servers/gateway/reports/email/sanitize-outgoing.js");
+  const target = `https://good.example/x[[map:77381]]`;
+  const clean = sanitizeOutgoing({
+    html: `<p><a href="${target}" title="[[map:77381]] x">Zone map</a></p>`
+      + `<p><img src="data:image/png;base64,iVBORw0KGgo=" alt="[[map:77381]]" title="a > b" width="40"></p>`
+      + `<p><a href="https://good.example/a?q=<x>&b=2">Zone map</a></p>`,
+    text: "Zone map",
+  }, [target, "https://good.example/a?q=<x>&b=2"]);
+  // A marker in a free-text attribute is dropped with the attribute: nothing to place, nothing to blank.
+  assert.equal(clean.html.includes("title="), false, clean.html);
+  assert.equal(clean.html.includes("alt="), false, clean.html);
+  assert.ok(clean.html.includes(`<img src="data:image/png;base64,iVBORw0KGgo=" width="40" />`), clean.html);
+  // A marker inside the one value that survives arrives verbatim, and a `<`/`>` written into a value is a
+  // character reference — so in the sanitised html every raw `<`/`>` is a tag delimiter, and a marker
+  // inside an attribute value can never be the whole run between a `>` and the next `<`.
+  assert.ok(clean.html.includes(`<a href="${target}">Zone map</a>`), clean.html);
+  assert.ok(clean.html.includes('href="https://good.example/a?q=&lt;x&gt;&amp;b=2"'), clean.html);
+  const notMarkup = clean.html.replace(/<\/?[a-zA-Z][^<>]*>/g, "");
+  assert.equal(notMarkup.includes("<"), false, clean.html);
+  assert.equal(notMarkup.includes(">"), false, clean.html);
+});
+
+test("a marker that is its paragraph's whole content places its picture, with or without whitespace", () => {
+  const rows = [
+    ["<p>[[map:77381]]</p>", `<p><img src="cid:${CID_A}" alt="Zone A 77381" width="320"></p>`],
+    ["<p> [[map:77381]] </p>", `<p><img src="cid:${CID_A}" alt="Zone A 77381" width="320"></p>`],
+  ];
+  for (const [html, expected] of rows) {
+    const mail = layout({ images: [GROUP_A_IMAGE], override: { html, text: "Zone map." } });
+    assert.ok(mail.html.includes(expected), `${html} → ${mail.html}`);
+    assert.equal(mail.html.split(`cid:${CID_A}`).length - 1, 1, "placed once, and never written after the body too");
+    assert.equal(mail.html.includes("[[map:"), false, mail.html);
+    assert.ok(mail.text.includes(MAP_IMAGE_LINE), mail.text);
+  }
+  // Two markers in one paragraph are not that paragraph's whole content: neither is placed, the paragraph is
+  // left exactly as it is, and the group's picture is written after the body instead.
+  const two = layout({ images: [GROUP_A_IMAGE], override: { html: "<p>[[map:77381]] [[map:77381]]</p>", text: "x" } });
+  assert.ok(two.html.includes("<p>[[map:77381]] [[map:77381]]</p>"), two.html);
+  assert.equal(two.html.split(`cid:${CID_A}`).length - 1, 1, "the picture is written once, after the body");
+  assert.ok(two.html.indexOf("</p>") < two.html.indexOf(`cid:${CID_A}`), two.html);
+});
+
+test("a mail with no picture at all removes a marker-only paragraph and blanks the text half's markers", () => {
+  const mail = layout({
+    override: {
+      html: "<p>ZIP ::[[map:77381]]:: 77381</p>\n<p>[[map:77002]]</p>",
+      text: "ZIP ::[[map:77381]]:: 77381\n\n[[map:77002]]",
+    },
+  });
+  // The html half: the marker-only paragraph goes WHOLE (no reader is shown the syntax there), and the words
+  // of the other one keep their marker byte-identical.
+  assert.equal(mail.html.includes("77002"), false, mail.html);
+  assert.ok(mail.html.includes("<p>ZIP ::[[map:77381]]:: 77381</p>"), mail.html);
+  // The text half blanks every marker with ONE space: the words on either side never join.
+  assert.equal(mail.text.includes("[[map:"), false, mail.text);
+  assert.ok(mail.text.includes("ZIP :: :: 77381"), mail.text);
+  assert.equal(mail.html.includes("<img"), false);
+  assert.equal(mail.text.includes(MAP_IMAGE_LINE), false);
+});
+
+test("the placeholder value a marker carries is never placed and never joined: `evil.co[[map:x]]m`", () => {
+  const marked = "evil.co[[map:x]]m";
+  const mail = layout({ images: [GROUP_A_IMAGE], override: { html: `<p>${marked}</p>`, text: marked } });
+  // A value of another group (or none) is still just text: the html is untouched, no `evil.com` anywhere.
+  assert.ok(mail.html.includes(`<p>${marked}</p>`), mail.html);
+  assert.equal(mail.html.includes("evil.com"), false, mail.html);
+  // The text half becomes `evil.co m` — one space, never the empty string, and the picture is not placed.
+  assert.ok(mail.text.includes("evil.co m"), mail.text);
+  assert.equal(mail.text.includes("evil.com"), false, mail.text);
+  assert.equal(mail.text.includes("[[map:"), false, mail.text);
+  assert.equal(mail.html.includes(`<p><img src="cid:${CID_A}`), true, "the unplaced picture follows the body");
+});
