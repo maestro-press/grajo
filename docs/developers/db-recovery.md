@@ -23,7 +23,7 @@ Flags:
 
 | Flag | Meaning |
 |---|---|
-| `--db <path>` | DB to recover (default `~/.crow/data/crow.db`). |
+| `--db <path>` | DB to recover (default: this instance's `crow.db`, resolved like the gateway does: `CROW_DB_PATH`, else `CROW_DATA_DIR`, else `<CROW_HOME>/data`. Run it with the same environment as the instance you are recovering). |
 | `--dry-run` | Do everything **except** the swap. Leaves the rebuilt temp DB in place for inspection and never touches the original. |
 | `--force` | Bypass the liveness gate (you assert the gateway/pi-bots are stopped). |
 
@@ -46,9 +46,15 @@ Flags:
      malformed error.
    - `cross_host_calls` (expendable audit) and `mcp_sessions` (ephemeral) are
      always dropped.
-5. **MCP token re-inject** — re-writes `sha256(CROW_LOCAL_MCP_TOKEN)` (from the
-   environment or `.env`) so headless MCP clients keep working, and validates
-   it before allowing the swap.
+5. **MCP token re-inject** — re-writes the keyed verifier of
+   `CROW_LOCAL_MCP_TOKEN` so headless MCP clients keep working, and validates
+   it before allowing the swap. The token comes from the environment, else
+   `<CROW_HOME>/.env`, else — **only for the default `CROW_HOME`** — the
+   checkout's `.env`. A co-hosted instance (its own `CROW_HOME`) whose only
+   token is the shared checkout `.env` is **refused before anything is
+   touched**: that file belongs to the default instance, and writing its token
+   here would hand this instance the other instance's credential. Set this
+   instance's `CROW_LOCAL_MCP_TOKEN` and re-run.
 6. **Two swap gates** — the rebuilt DB is installed **only if**:
    - `PRAGMA integrity_check` returns `ok`, **and**
    - every readable source table's row count exactly matches the copied count
@@ -63,6 +69,27 @@ Flags:
    stale `-wal`/`-shm`. Prints a runbook, every row count, and — if
    `crow_instances` had to be dropped — a **loud "federation peers must
    re-enroll"** warning.
+
+### When it refuses to swap
+
+Nothing has been changed: the original is untouched, the corrupt copy is at
+`<db>.CORRUPT-<ts>`, and the rejected rebuild is left where the output says.
+The tool refuses because a table's rows could be **counted but not read** (or a
+row count came up short), and it will not install a database that silently
+loses rows. That includes `crow_instances`: when its rows are unreadable but an
+index still answers `count(*)`, the recovery aborts instead of dropping the
+federation trust anchor. There is no flag to skip a table.
+
+1. **Restore a backup first.** Restore this instance's most recent good copy of
+   `crow.db` (your backup job's latest file), with the gateway and pi-bots
+   stopped. Re-run this tool only if the restored copy is damaged too.
+2. **No usable backup:** read the table(s) named in the output. If losing their
+   unreadable rows is acceptable, recover by hand from the rejected rebuild:
+   it already holds every table that copied cleanly. Copy what you can of the
+   named table(s) row by row from the `.CORRUPT-<ts>` file, check
+   `PRAGMA integrity_check`, then put the file in place with the gateway
+   stopped. If `crow_instances` was the table, every federation peer must
+   re-pair afterwards.
 
 ### After a real recovery
 

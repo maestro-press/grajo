@@ -33,7 +33,9 @@
  *      crow_instances had to be skipped) a LOUD re-enroll warning.
  *
  * Flags:
- *   --db <path>   DB to recover (default ~/.crow/data/crow.db)
+ *   --db <path>   DB to recover (default: THIS instance's crow.db, exactly as the gateway
+ *                 resolves it — CROW_DB_PATH, else CROW_DATA_DIR, else <CROW_HOME>/data —
+ *                 via servers/db.js resolveDbPath(); never another instance's ~/.crow)
  *   --force       bypass the liveness gate (you asserted the gateway is stopped)
  *   --dry-run     do everything EXCEPT the swap; leaves the rebuilt temp file
  *                 in place for inspection and never touches the original.
@@ -46,7 +48,7 @@ import { spawnSync } from "node:child_process";
 import {
   existsSync, copyFileSync, renameSync, rmSync, readFileSync, mkdtempSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -78,7 +80,10 @@ if (args.help) {
   process.exit(0);
 }
 
-const DB = resolve(args.db || join(homedir(), ".crow", "data", "crow.db"));
+// The default is THIS instance's database, resolved the way the gateway resolves it. A co-hosted instance
+// (its own CROW_HOME) must never default to the main instance's ~/.crow/data/crow.db.
+const { resolveDbPath } = await import("../servers/db.js");
+const DB = resolve(args.db || resolveDbPath());
 // A CLI script may use new Date() directly (per Task 3 note).
 const TS = new Date().toISOString().replace(/[:.]/g, "-");
 
@@ -95,6 +100,46 @@ log("force:   ", args.force);
 log("");
 
 if (!existsSync(DB)) bail(`DB not found: ${DB}`);
+
+// ---------------------------------------------------------------------------
+// 0. TOKEN SOURCE — decided BEFORE anything is touched. The checkout's .env belongs to
+// the instance that runs from the checkout with the DEFAULT CROW_HOME; a co-hosted instance
+// (its own CROW_HOME) shares that file, so taking the token from it would write the main
+// instance's token into this instance's database. Order: the environment, then
+// <CROW_HOME>/.env, then (default CROW_HOME only) the checkout .env. Values are never printed.
+// ---------------------------------------------------------------------------
+function envFileValue(path, key) {
+  if (!path || !existsSync(path)) return null;
+  for (const line of readFileSync(path, "utf8").split(/\r?\n/)) {
+    const m = new RegExp(`^\\s*${key}\\s*=\\s*(.*)\\s*$`).exec(line);
+    if (m) return m[1].replace(/^["']|["']$/g, "").trim() || null;
+  }
+  return null;
+}
+const { resolveCrowHome, isDefaultCrowHome } = await import("../servers/shared/crow-home.js");
+// CROW_RECOVER_CHECKOUT_ENV is a test seam only (tests/recover-crow-db.test.js); production reads <repo>/.env.
+const CHECKOUT_ENV = process.env.CROW_RECOVER_CHECKOUT_ENV || join(REPO_ROOT, ".env");
+let token = null;
+let tokenSource = null;
+if (process.env.CROW_LOCAL_MCP_TOKEN) {
+  token = process.env.CROW_LOCAL_MCP_TOKEN; tokenSource = "the environment";
+} else {
+  const ownEnv = join(resolveCrowHome(process.env), ".env");
+  const own = envFileValue(ownEnv, "CROW_LOCAL_MCP_TOKEN");
+  if (own) {
+    token = own; tokenSource = `${ownEnv} (CROW_HOME)`;
+  } else if (envFileValue(CHECKOUT_ENV, "CROW_LOCAL_MCP_TOKEN")) {
+    if (!isDefaultCrowHome(process.env)) {
+      bail(
+        `CROW_HOME is ${resolveCrowHome(process.env)} (not the default), and the only CROW_LOCAL_MCP_TOKEN ` +
+        `found is in the shared checkout .env (${CHECKOUT_ENV}), which belongs to the default instance. ` +
+        `Writing it here would give this instance the other instance's token. Set CROW_LOCAL_MCP_TOKEN to THIS ` +
+        `instance's token (in the environment, or in ${ownEnv}) and re-run. Nothing was changed.`,
+      );
+    }
+    token = envFileValue(CHECKOUT_ENV, "CROW_LOCAL_MCP_TOKEN"); tokenSource = `the checkout .env (${CHECKOUT_ENV})`;
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 1. LIVENESS GATE — no open handles on db / -wal / -shm (review C3)
@@ -294,18 +339,6 @@ db.close();
 // ---------------------------------------------------------------------------
 // 6. TOKEN RE-INJECT — sha256(CROW_LOCAL_MCP_TOKEN) so MCP clients keep working
 // ---------------------------------------------------------------------------
-function readEnvToken() {
-  if (process.env.CROW_LOCAL_MCP_TOKEN) return process.env.CROW_LOCAL_MCP_TOKEN;
-  const envPath = join(REPO_ROOT, ".env");
-  if (!existsSync(envPath)) return null;
-  for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const m = /^\s*CROW_LOCAL_MCP_TOKEN\s*=\s*(.*)\s*$/.exec(line);
-    if (m) return m[1].replace(/^["']|["']$/g, "").trim() || null;
-  }
-  return null;
-}
-
-const token = readEnvToken();
 let tokenStatus = "no CROW_LOCAL_MCP_TOKEN found (skipped)";
 if (token) {
   const { createDbClient } = await import("../servers/db.js");
@@ -321,17 +354,23 @@ if (token) {
   const ok = await validateLocalToken(tdb, token);
   tdb.close();
   if (!ok) bail("Re-injected MCP token failed validation — refusing to swap.");
-  tokenStatus = "re-injected + validated ✓";
+  tokenStatus = `re-injected + validated ✓ (from ${tokenSource})`;
 }
 
 // ---------------------------------------------------------------------------
 // 7. SWAP GATES — (a) integrity_check == ok ; (b) per-table completeness
 // ---------------------------------------------------------------------------
-// Fold WAL into the file and drop to DELETE mode so the temp is a single,
-// self-contained file safe to rename over the destination.
+// Fold the WAL into the main file (TRUNCATE leaves no frames behind), then try to switch the
+// file to rollback-journal mode. Either result is safe to rename over the destination: after a
+// full checkpoint a WAL-mode file with no -wal beside it holds every row. The outcome is checked
+// and printed, never assumed.
 const fin = new Database(TEMP);
-try { fin.pragma("wal_checkpoint(TRUNCATE)"); } catch { /* best-effort */ }
-try { fin.pragma("journal_mode = DELETE"); } catch { /* best-effort */ }
+let journalMode = "unknown";
+try {
+  const ck = fin.pragma("wal_checkpoint(TRUNCATE)")[0];
+  if (ck && ck.busy) bail("could not fully checkpoint the rebuilt DB (another connection holds it) — refusing to swap.");
+} catch (e) { bail(`checkpoint of the rebuilt DB failed: ${e.message}`); }
+try { journalMode = fin.pragma("journal_mode = DELETE", { simple: true }); } catch (e) { journalMode = `unchanged (${e.message.slice(0, 60)})`; }
 
 const integ = fin.prepare("PRAGMA integrity_check").get();
 const integrityOk = integ && integ.integrity_check === "ok";
@@ -359,6 +398,7 @@ log("");
 log("integrity_check:", JSON.stringify(integ));
 log("copy failures:  ", copyFails.length, copyFails.map((f) => `${f[0]}(${f[1]})`).join(", ") || "(none)");
 log("token:          ", tokenStatus);
+log("journal mode:   ", journalMode);
 
 // A COPY-FAIL on a table with readable rows (report src column > 0) is a hard
 // abort even if — belt-and-suspenders — the recount somehow matched. Skipped
@@ -381,6 +421,12 @@ if (!gatePass) {
   log("");
   log("Rebuilt (rejected) DB left for inspection at:", TEMP);
   log("The original is UNTOUCHED. Backup of the corrupt DB:", BACKUP);
+  log("");
+  log("What to do next (this tool never installs a database that loses rows it could count):");
+  log("  1. Restore this instance's most recent good backup of crow.db, if you have one, and re-run");
+  log("     this tool only if the restored copy is also damaged.");
+  log("  2. Otherwise follow \"When it refuses to swap\" in docs/developers/db-recovery.md: decide");
+  log("     whether losing the rows of the table(s) above is acceptable, then recover by hand.");
   bail("swap gates failed — NOT swapping.");
 }
 
