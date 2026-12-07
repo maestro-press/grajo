@@ -84,22 +84,42 @@ export function s3KeyFor(sectionId, key) {
 
 // ── Chart renderer (Node, Chart.js) ──────────────────────────────────
 
-function buildChartJsConfig(sectionConfig, rows) {
+export function buildChartJsConfig(sectionConfig, rows) {
   // The dashboard stores two schema variants (reference_chart_config_schema):
   //   1. {type, xCol, yCol, backend_id}                     — bar / scatter
   //   2. {chart_type: 'grouped_bar', x_field, y_fields: []} — grouped bar
+  //
+  // A chart may LIE DOWN (`horizontal: true`, the same `indexAxis: "y"` a legacy config's `indexAxis`
+  // meant): the config's vocabulary does not move — xCol is always the CATEGORY axis (the one whose
+  // labels the chart carries) and yCol the value — and Chart.js draws the same labels along y.
   const { chart_type, x_field, y_fields } = sectionConfig || {};
+  const horizontal = sectionConfig?.horizontal === true;
   if (chart_type === "grouped_bar" && Array.isArray(y_fields)) {
+    // ORDER: Vega-Lite sorts a nominal axis and the colour legend alphabetically by default. This mapping
+    // keeps ROW order for the categories and FOLD order for the datasets on purpose — a plain bar already
+    // drew its labels in row order, and a figure shows the recipe's own order, not Vega-Lite's default.
     const labels = rows.map((r) => r[x_field]);
-    const datasets = y_fields.map((yf, i) => ({
-      label: yf,
-      data: rows.map((r) => toNum(r[yf])),
-      backgroundColor: COLORS.chart_palette[i % COLORS.chart_palette.length],
-    }));
+    // A folded bar may name its datasets (the lookup that maps each folded column to the author's label);
+    // without names the column itself is the dataset's label.
+    const names = Array.isArray(sectionConfig?.yLabels) ? sectionConfig.yLabels : null;
+    const fixedColor = typeof sectionConfig?.color === "string" ? sectionConfig.color : null;
+    const colorMap = (sectionConfig?.colorMap && typeof sectionConfig.colorMap === "object")
+      ? sectionConfig.colorMap : null;
+    const datasets = y_fields.map((yf, i) => {
+      const label = names && typeof names[i] === "string" ? names[i] : yf;
+      return {
+        label,
+        data: rows.map((r) => toNum(r[yf])),
+        backgroundColor: fixedColor
+          ?? ((colorMap && Object.prototype.hasOwnProperty.call(colorMap, label))
+            ? colorMap[label]
+            : COLORS.chart_palette[i % COLORS.chart_palette.length]),
+      };
+    });
     return {
       type: "bar",
       data: { labels, datasets },
-      options: buildChartOptions(sectionConfig, { grouped: true }),
+      options: buildChartOptions(sectionConfig, { grouped: true, horizontal }),
     };
   }
   // variant 1 — bar or scatter. Config shapes encountered in the wild:
@@ -196,7 +216,7 @@ function buildChartJsConfig(sectionConfig, rows) {
           };
         }),
       },
-      options: buildChartOptions(sectionConfig, { grouped: true }),
+      options: buildChartOptions(sectionConfig, { grouped: true, horizontal }),
     };
   }
   if (type === "scatter") {
@@ -228,12 +248,25 @@ function buildChartJsConfig(sectionConfig, rows) {
         tension: 0.1,
       }],
     },
-    options: buildChartOptions(sectionConfig, {}),
+    options: buildChartOptions(sectionConfig, { horizontal }),
   };
 }
 
 function buildChartOptions(sectionConfig, flags) {
-  return {
+  const horizontal = flags?.horizontal === true;
+  const xScale = {
+    ticks: { color: COLORS.chart_text, maxRotation: 45, autoSkip: true },
+    grid: { color: COLORS.chart_grid },
+  };
+  const yScale = {
+    ticks: { color: COLORS.chart_text },
+    grid: { color: COLORS.chart_grid },
+  };
+  // The zero baseline belongs on the VALUE axis: y, unless the chart lies down (then x holds the values,
+  // and the other axis is a category axis, which ignores `beginAtZero`).
+  if (horizontal) xScale.beginAtZero = !flags.scatter;
+  else yScale.beginAtZero = !flags.scatter;
+  const options = {
     responsive: false,
     animation: false,
     plugins: {
@@ -242,18 +275,11 @@ function buildChartOptions(sectionConfig, flags) {
         ? { display: true, text: String(sectionConfig.title).slice(0, 120), color: COLORS.chart_text, font: { size: 18 } }
         : { display: false },
     },
-    scales: {
-      x: {
-        ticks: { color: COLORS.chart_text, maxRotation: 45, autoSkip: true },
-        grid: { color: COLORS.chart_grid },
-      },
-      y: {
-        ticks: { color: COLORS.chart_text },
-        grid: { color: COLORS.chart_grid },
-        beginAtZero: !flags.scatter,
-      },
-    },
+    scales: { x: xScale, y: yScale },
   };
+  // Chart.js keeps the labels on the category axis either way; `indexAxis: "y"` lays the bars down.
+  if (horizontal) options.indexAxis = "y";
+  return options;
 }
 
 function toNum(v) {

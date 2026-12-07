@@ -816,3 +816,431 @@ test("(3b) the allowed block types are an ALLOW-LIST: a custom step and every ne
     "an unknown type is refused, not run",
   );
 });
+
+/* ================================================================================================
+ * T8c: THE CASE STUDIES' REMAINING CHART SHAPES — grouped, horizontal, and fold+lookup bars.
+ *
+ * A live dry run refused 6 case studies: 38 of their 94 charts were shapes `chartConfigFromSpec`
+ * (servers/blog/dashboard-publish.js) refused — a GROUPED bar (the same field on `xOffset` and
+ * `color`), a bar LYING DOWN (a quantitative x with a nominal y), the same lying down and grouped
+ * (`yOffset`), and a FOLDED bar (a `fold` transform plus the `lookup` that gives each folded column the
+ * author's name). Each is drawn through the blog renderer's OWN shapes, never approximated:
+ *
+ *   - a grouped bar is SEVERAL DATASETS on one category axis (Chart.js draws them side by side, which
+ *     is exactly Vega-Lite's offset channel — not a stacked bar, which is still refused);
+ *   - a bar lying down is the same config with `indexAxis: "y"`; the config's vocabulary does not move:
+ *     `xCol` is still the CATEGORY (the axis that carries the labels) and `yCol` the value;
+ *   - a fold is the renderer's own `{chart_type: "grouped_bar", x_field, y_fields}` shape, with the
+ *     lookup's labels naming the datasets.
+ *
+ * The rows below are the SHAPE of the run's rows (what the `chart` present block writes inline), built
+ * from the stored specs' own field names. Everything still outside the subset — a `stack`, a second
+ * group field, a third transform, a lookup that reads a URL — is refused per chart, as before.
+ * ============================================================================================== */
+
+const { buildChartJsConfig, renderChart } = await import("../servers/blog/figure-renderer.js");
+
+/** The grouped bar 28 of the refused charts carried: colour and offset name the same field. */
+const GROUPED_BAR_SPEC = {
+  encoding: {
+    color: { field: "network", type: "nominal" },
+    x: { field: "need_tier", sort: null, type: "nominal" },
+    xOffset: { field: "network", type: "nominal" },
+    y: { field: "campus_count", type: "quantitative" },
+  },
+  mark: { type: "bar" },
+  width: "container",
+};
+
+/** A bar lying down: the value on x, the category on y, and no offset (one series). */
+const HORIZONTAL_BAR_SPEC = {
+  encoding: {
+    x: { axis: { format: "$,.0f", title: "Campuses" }, field: "campus_count", type: "quantitative" },
+    y: { field: "district", sort: null, type: "nominal" },
+  },
+  mark: { type: "bar" },
+  width: "container",
+};
+
+/** A bar lying down AND grouped: the offset is `yOffset`, because y is the category axis. */
+const HORIZONTAL_GROUPED_SPEC = {
+  encoding: {
+    color: { field: "Category", type: "nominal" },
+    x: { axis: { title: "Amount ($)" }, field: "Title I Budget", type: "quantitative" },
+    y: { field: "Campus", sort: null, type: "nominal" },
+    yOffset: { field: "Category", type: "nominal" },
+  },
+  mark: { type: "bar" },
+  width: "container",
+};
+
+/**
+ * The folded bar: two columns folded into `key`/`value`, then a `lookup` that names each folded column.
+ * This is the spec `chartSpec({type: "grouped_bar", yLabels})` writes (`servers/shared/chart-spec.js`),
+ * which is what the conversion stored for these case studies.
+ */
+const FOLD_SPEC = {
+  encoding: {
+    color: { field: "label", title: null, type: "nominal" },
+    x: { field: "district", sort: null, type: "nominal" },
+    xOffset: { field: "key", type: "nominal" },
+    y: { axis: { title: "Dollars per Student" }, field: "value", type: "quantitative" },
+  },
+  mark: { type: "bar" },
+  title: "Per-Pupil Expenditure: Operational and Instructional",
+  transform: [
+    { as: ["key", "value"], fold: ["operational_ppe", "instructional_ppe"] },
+    {
+      from: {
+        data: {
+          values: [
+            { key: "operational_ppe", label: "Operational" },
+            { key: "instructional_ppe", label: "Instructional" },
+          ],
+        },
+        fields: ["label"],
+        key: "key",
+      },
+      lookup: "key",
+    },
+  ],
+  width: "container",
+};
+
+/** A plain bar that carries a tooltip and a fixed mark colour: a PNG has no hover, so the tooltip is ignored. */
+const TOOLTIP_SPEC = {
+  encoding: {
+    tooltip: [
+      { field: "district", type: "nominal" },
+      { field: "campus_count", format: "$,.0f", type: "quantitative" },
+    ],
+    x: { field: "district", sort: null, type: "nominal" },
+    y: { field: "campus_count", type: "quantitative" },
+  },
+  mark: { color: "#2563eb", type: "bar" },
+  width: "container",
+};
+
+/** The rows every shape reads, as the `chart` present block writes them: the columns each spec names. */
+const SHAPE_ROWS = [
+  {
+    district: "Alpha", need_tier: "High", network: "North", campus_count: 4,
+    Campus: "Alpha", Category: "Title I", "Title I Budget": 120,
+    operational_ppe: 12000, instructional_ppe: 8000,
+  },
+  {
+    district: "Beta", need_tier: "High", network: "South", campus_count: 6,
+    Campus: "Alpha", Category: "Title II", "Title I Budget": 80,
+    operational_ppe: 15000, instructional_ppe: 9000,
+  },
+  {
+    district: "Gamma", need_tier: "Low", network: "North", campus_count: 9,
+    Campus: "Beta", Category: "Title I", "Title I Budget": 200,
+    operational_ppe: 13000, instructional_ppe: 8500,
+  },
+  {
+    district: "Delta", need_tier: "Low", network: "South", campus_count: 2,
+    Campus: "Beta", Category: "Title II", "Title I Budget": 60,
+    operational_ppe: 14000, instructional_ppe: 9500,
+  },
+];
+
+/** A real PNG of the figure the blog would store, not an empty buffer (or a placeholder). */
+function assertPng(png, what) {
+  assert.ok(Buffer.isBuffer(png), `${what} renders a PNG buffer`);
+  assert.equal(png.subarray(0, 8).toString("latin1"), "\x89PNG\r\n\x1a\n", `${what} is a PNG`);
+  assert.ok(png.length > 1000, `${what} renders a non-empty PNG (${png.length} bytes)`);
+}
+
+test("(t8c-1) a grouped bar is one dataset per colour value, side by side on one category axis", async () => {
+  const mapped = chartConfigFromSpec(GROUPED_BAR_SPEC);
+  assert.equal(mapped.refused, undefined, `the stored grouped-bar spec maps: ${mapped.refused}`);
+  assert.equal(mapped.config.type, "bar");
+  assert.equal(mapped.config.xCol, "need_tier", "the x channel is the category axis");
+  assert.equal(mapped.config.yCol, "campus_count", "the y channel is the value");
+  assert.equal(mapped.config.groupCol, "network", "the colour field splits the series");
+  assert.equal(mapped.config.horizontal, undefined, "an upright bar");
+
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.equal(js.type, "bar");
+  assert.deepEqual(js.data.labels, ["High", "Low"], "one category axis, one label per x value");
+  assert.deepEqual(js.data.datasets.map((d) => d.label), ["North", "South"], "one dataset per colour value");
+  assert.deepEqual(
+    js.data.datasets.map((d) => d.data),
+    [[4, 9], [6, 2]],
+    "each dataset carries its own bars: side by side, never stacked",
+  );
+  assert.equal(js.options.indexAxis, undefined, "a grouped bar is upright, so Chart.js groups on x");
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a grouped bar");
+});
+
+test("(t8c-2) a bar lying down is the same bar with indexAxis 'y'; its labels are on the category axis", async () => {
+  const mapped = chartConfigFromSpec(HORIZONTAL_BAR_SPEC);
+  assert.equal(mapped.refused, undefined, `the horizontal-bar spec maps: ${mapped.refused}`);
+  assert.equal(mapped.config.type, "bar");
+  assert.equal(mapped.config.horizontal, true, "the bar lies down");
+  assert.equal(
+    mapped.config.xCol,
+    "district",
+    "xCol is the CATEGORY axis (the one whose labels the chart carries), so it is the spec's y field",
+  );
+  assert.equal(mapped.config.yCol, "campus_count", "yCol is the value, so it is the spec's x field");
+  assert.equal(mapped.config.groupCol, undefined, "no colour field, no grouping");
+
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.equal(js.options.indexAxis, "y", "Chart.js draws the same labels along y");
+  assert.deepEqual(js.data.labels, ["Alpha", "Beta", "Gamma", "Delta"], "the categories are still the labels");
+  assert.equal(js.data.datasets.length, 1, "one series");
+  assert.deepEqual(js.data.datasets[0].data, [4, 6, 9, 2], "one bar per category, of the value");
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a bar lying down");
+});
+
+test("(t8c-3) a bar lying down and grouped: one dataset per colour value, along the category axis", async () => {
+  const mapped = chartConfigFromSpec(HORIZONTAL_GROUPED_SPEC);
+  assert.equal(mapped.refused, undefined, `the horizontal grouped spec maps: ${mapped.refused}`);
+  assert.equal(mapped.config.type, "bar");
+  assert.equal(mapped.config.horizontal, true, "the bar lies down");
+  assert.equal(mapped.config.xCol, "Campus", "the category axis (the spec's y field)");
+  assert.equal(mapped.config.yCol, "Title I Budget", "the value (the spec's x field)");
+  assert.equal(mapped.config.groupCol, "Category", "the colour field splits the series");
+
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.equal(js.options.indexAxis, "y");
+  assert.deepEqual(js.data.labels, ["Alpha", "Beta"], "the Campus labels sit on the category axis, now y");
+  assert.deepEqual(js.data.datasets.map((d) => d.label), ["Title I", "Title II"], "one dataset per Category");
+  assert.deepEqual(js.data.datasets.map((d) => d.data), [[120, 200], [80, 60]], "the budget of each campus, per category");
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a grouped bar lying down");
+});
+
+test("(t8c-4) a fold is the renderer's grouped_bar shape, its datasets named by the lookup", async () => {
+  const mapped = chartConfigFromSpec(FOLD_SPEC);
+  assert.equal(mapped.refused, undefined, `the folded spec maps: ${mapped.refused}`);
+  assert.equal(mapped.config.chart_type, "grouped_bar", "the renderer's own grouped shape");
+  assert.equal(mapped.config.x_field, "district", "the category axis");
+  assert.deepEqual(
+    mapped.config.y_fields,
+    ["operational_ppe", "instructional_ppe"],
+    "the folded columns, in FOLD order",
+  );
+  assert.equal(mapped.config.type, undefined, "the chart_type/field shapes are the grouped-bar one");
+  assert.equal(mapped.config.title, FOLD_SPEC.title, "the chart's title is kept (it is the figure's alt text)");
+
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.deepEqual(js.data.labels, ["Alpha", "Beta", "Gamma", "Delta"], "one bar group per district");
+  assert.deepEqual(
+    js.data.datasets.map((d) => d.label),
+    ["Operational", "Instructional"],
+    "each dataset is named by the lookup's label for its folded column",
+  );
+  assert.deepEqual(
+    js.data.datasets.map((d) => d.data),
+    [[12000, 15000, 13000, 14000], [8000, 9000, 8500, 9500]],
+    "the folded columns' values, still wide rows in the data",
+  );
+  assert.equal(js.options.indexAxis, undefined, "the fold's bar is upright");
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a folded bar");
+});
+
+test("(t8c-4b) a fold with no lookup names its datasets by the folded columns themselves", async () => {
+  // Without the lookup there is no `label` column: the colour names the fold's own key, as
+  // `chartSpec({type: "grouped_bar"})` writes it.
+  const spec = {
+    ...FOLD_SPEC,
+    encoding: { ...FOLD_SPEC.encoding, color: { field: "key", type: "nominal" } },
+    transform: [FOLD_SPEC.transform[0]],
+  };
+  const mapped = chartConfigFromSpec(spec);
+  assert.equal(mapped.refused, undefined, `a fold alone maps: ${mapped.refused}`);
+  assert.equal(mapped.config.yLabels, undefined, "no lookup, so no renamed datasets");
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.deepEqual(
+    js.data.datasets.map((d) => d.label),
+    ["operational_ppe", "instructional_ppe"],
+    "with no lookup the column name is the label",
+  );
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a folded bar with no lookup");
+});
+
+test("(t8c-5) a tooltip is ignored — a PNG has no hover — and the mark's colour is the bar's", async () => {
+  const mapped = chartConfigFromSpec(TOOLTIP_SPEC);
+  assert.equal(mapped.refused, undefined, `a spec with a tooltip maps: ${mapped.refused}`);
+  assert.equal(mapped.config.type, "bar");
+  assert.equal(mapped.config.groupCol, undefined, "a tooltip adds no series");
+  assert.equal(mapped.config.color, "#2563eb", "the mark's colour is drawn");
+
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.equal(js.data.datasets.length, 1, "one series, as without the tooltip");
+  assert.equal(js.data.datasets[0].backgroundColor, "#2563eb");
+  assert.deepEqual(js.data.datasets[0].data, [4, 6, 9, 2]);
+  assertPng(await renderChart({ config: mapped.config, rows: SHAPE_ROWS }), "a bar with a mark colour");
+});
+
+test("(t8c-6) an existing config's chart.js options are untouched: no indexAxis, the zero baseline on y", () => {
+  // The renderer's output for the configs it already drew must not move: a horizontal chart is a NEW
+  // option, never a new shape for an old config.
+  const mapped = chartConfigFromSpec(BAR_SPEC);
+  assert.equal(mapped.refused, undefined, mapped.refused);
+  const js = buildChartJsConfig(mapped.config, [{ District: "Alpha", Econ: 12 }]);
+  assert.equal(Object.hasOwn(js.options, "indexAxis"), false, "an upright bar names no indexAxis at all");
+  assert.equal(js.options.scales.y.beginAtZero, true, "the value axis still begins at zero");
+  assert.equal(Object.hasOwn(js.options.scales.x, "beginAtZero"), false);
+});
+
+test("(t8c-7) what the subset still cannot draw is refused per chart, by name", () => {
+  const refusals = [
+    ["a stacked bar", {
+      ...GROUPED_BAR_SPEC,
+      encoding: { ...GROUPED_BAR_SPEC.encoding, y: { field: "campus_count", stack: "zero", type: "quantitative" } },
+    }, /stack/i],
+    ["an offset naming another field than the colour", {
+      ...GROUPED_BAR_SPEC,
+      encoding: { ...GROUPED_BAR_SPEC.encoding, xOffset: { field: "need_tier", type: "nominal" } },
+    }, /xOffset|colour/i],
+    ["a fold with a third step", {
+      ...FOLD_SPEC,
+      transform: [...FOLD_SPEC.transform, { calculate: "datum.value * 2", as: "twice" }],
+    }, /transform/i],
+    ["a fold after the lookup", {
+      ...FOLD_SPEC,
+      transform: [FOLD_SPEC.transform[1], FOLD_SPEC.transform[0]],
+    }, /transform/i],
+    ["a fold whose value column is not on y", {
+      ...FOLD_SPEC,
+      encoding: { ...FOLD_SPEC.encoding, y: { field: "operational_ppe", type: "quantitative" } },
+    }, /fold/i],
+    ["a lookup that reads a URL", {
+      ...FOLD_SPEC,
+      transform: [
+        FOLD_SPEC.transform[0],
+        { ...FOLD_SPEC.transform[1], from: { ...FOLD_SPEC.transform[1].from, data: { url: "https://example.test/labels.json" } } },
+      ],
+    }, /lookup|inline/i],
+    ["an offset with no colour field", {
+      ...GROUPED_BAR_SPEC,
+      encoding: { x: GROUPED_BAR_SPEC.encoding.x, xOffset: GROUPED_BAR_SPEC.encoding.xOffset, y: GROUPED_BAR_SPEC.encoding.y },
+    }, /colour/i],
+    ["an offset on the value axis", {
+      ...HORIZONTAL_BAR_SPEC,
+      encoding: { ...HORIZONTAL_BAR_SPEC.encoding, xOffset: { field: "district", type: "nominal" } },
+    }, /offset/i],
+  ];
+  for (const [name, spec, shape] of refusals) {
+    const mapped = chartConfigFromSpec(spec);
+    assert.equal(typeof mapped.refused, "string", `${name} must be refused`);
+    assert.match(mapped.refused, shape, `${name}: the reason names what was refused (${mapped.refused})`);
+    assert.equal(mapped.config, undefined, `${name} maps to no config`);
+  }
+});
+
+/**
+ * A fake home whose dataset carries every column the five shapes read, and a recipe with one chart block
+ * per shape: the whole publish path (recipe run, spec mapping, PNG, body) over the real renderer.
+ */
+async function makeShapeWorld() {
+  const recipe = {
+    blocks: [
+      { id: "d1", type: "dataset", settings: { database: DATASET, sql: "SELECT * FROM shapes ORDER BY district" } },
+      { id: "shape1", type: "chart", settings: { spec: GROUPED_BAR_SPEC } },
+      { id: "shape2", type: "chart", settings: { spec: HORIZONTAL_BAR_SPEC } },
+      { id: "shape3", type: "chart", settings: { spec: HORIZONTAL_GROUPED_SPEC } },
+      { id: "shape4", type: "chart", settings: { spec: FOLD_SPEC } },
+      { id: "shape5", type: "chart", settings: { spec: TOOLTIP_SPEC } },
+    ],
+  };
+  const world = await makeWorld({ parts: [recipe] });
+  const data = new Database(join(world.home, "data", "projects", String(PROJECT), "databases", DATASET));
+  try {
+    data.exec(`CREATE TABLE shapes (
+      district TEXT, need_tier TEXT, network TEXT, campus_count REAL,
+      Campus TEXT, Category TEXT, "Title I Budget" REAL,
+      operational_ppe REAL, instructional_ppe REAL
+    )`);
+    const insert = data.prepare("INSERT INTO shapes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+    for (const entry of SHAPE_ROWS) {
+      insert.run(
+        entry.district, entry.need_tier, entry.network, entry.campus_count,
+        entry.Campus, entry.Category, entry["Title I Budget"],
+        entry.operational_ppe, entry.instructional_ppe,
+      );
+    }
+  } finally {
+    data.close();
+  }
+  return world;
+}
+
+test("(t8c-8) a dry run of a recipe with one chart of each shape refuses nothing and draws five figures", async () => {
+  const { home, postId } = await makeShapeWorld();
+  const before = dumpDb(home);
+
+  const run = await runCli(["--study", String(STUDY), "--dry-run"], { home });
+  assert.equal(run.code, 0, `nothing is refused: ${run.stderr}`);
+  assert.doesNotMatch(run.stderr, /cannot be published/, "no chart of the five was refused");
+  assert.match(run.stdout, /figures: 5/, `five figures, one per shape: ${run.stdout}`);
+  const figures = run.stdout.match(/^Figure figures\/p\d+-[0-9a-f]{16}\.png$/gm) || [];
+  assert.equal(figures.length, 5, "one figure per chart, named in the post's own name space");
+  for (const line of figures) {
+    assert.ok(line.includes(`figures/p${postId}-`), `the figure's digits are the post's id: ${line}`);
+  }
+  assert.equal(run.puts.length, 0, "a dry run uploads nothing");
+  assert.equal(dumpDb(home), before, "and writes nothing at all");
+});
+
+test("(t8c-9) an offset on a line or a point is refused: only a bar is drawn with its groups side by side", () => {
+  // Vega-Lite has an offset channel on any mark, but this renderer's offset is the GROUPED BAR's group. A
+  // line drawn from an offset would silently be a plain grouped line (the offset landing in the colour), so
+  // every offset on another mark is refused, naming both the channel and the mark.
+  const cases = [
+    ["line", { ...LINE_SPEC, encoding: { ...LINE_SPEC.encoding, xOffset: { field: "Organization", type: "nominal" } } }],
+    ["point", {
+      encoding: {
+        color: { field: "network", type: "nominal" },
+        x: { field: "campus_count", type: "quantitative" },
+        xOffset: { field: "network", type: "nominal" },
+        y: { field: "operational_ppe", type: "quantitative" },
+      },
+      mark: { type: "point" },
+    }],
+  ];
+  for (const [name, spec] of cases) {
+    const mapped = chartConfigFromSpec(spec);
+    assert.equal(typeof mapped.refused, "string", `a ${name} mark with an xOffset must be refused`);
+    assert.match(mapped.refused, /xOffset/, `the reason names the offset (${mapped.refused})`);
+    assert.match(mapped.refused, new RegExp(name), `the reason names the mark (${mapped.refused})`);
+    assert.equal(mapped.config, undefined, `a ${name} mark with an xOffset maps to no config`);
+  }
+});
+
+test("(t8c-10) a duplicate lookup key keeps the FIRST row's label, as Vega-Lite's lookup does", () => {
+  // The lookup's table is joined on its key: Vega-Lite takes the FIRST matching row, so a later row for the
+  // same key never renames the dataset.
+  const lookup = FOLD_SPEC.transform[1];
+  const spec = {
+    ...FOLD_SPEC,
+    transform: [
+      FOLD_SPEC.transform[0],
+      {
+        ...lookup,
+        from: {
+          ...lookup.from,
+          data: {
+            values: [
+              { key: "operational_ppe", label: "Operational" },
+              { key: "operational_ppe", label: "Operational (second row)" },
+              { key: "instructional_ppe", label: "Instructional" },
+            ],
+          },
+        },
+      },
+    ],
+  };
+  const mapped = chartConfigFromSpec(spec);
+  assert.equal(mapped.refused, undefined, `the duplicated lookup maps: ${mapped.refused}`);
+  assert.deepEqual(mapped.config.yLabels, ["Operational", "Instructional"], "the first row for a key names it");
+  const js = buildChartJsConfig(mapped.config, SHAPE_ROWS);
+  assert.deepEqual(
+    js.data.datasets.map((d) => d.label),
+    ["Operational", "Instructional"],
+    "the dataset carries the first row's label, never the later duplicate",
+  );
+});

@@ -10,17 +10,20 @@
  *
  * THE CHART SUBSET, AND WHY IT REFUSES RATHER THAN GUESSES: the blog draws figures with
  * `servers/blog/figure-renderer.js`, which knows bar, line and scatter (a colour field splits the series),
- * and has no pie. A recipe may hold any Vega-Lite spec, so every spec is judged here BEFORE anything is
- * rendered or written, and a spec outside the subset is a refusal naming the block — never an approximation.
- * A chart drawn wrong is worse than a post that was not published. The same rule covers a `transform`
- * (a fold, a calculate), a `layer`/`concat`/`facet`, a stacked or offset bar, an aggregate, a binned or
- * time-unit axis, a sorted axis, a field named as a path, a second y field, and a spec that points at a URL
- * instead of carrying its data inline.
+ * a bar lying down, and a folded grouped bar, and has no pie. A recipe may hold any Vega-Lite spec, so every
+ * spec is judged here BEFORE anything is rendered or written, and a spec outside the subset is a refusal
+ * naming the block — never an approximation. A chart drawn wrong is worse than a post that was not
+ * published. The same rule covers every other `transform` (a calculate, a second step, the steps in another
+ * order), a `layer`/`concat`/`facet`, a STACKED bar (side by side is drawn, stacked is not), an offset that
+ * names another field than the colour, an aggregate, a binned or time-unit axis, a sorted axis, a field
+ * named as a path, a second y field, and a spec that points at a URL instead of carrying its data inline.
  *
  * The mapping itself is small because both sides already agreed on a shape: the blog's renderer reads
- * `{type, xCol, yCol, groupCol, colorMap, color, title}` and the rows it is handed, so a bar is a bar, a line
- * is a line (its `point` is ignored, exactly as it is in the blog's renderer), and the colour field becomes
- * the group column.
+ * `{type, xCol, yCol, groupCol, colorMap, color, title, horizontal}` — and, for a fold, its own
+ * `{chart_type: "grouped_bar", x_field, y_fields, yLabels}` — and the rows it is handed, so a bar is a bar,
+ * a line is a line (its `point` is ignored, exactly as it is in the blog's renderer), and the colour field
+ * becomes the group column. A bar lying down (`indexAxis: "y"`) keeps that vocabulary: `xCol` is the
+ * CATEGORY axis and `yCol` the value, whichever way the chart lies.
  *
  * THE FIGURES: a chart section carries one ```vega-lite fence whose spec has the run's rows inline
  * (`data.values`, written by the `chart` present block); a choropleth/map section carries its drawing as an
@@ -94,12 +97,13 @@ const CHANNEL_KEYS = Object.freeze({
   x: new Set(["field", "type", "sort", "title", "axis", "format"]),
   y: new Set(["field", "type", "sort", "title", "axis", "format"]),
   color: new Set(["field", "type", "scale", "legend", "title", "axis", "format"]),
+  // An offset channel is the grouped bar's group: the bars sit side by side along the category axis.
+  xOffset: new Set(["field", "type", "sort", "title", "axis", "format"]),
+  yOffset: new Set(["field", "type", "sort", "title", "axis", "format"]),
 });
 
 /** The encoding channels that are a different chart than the one this module can draw. */
 const REFUSED_CHANNELS = Object.freeze({
-  xOffset: "a grouped bar (an offset channel)",
-  yOffset: "a grouped bar (an offset channel)",
   theta: "a pie chart (an angular channel)",
   radius: "a radial chart",
   row: "a faceted chart",
@@ -113,6 +117,11 @@ const REFUSED_CHANNELS = Object.freeze({
   text: "a text layer",
   href: "a link channel",
 });
+
+/** A plain object (never null, an array, or a scalar). */
+function isPlainObject(value) {
+  return value != null && typeof value === "object" && !Array.isArray(value);
+}
 
 /** A field channel's own refusals, checked before its keys. */
 function channelFieldRefusal(channel, name) {
@@ -192,6 +201,118 @@ function inlineDataOf(data) {
 }
 
 /**
+ * The `lookup` step a fold may be followed by: a table of labels for the folded columns, inline.
+ *
+ * Exactly Vega-Lite's `{lookup, from: {data: {values}, key, fields: [<one label field>]}}`, with the lookup
+ * and the key naming the fold's own key column, and the labels carried as inline values (a `url` here is a
+ * fetch this renderer never makes, so it is refused exactly like a chart's own `data.url`).
+ *
+ * @param {unknown} step
+ * @param {string} keyName the fold's key output name (its `as[0]`)
+ * @returns {{labelField: string, labels: Map<string, string>} | {refused: string}}
+ */
+function lookupStepOf(step, keyName) {
+  const refuse = (reason) => ({ refused: reason });
+  if (!isPlainObject(step) || !Object.hasOwn(step, "lookup")) {
+    return refuse("a transform step is not supported: only the lookup that names the folded columns is drawn");
+  }
+  for (const key of Object.keys(step)) {
+    if (key !== "lookup" && key !== "from") return refuse(`the lookup transform's "${key}" setting is not supported`);
+  }
+  if (typeof step.lookup !== "string" || rowKeyOf(step.lookup) !== keyName) {
+    return refuse("the lookup transform reads a column the fold does not produce");
+  }
+  const from = step.from;
+  if (!isPlainObject(from)) return refuse("the lookup transform reads no table");
+  for (const key of Object.keys(from)) {
+    if (key !== "data" && key !== "key" && key !== "fields") return refuse(`the lookup's "${key}" setting is not supported`);
+  }
+  if (typeof from.key !== "string" || rowKeyOf(from.key) !== keyName) {
+    return refuse("the lookup transform reads a key the fold does not produce");
+  }
+  const data = from.data;
+  if (!isPlainObject(data) || Object.keys(data).length !== 1 || !Array.isArray(data.values)) {
+    return refuse("the lookup transform reads no inline values");
+  }
+  const fields = from.fields;
+  if (!Array.isArray(fields) || fields.length !== 1 || typeof fields[0] !== "string" || !fields[0]) {
+    return refuse("the lookup transform copies more than one column");
+  }
+  const labelField = rowKeyOf(fields[0]);
+  const labels = new Map();
+  for (const entry of data.values) {
+    if (!isPlainObject(entry)) return refuse("the lookup transform's table is not a list of rows");
+    const key = entry[keyName];
+    if (typeof key !== "string" || !key) return refuse("the lookup transform's table has a row with no key");
+    const label = entry[labelField];
+    if (label !== undefined && (typeof label !== "string" || !label)) {
+      return refuse("the lookup transform's label is not text");
+    }
+    const name = rowKeyOf(key);
+    // Vega-Lite's lookup joins on its key and takes the FIRST matching row, so a later row for the same key
+    // never renames a dataset.
+    if (!labels.has(name)) labels.set(name, label ?? null);
+  }
+  return { labelField, labels };
+}
+
+/**
+ * The transform one chart may carry: EXACTLY a `fold` (`as: [key, value]`), optionally followed by the
+ * `lookup` that names the folded columns. Every other step, and both the other orders, are refused.
+ *
+ * This is the shape `chartSpec({type: "grouped_bar", yLabels})` writes (`servers/shared/chart-spec.js`) for
+ * a converted case study's grouped bar, so the folded columns are the datasets, in fold order, and the
+ * lookup's label names each one.
+ *
+ * @param {unknown} transform the spec's own `transform`
+ * @returns {{fold: {columns: string[], keyName: string, valueName: string, labelField: string|null,
+ *   labels: string[]}} | {refused: string}}
+ */
+function foldTransformOf(transform) {
+  const refuse = (reason) => ({ refused: reason });
+  const steps = Array.isArray(transform) ? transform : [transform];
+  if (steps.length === 0 || steps.length > 2) {
+    return refuse("a transform step is not supported: only a fold and the lookup that names it are drawn");
+  }
+  const foldStep = steps[0];
+  if (!isPlainObject(foldStep) || !Object.hasOwn(foldStep, "fold")) {
+    return refuse("a transform step is not supported: only a fold and the lookup that names it are drawn");
+  }
+  for (const key of Object.keys(foldStep)) {
+    if (key !== "fold" && key !== "as") return refuse(`the fold transform's "${key}" setting is not supported`);
+  }
+  const folded = foldStep.fold;
+  if (!Array.isArray(folded) || folded.length === 0) return refuse("the fold transform folds no column");
+  const columns = [];
+  for (const column of folded) {
+    if (typeof column !== "string" || !column) return refuse("the fold transform names a column that is not text");
+    columns.push(rowKeyOf(column));
+  }
+  if (new Set(columns).size !== columns.length) return refuse("the fold transform folds one column twice");
+  const as = foldStep.as;
+  if (!Array.isArray(as) || as.length !== 2 || as.some((name) => typeof name !== "string" || !name)) {
+    return refuse("the fold transform does not name its two output columns");
+  }
+  const [keyName, valueName] = as;
+  if (keyName === valueName) return refuse("the fold transform names its two output columns the same");
+
+  let labelField = null;
+  const byKey = new Map();
+  if (steps.length === 2) {
+    const parsed = lookupStepOf(steps[1], keyName);
+    if (parsed.refused) return parsed;
+    labelField = parsed.labelField;
+    for (const [key, label] of parsed.labels) byKey.set(key, label);
+  }
+  return { fold: { columns, keyName, valueName, labelField, labels: columns.map((column) => byKey.get(column) ?? column) } };
+}
+
+/** The fields a fold produces: its key column, plus the label column a lookup copied in (when there is one). */
+function foldGroupsOf(fold) {
+  return [fold.keyName, fold.labelField].filter((field) => typeof field === "string" && field);
+}
+
+/**
  * Map one chart block's Vega-Lite spec onto the blog renderer's `renderChart` config.
  *
  * The spec is the one a recipe's `chart` block stores (the AUTHORED one, before the run writes its rows in),
@@ -207,17 +328,19 @@ export function chartConfigFromSpec(spec) {
   }
 
   for (const key of Object.keys(spec)) {
-    // A transform is refused by what it does, so the reason names the step (a fold is the one the conversion
-    // writes for a grouped bar).
-    if (key === "transform") {
-      const steps = Array.isArray(spec.transform) ? spec.transform : [spec.transform];
-      const folds = steps.some((step) => step != null && typeof step === "object" && Object.hasOwn(step, "fold"));
-      return refuse(folds
-        ? "a fold transform is not supported"
-        : "a transform step is not supported");
-    }
+    // The transform is read in ONE place, below: exactly a fold, and the lookup that names its columns.
+    if (key === "transform") continue;
     if (Object.hasOwn(REFUSED_TOP, key)) return refuse(`${REFUSED_TOP[key]} is not supported`);
     if (!IGNORED_TOP.has(key)) return refuse(`the chart's "${key}" setting is not supported`);
+  }
+
+  // THE TRANSFORM, when the spec has one: the fold (and the lookup that names its columns) a grouped bar
+  // is written as. Every other step, and every other order, is refused — never approximated.
+  let fold = null;
+  if (spec.transform !== undefined) {
+    const parsed = foldTransformOf(spec.transform);
+    if (parsed.refused) return refuse(parsed.refused);
+    fold = parsed.fold;
   }
 
   const data = inlineDataOf(spec.data);
@@ -271,6 +394,10 @@ export function chartConfigFromSpec(spec) {
   const yRefusal = channelFieldRefusal(y, "y");
   if (yRefusal) return refuse(yRefusal);
   for (const [name, channel] of [["x", x], ["y", y]]) {
+    // A stack is a different picture than bars side by side, and the renderer has none: refused BY NAME.
+    if (Object.hasOwn(channel, "stack")) {
+      return refuse(`a stacked bar (the ${name} channel's "stack") is not supported`);
+    }
     for (const key of Object.keys(channel)) {
       if (!CHANNEL_KEYS[name].has(key)) return refuse(`the ${name} channel's "${key}" setting is not supported`);
     }
@@ -279,24 +406,94 @@ export function chartConfigFromSpec(spec) {
       return refuse(`the ${name} axis is sorted ("${String(channel.sort)}"), which this renderer cannot do`);
     }
   }
-  if (y.type !== "quantitative") return refuse(`the y channel must be quantitative, not "${y.type}"`);
-  if (kind === "bar" && !["nominal", "ordinal"].includes(x.type)) {
-    return refuse(`a bar's x channel must be nominal or ordinal, not "${x.type}"`);
-  }
-  if (kind === "line" && !["nominal", "ordinal", "quantitative"].includes(x.type)) {
-    return refuse(`a line's x channel must be nominal, ordinal or quantitative, not "${x.type}"`);
-  }
-  if (kind === "scatter" && x.type !== "quantitative") {
-    return refuse(`a scatter's x channel must be quantitative, not "${x.type}"`);
+
+  // WHICH WAY THE CHART LIES: a bar is one category axis and one value axis, and which of x and y holds which
+  // is the orientation — a quantitative x with a nominal y is the same bar lying down (`indexAxis: "y"`).
+  const isCategory = (type) => type === "nominal" || type === "ordinal";
+  let horizontal = false;
+  if (kind === "bar") {
+    if (isCategory(x.type) && y.type === "quantitative") {
+      horizontal = false;
+    } else if (x.type === "quantitative" && isCategory(y.type)) {
+      horizontal = true;
+    } else {
+      return refuse(`a bar's axes must be one category and one value, not "${x.type}" and "${y.type}"`);
+    }
+  } else if (kind === "line") {
+    if (!["nominal", "ordinal", "quantitative"].includes(x.type)) {
+      return refuse(`a line's x channel must be nominal, ordinal or quantitative, not "${x.type}"`);
+    }
+    if (y.type !== "quantitative") return refuse(`the y channel must be quantitative, not "${y.type}"`);
+  } else {
+    if (x.type !== "quantitative") return refuse(`a scatter's x channel must be quantitative, not "${x.type}"`);
+    if (y.type !== "quantitative") return refuse(`the y channel must be quantitative, not "${y.type}"`);
   }
 
-  const config = { type: kind, xCol: rowKeyOf(x.field), yCol: rowKeyOf(y.field) };
+  // THE OFFSET CHANNEL IS A BAR'S OWN: `xOffset`/`yOffset` place a bar's bars side by side per group, and
+  // Vega-Lite accepts the channels on any mark — on a line or a point the offset would be drawn as a plain
+  // grouped series, a different picture than the spec asks for. Refused for every other mark, by name.
+  if (kind !== "bar") {
+    for (const channel of ["xOffset", "yOffset"]) {
+      if (encoding[channel] !== undefined) {
+        return refuse(`a "${mark.type}" mark cannot be offset: the "${channel}" channel is a bar's own,`
+          + " drawing its groups side by side");
+      }
+    }
+  }
 
+  // THE OFFSET CHANNEL: a bar side by side per group is `xOffset` (or `yOffset`, for a bar lying down), and
+  // Vega-Lite stores the same field in the colour channel. An offset on the VALUE axis is not a chart this
+  // renderer can draw, and an offset with no colour is a grouped bar with nothing to name its groups.
+  const offsetName = horizontal ? "yOffset" : "xOffset";
+  const strayOffset = horizontal ? "xOffset" : "yOffset";
+  if (encoding[strayOffset] !== undefined) {
+    return refuse(`a bar cannot offset along its value axis (the "${strayOffset}" channel)`);
+  }
+  const offset = encoding[offsetName];
+  let offsetKey = null;
+  if (offset !== undefined) {
+    const offsetRefusal = channelFieldRefusal(offset, offsetName);
+    if (offsetRefusal) return refuse(offsetRefusal);
+    if (!isCategory(offset.type)) {
+      return refuse(`the ${offsetName} field must be nominal or ordinal, not "${offset.type}"`);
+    }
+    for (const key of Object.keys(offset)) {
+      if (!CHANNEL_KEYS[offsetName].has(key)) {
+        return refuse(`the ${offsetName} channel's "${key}" setting is not supported`);
+      }
+    }
+    offsetKey = rowKeyOf(offset.field);
+  }
+
+  // THE FOLD: the folded columns are the datasets, so the only thing the spec may offset by is the fold's
+  // own key (or, once the lookup named them, its labels).
+  if (fold) {
+    if (kind !== "bar" || horizontal) {
+      return refuse("a fold transform is drawn only as an upright bar, with its category on x and its value on y");
+    }
+    if (rowKeyOf(y.field) !== fold.valueName) {
+      return refuse(`a fold transform is drawn with the column it folds into ("${fold.valueName}") on y,`
+        + ` not "${y.field}"`);
+    }
+    if (fold.columns.includes(rowKeyOf(x.field))) {
+      return refuse(`the x channel is "${x.field}", a column the fold reads, so the fold would draw no category`);
+    }
+    if (offsetKey === null) {
+      return refuse("a fold transform needs its offset channel (xOffset) to group the folded columns");
+    }
+    if (!foldGroupsOf(fold).includes(offsetKey)) {
+      return refuse(`the ${offsetName} channel names "${offset.field}", which the fold does not produce`);
+    }
+  }
+
+  // THE COLOUR: the group column of a grouped bar (and the field that splits a line into several).
+  let colorMap = null;
+  let groupKey = null;
   if (encoding.color !== undefined) {
     const color = encoding.color;
     const colorRefusal = channelFieldRefusal(color, "colour");
     if (colorRefusal) return refuse(colorRefusal);
-    if (!["nominal", "ordinal"].includes(color.type)) {
+    if (!isCategory(color.type)) {
       return refuse(`the colour field must be nominal or ordinal, not "${color.type}"`);
     }
     for (const key of Object.keys(color)) {
@@ -304,10 +501,45 @@ export function chartConfigFromSpec(spec) {
     }
     const scaled = colorMapOf(color.scale);
     if (scaled.refused) return refuse(scaled.refused);
-    config.groupCol = rowKeyOf(color.field);
-    if (scaled.colorMap) config.colorMap = scaled.colorMap;
+    colorMap = scaled.colorMap;
+    groupKey = rowKeyOf(color.field);
   }
 
+  if (fold) {
+    // The datasets are the folded columns whatever the colour names: the colour may be the fold's key or, once
+    // a lookup named them, the label each dataset carries. Either way it names the SAME groups.
+    if (groupKey !== null && !foldGroupsOf(fold).includes(groupKey)) {
+      return refuse(`the colour field names "${encoding.color.field}", which the fold does not produce`);
+    }
+    const config = {
+      chart_type: "grouped_bar",
+      x_field: rowKeyOf(x.field),
+      y_fields: [...fold.columns],
+    };
+    // The datasets' names, when a lookup gave them (the renderer uses the column name otherwise).
+    if (fold.labelField) config.yLabels = [...fold.labels];
+    if (colorMap) config.colorMap = colorMap;
+    if (markColor) config.color = markColor;
+    if (title) config.title = title;
+    return { config, title, rows: data.values };
+  }
+
+  if (offsetKey !== null && groupKey === null) {
+    return refuse(`a ${offsetName} channel with no colour field cannot say which group each bar belongs to`);
+  }
+  if (offsetKey !== null && groupKey !== offsetKey) {
+    return refuse(`the colour field "${encoding.color.field}" and the ${offsetName} "${offset.field}" name`
+      + " different groups, so one bar would have two");
+  }
+
+  // The config's own vocabulary: `xCol` is the CATEGORY axis (the one whose labels the chart carries) and
+  // `yCol` the value — which for a bar lying down is the reverse of the spec's x and y.
+  const category = horizontal ? y : x;
+  const value = horizontal ? x : y;
+  const config = { type: kind, xCol: rowKeyOf(category.field), yCol: rowKeyOf(value.field) };
+  if (groupKey !== null) config.groupCol = groupKey;
+  if (colorMap) config.colorMap = colorMap;
+  if (horizontal) config.horizontal = true;
   if (markColor) config.color = markColor;
   if (title) config.title = title;
   return { config, title, rows: data.values };
@@ -487,7 +719,8 @@ export async function renderDashboardBody({ sections, postId, renderChart, svgTo
       } catch (error) {
         return bodyRefusal(blockId, `the chart renderer failed (${error?.message || error})`);
       }
-      const title = mapped.title || mapped.config.yCol || mapped.config.xCol || blockId;
+      const title = mapped.title || mapped.config.yCol || mapped.config.xCol || mapped.config.x_field
+        || blockId;
       const figure = await figureOf({
         blockId, png, postId, kind: "chart", title, putFigure, figures,
       });
