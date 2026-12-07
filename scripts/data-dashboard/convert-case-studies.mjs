@@ -1577,7 +1577,12 @@ export function formatReport(plan) {
 
     if (study.apply) {
       if (study.apply.skipped) {
-        lines.push(`  Already converted (in the ledger): dashboard ${study.apply.reportId}, revision ${study.apply.rev}`);
+        if (Array.isArray(study.apply.parts)) {
+          const reportIds = study.apply.parts.map((part) => part.reportId).join(", ");
+          lines.push(`  Already converted as ${study.apply.parts.length} parts (${reportIds}); not converted again as one dashboard`);
+        } else {
+          lines.push(`  Already converted (in the ledger): dashboard ${study.apply.reportId}, revision ${study.apply.rev}`);
+        }
       } else {
         lines.push(study.apply.reportId
           ? `  Applied: dashboard ${study.apply.reportId}, revision ${study.apply.rev}`

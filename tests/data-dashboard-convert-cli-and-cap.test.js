@@ -972,3 +972,174 @@ test("a study recorded under the plain \"<studyId>\" ledger key is still honoure
   assert.ok(second.stdout.includes('study 1 "Small": already converted'), second.stdout);
   assert.equal(readdirSync(join(home, "backups")).length, 1, "a run with nothing to write takes no backup");
 });
+
+/* ========= ROUND 4: a study converted AS PARTS is never converted again as one whole dashboard ========= */
+
+// The ledger's plain key (`"<id>"`) meant "this study is done", but the as-parts conversion writes only
+// `"<id>#1"`, `"<id>#2"`, … for a study it split. A study that has since SHRUNK back under the dashboard
+// limit is unsplit in today's plan, so it landed in the pending list and the run created a NEW whole dashboard
+// beside the parts the owner already has. Such a study is now skipped, naming the dashboards the ledger
+// records. The mirror case is unchanged: a study recorded under its plain key is done whole even when today's
+// plan would split it, and a study recorded as parts that is STILL split today resumes per part as before.
+
+/** Insert one draft dashboard row (the test fixture's own write; nothing in the product reads it as a plan). */
+function insertDraft(file, { id, title }) {
+  exec(
+    file,
+    `INSERT INTO reports (id, project_id, owner, bot_id, title, status, delivery_mode, recipe_rev, created_at, updated_at)
+     VALUES (?, ?, 'owner', NULL, ?, 'draft', 'dashboard', 1, ?, ?)`,
+    [id, PROJECT, title, Date.now(), Date.now()],
+  );
+}
+
+/** Write a conversion ledger carrying exactly these entries (the keys the conversion itself writes). */
+function writeLedger(home, studies) {
+  writeFileSync(conversionLedgerPathOf(home), `${JSON.stringify({ v: 1, studies })}\n`, { mode: 0o600 });
+}
+
+/** The entry shape the as-parts conversion writes for one part of a split study. */
+const partEntry = (studyId, part, reportId) => ({
+  studyId, part, reportId, rev: 1, convertedAt: "2026-12-05T00:00:00.000Z",
+});
+
+/** The same entry shape for a study converted as ONE dashboard (the plain `"<studyId>"` key). */
+const wholeEntry = (studyId, reportId) => ({
+  studyId, reportId, rev: 1, convertedAt: "2026-12-05T00:00:00.000Z",
+});
+
+/** A dry run on a COPY of this home's crow.db: the plan the owner reviews, digest included. */
+async function dryPlanOf(home) {
+  const copy = join(scratch(), "backup.db");
+  copyFileSync(liveFile(home), copy);
+  const jsonPath = join(scratch(), "plan.json");
+  const run = await runCli(["--db", copy, "--database", DATASET, "--json", jsonPath], { home });
+  assert.equal(run.code, 0, run.stderr);
+  const plan = JSON.parse(readFileSync(jsonPath, "utf8"));
+  assert.match(plan.digest, /^[0-9a-f]{64}$/, "the reviewed plan carries its digest");
+  assert.ok(run.stdout.includes(`Plan digest: ${plan.digest}`), run.stdout);
+  return plan;
+}
+
+test("a study converted as parts and unsplit today is skipped, naming its parts, never converted whole", async () => {
+  const home = await makeHome({
+    studies: [
+      textStudy({ id: 7, title: "Shrunk chapter", blockCount: 2, firstSectionId: 700 }),
+      textStudy({ id: 8, title: "Still to convert", blockCount: 2, firstSectionId: 800 }),
+    ],
+  });
+  // Today's plan really does NOT split study 7: its two sections are two blocks, far under the limit.
+  const plan = await dryPlanOf(home);
+  assert.equal(Object.hasOwn(plan.studies[0], "parts"), false, "study 7 is under the limit, so it is unsplit today");
+
+  // What the owner already has: the two dashboards an earlier as-parts conversion wrote, and their ledger.
+  const partOne = "rpt-aaaaaaaaaaaaaaaa";
+  const partTwo = "rpt-bbbbbbbbbbbbbbbb";
+  insertDraft(liveFile(home), { id: partOne, title: "Shrunk chapter (Part 1)" });
+  insertDraft(liveFile(home), { id: partTwo, title: "Shrunk chapter (Part 2)" });
+  writeLedger(home, { "7#1": partEntry(7, 1, partOne), "7#2": partEntry(7, 2, partTwo) });
+
+  const run = await runCli(applyArgs(plan.digest), { home });
+  assert.equal(run.code, 0, run.stderr);
+
+  // THE FIX: the one line naming the parts it is already converted as, and no whole dashboard beside them.
+  assert.ok(
+    run.stdout.includes(
+      `study 7 "Shrunk chapter": already converted as 2 parts (${partOne}, ${partTwo});`
+      + " not converted again as one dashboard",
+    ),
+    run.stdout,
+  );
+  assert.equal(reportCount(home), 3, "study 7 was not written again: only study 8's dashboard is new");
+  assert.deepEqual(
+    rows(liveFile(home), "SELECT title FROM reports ORDER BY title").map((row) => row.title),
+    ["Shrunk chapter (Part 1)", "Shrunk chapter (Part 2)", "Still to convert"],
+  );
+  // The other pending study is still converted, exactly as before.
+  assert.ok(run.stdout.includes('study 8 "Still to convert": dashboard rpt-'), run.stdout);
+  // The ledger keeps the recorded parts byte for byte and gains the remaining study's own entry.
+  const ledger = ledgerOf(home);
+  assert.deepEqual(Object.keys(ledger.studies).sort(), ["7#1", "7#2", "8"]);
+  assert.deepEqual(ledger.studies["7#1"], partEntry(7, 1, partOne), "the recorded part is left untouched");
+  assert.deepEqual(ledger.studies["7#2"], partEntry(7, 2, partTwo), "the recorded part is left untouched");
+  assert.equal(ledger.studies["8"].studyId, 8);
+  assert.equal("part" in ledger.studies["8"], false, "the remaining study keeps the plain entry form");
+});
+
+test("the mirror case stays: a study recorded under its plain key is done whole although the plan now splits it", async () => {
+  const home = await makeHome({
+    studies: [
+      textStudy({ id: 7, title: "Grown chapter", blockCount: MAX_RECIPE_BLOCKS + 1, firstSectionId: 700 }),
+    ],
+  });
+  // Today's plan WOULD split this study into two dashboards: the ledger's plain key must still win.
+  const plan = await dryPlanOf(home);
+  assert.equal(plan.studies[0].parts.length, 2, "the plan split the study into two parts today");
+
+  const whole = "rpt-cccccccccccccccc";
+  insertDraft(liveFile(home), { id: whole, title: "Grown chapter" });
+  writeLedger(home, { 7: wholeEntry(7, whole) });
+
+  const run = await runCli(applyArgs(plan.digest), { home });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(reportCount(home), 1, "no part was created: the whole dashboard the ledger records stands");
+  assert.deepEqual(
+    rows(liveFile(home), "SELECT title FROM reports ORDER BY title").map((row) => row.title),
+    ["Grown chapter"],
+  );
+  assert.ok(
+    run.stdout.includes(`study 7 "Grown chapter": already converted, dashboard ${whole} (revision 1)`),
+    run.stdout,
+  );
+  assert.equal(run.stderr.includes("cannot be split"), false, "the done study is not judged against the split");
+  assert.deepEqual(ledgerOf(home).studies, { 7: wholeEntry(7, whole) }, "the ledger is unchanged");
+  assert.equal(existsSync(join(home, "backups")), false, "a run with nothing to write takes no backup");
+});
+
+test("the parts-skip run's backup and ledger behave as before for the remaining studies", async () => {
+  const home = await makeHome({
+    studies: [
+      textStudy({ id: 5, title: "Kept as parts", blockCount: 2, firstSectionId: 500 }),
+      textStudy({ id: 6, title: "Converted now", blockCount: 2, firstSectionId: 600 }),
+    ],
+  });
+  const digest = await planDigestOf(home);
+  const partOne = "rpt-dddddddddddddddd";
+  const partTwo = "rpt-eeeeeeeeeeeeeeee";
+  insertDraft(liveFile(home), { id: partOne, title: "Kept as parts (Part 1)" });
+  insertDraft(liveFile(home), { id: partTwo, title: "Kept as parts (Part 2)" });
+  writeLedger(home, { "5#1": partEntry(5, 1, partOne), "5#2": partEntry(5, 2, partTwo) });
+
+  const run = await runCli(applyArgs(digest), { home });
+  assert.equal(run.code, 0, run.stderr);
+  assert.ok(
+    run.stdout.includes(
+      `study 5 "Kept as parts": already converted as 2 parts (${partOne}, ${partTwo});`
+      + " not converted again as one dashboard",
+    ),
+    run.stdout,
+  );
+
+  // ONE backup for the run, taken before the write: it holds the two drafts that existed, never study 6's.
+  const backups = readdirSync(join(home, "backups"));
+  assert.equal(backups.length, 1, "the run takes its one backup");
+  const backupFile = join(home, "backups", backups[0]);
+  assert.ok(run.stdout.includes(`Backup of the live database: ${backupFile}`), run.stdout);
+  assert.deepEqual(
+    rows(backupFile, "SELECT title FROM reports ORDER BY title").map((row) => row.title),
+    ["Kept as parts (Part 1)", "Kept as parts (Part 2)"],
+    "the backup is the database as it was before this run wrote",
+  );
+  assert.deepEqual(
+    rows(liveFile(home), "SELECT title FROM reports ORDER BY title").map((row) => row.title),
+    ["Converted now", "Kept as parts (Part 1)", "Kept as parts (Part 2)"],
+  );
+
+  // The ledger: the parts as they were, plus study 6's plain entry, in reading order.
+  const ledger = ledgerOf(home);
+  assert.deepEqual(Object.keys(ledger.studies).sort(), ["5#1", "5#2", "6"]);
+  assert.deepEqual(ledger.studies["5#1"], partEntry(5, 1, partOne));
+  assert.deepEqual(ledger.studies["5#2"], partEntry(5, 2, partTwo));
+  const converted = rows(liveFile(home), "SELECT id FROM reports WHERE title = 'Converted now'");
+  assert.equal(converted.length, 1, "the remaining study really got its dashboard");
+  assert.equal(ledger.studies["6"].reportId, converted[0].id);
+});

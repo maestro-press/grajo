@@ -629,6 +629,21 @@ function ledgerUnitName(entry) {
 }
 
 /**
+ * The ledger entries that record a study's PARTS (`"<id>#<n>"`), in part order. They are what the conversion
+ * really wrote for a study it split, so a study that is unsplit TODAY must not be written as one whole
+ * dashboard beside them.
+ */
+function recordedPartsOf(studies, studyId) {
+  const parts = [];
+  for (const [key, entry] of studies) {
+    const parsed = parseLedgerKey(key);
+    if (!parsed || parsed.part == null || parsed.studyId !== studyId) continue;
+    parts.push(entry);
+  }
+  return parts.sort((left, right) => left.part - right.part);
+}
+
+/**
  * The whole apply. See this module's header for the order and the reason for each step.
  *
  * @param {{database: string, boundarySet?: string, home?: string, planDigest?: string, out?: Function,
@@ -764,15 +779,26 @@ export async function applyLiveConversion({
       return { exitCode: 1, plan };
     }
 
-    // The ledger decides what is already done. An UNSplit study keeps the key it has always had (`"<id>"`), and
-    // a split study's parts each have their own (`"<id>#<n>"`), so a recorded part is skipped and only the
-    // parts the ledger does not carry are created. A study recorded under its plain key is done whole, even if
-    // it would be split today: the ledger is never rewritten over somebody's existing dashboard.
+    // The ledger decides what is already done, in BOTH directions. An unsplit study keeps the key it has always
+    // had (`"<id>"`), and a split study's parts each have their own (`"<id>#<n>"`), so a recorded part is
+    // skipped and only the parts the ledger does not carry are created.
+    //   - A study recorded under its PLAIN key is done WHOLE, even if it would be split today: the ledger is
+    //     never rewritten over somebody's existing dashboard.
+    //   - A study recorded only as its PARTS is done AS PARTS, even if today's plan does NOT split it (the
+    //     study shrank back under the limit): it is skipped, naming the dashboards the ledger records, and is
+    //     never converted again as one whole dashboard beside them. A study recorded as parts that IS still
+    //     split today keeps the per-part resume above, unchanged.
     for (const study of plan.studies) {
       const entry = ledger.studies.get(ledgerKeyOf(study.id));
-      if (entry) study.apply = { skipped: true, reportId: entry.reportId, rev: entry.rev };
+      if (entry) {
+        study.apply = { skipped: true, reportId: entry.reportId, rev: entry.rev };
+        continue;
+      }
+      if (Array.isArray(study.parts)) continue;
+      const parts = recordedPartsOf(ledger.studies, study.id);
+      if (parts.length) study.apply = { skipped: true, parts };
     }
-    const pending = plan.studies.filter((study) => !ledger.studies.has(ledgerKeyOf(study.id)));
+    const pending = plan.studies.filter((study) => study.apply?.skipped !== true);
 
     // A study that CANNOT be split — one section alone over the limit, or a block whose settings name a block
     // id that landed in another part — can never be saved as dashboards the owner would get. It is judged
@@ -950,7 +976,13 @@ export async function applyLiveConversion({
     }
     for (const study of plan.studies) {
       const record = study.apply || {};
-      if (record.skipped) {
+      if (record.skipped && Array.isArray(record.parts)) {
+        const reportIds = record.parts.map((part) => part.reportId).join(", ");
+        line(
+          `study ${study.id} "${titleOf(study)}": already converted as ${record.parts.length} parts (${reportIds});`
+          + " not converted again as one dashboard",
+        );
+      } else if (record.skipped) {
         line(`study ${study.id} "${titleOf(study)}": already converted, dashboard ${record.reportId} (revision ${record.rev})`);
       } else if (record.error) {
         line(`study ${study.id} "${titleOf(study)}": NOT converted (${record.error})`);
