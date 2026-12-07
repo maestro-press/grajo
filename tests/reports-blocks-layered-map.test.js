@@ -31,6 +31,8 @@
 //   - the 400 KB budget: 8 layers of 5,000 rings still fit, and what was left out is counted;
 //   - a gated preview READS NOTHING (`loadBoundarySet` stubbed and never called);
 //   - nothing drawable leaves the one honest sentence, and no case fails a run;
+//   - an item with NO label (absent, `null`, blank) is not a pin and is never counted as dropped, while a
+//     present-but-malformed label still is — ungrouped and grouped alike;
 //   - the settings validation, the registry wiring, and the copy table exactly as approved.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -737,7 +739,7 @@ test("8 layers of 5,000 rings still fit 400 KB, and what was left out is counted
 
 test("nothing drawable leaves the one honest sentence, and never fails the run", async () => {
   const out = await runBlocks([{ id: "m1", type: "layered_map", settings: PINS_ONLY }], {
-    items: [{ lat: 1, lon: 1 }, { lat: 2, lon: 2 }],
+    items: [{ lat: 1, lon: 1, _map_label: "n1" }, { lat: 2, lon: 2, _map_label: "n1" }],
   });
   assert.deepEqual(out.sourceErrors, [], "a present block cannot fail a run");
   assert.deepEqual(out.warnings, [{ source: "m1", message: "points_dropped:2" }]);
@@ -960,4 +962,100 @@ test("the copy table is exactly the approved strings, in both languages", () => 
   assert.equal(MAX_SVG_BYTES, 400 * 1024);
   assert.equal(MAX_FEATURE_LABELS, 200);
   assert.equal(MAX_STYLE_LABEL, 120);
+});
+
+/* ------------------------------------------------------- an unlabelled item is not a dropped pin */
+
+/** The request's own marker fields, as the block resolves them from `points`. */
+const MARK_FIELDS = Object.freeze({
+  latField: "lat", lonField: "lon", shapeField: "_map_shape", labelField: "_map_label", addressField: "",
+});
+
+test("an item with no label field is not a pin at all, so it is not counted as dropped", async () => {
+  const unlabelled = Array.from({ length: 5 }, (_, index) => ({ lat: 10 + index * 0.01, lon: 10 + index * 0.01 }));
+  const items = [
+    ...unlabelled,
+    { lat: 10.1, lon: 10.1, _map_shape: "new", _map_label: "A1" },
+    { lat: 10.2, lon: 10.2, _map_shape: "cut", _map_label: "A2" },
+  ];
+  const read = readPins(items, MARK_FIELDS);
+  assert.equal(read.dropped, 0, "a row the step never marked was never a pin, so nothing was dropped");
+  assert.deepEqual(read.pins.map((pin) => pin.label), ["A1", "A2"]);
+
+  const out = await runBlocks([{ id: "m1", type: "layered_map", settings: PINS_ONLY }], { items });
+  assert.deepEqual(out.warnings, [], "the ordinary rows are not reported as a drop that never happened");
+  const section = sectionOf(out);
+  assert.deepEqual(pinLines(section), ["A1 ▲ (10.1, 10.1)", "A2 ▽ (10.2, 10.2)"]);
+  assert.equal((assetText(section, ".svg").match(/class="lm-pin lm-pin-/g) || []).length, 2,
+    "only the two marked items are drawn");
+});
+
+test("a label that is empty or only whitespace is no label, and is not counted either", async () => {
+  const items = [
+    { lat: 10.01, lon: 10.01, _map_shape: "new", _map_label: "A1" },
+    { lat: 10.02, lon: 10.02, _map_shape: "new", _map_label: "" },
+    { lat: 10.03, lon: 10.03, _map_shape: "new", _map_label: "   " },
+    { lat: 10.04, lon: 10.04, _map_shape: "new", _map_label: null },
+  ];
+  const read = readPins(items, MARK_FIELDS);
+  assert.equal(read.dropped, 0, "a blank label is the absence of a label, not a malformed one");
+  assert.deepEqual(read.pins.map((pin) => pin.label), ["A1"]);
+
+  const out = await runBlocks([{ id: "m1", type: "layered_map", settings: PINS_ONLY }], { items });
+  assert.deepEqual(out.warnings, []);
+  assert.deepEqual(pinLines(sectionOf(out)), ["A1 ▲ (10.01, 10.01)"]);
+});
+
+test("a label that is present but malformed is still dropped, and still counted", async () => {
+  const items = [
+    { lat: 10.01, lon: 10.01, _map_shape: "new", _map_label: "A1" },
+    { lat: 10.02, lon: 10.02, _map_shape: "new", _map_label: "n1" },
+  ];
+  const read = readPins(items, MARK_FIELDS);
+  assert.equal(read.dropped, 1, "a written label the map cannot read is a pin it had to drop");
+
+  const out = await runBlocks([{ id: "m1", type: "layered_map", settings: PINS_ONLY }], { items });
+  assert.deepEqual(out.warnings, [{ source: "m1", message: "points_dropped:1" }]);
+  assert.deepEqual(pinLines(sectionOf(out)), ["A1 ▲ (10.01, 10.01)"]);
+});
+
+test("a valid label with a bad position is counted, as it was before", async () => {
+  const items = [
+    { lat: 10.01, lon: 10.01, _map_shape: "new", _map_label: "A1" },
+    { lat: 95, lon: 10, _map_shape: "new", _map_label: "A2" },
+  ];
+  const out = await runBlocks([{ id: "m1", type: "layered_map", settings: PINS_ONLY }], { items });
+  assert.deepEqual(out.warnings, [{ source: "m1", message: "points_dropped:1" }],
+    "the pin with a real label and an impossible latitude is still a dropped pin");
+  assert.deepEqual(pinLines(sectionOf(out)), ["A1 ▲ (10.01, 10.01)"]);
+  assert.equal(readPins(items, MARK_FIELDS).dropped, 1);
+});
+
+test("in a grouped map the unlabelled items are not counted either", async () => {
+  writeSet("unlabel-zips", [
+    feature("zip-1", square(10.02, 10.02, 0.03), { ZCTA5: "380001" }),
+  ]);
+  const items = [
+    { lat: 10.01, lon: 10.01, zip: "380001", _map_shape: "new", _map_label: "A1" },
+    { lat: 10.015, lon: 10.015, zip: "380001", _map_shape: "new" },
+    { lat: 10.02, lon: 10.02, zip: "380001", _map_shape: "new", _map_label: "" },
+    { lat: 10.025, lon: 10.025, zip: "380001" },
+  ];
+  const read = readPins(items, MARK_FIELDS, "zip");
+  assert.equal(read.dropped, 0, "grouped or not, an item with no label was never a pin");
+  assert.deepEqual(read.pins.map((pin) => pin.group), ["380001"]);
+
+  const out = await runBlocks([{
+    id: "m1",
+    type: "layered_map",
+    settings: {
+      title: "Listings",
+      points: { latField: "lat", lonField: "lon" },
+      groupBy: { field: "zip", frameSet: "unlabel-zips", frameKey: "ZCTA5" },
+    },
+  }], { name: "grouped-items.json", items });
+  assert.deepEqual(out.warnings, [], "no points_dropped for the rows that were never pins");
+  const section = sectionOf(out);
+  assert.ok(section.markdown.includes("#### 380001"), "the group still draws");
+  assert.deepEqual(pinLines(section), ["A1 ▲ (10.01, 10.01)"]);
 });

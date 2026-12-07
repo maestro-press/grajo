@@ -31,8 +31,11 @@
  * `_map_shape` and `_map_label` (or the fields `points.shapeField`/`points.labelField` name). Both are
  * RE-VALIDATED here, because a stored recipe is not a promise about what a step wrote: the shape enum
  * again (`new`, `cut`, `removed`, `other`; anything else is drawn as `other`), and `^[A-Z]{1,3}[0-9]{1,4}$`
- * again — an item whose label is missing or malformed is NOT drawn and is counted in `points_dropped:<n>`,
- * because the label is the pin's whole text and there is no honest way to place a pin that says nothing.
+ * again — an item whose label is PRESENT but malformed is NOT drawn and is counted in `points_dropped:<n>`,
+ * because the label is the pin's whole text and there is no honest way to place a pin that says something it
+ * cannot read. An item with NO label at all (absent, `null`, or blank after trim) is not a pin in the first
+ * place — the step never marked it — so it is skipped WITHOUT being counted: most items in a report are
+ * ordinary rows, and counting them would report a drop that never happened.
  * A position that is not a finite latitude/longitude in range is dropped the same way, and so is a pin
  * past `MAX_POINTS` (300). A pin's SHAPE is its status — ▲ new, ▽ cut, ✕ removed, ● other — and it is
  * never filled by layer: the layers are the boundaries, the pins are the items.
@@ -785,8 +788,10 @@ export function prepareLayer(layer, set, box) {
  *
  * A pin is `{label, shape, lat, lon, address}`. `_map_shape` (or the field the settings name) must be one
  * of the four shapes; anything else is `other`, because the pin still has a place on the map.
- * `_map_label` must match `^[A-Z]{1,3}[0-9]{1,4}$`: an item without a usable label is NOT drawn (the
- * label is the pin's whole text), nor is one without a finite position in range, nor one past `MAX_POINTS`.
+ * `_map_label` must match `^[A-Z]{1,3}[0-9]{1,4}$`: an item whose label is present but malformed is NOT
+ * drawn and IS counted (the label is the pin's whole text), nor is one without a finite position in range,
+ * nor one past `MAX_POINTS`. An item with NO label at all (absent, `null`, or blank after trim) is not a pin
+ * — the step never marked it — so it is skipped and is NOT counted.
  *
  * `groupField` is the one optional extra: when the settings name a `groupBy.field`, each pin carries that
  * item's value as `group` (its text, trimmed), and a pin read without one carries no `group` key at all — so
@@ -803,6 +808,8 @@ export function readPins(items, fields, groupField = "") {
   let dropped = 0;
   for (const item of items) {
     const rawLabel = readItemField(item, fields.labelField);
+    // No label at all is not a pin: the step never marked this item, so nothing was dropped.
+    if (rawLabel == null || (typeof rawLabel === "string" && rawLabel.trim() === "")) continue;
     if (typeof rawLabel !== "string" || !MARK_LABEL_RE.test(rawLabel)) {
       dropped += 1;
       continue;
