@@ -11,6 +11,10 @@
  *                                                   (data-rp-sender), when the page carries a preview,
  *                                                   else .../preview first
  *   data-rp-action="send-rest" + data-rp-run         POST .../runs/<runId>/send-rest (201)
+ *   data-rp-action="approve-source" + data-rp-block + data-rp-hash
+ *                                                   POST .../sources/<blockId>/approve with the
+ *                                                   settingsHash the page showed, so the owner API
+ *                                                   approves exactly those settings
  *   data-rp-action="approve" | "refuse" | "revoke"
  *                    + data-rp-recipient            POST .../recipients/<rid>/<action>
  *   data-rp-action="revoke-links" + data-rp-recipient + data-rp-name
@@ -39,6 +43,11 @@
  *
  * What the page needs to translate is delivered in the inert JSON block (projectReportsDataScript), from
  * the same i18n table the server renders with, so the client never carries a UI sentence of its own.
+ *
+ * The pending section's approve-source button is the one action whose body is not a fixed word: it posts
+ * the source's own settingsHash (data-rp-hash, from the same card view the page drew the settings from)
+ * for the block it names (data-rp-block), so a save between the page and the tap answers source_changed
+ * instead of approving content the owner never saw.
  */
 import { t } from "../../shared/i18n.js";
 
@@ -224,6 +233,18 @@ const CLIENT_LINES = [
   '  function sendRest(btn, reportId, runId) {',
   '    if (!runId) return;',
   '    write(btn, reportId, "/runs/" + encodeURIComponent(runId) + "/send-rest", "POST", {}, reload);',
+  '  }',
+  '',
+  '  // Approve source: the block the page listed, at the settings hash the page showed (data-rp-hash,',
+  '  // taken from the same card view). A save in between is the API source_changed refusal.',
+  '  function approveSource(btn, reportId) {',
+  '    var blockId = btn.getAttribute("data-rp-block") || "";',
+  '    if (!blockId) return;',
+  '    var settingsHash = btn.getAttribute("data-rp-hash");',
+  '    if (settingsHash === null) settingsHash = "";',
+  '    write(btn, reportId, "/sources/" + encodeURIComponent(blockId) + "/approve", "POST", {',
+  '      settingsHash: settingsHash',
+  '    }, reload);',
   '  }',
   '',
   '  function decide(btn, reportId, action, recipientId) {',
@@ -439,6 +460,7 @@ const CLIENT_LINES = [
   '    if (action === "preview") { preview(btn, reportId); return; }',
   '    if (action === "go-live") { goLive(btn, reportId); return; }',
   '    if (action === "send-rest") { sendRest(btn, reportId, btn.getAttribute("data-rp-run") || ""); return; }',
+  '    if (action === "approve-source") { approveSource(btn, reportId); return; }',
   '    if (action === "revoke-links") { revokeLinks(btn, reportId, btn.getAttribute("data-rp-recipient") || ""); return; }',
   '    if (action === "approve" || action === "refuse" || action === "revoke") {',
   '      decide(btn, reportId, action, btn.getAttribute("data-rp-recipient") || "");',

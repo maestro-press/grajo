@@ -10,9 +10,12 @@
  * through this path.
  *
  * THE VIEWER KIND DECIDES WHAT IS READ AT ALL. `viewer: "owner"` is this machine's own password sign-in
- * (the panel's viewerOf), and it reads everything the page draws. `viewer: "member"` is a reader: the
- * reduced shape, which holds the report's name, its status, its next run and its run history (time, result
- * word, trigger label, version number) and nothing else. No pause reason, no run error text, no sender
+ * (the panel's viewerOf), and it reads everything the page draws — including the report CARD's own view
+ * (reports/card-view.js), which is where the page's pending section comes from: the same answer the Perch
+ * card is drawn from, built with the same approvals deps the `GET /dashboard/api/reports/:id/card` route
+ * passes, so the page and the card can never disagree about what is waiting. `viewer: "member"` is a
+ * reader: the reduced shape, which holds the report's name, its status, its next run and its run history
+ * (time, result word, trigger label, version number) and nothing else, and no card is read for it. No pause reason, no run error text, no sender
  * account, no recipient address or count, no step or host list, no recipe settings sits in that answer,
  * because the data must not leave the server for a reader the owner did not allow to see it. A refused
  * request (a peer sign-in, a signed peer call) never reaches this module at all.
@@ -37,6 +40,7 @@ import { getSecretValues } from "../../../../shared/secret-values.js";
 import { redactSecrets } from "../../../../shared/redact-secrets.js";
 import { isLive, listRecipients, DEFAULT_COMMENT_WINDOW_RUNS } from "../../../reports/approvals.js";
 import { buildApprovalsDeps } from "../../../reports/approvals-deps.js";
+import { buildReportCardView } from "../../../reports/card-view.js";
 import { listRuns } from "../../../reports/run.js";
 import { listSends } from "../../../reports/send-log.js";
 import { listHosts, listStepsForPage } from "../../../reports/steps.js";
@@ -301,6 +305,86 @@ function previewOf(runs, report) {
   return null;
 }
 
+/* --------------------------------------------------------------- the pending change */
+
+/**
+ * One settings value as the report card prints it: a string as it is, a number or a boolean as its own
+ * text, anything else as its JSON. NOTHING is shortened and no key is dropped: this is the settings the
+ * owner's approval would put under the seal, so the page has to show all of it (the same flattening
+ * `perch-hub/report-card.js` prints, `rcardValue`).
+ */
+function cardValue(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  try {
+    const json = JSON.stringify(value);
+    return typeof json === "string" ? json : String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+/** One settings object as the card's `key: value` pairs, in the object's own key order. */
+function cardSettingLines(settings) {
+  if (settings == null || typeof settings !== "object" || Array.isArray(settings)) return [];
+  return Object.keys(settings).map((key) => ({ key, value: cardValue(settings[key]) }));
+}
+
+/**
+ * What is saved on a live or paused report and waiting for the owner's approval, read from the report
+ * CARD's own view (reports/card-view.js) — the same answer the Perch card is drawn from, so the page
+ * and the card can never disagree about what is waiting. Null when nothing is.
+ *
+ * WAITING IS TWO THINGS, and the card carries both: a saved recipe ahead of the sealed revision
+ * (`report.recipeRev > report.liveRev` on a live or paused report that has a live revision), and a
+ * source the card lists (`card.sources` holds only the head revision's source-shaped blocks whose
+ * approval does not verify, each with its FULL head settings and the `settingsHash` an approval hands
+ * back). A source too large for the card to carry is `truncated`: its settings are the card's marker,
+ * not the block's, so the page shows the too-large line and offers no button.
+ *
+ * @param {object|null} card `buildReportCardView`'s answer, or null when it could not be read
+ * @returns {null|{sources: object[], previewCurrent: boolean}} the page's pending section, or null
+ */
+function pendingOf(card) {
+  if (card == null || typeof card !== "object") return null;
+  const report = card.report != null && typeof card.report === "object" ? card.report : {};
+  const status = text(report.status);
+  const headRev = Number(report.recipeRev);
+  const liveRev = report.liveRev == null ? null : Number(report.liveRev);
+  const revisionAhead = (status === "live" || status === "paused")
+    && Number.isInteger(liveRev) && liveRev > 0
+    && Number.isInteger(headRev) && headRev > liveRev;
+  const listed = Array.isArray(card.sources) ? card.sources : [];
+  const sources = [];
+  for (const source of listed) {
+    if (source == null || typeof source !== "object") continue;
+    const truncated = source.truncated === true;
+    sources.push({
+      blockId: text(source.blockId),
+      type: text(source.type),
+      settingsHash: source.settingsHash == null ? "" : text(source.settingsHash),
+      truncated,
+      settings: truncated ? [] : cardSettingLines(source.settings),
+    });
+  }
+  if (!revisionAhead && sources.length === 0) return null;
+  const preview = card.preview != null && typeof card.preview === "object" ? card.preview : null;
+  return { sources, previewCurrent: preview != null && preview.current === true };
+}
+
+/**
+ * The card view of one report, or null when it cannot be read. A page must render even when the card's
+ * read fails: nothing is claimed as waiting then, which is the safe side to be wrong on.
+ */
+async function cardOf(db, deps, report) {
+  try {
+    return await buildReportCardView(db, deps, report);
+  } catch {
+    return null;
+  }
+}
+
 /* ------------------------------------------------------------------------- the recipe */
 
 /** One settings value as short text: a string as it is, anything else as its JSON, cut at VALUE_MAX. */
@@ -473,6 +557,9 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
   const runs = await historyOf(db, { project, report, viewer, lang, tz });
   // A usable preview for go-live: the newest preview run of the revision the report is at now.
   const previewRunId = previewOf(await listRuns(db, report.id, { limit: HISTORY_LIMIT }), report);
+  // What a saved change is waiting for (the report card's own view). An OWNER read only: a reader's page
+  // carries no card, no source and no settings at all.
+  const pending = pendingOf(await cardOf(db, deps, report));
 
   const view = {
     id: report.id,
@@ -500,6 +587,8 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
     hosts: await hostsOf(db, report, deps),
     runs,
     preview: previewRunId ? { runId: previewRunId } : null,
+    // `null` when nothing waits: the page then draws no pending section and no extra go-live.
+    pending,
   };
   return { project, owner, report: view };
 }

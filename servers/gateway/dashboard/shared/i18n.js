@@ -6590,6 +6590,7 @@ export const translations = {
   "projectReports.checkAndGoLive": { en: "Check and go live again", es: "Revisar y volver a activar" },
   "projectReports.preview": { en: "Preview", es: "Vista previa" },
   "projectReports.goLive": { en: "Approve and go live", es: "Aprobar y publicar" },
+  "projectReports.pendingChange": { en: "Saved changes are waiting to go live. Until you approve them, this report keeps sending the last version you approved.", es: "Hay cambios guardados esperando publicarse. Hasta que los apruebes, este informe sigue enviando la última versión que aprobaste." },
   "projectReports.previewStarted": { en: "Preview started. Refresh this page when it finishes.", es: "Vista previa iniciada. Recarga esta página cuando termine." },
   "projectReports.sender": { en: "Sends from: {address}", es: "Se envía desde: {address}" },
   "projectReports.sender.none": { en: "No sending account chosen yet.", es: "Aún no hay una cuenta de envío elegida." },

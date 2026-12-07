@@ -5,12 +5,18 @@
  * recipient's address, a block's settings and a run's error text are all data, never markup.
  *
  * The owner sees the buttons (Pause, Resume, Run now, Preview, Go live, the recipient decisions and
- * "Send to the rest") and the sections that carry addresses, steps and hosts. A reader's page is the
- * reduced one: the report's name, its status chip, its next run, the last result and the history rows
- * (time, result word, trigger label, version number) — no button of any kind, no pause reason, no error
- * text, no address, no schedule input, no settings, recipe, step or host list, and no client script (the
- * panel does not render one for them). The reduced data comes from ./data.js, which does not read the
- * fields that page may not show; a peer-signed call never reaches this file at all (the panel's refusal).
+ * "Send to the rest") and the sections that carry addresses, steps and hosts. A live report whose saved
+ * recipe is ahead of its live revision, or whose sources are not approved yet, also shows the PENDING
+ * section above its controls (./data.js reads it from the report card's own view, reports/card-view.js):
+ * what is waiting, each listed source's settings in full, an "Approve source" button for each one, and —
+ * beside Preview — the go-live that publishes them.
+ *
+ * A reader's page is the reduced one: the report's name, its status chip, its next run, the last result
+ * and the history rows (time, result word, trigger label, version number) — no button of any kind, no
+ * pause reason, no error text, no address, no schedule input, no settings, recipe, step or host list, no
+ * pending section, and no client script (the panel does not render one for them). The reduced data comes
+ * from ./data.js, which does not read the fields that page may not show; a peer-signed call never reaches
+ * this file at all (the panel's refusal).
  *
  * The page draws its own header, so the layout's title stays for screen readers only (the CSS makes it
  * visually hidden, never display:none).
@@ -205,6 +211,55 @@ export function projectReportsListHtml(view, lang = "en") {
 
 /* ------------------------------------------------------------------- the report page */
 
+/**
+ * The pending section, above the controls: what is saved and waiting for the owner's approval.
+ *
+ * ./data.js decides whether anything waits (`report.pending`, read from the report card's own view) and
+ * hands over each waiting source's settings already flattened as the card prints them — `key: value`
+ * pairs, never shortened and never cut — plus the `settingsHash` an approval is bound to. A source the
+ * card could not carry in full (`truncated`) shows the card's own too-large line and offers no button:
+ * a settings object too large to show is one the owner must not approve unseen. Every block id, type,
+ * setting key and setting value is escaped here, exactly as everywhere else on this page.
+ */
+function pendingSection(report, owner, lang) {
+  if (!owner) return "";
+  const pending = report.pending;
+  if (!pending) return "";
+  const sources = Array.isArray(pending.sources) ? pending.sources : [];
+  const blocks = sources.map((source) => {
+    const settings = source.settings && source.settings.length
+      ? `<ul class="rp-settings">${source.settings.map((pair) => `<li><span class="rp-setting-key">${escapeHtml(pair.key)}</span>: ${escapeHtml(pair.value)}</li>`).join("")}</ul>`
+      : "";
+    const body = source.truncated
+      ? `<p class="rp-meta">${escapeHtml(t("reports.card.tooLarge", lang))}</p>`
+      : `${settings}${sourceApproveButton(source, report, lang)}`;
+    return `<li class="rp-block rp-source"><span class="rp-block-type">${escapeHtml(source.type || "?")}</span> <span class="rp-block-id">${escapeHtml(source.blockId || "?")}</span>${body}</li>`;
+  }).join("");
+  const list = blocks
+    ? `<h3 class="rp-label">${escapeHtml(t("reports.card.sources", lang))}</h3><ul class="rp-list rp-blocks">${blocks}</ul>`
+    : "";
+  const preview = pending.previewCurrent
+    ? ""
+    : `<p class="rp-meta">${escapeHtml(t("reports.card.previewFirst", lang))}</p>`;
+  return `<section class="rp-section rp-pending">
+      <p class="rp-line" role="status">${escapeHtml(t("projectReports.pendingChange", lang))}</p>
+      ${list}
+      ${preview}
+    </section>`;
+}
+
+/**
+ * One waiting source's approval button: its block id, and the settings hash the card read carried, so
+ * the owner API approves exactly the settings this page showed (a save in between is `source_changed`
+ * and seals nothing). A source with no hash at all is one nothing can be approved against, so it gets
+ * no button either.
+ */
+function sourceApproveButton(source, report, lang) {
+  const hash = typeof source.settingsHash === "string" ? source.settingsHash : "";
+  if (!hash) return "";
+  return `<button type="button" class="rp-btn" data-rp-action="approve-source" data-rp-report="${escapeHtml(report.id)}" data-rp-block="${escapeHtml(source.blockId)}" data-rp-hash="${escapeHtml(hash)}">${escapeHtml(t("reports.card.approveSource", lang))}</button>`;
+}
+
 /** The pause banner: the row's own reason, above the controls, with the one button that follows it.
  *  A stale reason on a report that is not paused is not a banner. */
 function pauseBanner(report, lang) {
@@ -221,7 +276,15 @@ function senderId(report) {
   return typeof report.senderAccountId === "string" ? report.senderAccountId : "";
 }
 
-/** Pause or Resume, Run now, Preview, Go live, and who the report sends from. */
+/**
+ * Pause or Resume, Run now, Preview, Go live, and who the report sends from.
+ *
+ * A go-live is offered to a draft, to a paused report that carries no reason (its banner has the one
+ * "Check and go live again"), and to a LIVE report that has something waiting (./data.js's
+ * `report.pending`): a live report whose saved recipe or sources are ahead of what it sends cannot be
+ * published from anywhere else on this page, and until the owner approves them it keeps sending the
+ * last version they did approve. A live, up-to-date report offers no go-live at all.
+ */
 function controls(report, owner, lang) {
   if (!owner) return "";
   const buttons = [];
@@ -229,7 +292,9 @@ function controls(report, owner, lang) {
   if (report.status === "paused") buttons.push(actionButton("resume", report, t("projectReports.resume", lang)));
   if (report.status === "live" && report.live) buttons.push(actionButton("run-now", report, t("projectReports.runNow", lang)));
   buttons.push(actionButton("preview", report, t("projectReports.preview", lang)));
-  if (report.status === "draft" || (report.status === "paused" && !report.pauseReason)) {
+  const waiting = report.pending != null;
+  if (report.status === "draft" || (report.status === "paused" && !report.pauseReason)
+    || (report.status === "live" && waiting)) {
     buttons.push(actionButton("go-live", report, t("projectReports.goLive", lang), { sender: senderId(report) }));
   }
   const sender = report.sender
@@ -587,6 +652,7 @@ export function projectReportPageHtml(view, lang = "en") {
     </header>
     <p class="rp-next">${nextRunLine(report, lang)}</p>
     ${owner ? pauseBanner(report, lang) : ""}
+    ${pendingSection(report, owner, lang)}
     ${controls(report, owner, lang)}
     ${scheduleSection(report, owner, lang)}
     ${settingsSection(report, owner, lang)}
