@@ -335,3 +335,56 @@ test("the declared compose file is the exempt one", () => {
     { id: "x", files: ["docker-compose.yml"] },
   ]);
 });
+
+// --- refreshFiles entries are normalised as the gateway normalises them -------
+// The gateway (routes/bundles.js manifestRefreshFiles) rewrites each entry with a
+// path relative to "." before copying it, so "./LICENSES.md" refreshes
+// LICENSES.md and the check must treat it as covering the file too.
+
+test("a refreshFiles entry with a ./ prefix covers the root Markdown file", () => {
+  const dotted = { version: "1.0.0", refreshFiles: ["./LICENSES.md"] };
+  assert.equal(isExempt("LICENSES.md", dotted), false);
+  assert.deepEqual(
+    decide({ changedPaths: ["bundles/demo/LICENSES.md"], base: { demo: dotted }, head: { demo: dotted } }),
+    [{ id: "demo", files: ["LICENSES.md"] }],
+  );
+  // the plain form stays exactly as it was
+  const plain = { version: "1.0.0", refreshFiles: ["LICENSES.md"] };
+  assert.equal(isExempt("LICENSES.md", plain), false);
+});
+
+test("a refreshFiles entry the gateway normalises covers the root Markdown file", () => {
+  assert.equal(isExempt("README.md", { version: "1.0.0", refreshFiles: ["./README.md"] }), false);
+  // a dotted folder entry covers the files below it
+  assert.equal(isExempt("notes/a.md", { version: "1.0.0", refreshFiles: ["./notes"] }), false);
+  assert.equal(isExempt("notes/a.md", { version: "1.0.0", refreshFiles: ["./notes/"] }), false);
+});
+
+test("refreshFiles entries the gateway ignores do not cover anything", () => {
+  const outer = { version: "1.0.0", refreshFiles: ["../LICENSES.md"] };
+  const absolute = { version: "1.0.0", refreshFiles: ["/abs/LICENSES.md"] };
+  const variable = { version: "1.0.0", refreshFiles: ["$X/LICENSES.md"] };
+  const backslash = { version: "1.0.0", refreshFiles: ["a\\LICENSES.md"] };
+  const empty = { version: "1.0.0", refreshFiles: ["", null, 7] };
+  for (const manifest of [outer, absolute, variable, backslash, empty]) {
+    // the gateway would not refresh these, so the root file stays exempt
+    assert.equal(isExempt("LICENSES.md", manifest), true, JSON.stringify(manifest));
+  }
+});
+
+test("only the first 50 refreshFiles entries count", () => {
+  const first50 = { version: "1.0.0", refreshFiles: [...Array(50).fill("server/index.js"), "LICENSES.md"] };
+  assert.equal(isExempt("LICENSES.md", first50), true);
+  const within50 = { version: "1.0.0", refreshFiles: [...Array(49).fill("server/index.js"), "./LICENSES.md"] };
+  assert.equal(isExempt("LICENSES.md", within50), false);
+});
+
+test("an undeclared root compose file still needs a bump", () => {
+  const manifest = { version: "1.0.0", docker: {} };
+  assert.equal(isExempt("compose.yaml", manifest), false);
+  assert.equal(isExempt("docker-compose.yml", manifest), true);
+  assert.deepEqual(
+    decide({ changedPaths: ["bundles/demo/compose.yaml"], base: { demo: manifest }, head: { demo: manifest } }),
+    [{ id: "demo", files: ["compose.yaml"] }],
+  );
+});

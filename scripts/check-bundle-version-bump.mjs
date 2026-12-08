@@ -71,11 +71,26 @@ function composeFileOf(manifest) {
   return rel;
 }
 
+/**
+ * The bundle-relative path a refreshFiles entry refreshes, or null when the
+ * gateway's refresh skips it: entries are read as a path relative to ".", and
+ * only the first 50 are considered.
+ */
+function refreshedRelPath(entry) {
+  if (typeof entry !== "string" || !entry || isAbsolute(entry) || entry.includes("\\") || entry.includes("$")) return null;
+  const rel = relativePath(".", entry);
+  if (!rel || rel === MANIFEST_PATH || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return rel;
+}
+
 /** True when a manifest's refreshFiles names a bundle-relative path, or a folder above it. */
 function refreshFilesCover(manifest, relPath) {
   const list = manifest?.refreshFiles;
   if (!Array.isArray(list)) return false;
-  return list.some((entry) => typeof entry === "string" && (entry === relPath || relPath.startsWith(`${entry}/`)));
+  return list.slice(0, 50).some((entry) => {
+    const rel = refreshedRelPath(entry);
+    return rel !== null && (rel === relPath || relPath.startsWith(`${rel}/`));
+  });
 }
 
 /**
