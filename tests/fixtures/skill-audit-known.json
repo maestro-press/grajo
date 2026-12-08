@@ -1,0 +1,26 @@
+{
+  "_doc": "Known skill-audit gaps (#58). Each entry needs a kind and a reason. Fixing a gap removes its entry; a stale entry fails tests/skill-audit.test.js.",
+  "tool_names": [
+    { "file": "bundles/artifacts/skills/artifacts.md", "name": "artifact_id", "kind": "not_a_tool", "reason": "an argument name in the body" },
+    { "file": "bundles/songbook/skills/songbook.md", "name": "sunvox_key", "kind": "not_a_tool", "reason": "a song field name in the body" },
+    { "file": "skills/songbook.md", "name": "sunvox_key", "kind": "not_a_tool", "reason": "a song field name in the body" },
+    { "file": "skills/reports.md", "name": "crow_only", "kind": "not_a_tool", "reason": "a setting value in the body" },
+    { "file": "skills/reports.md", "name": "mail_alerts", "kind": "not_a_tool", "reason": "a setting name in the body" }
+  ],
+  "uncovered_sources": [
+    { "source": "bundle:coinbase", "kind": "gap", "reason": "no skill; companion waits for the coinbase lane's open PRs" },
+    { "source": "bundle:meta-glasses", "kind": "gap", "reason": "its skill names none of its tools" },
+    { "source": "bundle:phone", "kind": "gap", "reason": "no skill; companion waits for lane C's open PRs" },
+    { "source": "bundle:ramble", "kind": "gap", "reason": "no skill" },
+    { "source": "bundle:reader", "kind": "gap", "reason": "no skill" },
+    { "source": "gateway:board", "kind": "gap", "reason": "no skill names a board tool" },
+    { "source": "kiosk:tools", "kind": "gap", "reason": "no skill names a kiosk tool" },
+    { "source": "file:servers/gateway/mail-draft-mcp.js", "kind": "gap", "reason": "no skill names the mail draft tools" },
+    { "source": "file:servers/gateway/reports/pickup-mcp.js", "kind": "gap", "reason": "no skill names the report pickup tools" },
+    { "source": "file:servers/gateway/sharing-bot-mcp.js", "kind": "gap", "reason": "no skill names crow_bot_inbox" }
+  ],
+  "duplicate_names": [
+    { "name": "podcast.md", "kind": "gap", "reason": "repo and bundle copies differ; Kevin picks one (#58 Q4)" },
+    { "name": "songbook.md", "kind": "gap", "reason": "identical repo and bundle copies; one to delete (#58 Q4)" }
+  ]
+}
