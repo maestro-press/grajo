@@ -8,6 +8,9 @@
 import { LIMITS } from "./limits.js";
 import { audit, flagUntrusted } from "./store.js";
 import { anchorTaintMap, anchorTainted } from "./comments.js";
+import { appImport } from "./app-root.js";
+// #95 R3: positive owner identification (`grant` and every unknown kind are not the owner).
+const { isOwner } = await appImport("servers/research/actor.js");
 
 const err = (code, message, extra) => Object.assign(new Error(message || code), { code }, extra || {});
 /** Round statuses that are still in flight (exported for mcp.js's F7 guards). */
@@ -114,7 +117,7 @@ export async function hasActiveRound(db, artifactId) {
  * owner ticked in the preview — nothing else is sent.
  */
 export async function startRound(db, { artifactId, actor, include, kind = "round", datasetsApproved = false, botId, targetThread = null, source = null, now = Date.now() }) {
-  if (actor?.kind !== "session") throw err("forbidden", "only the owner starts rounds");
+  if (!isOwner(actor)) throw err("forbidden", "only the owner starts rounds");
   if (!Array.isArray(include) || !include.length) throw err("bad_request", "pick at least one thread");
   const ids = [...new Set(include.map(Number))];
   if (ids.length > LIMITS.threadsPerRound || ids.some((n) => !Number.isInteger(n))) throw err("bad_request", `at most ${LIMITS.threadsPerRound} threads per round`);
@@ -259,7 +262,7 @@ export async function roundBoundToChat(db, round, actor) {
 export async function requireRoundForBot(db, roundId, actor, artifactId) {
   const r = await getRound(db, roundId);
   if (!r || r.artifact_id !== artifactId) throw err("not_found", "no such round");
-  if (actor?.kind !== "session" && !(actor?.kind === "bot" && actor.id === r.bot_id)) throw err("forbidden", "not your round");
+  if (!isOwner(actor) && !(actor?.kind === "bot" && actor.id === r.bot_id)) throw err("forbidden", "not your round");
   return r;
 }
 

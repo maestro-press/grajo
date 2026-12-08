@@ -5,8 +5,13 @@
 //
 // Identity rules: the bot comes only from an ENABLED bot definition matched
 // here, never from the request body; the voice bot is never matched; and only
-// the owner's words (actor.kind "session") can start anything — a bot's or a
-// contact's `@x` is just text.
+// the owner's words (actor.kind "session") can start anything — a bot's, a
+// contact's or a connected session's `grant` actor's `@x` is just text.
+//
+// NOTE (#95 R3): this body is pinned BYTE FOR BYTE by tests/bot-mention-shared.test.js (the P6 move's
+// identity check), so it keeps the legacy `actor.kind !== "session"` spelling rather than calling
+// `isOwner`. The rule it implements is the same positive one and fails closed for a `grant`: only the
+// owner's kind passes. It is listed in tests/fixtures/actor-kind-sites.json.
 
 export const MENTION_RE = /(?:^|\s)@([A-Za-z0-9][A-Za-z0-9_-]{0,63})\b/;
 

@@ -115,7 +115,10 @@ const BUCKET_OVERRIDE_MESSAGE = "A bot cannot choose a storage bucket.";
  * is refused by the gate before it can name a project, and a segment is safer than the root.
  */
 function botKeyPrefix(actor) {
-  if (!actor || actor.kind !== "bot") return null;
+  // A connected session's `grant` actor is scoped like a bot (#95, design §5): its project-less
+  // upload must land under a bot namespace, never at the bucket root — a bot's storage key is
+  // path-scoped to `projects/*, bots/*, studio/*, sunvox-studio/*`, so the root is refused anyway.
+  if (!actor || (actor.kind !== "bot" && actor.kind !== "grant")) return null;
   const id = typeof actor.id === "string" && actor.id ? actor.id.replace(/[^A-Za-z0-9._@:-]/g, "_") : "unknown";
   return `bots/${id}/`;
 }

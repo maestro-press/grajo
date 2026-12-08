@@ -654,7 +654,8 @@ export async function mountMcpServers(app, deps) {
     const artDir = join(resolveCrowHome(), "bundles", "artifacts", "server");
     if (existsSync(join(artDir, "mcp.js"))) {
       const imp = (f) => import(pathToFileURL(join(artDir, f)).href);
-      const [{ createArtifactsMcpServer }, { initArtifactsTables }, { createBlobStore }, artStore, uploads] = await Promise.all(["mcp.js", "init-tables.js", "blob-store-minio.js", "store.js", "uploads.js"].map(imp));
+      const [artMcp, { initArtifactsTables }, { createBlobStore }, artStore, uploads] = await Promise.all(["mcp.js", "init-tables.js", "blob-store-minio.js", "store.js", "uploads.js"].map(imp));
+      const { createArtifactsMcpServer } = artMcp;
       const { resolveDataDir } = await import("../../db.js");
       const { markdownBlocks } = await import("../../blog/renderer.js");
       const artDb = createDbClient();
@@ -716,6 +717,24 @@ export async function mountMcpServers(app, deps) {
       // cannot import app modules, so the rule is injected here.
       const { effectiveShellMode } = await import("../../shared/bot-permission-policy.js");
       mountMcpServer(app, "/artifacts", () => createArtifactsMcpServer({ db: artDb, blobs, McpServer, z, verifyActor: verifyArtifactsActorSig, renderDeps: { markdownBlocks, design }, onRoundDone, emitExternal, cardMadeByOwner: (id) => cardMadeByOwner(id), shellMode: effectiveShellMode }), sessionManager, authMiddleware, peerExposureGate);
+      // #95 PR 1 (design §5): the SAME artifacts server, on `/session/artifacts/mcp`, for a connected
+      // session's grant. The admission chain in index.js owns that prefix (a `csg_` grant is the only
+      // credential there), and the mount's caller context is the grant it verified; the bundle scopes
+      // every call through `shell_items.project_id` and files what a grant creates into its project.
+      // Mounted here so both doors share ONE store, one blob directory and one set of hooks. A failure
+      // never takes the owner's mount down (it is already up).
+      try {
+        const { mountSessionGrantArtifactsDoor } = await import("../session-grant-doors.js");
+        mountSessionGrantArtifactsDoor({
+          app, sessionManager, createArtifactsMcpServer, db: artDb, blobs, McpServer, z,
+          renderDeps: { markdownBlocks, design }, onRoundDone, emitExternal,
+          cardMadeByOwner: (id) => cardMadeByOwner(id), shellMode: effectiveShellMode,
+          UNATTRIBUTED: artMcp.UNATTRIBUTED,
+        });
+        console.log("[gateway] session grant artifacts door mounted at /session/artifacts/mcp");
+      } catch (err) {
+        console.warn(`[gateway] session grant artifacts door skipped: ${err.message}`);
+      }
       // The two-step upload's PUT leg (artifact_upload_begin → PUT → commit): the
       // URL path IS the capability (32 random bytes, stored only as a sha256, in
       // memory in uploads.js), so there is no cookie, no token and no CSRF check
@@ -788,6 +807,18 @@ export async function mountMcpServers(app, deps) {
   const mountActor = noAuth ? UNKNOWN : OWNER;
   const projectServerFactory = () => createProjectServer(undefined, { instructions, actor: mountActor });
   mountMcpServer(app, "/projects", projectServerFactory, sessionManager, authMiddleware, peerExposureGate);
+  // #95 PR 1 (design §5): the GRANT doors, `/session/memory/mcp` and `/session/projects/mcp`. The
+  // `/session/*` admission chain in index.js owns those paths (a `csg_` grant is the ONLY credential
+  // there), and each mount runs the owner's own server factory with the grant as its frozen base
+  // actor, home = the grant's project, no shares, owner-only tools refused, web search and page fetch
+  // refused. A failure never blocks boot; the paths then answer 404, which is a refusal too.
+  try {
+    const { mountSessionGrantDoors } = await import("../session-grant-doors.js");
+    mountSessionGrantDoors({ app, sessionManager, instructions, syncManager });
+    console.log("[gateway] session grant doors mounted at /session/memory/mcp and /session/projects/mcp");
+  } catch (err) {
+    console.warn(`[gateway] session grant doors skipped: ${err.message}`);
+  }
   // Legacy alias — existing remote clients use /research/mcp
   mountMcpServer(app, "/research", projectServerFactory, sessionManager, authMiddleware, peerExposureGate);
   mountMcpServer(app, "/sharing", () => createSharingServer(undefined, { instructions }), sessionManager, authMiddleware, peerExposureGate);

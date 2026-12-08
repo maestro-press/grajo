@@ -13,6 +13,13 @@ import { appImport } from "./app-root.js";
 const { withSqliteLock } = await appImport("servers/shared/sqlite-lock.js");
 // The trust rule, shared with core (Task 4.5).
 const { flagUntrusted, isTainted } = await appImport("servers/shared/artifact-trust.js");
+// #95 R3: positive owner identification. `isOwner` refuses every kind it does not know, so a
+// connected session's `grant` actor (and every other non-owner kind) is never promoted to the
+// operator by a "not a bot" default. `isGrant` is the connected session's own kind: it is scoped by
+// the artifact's `shell_items` project (design §5), never by `created_by_bot`.
+const { isOwner, isGrant } = await appImport("servers/research/actor.js");
+// The ONE definition of "where an item started", run inside a grant's create transaction.
+const { ensureItemStatement } = await appImport("servers/shared/shell-items.js");
 
 const err = (code, message, extra) => Object.assign(new Error(message || code), { code }, extra || {});
 const now = () => Date.now();
@@ -48,11 +55,74 @@ export async function getArtifact(db, id) {
   return rows[0] || null;
 }
 
-/** H6: operator sees everything; a verified bot sees what it made or what was
- *  explicitly shared with it, never received artifacts; nobody else sees anything. */
+/* ── #95: the connected session's scope is its project's `shell_items` filing ────────────────
+ *
+ * Design §5, lane B's 12-02 ruling: `shell_items` IS the project link for an artifact (no new
+ * column, no migration). A `grant` actor sees, edits and lists exactly the artifacts whose
+ * `shell_items` row names its project, checked AT REQUEST TIME — never a stored field on the
+ * artifact, which a bot could write. A row that is missing, NULL-filed, or names a project that is
+ * gone, archived or a learner profile is NOT this grant's: it reads as not found, the same answer a
+ * missing id gets, so there is no existence oracle.
+ */
+const GRANT_ACTIVE_PROJECT = `p.archived_at IS NULL AND (p.status IS NULL OR p.status <> 'archived')
+    AND (p.type IS NULL OR p.type <> 'learner_profile')`;
+const GRANT_FILED = `shell_items s JOIN project_spaces p ON p.id = s.project_id AND ${GRANT_ACTIVE_PROJECT}`;
+
+/** The project a grant actor is scoped to (a positive integer), or null when its record carries none. */
+export function grantProjectOf(actor) {
+  const id = Number(actor?.projectId);
+  return Number.isSafeInteger(id) && id > 0 ? id : null;
+}
+
+/**
+ * Does this artifact belong to the grant's project? The one scope rule, used by get, list, edit and
+ * comment alike. An unreadable store answers NO (fail closed).
+ */
+export async function grantSeesArtifact(db, actor, artifactId) {
+  const projectId = grantProjectOf(actor);
+  if (projectId == null) return false;
+  try {
+    const { rows } = await db.execute({
+      sql: `SELECT 1 AS n FROM ${GRANT_FILED}
+             WHERE s.item_kind = 'artifact' AND s.item_ref = ? AND s.project_id = ? LIMIT 1`,
+      args: [String(artifactId), projectId],
+    });
+    return rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The grant's title search, as one statement: the same `shell_items` project rule as get/list, and
+ * the same "no tainted titles" rule a bot's search has (substring probing would read outside text
+ * one bit at a time). `null` when the grant names no usable project, so the caller answers "no such
+ * artifact" rather than searching everything.
+ */
+export function grantTitleSearchStatement(actor, like, limit = 11) {
+  const projectId = grantProjectOf(actor);
+  if (projectId == null) return null;
+  return {
+    sql: `SELECT a.* FROM artifacts a
+            JOIN shell_items s ON s.item_ref = a.id AND s.item_kind = 'artifact'
+            JOIN project_spaces p ON p.id = s.project_id AND ${GRANT_ACTIVE_PROJECT}
+           WHERE a.deleted_at IS NULL AND s.project_id = ? AND a.received = 0 AND a.title_tainted = 0
+             AND lower(a.title) LIKE ? ESCAPE '\\'
+           ORDER BY a.updated_at DESC LIMIT ?`,
+    args: [projectId, like, limit],
+  };
+}
+
+/** H6: operator sees everything; a connected session sees what is filed in ITS project; a verified
+ *  bot sees what it made or what was explicitly shared with it, never received artifacts; nobody
+ *  else sees anything. */
 export async function canAccess(db, actor, art) {
   if (!art || !actor) return false;
-  if (actor.kind === "session") return true;
+  if (isOwner(actor)) return true;
+  // A received artifact stays the owner's: a grant never sees one, the same conservative rule a bot
+  // already has (`flagUntrusted`). A received row in the grant's project would otherwise be editable
+  // by a connected session that never received it.
+  if (isGrant(actor)) return !flagUntrusted(art.received) && grantSeesArtifact(db, actor, art.id);
   if (actor.kind !== "bot" || !actor.id) return false;
   if (flagUntrusted(art.received)) return false;   // received, or unknown → no bot access
   if (art.created_by_bot === actor.id) return true;
@@ -68,8 +138,25 @@ export async function requireAccess(db, actor, id) {
 }
 
 export async function listArtifacts(db, actor, { limit = 50 } = {}) {
-  if (actor?.kind === "session") {
+  if (isOwner(actor)) {
     return (await db.execute({ sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT ?", args: [limit] })).rows;
+  }
+  // #95: a grant lists exactly what it may get — the same `shell_items` project rule, in one query.
+  if (isGrant(actor)) {
+    const projectId = grantProjectOf(actor);
+    if (projectId == null) return [];
+    try {
+      return (await db.execute({
+        sql: `SELECT a.* FROM artifacts a
+                JOIN shell_items s ON s.item_ref = a.id AND s.item_kind = 'artifact'
+                JOIN project_spaces p ON p.id = s.project_id AND ${GRANT_ACTIVE_PROJECT}
+               WHERE a.deleted_at IS NULL AND s.project_id = ? AND a.received = 0
+               ORDER BY a.updated_at DESC LIMIT ?`,
+        args: [projectId, limit],
+      })).rows;
+    } catch {
+      return [];
+    }
   }
   if (actor?.kind !== "bot" || !actor.id) return [];
   return (await db.execute({
@@ -211,7 +298,10 @@ async function assertQuota(db, blobs, extra) {
 }
 
 export async function createArtifact(db, blobs, { title, type, source, actor, changeNote = null, origin = {}, untrusted = false }, deps = {}) {
-  if (!actor || (actor.kind !== "session" && !(actor.kind === "bot" && actor.id))) throw err("forbidden", "an attributed caller is required");
+  // #95: a connected session's grant may create — filed into ITS project in the create's own
+  // transaction (below), and only there. An owner or a verified bot create exactly as before.
+  const grantProject = isGrant(actor) ? grantProjectOf(actor) : null;
+  if (!actor || (!isOwner(actor) && !(actor.kind === "bot" && actor.id) && grantProject == null)) throw err("forbidden", "an attributed caller is required");
   const t = String(title || "").trim().slice(0, LIMITS.titleChars);
   if (!t) throw err("bad_request", "title required");
   const rendered = await renderVersion(type, source, renderOptions(deps));
@@ -240,15 +330,52 @@ export async function createArtifact(db, blobs, { title, type, source, actor, ch
   // origin.session) and only for a Perch actor (a channel or job turn's
   // thread can never receive a card or a Send).
   const linkOrigin = bot && actor.gateway === "perch" && actor.thread ? [{ sql: "INSERT INTO artifact_links (artifact_id,bot_id,thread_id,linked_by) VALUES (?,?,?,'origin')", args: [id, bot, String(actor.thread)] }] : [];
-  try { await db.batch([
+  // #95: the SAME transaction files the artifact into the grant's project — `ensureItem`'s own
+  // statement, so "where an item started" keeps ONE definition — and then RE-READS the row. A grant
+  // create lands only when that row is ITS project, so a bot that pre-planted a `shell_items` row for
+  // a predicted id (the ids are 9 random bytes, `art_…`) cannot push the artifact into another
+  // project, and a NULL-filed row is not accepted either (design §5).
+  const statements = [
     { sql: "INSERT INTO artifacts (id,title,type,created_by_bot,origin_session,origin_card,current_version,title_tainted,received) VALUES (?,?,?,?,?,?,1,?,0)", args: [id, t, type, bot, origin.session || actor.thread || null, origin.card || null, untrusted ? 1 : 0] },
     ...linkOrigin,
+    ...(grantProject == null ? [] : [ensureItemStatement("artifact", id, { projectId: grantProject, setBy: "origin" })]),
     { sql: "INSERT INTO artifact_versions (artifact_id,n,state,files_json,source_json,size,content_hash,made_by,made_by_bot,change_note,anchor_map_json,untrusted_input) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
       args: [id, 1, "current", JSON.stringify(manifest), sourceJson, size, contentHash, bot ? "bot" : "user", bot, changeNote ? String(changeNote).slice(0, LIMITS.changeNoteChars) : null, rendered.anchorMap ? JSON.stringify(rendered.anchorMap) : null, untrusted ? 1 : 0] },
-  ]); } catch (e) { await gcKeys(db, blobs, manifest.map((m) => m.key)); throw e; }
+  ];
+  try {
+    if (grantProject == null) await db.batch(statements);
+    else await commitGrantCreate(db, statements, id, grantProject);
+  } catch (e) { await gcKeys(db, blobs, manifest.map((m) => m.key)); throw e; }
   await audit(db, { artifactId: id, actor, action: "create", target: "v1" });
   return { id, versionN: 1, design: rendered.design || null };
   }, blobs);
+}
+
+/**
+ * #95: run a grant's create as ONE transaction and keep it only when the `shell_items` row it
+ * re-reads is the grant's project. The filing (`INSERT OR IGNORE`, `ensureItem`'s statement) never
+ * overrides a row that is already there, so the re-read is what decides: a row pre-planted for this
+ * id in another project — or with no project at all — throws, and the whole create (artifact,
+ * versions, blobs aside) rolls back with it.
+ *
+ * `runTransaction` is the client's read→compare→write unit (`servers/db.js`: one synchronous
+ * callback on one connection, no `await` inside). A client without it cannot prove the filing, so a
+ * grant create is refused rather than filed unverified.
+ */
+async function commitGrantCreate(db, statements, id, grantProject) {
+  if (typeof db.runTransaction !== "function") throw err("forbidden", "this store cannot file a connected session's artifact");
+  try {
+    await db.runTransaction((run) => {
+      for (const statement of statements) run({ sql: statement.sql, args: statement.args });
+      const row = run({ sql: "SELECT project_id FROM shell_items WHERE item_kind = 'artifact' AND item_ref = ?", args: [String(id)] }).rows[0];
+      const filed = row && row.project_id != null ? Number(row.project_id) : null;
+      if (filed !== grantProject) throw err("project_filed_elsewhere", "that artifact id is already filed in another project");
+      return null;
+    });
+  } catch (e) {
+    if (/no such table/i.test(String(e && e.message))) throw err("not_migrated", "this Crow is waiting for the project filing table, so it cannot file an artifact yet");
+    throw e;
+  }
 }
 
 // flagUntrusted (only an explicit 0 is clean) and isTainted (untrusted and not
@@ -259,7 +386,7 @@ export { flagUntrusted, isTainted };
 /** The owner's explicit approval (the Publish/approve action): the ONLY thing
  *  that clears taint. Audited. */
 export async function approveVersion(db, { artifactId, n, actor }) {
-  if (actor?.kind !== "session") throw err("forbidden", "only the owner approves a version");
+  if (!isOwner(actor)) throw err("forbidden", "only the owner approves a version");
   const r = await db.execute({ sql: "UPDATE artifact_versions SET trust_cleared_at=datetime('now') WHERE artifact_id=? AND n=? AND (untrusted_input IS NULL OR untrusted_input<>0) AND trust_cleared_at IS NULL", args: [artifactId, Number(n)] });
   if (Number(r.rowsAffected) === 1) await audit(db, { artifactId, actor, action: "approve", target: `v${n}` });
   if (Number(n) === 1) await db.execute({ sql: "UPDATE artifacts SET title_tainted=0 WHERE id=?", args: [artifactId] });
@@ -376,7 +503,7 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
 
 /** The owner makes a proposed version current (or drops it). */
 export async function decideProposed(db, { artifactId, n, accept, actor, blobs = null }) {
-  if (actor?.kind !== "session") throw err("forbidden", "only the owner decides proposed versions");
+  if (!isOwner(actor)) throw err("forbidden", "only the owner decides proposed versions");
   const { rows } = await db.execute({ sql: "SELECT state FROM artifact_versions WHERE artifact_id=? AND n=?", args: [artifactId, n] });
   if (!rows[0] || rows[0].state !== "proposed") throw err("not_found", "no such proposed version");
   if (!accept) {

@@ -48,7 +48,7 @@ export function deliverToFromActor(a) {
 const ok = (d) => ({ content: [{ type: "text", text: JSON.stringify(d) }] });
 const err = (e) => ({ content: [{ type: "text", text: `[${e.code || "error"}] ${e.message}` }], isError: true });
 function assertReadable(c, actor) {
-  if (actor.kind !== "session" && (actor.kind !== "bot" || !actor.id || c.created_by?.id !== actor.id)) {
+  if (!store.isOwner(actor) && (actor.kind !== "bot" || !actor.id || c.created_by?.id !== actor.id)) {
     throw Object.assign(new Error("not your call"), { code: "forbidden" });
   }
 }

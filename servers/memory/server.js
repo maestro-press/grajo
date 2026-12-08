@@ -25,7 +25,7 @@ import { emitOrQueue } from "../shared/sync-emit.js";
 import { insertMemory, updateMemory, deleteMemory } from "./memory-write.js";
 import { isSummaryMemorySource, SUMMARY_SOURCE_RESERVED } from "../shared/summary-source.js";
 import { summaryRecallClause, askerRank } from "./summary-recall.js";
-import { actorFromEnv, resolveCallActor } from "../research/actor.js";
+import { actorFromEnv, resolveCallActor, isGrant } from "../research/actor.js";
 import { makeShareGate, scopePredicate, notFoundResult } from "../shared/project-share-scope.js";
 import { jsonObject } from "../shared/tool-schema-types.js";
 // F1 §3.5 (T13): the reserved `bot.` context namespace. PURE and frozen (no imports of its own), so
@@ -162,7 +162,7 @@ export function createMemoryServer(dbPath, options = {}) {
       // retried (the peer's checkpoint moves past it).
       const memoryId = await insertMemory(db, {
         content, category, context, tags, source, importance, instance_id, project_id: pass.projectId,
-      }, { syncManager, onStored: storeEmbedding });
+      }, { syncManager, onStored: storeEmbedding, author: grantEmitAuthor(extra) });
 
       return {
         content: [
@@ -678,7 +678,7 @@ export function createMemoryServer(dbPath, options = {}) {
       }
       // One update path (memory-write.js): the UPDATE, the re-embed and the sync emit.
       const changed = await updateMemory(db, id, { content, category, tags, importance, context }, {
-        syncManager, source: rows[0].source ?? null, onContent: storeEmbedding,
+        syncManager, source: rows[0].source ?? null, onContent: storeEmbedding, author: grantEmitAuthor(extra),
       });
       if (!changed) {
         return { content: [{ type: "text", text: "No updates provided." }] };
@@ -769,7 +769,7 @@ export function createMemoryServer(dbPath, options = {}) {
         }
       }
 
-      await deleteMemory(db, id, { syncManager });
+      await deleteMemory(db, id, { syncManager, author: grantEmitAuthor(extra) });
 
       return { content: [{ type: "text", text: `Memory #${id} deleted.` }] };
     }
@@ -998,17 +998,25 @@ export function createMemoryServer(dbPath, options = {}) {
     return typeof kind === "string" && kind !== "" && kind.toLowerCase() !== "owner";
   }
 
-  /** A call that is not the operator's own: a bot (base or per call), a paired instance, or
-   *  any actor signal that isn't the owner (fail closed). */
+  /** A call that is not the operator's own: a bot (base or per call), a connected session's grant
+   *  actor (#95 — scoped like a bot, so it never changes the operator's own writing rules), a paired
+   *  instance, or any actor signal that isn't the owner (fail closed). */
   function notOperatorCall(extra) {
-    if (baseActor && baseActor.kind === "bot") return true;
+    if (baseActor && (baseActor.kind === "bot" || isGrant(baseActor))) return true;
     const caller = resolveCallActor(baseActor, extra);
-    return !!(caller && caller.kind === "bot") || fromPairedInstance(extra) || presentNonOwnerSignal(extra);
+    return !!(caller && (caller.kind === "bot" || isGrant(caller))) || fromPairedInstance(extra) || presentNonOwnerSignal(extra);
   }
 
   function refusesWritingStyle(sectionKey, extra) {
     if (sectionKey !== WRITING_STYLE_KEY) return false;
     return notOperatorCall(extra);
+  }
+
+  /** The LOCAL sync attribution of a grant's write (`grant:<id>`, outbox/ledger only). A grant's
+   *  memory and context writes still sync; the author never rides the wire (like `bot:<id>`). */
+  function grantEmitAuthor(extra) {
+    const caller = resolveCallActor(baseActor, extra);
+    return isGrant(caller) ? `grant:${caller.id}` : null;
   }
 
   // --- The reserved `bot.` context namespace (F1 §3.5, T13) ---
@@ -1037,6 +1045,20 @@ export function createMemoryServer(dbPath, options = {}) {
   }
 
   const otherBotsSectionRefusal = () => ({ content: [{ type: "text", text: CONTEXT_CREATE_REFUSED.botOther }] });
+
+  // S1 (review MED 4): a connected session's grant NEVER touches the reserved `bot.` namespace —
+  // not to create (already refused by `planContextCreateKey`), not to update, not to delete. The
+  // sections belong to bots, and the owner; a grant is neither. One helper, called by all three
+  // context tools before any read.
+  function refusesGrantBotSection(sectionKey, extra) {
+    if (!isBotContextKey(sectionKey)) return false;
+    return isGrant(resolveCallActor(baseActor, extra));
+  }
+
+  const grantBotSectionRefusal = () => ({
+    content: [{ type: "text", text: "That section belongs to a bot: a connected session cannot change the bot context namespace." }],
+    isError: true,
+  });
 
   // --- Cross-Platform Context (crow.md) Tools ---
 
@@ -1082,6 +1104,8 @@ export function createMemoryServer(dbPath, options = {}) {
       // Refused before any read: a bot (or a peer) changes nothing here, and no
       // sync entry is emitted for a writing_style write it may not make.
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
+      // A connected session's grant never touches the reserved namespace (S1).
+      if (refusesGrantBotSection(section_key, extra)) return grantBotSectionRefusal();
       // A bot may edit its OWN reserved sections only: another bot's prefix is refused, while the
       // owner may still edit any `bot.` section (delete of another bot's key is not a bot's call).
       if (refusesOtherBotsSection(section_key, extra)) return otherBotsSectionRefusal();
@@ -1147,7 +1171,7 @@ export function createMemoryServer(dbPath, options = {}) {
             // The wire carries the project's uuid, never the local id (a
             // project row without one is refused by shouldSyncRow).
             const uuid = await crowContextProjectUuid(db, emitRows[0].project_id ?? null);
-            emitOrQueue(syncManager, db, "crow_context", "update", buildCrowContextWireRow(emitRows[0], uuid)).catch(() => {});
+            emitOrQueue(syncManager, db, "crow_context", "update", buildCrowContextWireRow(emitRows[0], uuid), { author: grantEmitAuthor(extra) }).catch(() => {});
           }
         }
       }
@@ -1171,6 +1195,9 @@ export function createMemoryServer(dbPath, options = {}) {
     },
     async ({ section_key, section_title, content, sort_order, device_id, project_id }, extra) => {
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
+      // S1: a grant may not create a `bot.` key (asserted explicitly; `planContextCreateKey` also
+      // refuses it for a non-bot caller).
+      if (refusesGrantBotSection(section_key, extra)) return grantBotSectionRefusal();
 
       // The reserved `bot.` namespace: a bot's new key is prefixed with its OWN prefix, and an owner
       // may not create one at all (both from the one frozen helper). Everything below uses the
@@ -1207,7 +1234,7 @@ export function createMemoryServer(dbPath, options = {}) {
             });
             if (emitRows.length > 0) {
               const uuid = await crowContextProjectUuid(db, emitRows[0].project_id ?? null);
-              emitOrQueue(syncManager, db, "crow_context", "insert", buildCrowContextWireRow(emitRows[0], uuid)).catch(() => {});
+              emitOrQueue(syncManager, db, "crow_context", "insert", buildCrowContextWireRow(emitRows[0], uuid), { author: grantEmitAuthor(extra) }).catch(() => {});
             }
           }
         }
@@ -1284,6 +1311,8 @@ export function createMemoryServer(dbPath, options = {}) {
     },
     async ({ section_key, device_id, project_id }, extra) => {
       if (refusesWritingStyle(section_key, extra)) return writingStyleRefusal();
+      // S1: a connected session's grant never deletes from the reserved namespace.
+      if (refusesGrantBotSection(section_key, extra)) return grantBotSectionRefusal();
       // A bot deletes its OWN reserved sections only (see crow_update_context_section).
       if (refusesOtherBotsSection(section_key, extra)) return otherBotsSectionRefusal();
 
@@ -1324,7 +1353,7 @@ export function createMemoryServer(dbPath, options = {}) {
       invalidateContextCache();
 
       // Emit sync entry
-      emitOrQueue(syncManager, db, "crow_context", "delete", { section_key, device_id: device_id || null, project_id: scopedProjectId, project_uuid: projectUuid }).catch(() => {});
+      emitOrQueue(syncManager, db, "crow_context", "delete", { section_key, device_id: device_id || null, project_id: scopedProjectId, project_uuid: projectUuid }, { author: grantEmitAuthor(extra) }).catch(() => {});
 
       const scope = [device_id ? `device: ${device_id}` : null, scopedProjectId != null ? `project: ${scopedProjectId}` : null].filter(Boolean).join(", ");
       const target = scope ? ` (${scope})` : "";

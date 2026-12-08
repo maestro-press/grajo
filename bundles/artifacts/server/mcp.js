@@ -5,6 +5,10 @@
 import * as store from "./store.js";
 import * as comments from "./comments.js";
 import * as rounds from "./rounds.js";
+import { appImport } from "./app-root.js";
+// #95 R3: positive owner identification (`grant` and every unknown kind are not the owner), and the
+// connected session's own kind, which is scoped by `shell_items.project_id` (design §5).
+const { isOwner, isGrant } = await appImport("servers/research/actor.js");
 import { sessionIsClean, markSessionTainted } from "./trust.js";
 import { notifyHub } from "./notify-hub.js";
 import { activeLink } from "./links.js";
@@ -95,6 +99,28 @@ export const NEEDS_LINK_TEXT = "this chat is not linked to this artifact: call a
 const needsLink = () => Object.assign(new Error(NEEDS_LINK_TEXT), { code: "needs_link" });
 
 /**
+ * #95 PR 1: the tools a connected session's grant may NOT use, and the one static reason each gets.
+ *
+ * They are refused centrally in `tool()` below, before any store call, so a tool added later is
+ * covered by naming it here rather than by remembering a check: PR 1 gives a grant create, read,
+ * list, edit and READ of comments, and nothing that authors a comment or drives a round.
+ *  - a reply or a resolve would have to write the OWNER's author kind (the comments/threads author
+ *    CHECK admits only owner/contact/bot until the PR 2b table rebuild), and a grant is never the
+ *    owner;
+ *  - a round is delivered to a Perch chat or a bot session, never to a grant (design §13 is PR 2b);
+ *  - the two-step upload belongs to a bot's shell tooling (`artifact_upload_begin` refuses anything
+ *    that is not a bot or the owner already), so a grant is told plainly instead of being stranded.
+ */
+export const GRANT_REFUSED_TOOLS = Object.freeze({
+  artifact_reply: "a connected session cannot reply in an artifact thread yet",
+  artifact_resolve: "a connected session cannot resolve an artifact thread yet",
+  artifact_round_done: "a connected session does not receive feedback rounds yet",
+  artifact_attach: "artifact_attach works from a Perch chat",
+  artifact_upload_begin: "a connected session cannot use the two-step upload yet: send the source inline",
+  artifact_upload_commit: "a connected session cannot use the two-step upload yet: send the source inline",
+});
+
+/**
  * May this Perch chat write to the artifact without a round? True when the
  * chat holds an ACTIVE link naming THIS bot (review L2: parity with
  * verifyTarget), or (review M5) its session is card-bound and the OWNER made
@@ -143,7 +169,7 @@ const UNTRUSTED = Symbol("crow-untrusted");
 export const WITHHELD = "[withheld: text from outside the owner's Crow]";
 export function U(value, where) { return { [UNTRUSTED]: true, value, where }; }
 export function gate(payload, actor, scope, roundThreads) {
-  const allowed = (w) => actor.kind === "session" || (!!scope && !!w && w.artifactId === scope.artifactId && (w.thread == null || roundThreads.has(Number(w.thread))));
+  const allowed = (w) => isOwner(actor) || (!!scope && !!w && w.artifactId === scope.artifactId && (w.thread == null || roundThreads.has(Number(w.thread))));
   const walk = (v) => {
     if (v && typeof v === "object" && v[UNTRUSTED]) return allowed(v.where) ? walk(v.value) : WITHHELD;
     if (Array.isArray(v)) return v.map(walk);
@@ -300,7 +326,7 @@ export async function defGrantsShell(db, botId) {
  */
 export async function canUploadSource(db, actor, scope, { shellMode = null } = {}) {
   if (!actor) return false;
-  if (actor.kind === "session") return true;
+  if (isOwner(actor)) return true;
   if (actor.kind !== "bot" || !actor.id || scope) return false;
   try { return defCanUpload(await readBotDef(db, actor.id), actor, shellMode); } catch { return false; }
 }
@@ -374,7 +400,7 @@ function sourceSchema(z) {
   }).describe('Strings only. page: {"html": "<!doctype html>…"}; document: {"markdown": "# Title…", "title"?}; diagram: {"svg": "<svg…>…</svg>"} or, with the Design kit, {"engine": "mermaid", "source": "…"}.');
 }
 
-export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor, renderDeps = {}, onVersion = null, onRoundDone = async () => {}, emitExternal = null, cardMadeByOwner = async () => false, canUpload = null, shellMode = null } = {}) {
+export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor, renderDeps = {}, onVersion = null, onRoundDone = async () => {}, emitExternal = null, cardMadeByOwner = async () => false, canUpload = null, shellMode = null, actorFor = null } = {}) {
   // Default: a new current version carries open threads forward (§4.2).
   if (!onVersion) onVersion = async ({ artifactId, n, state, onlyThreads }) => { if (state === "current") await comments.carryForwardTo(db, blobs, artifactId, n, onlyThreads || null); };
   if (!McpServer || !z) throw new Error("createArtifactsMcpServer needs the gateway's McpServer and z");
@@ -404,12 +430,28 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
   };
   const libsSchema = z.array(z.string().max(120)).max(40).optional();
   const withDesign = (out, v) => (v.design ? { ...out, design: v.design } : out);
+  /** Did THIS grant create the artifact? `artifact_audit`'s create row is the attribution (a grant
+   *  never sets `created_by_bot`); no row, another grant, or the owner means "not this grant". */
+  const grantCreatedArtifact = async (artifactId, grantId) => {
+    const { rows } = await db.execute({
+      sql: "SELECT actor_kind, actor_id FROM artifact_audit WHERE artifact_id=? AND action='create' ORDER BY id",
+      args: [String(artifactId)],
+    });
+    return rows.some((r) => r.actor_kind === "grant" && String(r.actor_id) === String(grantId));
+  };
+
   const tool = (name, desc, schema, fn) => {
     if (!TOOL_CLASSES[name]) throw new Error(`artifacts tool ${name} has no taint class`);
     return server.tool(name, desc, schema, async (args, extra) => {
       try {
-        const actor = resolveArtifactsActor(extra, verifyActor);
+        // #95: a `/session/artifacts` mount passes `actorFor` and answers the GRANT actor its
+        // admission chain verified (never a header); every other mount resolves its actor as before.
+        const actor = typeof actorFor === "function" ? actorFor(extra) : resolveArtifactsActor(extra, verifyActor);
         if (actor.kind === "unattributed") throw Object.assign(new Error("unattributed caller"), { code: "forbidden" });
+        if (isGrant(actor)) {
+          const refused = GRANT_REFUSED_TOOLS[name];
+          if (refused) throw Object.assign(new Error(refused), { code: "forbidden" });
+        }
         const scope = await scopeOfActor(actor);
         if (scope && args.artifact_id !== undefined && args.artifact_id !== scope.artifactId) throw Object.assign(new Error("this round is limited to its own artifact"), { code: "forbidden" });
         const roundThreads = new Set(scope ? JSON.parse((await db.execute({ sql: "SELECT thread_ids_json FROM artifact_rounds WHERE id=?", args: [scope.roundId] })).rows[0]?.thread_ids_json || "[]").map(Number) : []);
@@ -446,7 +488,9 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
     scopedOut(scope);
     if (inline && (await canUploadInline(actor, scope))) assertInlineSize(a.source);
     // Re-read at save time: a bot whose session is not provably clean makes a tainted version.
-    const untrusted = actor.kind === "bot" && !(await sessionIsClean(db, actor.id, actor.thread));
+    // S2 (review MED 5b): EVERY grant write is untrusted — its title and version are tainted from
+    // the start, and the owner's existing Approve is what clears the taint. No new mechanism.
+    const untrusted = isGrant(actor) || (actor.kind === "bot" && !(await sessionIsClean(db, actor.id, actor.thread)));
     const out = await store.createArtifact(db, blobs, { title: a.title, type: a.type, source: withLibs(a.source, a.libs), actor, changeNote: a.change_note, untrusted }, await depsFor(actor));
     if (!out.duplicate) await hub(out.id, 1, "create");   // a client retry already has its card
     return withDesign({ id: out.id, versionN: out.versionN }, out);
@@ -488,9 +532,15 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
       // round row says (trust is per session, plan review R-M2).
       if (scope) await markSessionTainted(db, actor.id, actor.thread, "acted-in-untrusted-round");
       // The session's trust is re-read NOW (not cached from dispatch): a
-      // session tainted after its round was sent writes a tainted version.
-      const clean = actor.kind === "session" || (await sessionIsClean(db, actor.id, actor.thread));
-      const v = await store.addVersion(db, blobs, { artifactId: a.artifact_id, source: withLibs(a.source, a.libs), actor, baseVersion: base, roundId: round?.id ?? null, changeNote: a.change_note, untrusted: !!pol.untrusted || !!scope || !clean, proposedReason: pol.proposedReason }, await depsFor(actor));
+      // session tainted after its round was sent writes a tainted version. A connected session's
+      // grant is NOT clean: every grant write is untrusted (S2, review MED 5b), and an update to an
+      // artifact this grant did not create is a PROPOSAL through the existing `proposedReason` path
+      // (review MED 5c), never a new current version.
+      const clean = isOwner(actor) || (await sessionIsClean(db, actor.id, actor.thread));
+      const grantProposal = isGrant(actor) && !(await grantCreatedArtifact(a.artifact_id, actor.id))
+        ? "a connected session edited an artifact it did not create"
+        : null;
+      const v = await store.addVersion(db, blobs, { artifactId: a.artifact_id, source: withLibs(a.source, a.libs), actor, baseVersion: base, roundId: round?.id ?? null, changeNote: a.change_note, untrusted: isGrant(actor) || !!pol.untrusted || !!scope || !clean, proposedReason: pol.proposedReason || grantProposal }, await depsFor(actor));
       // A client retry (review M10, ruling F11: same content, bot and round,
       // under 10 minutes): no onVersion, no round bookkeeping, no card frame.
       // It runs AFTER the link gate above, so an unlinked chat still gets
@@ -551,7 +601,7 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
       // A verified bot or the operator only (an unattributed caller never got
       // this far: the wrapper refuses it). A scoped/locked session may target
       // only its own round's artifact, and may not create.
-      if (actor.kind !== "bot" && actor.kind !== "session") throw Object.assign(new Error("unattributed caller"), { code: "forbidden" });
+      if (actor.kind !== "bot" && !isOwner(actor)) throw Object.assign(new Error("unattributed caller"), { code: "forbidden" });
       if (a.artifact_id == null) scopedOut(scope);
       else await earlyUpdateGate(a.artifact_id, actor, scope);
       const b = beginUpload({ actor, field: a.field, artifactId: a.artifact_id ?? null, declaredBytes: a.bytes, sha256: a.sha256 ?? null });
@@ -757,10 +807,15 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
       const row = (r) => ({ id: r.id, title: store.flagUntrusted(r.title_tainted) ? U(r.title, { artifactId: r.id }) : r.title, type: r.type, current_version: r.current_version });
       if (id) return { artifact: row(await store.requireAccess(db, actor, id)) };
       const like = "%" + ref.toLowerCase().replace(/[\\%_]/g, (c) => "\\" + c) + "%";
-      const visible = actor.kind === "session"
+      // #95: a connected session's title search sees only the artifacts filed in its project — the
+      // same `shell_items` rule `artifact_get` applies, so a find can never name what a get would
+      // call not found (store.js owns the query; tainted titles stay out, as they do for a bot).
+      const visible = isOwner(actor)
         ? { sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL AND lower(title) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 11", args: [like] }
-        : { sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL AND received=0 AND title_tainted=0 AND (created_by_bot=? OR id IN (SELECT artifact_id FROM artifact_bot_access WHERE bot_id=?)) AND lower(title) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 11", args: [actor.id, actor.id, like] };
-      const hits = (await db.execute(visible)).rows;
+        : isGrant(actor)
+          ? store.grantTitleSearchStatement(actor, like, 11)
+          : { sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL AND received=0 AND title_tainted=0 AND (created_by_bot=? OR id IN (SELECT artifact_id FROM artifact_bot_access WHERE bot_id=?)) AND lower(title) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 11", args: [actor.id, actor.id, like] };
+      const hits = visible ? (await db.execute(visible)).rows : [];
       if (!hits.length) throw Object.assign(new Error("no such artifact"), { code: "not_found" });
       if (hits.length === 1) return { artifact: row(hits[0]) };
       return { candidates: hits.slice(0, 10).map(row) };

@@ -163,11 +163,23 @@ export async function setItemProject(db, kind, ref, projectId, { setBy = "operat
 
 /** INSERT OR IGNORE: records where an item started, never overriding an existing row. */
 export async function ensureItem(db, kind, ref, { projectId, cardId = null, setBy = "origin" } = {}) {
+  await writer(() => db.execute(ensureItemStatement(kind, ref, { projectId, cardId, setBy })));
+}
+
+/**
+ * The one statement `ensureItem` runs, as `{sql, args}`.
+ *
+ * Exported so a caller that must file an item INSIDE its own transaction can run exactly these bytes
+ * (the artifacts bundle's create: `design §5` — the filing rides the artifact insert's transaction,
+ * then the row is re-read and the create rolls back unless it is the caller's project). A second
+ * hand-written INSERT would be a second definition of "where an item started", free to drift.
+ */
+export function ensureItemStatement(kind, ref, { projectId, cardId = null, setBy = "origin" } = {}) {
   assertKind(kind);
-  await writer(() => db.execute({
+  return {
     sql: `INSERT OR IGNORE INTO shell_items (item_kind, item_ref, project_id, card_id, set_by) VALUES (?, ?, ?, ?, ?)`,
     args: [kind, String(ref), numOrNull(projectId), kind === "perch_thread" ? null : numOrNull(cardId), setBy],
-  }));
+  };
 }
 
 /** Link a document to a card (or clear it), keeping its project. Threads take their card from bot_sessions. */

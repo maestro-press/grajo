@@ -45,7 +45,7 @@
 import { appendAudit } from "./project-acl.js";
 import { resolveBotAccess, verifiedBotRowOrNull } from "./project-bot-shares.js";
 import { CROW_VOICE_BOT_ID } from "./voice-bot.js";
-import { UNKNOWN, auditActor, resolveCallActor } from "../research/actor.js";
+import { UNKNOWN, auditActor, isGrant, resolveCallActor } from "../research/actor.js";
 import { botDefVerifyInstalled } from "./bot-def-seal.js";
 
 /** The message a missing id and a hidden row both get: they must be indistinguishable. */
@@ -268,9 +268,11 @@ export function isOperatorVoice(actor) {
   );
 }
 
-/** Everything below a bot: any bot actor the bot rules bind (the voice bot is not one). Exported so a
- *  rule outside this module (the workspace file tools' bot path rule) binds exactly the same actors. */
-export const boundByBotRules = (actor) => isBot(actor) && !isOperatorVoice(actor);
+/** Everything below a bot: any bot actor the bot rules bind (the voice bot is not one), and a
+ *  connected session's `grant` actor (#95: a grant is scoped LIKE a bot — its own project, no shares
+ *  in v1, owner-only tools refused). Exported so a rule outside this module (the workspace file
+ *  tools' bot path rule) binds exactly the same actors. */
+export const boundByBotRules = (actor) => (isBot(actor) && !isOperatorVoice(actor)) || isGrant(actor);
 
 const deny = (code) => {
   const refusal = new ShareRefusal(code);
@@ -286,8 +288,29 @@ const asId = (value) => {
 const deviceNamed = (value) => typeof value === "string" && value.trim() !== "";
 
 /**
- * The bot's home project id, or null: a bot whose definition is gone, a row nothing can vouch for,
+ * The project a `grant` actor may act in: the one its verified grant names, re-checked against
+ * `project_spaces` on every call. A grant never reads `pi_bot_defs` (design §5: "homeProjectId —
+ * grant actors take their project from the verified grant, never pi_bot_defs").
+ */
+async function grantedProjectId(db, actor) {
+  const id = Number(actor?.projectId);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  try {
+    const { rows } = await db.execute({
+      sql: `SELECT p.id AS id FROM project_spaces p WHERE p.id = ? AND p.archived_at IS NULL
+             AND (p.status IS NULL OR p.status != 'archived') LIMIT 1`,
+      args: [id],
+    });
+    return rows[0] && rows[0].id != null ? Number(rows[0].id) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The actor's home project id, or null: a bot whose definition is gone, a row nothing can vouch for,
  * or whose project is archived or tombstoned, has no home (`resolveBotAccess` reads the same way).
+ * For a `grant` actor it is the grant's own project, never a bot definition.
  *
  * `botRow` is an INJECTION seam for a GATEWAY caller: that caller reads the row through
  * `readVerifiedBotDef` (servers/shared/bot-def-store.js) and passes it here, so a row that does not
@@ -298,7 +321,9 @@ const deviceNamed = (value) => typeof value === "string" && value.trim() !== "";
  * VERIFIES and an unverified row decides nothing; where it is not (a bot's own MCP child, which
  * cannot hold the key), the plain read stays — that child can only affect its own call.
  */
-async function homeProjectId(db, botId, botRow) {
+async function homeProjectId(db, actor, botRow) {
+  if (isGrant(actor)) return grantedProjectId(db, actor);
+  const botId = actor?.id;
   if (botId == null || botId === "") return null;
   let injected = botRow;
   if (injected === undefined && botDefVerifyInstalled()) {
@@ -353,7 +378,7 @@ export async function decideProjectAccess(db, actor, { tool, projectId, args = {
   const policy = toolPolicyFor(tool, args);
   if (!policy || policy.kind === "owner_only") return deny("owner_only");
 
-  const home = await homeProjectId(db, actor.id, botRow);
+  const home = await homeProjectId(db, actor, botRow);
 
   if (requested == null) {
     if (home == null && policy.kind === "home_only") return deny("home_only");
@@ -369,6 +394,8 @@ export async function decideProjectAccess(db, actor, { tool, projectId, args = {
   if (home != null && home === requested) return { allowed: true, projectId: requested };
   if (policy.kind === "home_only") return deny("home_only");
   if (SCOPED_LISTING_PROJECT.has(String(tool))) return deny("home_only");
+  // A connected session's grant covers ONE project and no shares at all in v1 (design §5).
+  if (isGrant(actor)) return deny("no_share");
 
   const access = await resolveBotAccess(db, actor.id, requested, { botRow });
   if (access.kind === "none") return deny("no_share");
@@ -387,7 +414,7 @@ export async function decideProjectAccess(db, actor, { tool, projectId, args = {
 export async function botReadScope(db, actor, { botRow } = {}) {
   if (!boundByBotRules(actor)) return null;
   if (actor.unverified) return { homeProjectId: null };
-  return { homeProjectId: await homeProjectId(db, actor.id, botRow) };
+  return { homeProjectId: await homeProjectId(db, actor, botRow) };
 }
 
 /**
@@ -411,7 +438,7 @@ export async function botWriteProject(db, actor, requestedProjectId, { botRow } 
   const requested = requestedProjectId == null || requestedProjectId === "" ? null : requestedProjectId;
   if (!boundByBotRules(actor)) return { projectId: requested };
   if (requested != null) return { projectId: asId(requested) };
-  const home = await homeProjectId(db, actor.id, botRow);
+  const home = await homeProjectId(db, actor, botRow);
   if (home == null) return { refused: true, message: NAME_A_PROJECT_MESSAGE };
   return { projectId: home };
 }
@@ -458,7 +485,7 @@ function windowFor(db) {
 export async function auditRefusal(db, actor, { tool, projectId, code, now = Date.now } = {}) {
   const named = asId(projectId);
   const id = named != null ? named
-    : isBot(actor) && actor.id ? await homeProjectId(db, actor.id)
+    : (isBot(actor) || isGrant(actor)) && actor.id ? await homeProjectId(db, actor)
       : null;
   if (id == null) return;
 
@@ -470,8 +497,11 @@ export async function auditRefusal(db, actor, { tool, projectId, code, now = Dat
 
   const at = clockOf(now)();
   const windows = windowFor(db);
-  const botId = isBot(actor) && actor.id ? String(actor.id) : "-";
-  const key = [id, botId, String(tool), String(code)].join("\u0000");
+  // The dedup key names the CALLER (review LOW): a bot and a connected session's grant that share a
+  // project must not collapse into one row, and two grants must not either. `-` is reserved for an
+  // actor with no id, never for "every grant".
+  const callerKey = (isBot(actor) || isGrant(actor)) && actor.id ? `${actor.kind}:${actor.id}` : "-";
+  const key = [id, callerKey, String(tool), String(code)].join("\u0000");
   const last = windows.get(key);
   if (last != null && at - last < REFUSAL_WINDOW_MS) return;
 

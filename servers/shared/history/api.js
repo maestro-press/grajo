@@ -159,6 +159,9 @@ import { newRowUuid } from "../row-uuid.js";
 // `verifyBotDefSealed` is the seam's SYNCHRONOUS verify — the restore uses it to check a CAPTURED
 // version's own MAC (at the generation it was captured at) before anything is written.
 import { signBotDefSealed, verifyBotDefSealed } from "../bot-def-seal.js";
+// #95 R3: the frozen OWNER actor, for the writes this module makes as the owner (an artifact
+// restore). It is `{kind:"owner"}` — a kind that never means "session" and never a connected grant.
+import { OWNER } from "../../research/actor.js";
 
 /** The item type project workspace FILES answer to (not a table — see listVersions). */
 export const WORKSPACE_FILE_ITEM_TYPE = "workspace_file";
@@ -624,7 +627,8 @@ async function restoreArtifactVersion(db, { itemId, versionId, artifacts }, ctx)
     throw historyError("unavailable", `the artifacts bundle is not available here (${err?.message ?? err})`);
   }
   const [blobs, renderDeps] = await Promise.all([seams.blobs(db), seams.renderDeps(db)]);
-  const actor = { kind: "session", id: null };
+  // #95 R3: the owner is identified POSITIVELY (`{kind:"owner"}`), never by a `session` default.
+  const actor = OWNER;
   try {
     // baseVersion = the CURRENT version, so the restore becomes current when
     // nothing else moved (the store's compare-and-set makes it a proposal if it

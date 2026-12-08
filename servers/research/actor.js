@@ -13,6 +13,44 @@ import { peerActorMeta } from "../shared/peer-label.js";
 export const OWNER = Object.freeze({ kind: "owner" });
 export const UNKNOWN = Object.freeze({ kind: "unknown" });
 
+/**
+ * Kinds that mean the operator, TODAY. `owner` is the positive form (the gateway's authenticated
+ * mounts, the voice executor's owner paths, an internal "the owner wrote this" write); `session` is
+ * the legacy spelling the artifacts/board/history/reports callers and fixtures still construct — it
+ * was never a credential, nothing per-call can produce it (`headerActor` answers UNKNOWN for
+ * anything but bot/owner, and `resolveCallActor`'s `_meta` branch only ever builds a bot), and #95
+ * R1 retires it for connected sessions (their kind is `grant`). Every other kind — known
+ * (`bot`, `agent`, `contact`, `peer`, `unknown`) or unknown to this module — is NOT the owner.
+ */
+const ACTOR_OWNER_KINDS = new Set(["owner", "session"]);
+
+/**
+ * POSITIVE owner identification (design §5, R3): true only for the kinds that mean the operator.
+ * Every branch that used to treat "not a bot" (or a default) as the owner asks this instead, so a
+ * kind this module has never heard of is REFUSED rather than quietly promoted.
+ */
+export function isOwner(actor) {
+  return typeof actor === "object" && actor !== null && typeof actor.kind === "string" && ACTOR_OWNER_KINDS.has(actor.kind);
+}
+
+/**
+ * A connected session's frozen base actor (#95): `{kind: "grant", id, projectId, label}`. Never
+ * `session` — R1 — because the kind decides scope, and `session` is the operator's legacy spelling.
+ */
+export function isGrant(actor) {
+  return !!(actor && typeof actor === "object" && actor.kind === "grant" && typeof actor.id === "string" && actor.id !== "");
+}
+
+/** The frozen base actor a grant door builds for one verified grant (design §5, "Actor"). */
+export function grantActor({ id, projectId, label = null } = {}) {
+  return Object.freeze({
+    kind: "grant",
+    id: String(id),
+    projectId: projectId == null ? null : Number(projectId),
+    label: label == null ? null : String(label),
+  });
+}
+
 const PEER_TOKEN = "peer-instance";
 
 function isPeer(extra) {
@@ -137,6 +175,10 @@ export function actorFromEnv(env) {
 
 /** The actor for one tool call: the base, narrowed by the call (never widened to the owner). */
 export function resolveCallActor(base, extra) {
+  // A GRANT base returns FIRST, before any header or `_meta` is read (design §5 R2): the grant's
+  // project and doors are authority a connected session must not be able to widen per call, and
+  // narrowing it to "unknown" would be no better. Nothing a call can send changes this.
+  if (isGrant(base)) return base;
   if (base && base.kind === "bot") return base;
   if (isPeer(extra)) return UNKNOWN;
   const h = headerActor(extra);
@@ -177,16 +219,21 @@ export function forwardActorMeta(extra) {
   return {};
 }
 
-/** The verified_by label: "owner", "bot:<id>", or null for unknown. */
+/** The verified_by label: "owner", "bot:<id>", "grant:<id>", or null for unknown. */
 export function actorLabel(actor) {
-  if (actor && actor.kind === "owner") return "owner";
+  if (isOwner(actor)) return "owner";
   if (actor && actor.kind === "bot" && actor.id) return `bot:${actor.id}`;
+  if (isGrant(actor)) return `grant:${actor.id}`;
   return null;
 }
 
 /** project_audit_log actor columns. */
 export function auditActor(actor) {
-  if (actor && actor.kind === "owner") return { actor_type: "local", actor_id: null };
+  if (isOwner(actor)) return { actor_type: "local", actor_id: null };
   if (actor && actor.kind === "bot" && actor.id) return { actor_type: "bot", actor_id: String(actor.id) };
+  // `project_audit_log.actor_type` is CHECKed to local/contact/bot/system (no grant kind in this
+  // PR), so a grant's rows stay `local` with its id prefixed — the column is attribution, and the
+  // grant id is what a reader needs to correlate it with the store.
+  if (isGrant(actor)) return { actor_type: "local", actor_id: `grant:${actor.id}` };
   return { actor_type: "local", actor_id: "unknown" };
 }

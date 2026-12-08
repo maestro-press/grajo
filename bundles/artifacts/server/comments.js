@@ -6,6 +6,9 @@
 import { LIMITS } from "./limits.js";
 import { audit, isTainted } from "./store.js";
 import { plainBackfill, plainOf } from "./render.js";
+import { appImport } from "./app-root.js";
+// #95 R3: positive owner identification (`grant` and every unknown kind are not the owner).
+const { isOwner } = await appImport("servers/research/actor.js");
 
 const err = (code, message) => Object.assign(new Error(message || code), { code });
 
@@ -308,7 +311,7 @@ async function liveCount(db, threadId) {
 export async function deleteComment(db, { commentId, actor }) {
   const c = (await db.execute({ sql: "SELECT c.*, t.artifact_id FROM artifact_comments c JOIN artifact_threads t ON t.id=c.thread_id WHERE c.id=? AND c.deleted_at IS NULL", args: [commentId] })).rows[0];
   if (!c) throw err("not_found", "no such comment");
-  const owner = actor?.kind === "session";
+  const owner = isOwner(actor);
   const self = actor?.kind === "contact" && c.author_kind === "contact" && c.author_id === actor.id;
   if (!owner && !self) throw err("forbidden", "not your comment");
   const locks = owner && c.author_kind === "owner";
@@ -333,7 +336,7 @@ async function gone(db, commentId) {
  *  what the bot was sent must match what the owner sees. The hold check is
  *  part of the UPDATE (HELD_SQL, fail closed). */
 export async function editComment(db, { commentId, artifactId, text, actor }) {
-  if (actor?.kind !== "session") throw err("forbidden", "only the owner edits comments");
+  if (!isOwner(actor)) throw err("forbidden", "only the owner edits comments");
   const body = cleanText(text);
   const c = (await db.execute({ sql: "SELECT c.*, t.artifact_id FROM artifact_comments c JOIN artifact_threads t ON t.id=c.thread_id WHERE c.id=? AND c.deleted_at IS NULL", args: [commentId] })).rows[0];
   if (!c || c.artifact_id !== artifactId) throw err("not_found", "no such comment");

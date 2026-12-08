@@ -951,6 +951,20 @@ app.use(refuseRelayedInternal);
 // CrowdSec and every rate limiter, which key on req.ip.
 app.use(resolveClientMiddleware());
 
+// #95 (design §5): the `/session/*` ADMISSION CHAIN. On those paths a session GRANT (`csg_…`, minted
+// by servers/shared/session-grants.js) is the ONLY credential: this middleware admits it or answers
+// one fixed 401, and it never falls through — so the full local token, the board/agent/path-scoped
+// tokens, a peer's instanceAuth and the OAuth fallback (all tried further down) never see the
+// request. Mounted AFTER resolveClientMiddleware (the loopback audience check reads the classified
+// peer, never a header) and before every other auth layer. `/session/*` is not in
+// PUBLIC_FUNNEL_PREFIXES, so rejectFunneledMiddleware above already refused a Funnel-marked request.
+// The doors themselves (`/session/memory`, `/session/projects`, `/session/artifacts`) are mounted from
+// boot/mcp-mounts.js with the grant this chain verified as their base actor
+// (servers/gateway/session-grant-doors.js); `/session/board` and `/session/router` are PR 2 and answer
+// 404 until then, exactly like any path this chain admits and no mount serves.
+import { sessionGrantAuthMiddleware } from "./session-grant-auth.js";
+app.use(sessionGrantAuthMiddleware({ createDb: () => createDbClient() }));
+
 // Fetch-metadata gate (queue item #51 PR-1): a cookie-authenticated POST / PUT /
 // PATCH / DELETE to a cookie-authenticated mount (/dashboard, /api, the extension
 // proxy /proxy/<id>, the authenticated static apps /apps/<name>) that a BROWSER

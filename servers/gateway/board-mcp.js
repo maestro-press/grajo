@@ -98,6 +98,9 @@ import { offerCard } from "./board/offer-service.js";
 // dashboard's "Give to…" core — never a second copy of it.
 import { loadDispatchableCard, giveCard } from "./board/give-service.js";
 import { withWriteContext, botActorWriteContext } from "../shared/history/write-context.js";
+// #95 R3: positive owner identification. `isOwner` refuses every kind it does not know, so a
+// connected session's `grant` actor is never promoted to the operator by a default branch.
+import { isOwner } from "../research/actor.js";
 
 const TASKS_DB = tasksDbPath();
 
@@ -253,6 +256,22 @@ export function resolveActor(extra, verifyActor, verifyThread) {
     // it is ignored. The X-Crow-Agent label is attribution only and grants nothing.
     if (auth?.extra?.tokenScope === "agent") {
       return { kind: "agent", id: agentLabel(headerValue(headers, "x-crow-agent")), jobId: null };
+    }
+    // A CONNECTED SESSION (#95, design §5): the grant door's caller is its own kind, decided from the
+    // token scope BEFORE any actor header — the grant's project and doors were verified by the door's
+    // admission and are never widened by a header. Explicit, so no default-to-the-owner path catches it.
+    if (auth?.extra?.tokenScope === "session-grant") {
+      const grantId = typeof auth.extra.grantId === "string" ? auth.extra.grantId : null;
+      const projectId = Number(auth.extra.projectId);
+      return {
+        kind: "grant",
+        id: grantId,
+        projectId: Number.isSafeInteger(projectId) && projectId > 0 ? projectId : null,
+        label: typeof auth.extra.label === "string" ? auth.extra.label : null,
+        jobId: null,
+        clientId,
+        tokenScope,
+      };
     }
     const kind = headerValue(headers, "x-crow-actor-kind");
     if (kind === "bot") {
@@ -485,7 +504,7 @@ export function assertOwnerDispatchCaller(extra, actor) {
   if (!auth || auth.clientId !== "local-mcp" || scope != null) {
     throw fail("only the operator can dispatch a card to a bot", "owner_only", 403);
   }
-  if (actor?.kind !== "session") {
+  if (!isOwner(actor)) {
     throw fail("a bot cannot dispatch a card through this tool; ask the operator", "owner_only", 403);
   }
 }

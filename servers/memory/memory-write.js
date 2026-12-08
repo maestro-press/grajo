@@ -27,10 +27,12 @@ const hasUuid = (v) => typeof v === "string" && v.length > 0;
  * @param {object} db  a createDbClient() client
  * @param {{content:string, category:string, context?:string|null, tags?:string|null, source?:string|null,
  *   importance:number, instance_id?:string|null, project_id?:number|null, project_uuid?:string|null}} f
- * @param {{syncManager?:object|null, onStored?:(id:number, content:string)=>void}} [opts]
+ * @param {{syncManager?:object|null, onStored?:(id:number, content:string)=>void,
+ *   author?:string|null}} [opts] `author` is LOCAL attribution only (outbox column and host
+ *   ledger), e.g. `grant:<id>`; it never enters the wire row.
  * @returns {Promise<number>} the new memory id
  */
-export async function insertMemory(db, f, { syncManager = null, onStored = null } = {}) {
+export async function insertMemory(db, f, { syncManager = null, onStored = null, author = null } = {}) {
   const row = {
     content: f.content,
     category: f.category,
@@ -58,8 +60,13 @@ export async function insertMemory(db, f, { syncManager = null, onStored = null 
     return allocated;
   }, { db });
   if (onStored) { try { onStored(id, f.content); } catch { /* embedding is best effort */ } }
-  emitOrQueue(syncManager, db, "memories", "insert", { id, ...row }).catch(() => {});
+  emitOrQueue(syncManager, db, "memories", "insert", { id, ...row }, emitOpts(author)).catch(() => {});
   return id;
+}
+
+/** The local-only attribution `emitOrQueue` takes (never a wire field). */
+function emitOpts(author) {
+  return typeof author === "string" && author !== "" ? { author } : {};
 }
 
 /**
@@ -70,9 +77,10 @@ export async function insertMemory(db, f, { syncManager = null, onStored = null 
  * @param {number} id
  * @param {{content?:string, category?:string, tags?:string, importance?:number, context?:string,
  *   project_id?:number|null, project_uuid?:string|null}} f
- * @param {{syncManager?:object|null, source?:string|null, onContent?:(id:number, content:string)=>void}} [opts]
+ * @param {{syncManager?:object|null, source?:string|null, onContent?:(id:number, content:string)=>void,
+ *   author?:string|null}} [opts]
  */
-export async function updateMemory(db, id, f, { syncManager = null, source = null, onContent = null } = {}) {
+export async function updateMemory(db, id, f, { syncManager = null, source = null, onContent = null, author = null } = {}) {
   const fields = {};
   for (const k of ["content", "category", "tags", "importance", "context", "project_id"]) {
     if (f[k] !== undefined) fields[k] = f[k];
@@ -91,7 +99,7 @@ export async function updateMemory(db, id, f, { syncManager = null, source = nul
   if (fields.content !== undefined && onContent) {
     try { onContent(id, fields.content); } catch { /* embedding is best effort */ }
   }
-  emitOrQueue(syncManager, db, "memories", "update", { id, ...fields, source: source ?? null }).catch(() => {});
+  emitOrQueue(syncManager, db, "memories", "update", { id, ...fields, source: source ?? null }, emitOpts(author)).catch(() => {});
   return true;
 }
 
@@ -100,12 +108,12 @@ export async function updateMemory(db, id, f, { syncManager = null, source = nul
  * write, and the briefing's Forget). Returns false when there was no such row.
  * @param {object} db
  * @param {number} id
- * @param {{syncManager?:object|null}} [opts]
+ * @param {{syncManager?:object|null, author?:string|null}} [opts]
  */
-export async function deleteMemory(db, id, { syncManager = null } = {}) {
+export async function deleteMemory(db, id, { syncManager = null, author = null } = {}) {
   const { rows } = await db.execute({ sql: "SELECT source FROM memories WHERE id = ?", args: [id] });
   if (!rows.length) return false;
   await db.execute({ sql: "DELETE FROM memories WHERE id = ?", args: [id] });
-  emitOrQueue(syncManager, db, "memories", "delete", { id, source: rows[0].source ?? null }).catch(() => {});
+  emitOrQueue(syncManager, db, "memories", "delete", { id, source: rows[0].source ?? null }, emitOpts(author)).catch(() => {});
   return true;
 }

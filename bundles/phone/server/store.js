@@ -2,6 +2,17 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { validatePlan, planHash, approvalViewHash, RUN_AFTER_MAX_DAYS } from "./plan.js";
 
 const sha = (s) => createHash("sha256").update(String(s)).digest("hex");
+
+/**
+ * The operator's own actor, POSITIVELY (#95 R3): `owner` (the positive form) or `session` (the legacy
+ * spelling this bundle and its panel still construct). Every other kind — a bot, a contact, a
+ * connected session's `grant` actor, or one this code has never heard of — is not the owner.
+ *
+ * A local copy on purpose: this bundle's files also run in the Phone runner's own container, where
+ * `appImport` has no Crow app root to resolve, so the rule is stated once here and imported by the
+ * bundle's MCP door (mcp.js). Keep it identical to `isOwner` in servers/research/actor.js.
+ */
+export const isOwner = (actor) => !!actor && typeof actor === "object" && (actor.kind === "owner" || actor.kind === "session");
 const J = (v) => (v == null ? null : JSON.stringify(v));
 const P = (s, d = null) => { if (s == null) return d; try { return JSON.parse(s); } catch { return d; } };
 function fail(code, msg) { const e = new Error(msg); e.code = code; return e; }
@@ -225,7 +236,7 @@ export async function rejectCall(db, id, { revoke } = {}) {
 export async function cancelCall(db, id, actor, { revoke } = {}) {
   const row = await getCall(db, id);
   if (!row) throw fail("not_found", "no such call");
-  if (actor && typeof actor === "object" && actor.kind !== "session" && (actor.kind !== "bot" || !actor.id || row.created_by?.id !== actor.id)) throw fail("forbidden", "not your call plan");
+  if (actor && typeof actor === "object" && !isOwner(actor) && (actor.kind !== "bot" || !actor.id || row.created_by?.id !== actor.id)) throw fail("forbidden", "not your call plan");
   if (!["awaiting_approval", "approved"].includes(row.status)) throw fail("not_cancellable", "call is already running or finished");
   // I3: void the approval in the ledger first; if that cannot be written the cancel does not happen.
   if (typeof revoke === "function") revoke(id);

@@ -35,7 +35,7 @@ import { clearApprovalNonce } from "../shared/data-backend-approval-key.js";
 import { resolveDatasetPath } from "../shared/sqlite-datasets.js";
 import { SOURCE_TYPES } from "./source-types.js";
 import { statusLabel, UNFETCHED_LABEL } from "./fetch-labels.js";
-import { UNKNOWN, resolveCallActor, auditActor, actorLabel, isPeerCall } from "./actor.js";
+import { UNKNOWN, resolveCallActor, auditActor, actorLabel, isPeerCall, isGrant } from "./actor.js";
 import { makeShareGate, notFoundResult, refusalResult, scopePredicate, boundByBotRules } from "../shared/project-share-scope.js";
 import { createProjectFileStore, ProjectFileError, projectFileDataDir } from "../shared/project-files.js";
 import { listSharesForBot, resolveBotAccess } from "../shared/project-bot-shares.js";
@@ -512,6 +512,10 @@ export function createProjectServer(dbPath, options = {}) {
       });
       if (rows[0]) out.set(Number(rows[0].id), { id: Number(rows[0].id), name: String(rows[0].name), level: "read_write" });
     }
+    // #95: a connected session's grant holds no SHARES at all in v1 (design §5): its home project is
+    // the whole of what it may see named. Without this trip, a bot share row whose bot id happened to
+    // equal a grant id would add another project's NAME to a session's listing.
+    if (isGrant(actor)) return out;
     if (actor && actor.id) {
       for (const share of await listSharesForBot(db, actor.id)) {
         const id = Number(share.project_id);
@@ -1616,10 +1620,12 @@ export function createProjectServer(dbPath, options = {}) {
       const hidden = await gate.checkRow(n.project_id, { reason });
       if (hidden) return hidden;
 
-      // Who may withdraw it: the owner any note; a bot only a note it wrote. Unknown and peer
-      // callers never, and a note with no recorded author is the owner's to judge.
+      // Who may withdraw it: the owner any note; a bot or a connected session's grant only a note it
+      // wrote (the grant's id is its recorded author, `grant:<id>`). Unknown and peer callers never,
+      // and a note with no recorded author is the owner's to judge.
       const label = actorLabel(actor);
-      const allowed = actor.kind === "owner" || (actor.kind === "bot" && n.created_by != null && n.created_by === label);
+      const allowed = actor.kind === "owner"
+        || ((actor.kind === "bot" || isGrant(actor)) && n.created_by != null && n.created_by === label);
       if (!allowed) return fail(`Only the owner or the bot that wrote note #${id} can withdraw it. Tell the owner.`);
 
       const projectId = n.project_id == null ? null : Number(n.project_id);

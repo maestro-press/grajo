@@ -169,6 +169,19 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // the fields that decide what and whom it dials, its generation and the ledger epoch. See
   // `servers/shared/phone-approval-seal.js` (host-only); the dispatcher dials nothing else.
   "phone:approval",
+  // #95 — SESSION GRANTS (`servers/shared/session-grants.js`, host-only): the raw-token verifier a
+  // connected Claude session presents on `/session/*` (a verifier, so the store can find the grant by
+  // the token it was handed), and the whole-record MAC over that grant's authority fields. The store
+  // lives in `secrets/session-grants.json`, never in crow.db. Two families, so a value copied from a
+  // grant's token verifier can never verify as its record MAC.
+  "session:grant",
+  "session:grant-record",
+  // #95 PR 1 (lane B MED 1) — the WHOLE-STORE MAC (`store_mac`): a MAC over the canonical
+  // `{version, generation, [id, generation, record_mac]…, tombstones}` document, so removing a
+  // tombstone, dropping a record or rolling the file generation back is refused even when every
+  // remaining record still verifies. A third family keeps it from ever being replayed as a
+  // record MAC or a token verifier.
+  "session:grant-store",
   // §1c / §2.2 — the dashboard password (the `p2$` form below).
   "password",
 ]);
