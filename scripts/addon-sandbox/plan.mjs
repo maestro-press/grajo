@@ -339,17 +339,22 @@ export function buildAddonPlan(o = {}) {
     const envScanNow = o.envScanNow ?? Date.now;
     const envScanCapReason = "too large to scan for .env files (cap " + envScanMaxEntries + " entries / depth " + envScanMaxDepth + "); not bound";
 
-    /** Every `.env` file inside `root`, or null when the folder is too large to scan. */
+    /**
+     * Every `.env` file inside `root`, with why the walk stopped: `found` is
+     * null when it was cut short, and `timedOut` tells time apart from a cap.
+     */
     function envFilesInFolder(root) {
       const found = [];
       const maskedDirs = new Set(masks.filter(([, k]) => k === "dir").map(([d]) => d));
       let seen = 0;
       let capped = false;
+      let timedOut = false;
       const started = envScanNow();
-      // Out of time is the same outcome as over a cap.
+      // Out of time is the same outcome as over a cap, but its own reason.
       const overTime = () => {
         if (envScanNow() - started <= envScanMaxMs) return false;
         capped = true;
+        timedOut = true;
         return true;
       };
       const walk = (dir, depth) => {
@@ -375,7 +380,7 @@ export function buildAddonPlan(o = {}) {
         }
       };
       walk(root, 1);
-      return capped ? null : found;
+      return { found: capped ? null : found, timedOut };
     }
 
     /** Close an fd this plan opened and forget it (the bind it was for is dropped). */
@@ -389,13 +394,16 @@ export function buildAddonPlan(o = {}) {
      * Bind an opened folder by fd with every `.env` inside it masked. `flag`
      * decides the mode: `--ro-bind-fd` for a read-only role (`dir-read`),
      * `--bind-fd` for a role the add-on may write.
-     * A folder too large to scan is not bound at all: it is dropped and refused.
+     * A folder the scan cannot finish is not bound at all: it is dropped and
+     * refused, with the cap or the time budget named as the cause.
      */
     function bindOpenedDirFd(opened, role, labelPath, flag) {
-      const found = envFilesInFolder(opened.realPath);
+      const { found, timedOut } = envFilesInFolder(opened.realPath);
       if (!found) {
         dropFd(opened.fd);
-        refused.push({ path: labelPath, reason: envScanCapReason });
+        refused.push({ path: labelPath, reason: timedOut
+          ? "took longer than " + envScanMaxMs + " ms to scan for .env files; not bound"
+          : envScanCapReason });
         return;
       }
       for (const p of found) maskPathInto(masks, p);
@@ -673,11 +681,13 @@ export function buildAddonPlan(o = {}) {
         for (const name of ADDON_SECRET_NAMES) if (exists(join(root, name))) maskPathInto(masks, join(root, name));
         let seen = 0;
         let capped = false;
+        let timedOut = false;
         const started = secretScanNow();
-        // Out of time is the same outcome as over a cap.
+        // Out of time is the same outcome as over a cap, but its own reason.
         const overTime = () => {
           if (secretScanNow() - started <= secretScanMaxMs) return false;
           capped = true;
+          timedOut = true;
           return true;
         };
         const walk = (at, depth) => {
@@ -703,10 +713,12 @@ export function buildAddonPlan(o = {}) {
           }
         };
         walk(root, 1);
-        // Fail closed, as the .env scan does: a tree too large to scan is never
-        // bound with a secret file left unmasked somewhere below the cap.
+        // Fail closed, as the .env scan does: a tree the scan cannot finish is
+        // never bound with a secret file left unmasked somewhere below it.
         if (capped) {
-          throw new ContainRefused(root + " is too large to scan for secret files (cap " + secretScanMaxEntries + " entries / depth " + secretScanMaxDepth + "); refusing to bind it unscanned");
+          throw new ContainRefused(root + (timedOut
+            ? " took longer than " + secretScanMaxMs + " ms to scan for secret files; refusing to bind it unscanned"
+            : " is too large to scan for secret files (cap " + secretScanMaxEntries + " entries / depth " + secretScanMaxDepth + "); refusing to bind it unscanned"));
         }
       }
     }

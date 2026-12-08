@@ -1472,7 +1472,7 @@ test("an fd folder whose .env walk runs out of time is not bound, like the over-
       envScanNow: now,
       profile: profileOf({ files: { read: [], write: [], oauthDir: null, state: ["browser-sessions"] } }),
     });
-    assert.ok(plan.refused.some((r) => r.path === STATE && /too large to scan for .env files/.test(r.reason)),
+    assert.ok(plan.refused.some((r) => r.path === STATE && /took longer than 1500 ms to scan for .env files; not bound/.test(r.reason)),
       "the state folder is refused: " + JSON.stringify(plan.refused));
     assert.ok(!fdOps(plan.args).some((q) => q[2] === STATE), "the state folder is not bound");
   } finally {
@@ -1480,4 +1480,48 @@ test("an fd folder whose .env walk runs out of time is not bound, like the over-
     rmSync(sub, { recursive: true, force: true });
   }
   assert.deepEqual(scratchFds(), before, "the dropped fd was closed by the plan");
+});
+
+// ---- the two walks' reasons: a cap and a time budget are told apart --------
+
+test("an fd folder over the entry cap still reports the size cap, not a timeout", () => {
+  const files = [];
+  for (let i = 0; i < 3; i++) {
+    const p = join(STATE, "cap" + i);
+    writeFileSync(p, "");
+    files.push(p);
+  }
+  let plan;
+  try {
+    // A clock that never advances, so only the entry cap can stop the walk.
+    plan = planOf({
+      envScanMaxEntries: 1,
+      envScanNow: () => 0,
+      profile: profileOf({ files: { read: [], write: [], oauthDir: null, state: ["browser-sessions"] } }),
+    });
+    const reason = (plan.refused.find((r) => r.path === STATE) || {}).reason || "";
+    assert.match(reason, /too large to scan for .env files \(cap 1 entries/,
+      "the cap is named: " + JSON.stringify(plan.refused));
+    assert.doesNotMatch(reason, /took longer/);
+  } finally {
+    if (plan) closePlan(plan);
+    for (const p of files) rmSync(p, { force: true });
+  }
+});
+
+test("a bound tree whose secret-file walk runs out of time is refused with a timeout reason", () => {
+  // Every reading is far ahead of the previous one: both walks run out of budget.
+  let t = 0;
+  const now = () => (t += 1e6);
+  assert.throws(() => planOf({ envScanNow: now, secretScanMaxMs: 1500 }),
+    (err) => err instanceof ContainRefused
+      && /took longer than 1500 ms to scan for secret files; refusing to bind it unscanned/.test(err.message));
+});
+
+test("a bound tree over the secret-walk entry cap still reports the size cap", () => {
+  // A frozen clock, so only the entry cap can stop the walk.
+  assert.throws(() => planOf({ secretScanMaxEntries: 1, envScanNow: () => 0 }),
+    (err) => err instanceof ContainRefused
+      && /too large to scan for secret files \(cap /.test(err.message)
+      && !/took longer/.test(err.message));
 });
