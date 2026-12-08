@@ -1240,6 +1240,20 @@ after(async () => {
  *                    navigate: function(string): Promise<void>,
  *                    close: function(): void}>}
  */
+// A lost CDP reply or load event (seen once under a loaded full suite: the file sat
+// idle for two hours) must fail the test, not hold the whole run. The slowest test
+// here takes about a second.
+const CDP_TIMEOUT_MS = 60_000;
+
+/** `promise`, or a rejection naming `what` after CDP_TIMEOUT_MS. */
+function withinCdpTimeout(promise, what) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`no answer to ${what} within ${CDP_TIMEOUT_MS} ms`)), CDP_TIMEOUT_MS);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function openTab() {
   const tab = await (await fetch(chrome.cdp + "/json/new?about:blank", { method: "PUT" })).json();
   const { default: WebSocket } = await import("ws");
@@ -1251,7 +1265,7 @@ async function openTab() {
 
   let id = 0;
   const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
+    withinCdpTimeout(new Promise((resolve, reject) => {
       const mine = ++id;
       const onMessage = (raw) => {
         const message = JSON.parse(raw);
@@ -1262,7 +1276,7 @@ async function openTab() {
       };
       socket.on("message", onMessage);
       socket.send(JSON.stringify({ id: mine, method, params }));
-    });
+    }), method);
 
   let loaded = null;
   socket.on("message", (raw) => {
@@ -1286,7 +1300,7 @@ async function openTab() {
         loaded = resolve;
       });
       await send("Page.navigate", { url });
-      await arrived;
+      await withinCdpTimeout(arrived, "Page.loadEventFired");
     },
     close() {
       socket.close();

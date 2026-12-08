@@ -209,8 +209,11 @@ test("test_precreate_and_post_install_declared", () => {
   assert.deepEqual(MANIFEST.postInstall, { script: "ops/install-token.sh", timeout_s: 60 });
 
   assert.ok(existsSync(HOOK), "the hook script ships in the bundle");
+  // git keeps only "executable or not"; the rest of the mode is the checkout's umask
+  // (CI's 022 gives 755, a 002 host gives 775), so check the bits git carries.
   const mode = statSync(HOOK).mode & 0o777;
-  assert.equal(mode, 0o755, `the hook script is executable (mode ${mode.toString(8)})`);
+  assert.equal(mode & 0o111, 0o111, `the hook script is executable (mode ${mode.toString(8)})`);
+  assert.equal(mode & 0o002, 0, `the hook script is not world-writable (mode ${mode.toString(8)})`);
 });
 
 // ---- the hook itself --------------------------------------------------------------------------

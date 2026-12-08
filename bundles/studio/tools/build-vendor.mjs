@@ -269,6 +269,9 @@ export async function buildVendor() {
     // depend on the directory the build was started from (`--check` compares
     // bytes).
     absWorkingDir: BUNDLE_DIR,
+    // A worktree that links node_modules to another checkout must write the same
+    // paths as a real install: never follow the link to its real location.
+    preserveSymlinks: true,
     stdin: { contents: ENTRY, resolveDir: BUNDLE_DIR, sourcefile: "studio-vendor-entry.js" },
     bundle: true,
     write: false,
@@ -439,6 +442,7 @@ export async function buildNamVendor() {
   const entry = [glue, `globalThis.${NAM_GLOBAL} = { createNamEngine: createNamEngine };`, ""].join("\n");
   const result = await build({
     absWorkingDir: BUNDLE_DIR,
+    preserveSymlinks: true,
     stdin: { contents: entry, resolveDir: BUNDLE_DIR, sourcefile: "studio-nam-entry.js" },
     bundle: true,
     write: false,
