@@ -109,4 +109,5 @@ test("render: a pointer profile's provider-row key is never in the page", async 
   await setGlobal(db, "ai_profiles", [{ id: "ptr00001", kind: "chat", name: "Pointer", provider_id: "prov-x", model_id: "m1" }]);
   const html = await section.render({ db, lang: "en" });
   assertNoKey(assert, html, providerKey, "pointer profile");
+  assert.ok(html.includes("Pointer"), "the pointer profile is rendered");
 });

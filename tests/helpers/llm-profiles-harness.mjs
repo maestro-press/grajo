@@ -12,7 +12,7 @@ export async function scratchDb(t) {
   const dir = mkdtempSync(join(tmpdir(), "llm-profiles-"));
   const path = join(dir, "crow.db");
   const r = spawnSync(process.execPath, ["scripts/init-db.js"], {
-    cwd: ROOT, env: { ...process.env, CROW_DB_PATH: path, CROW_DATA_DIR: dir }, encoding: "utf8",
+    cwd: ROOT, env: { ...process.env, CROW_HOME: dir, CROW_DB_PATH: path, CROW_DATA_DIR: dir }, encoding: "utf8",
   });
   if (r.status !== 0) throw new Error(`init-db failed: ${r.stderr}`);
   const { createDbClient } = await import("../../servers/db.js");
