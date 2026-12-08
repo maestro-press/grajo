@@ -119,9 +119,16 @@ export function setFigureFontFamilies(families) {
     installedFigureFamilies = () => list;
   }
   chosenFigureFamily = null;
+  // Chart's own default family was derived from the family this module chose, so a new list makes that
+  // cached default stale: reset it so the next render re-applies the default from the NEW list (otherwise
+  // Chart.defaults.font.family would keep naming a family the new list does not offer).
+  chartFontDefaultSet = false;
   return () => {
     installedFigureFamilies = previousSource;
     chosenFigureFamily = previousChoice;
+    // The restored list may choose another family (or none at all), and a render may have applied the
+    // override's family in the meantime: re-derive the default rather than trusting the old flag.
+    chartFontDefaultSet = false;
   };
 }
 

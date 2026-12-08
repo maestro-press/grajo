@@ -1605,3 +1605,45 @@ test("(p) the link losing the race refuses the run, deletes its own draft, and l
   );
   assert.equal(run.puts.length, 1, "its figure was already put (an orphan object, which is acceptable)");
 });
+
+/* ------------------------------------------------------------------------------------------------
+ * A THROW IN THE NAMING/BODY/UPLOAD STRETCH IS A REFUSAL TOO.
+ *
+ * The draft is inserted BEFORE the figures are named, the body is sized, the figures are put and the
+ * `beforeLink` seam runs, and each of those steps is ordinary code (or a seam) that can THROW. A throw
+ * used to escape the create path instead of going through `giveUp`, which left the empty, unlinked draft
+ * behind. Every throw in that stretch is now a refusal naming the step, and the draft is deleted exactly
+ * as it is for a refusal `giveUp` was called with directly.
+ * ---------------------------------------------------------------------------------------------- */
+
+test("(q) a beforeLink seam that THROWS refuses the run and deletes the draft it inserted", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+
+  const run = await runCli(["--study", String(STUDY), "--apply"], {
+    home,
+    deps: {
+      beforeLink: async () => { throw new Error("the link seam blew up"); },
+    },
+  });
+
+  assert.equal(run.code, 1, "the run refuses");
+  assert.match(
+    run.stderr,
+    /failed: the link seam blew up/,
+    `the refusal names the step that threw and its message: ${run.stderr}`,
+  );
+  assert.equal(/created draft post/.test(run.stdout), false, "no new post was announced");
+
+  assert.equal(
+    row(home, "SELECT COUNT(*) AS n FROM blog_posts")[0].n,
+    0,
+    "the empty draft it had inserted was deleted: no blog_posts row is left behind",
+  );
+  assert.equal(
+    row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id,
+    null,
+    "and the study is still unlinked",
+  );
+  assert.equal(run.puts.length, 1, "its figure was already put (an orphan object, which is acceptable)");
+});

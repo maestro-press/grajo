@@ -656,31 +656,44 @@ export async function publishDashboardPost({
       };
 
       // 7c. THE FIGURES, NAMED NOW THAT THE ID EXISTS, AND PUT WITH NO TRANSACTION OPEN.
-      const namedBodies = [];
+      // EVERY STEP BELOW IS INSIDE ONE try: naming, the body-size rule, the uploads and the `beforeLink`
+      // seam are ordinary code (and a seam) that can THROW, and a throw must route through `giveUp` exactly
+      // like a refusal does — otherwise the empty, unlinked draft this run just inserted is left behind.
+      let step = "naming the figures";
+      let body = "";
       const figures = [];
-      for (const part of drawn.parts) {
-        const named = nameFigures(part, created.id);
-        if (!named.ok) {
-          return giveUp(`post ${created.id}: block ${named.blockId || "(no id)"} cannot be published:`
-            + ` ${named.reason}.`);
+      try {
+        const namedBodies = [];
+        for (const part of drawn.parts) {
+          step = "naming the figures";
+          const named = nameFigures(part, created.id);
+          if (!named.ok) {
+            return giveUp(`post ${created.id}: block ${named.blockId || "(no id)"} cannot be published:`
+              + ` ${named.reason}.`);
+          }
+          namedBodies.push(named.markdown);
+          figures.push(...named.figures);
         }
-        namedBodies.push(named.markdown);
-        figures.push(...named.figures);
-      }
-      const body = namedBodies.filter((part) => part.trim()).join("\n\n");
-      const tooLarge = bodySizeRefusal(body);
-      if (tooLarge) return giveUp(`post ${created.id} was not given its body: ${tooLarge}.`);
-      for (const figure of figures) {
-        try {
-          await putFigure(figure.key, figure.png);
-        } catch (failure) {
-          return giveUp(`post ${created.id} was not given its body: figure ${figure.name} could not be stored`
-            + ` (${failure?.message || failure}).`);
+        step = "completing the body";
+        body = namedBodies.filter((part) => part.trim()).join("\n\n");
+        const tooLarge = bodySizeRefusal(body);
+        if (tooLarge) return giveUp(`post ${created.id} was not given its body: ${tooLarge}.`);
+        for (const figure of figures) {
+          step = `storing figure ${figure.name}`;
+          try {
+            await putFigure(figure.key, figure.png);
+          } catch (failure) {
+            return giveUp(`post ${created.id} was not given its body: figure ${figure.name} could not be stored`
+              + ` (${failure?.message || failure}).`);
+          }
         }
-      }
 
-      // THE LINK RACE's own seam (tests only): after the figures are put, before the body/link transaction.
-      await beforeLink();
+        // THE LINK RACE's own seam (tests only): after the figures are put, before the body/link transaction.
+        step = "the link-race step";
+        await beforeLink();
+      } catch (failure) {
+        return giveUp(`${step} failed: ${failure?.message || failure}`);
+      }
 
       // 7d. THE BODY AND THE LINK, one short immediate transaction.
       let refused = null;

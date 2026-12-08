@@ -57,6 +57,80 @@ function scratch() {
   return dir;
 }
 
+/**
+ * What the font guard DECIDES, factored out of the font lookup so it can be pinned without touching this
+ * box's fonts (test (i)). Given whether a preferred family is installed, whether `figureFontFamily()`
+ * resolves, and the value of `process.env.CI`, it says what the guard does:
+ *
+ *   - a font is there                → `draw` (the test runs as written),
+ *   - no font, CI set                → `fail` — CI coverage of the drawing tests can never silently vanish
+ *                                      on a runner that installs no figure font,
+ *   - no font, CI unset (a dev box)  → `skip`.
+ *
+ * `CI` counts as set for ANY non-empty value (`CI=false`, `CI=0` included), so there is no accidental
+ * opt-out; only an unset/empty `CI` is a dev box.
+ *
+ * @param {{anyInstalled: boolean, resolves: boolean, ci: string|undefined}} state
+ * @returns {{action: "draw"|"fail"|"skip", onCi: boolean, message?: string}}
+ */
+function preferredFontGuardDecision({ anyInstalled, resolves, ci }) {
+  const onCi = typeof ci === "string" && ci.length > 0;
+  if (anyInstalled && resolves) return { action: "draw", onCi };
+  const list = FIGURE_FONT_PREFERENCES.join(", ");
+  return {
+    action: onCi ? "fail" : "skip",
+    onCi,
+    message: onCi
+      ? `no preferred figure font is installed on this CI runner: ${list}`
+      : `no preferred figure font installed (skipping off CI): ${list}`,
+  };
+}
+
+/**
+ * Carry out a decision: `draw` returns false, `skip` calls `t.skip` and returns true, `fail` throws an
+ * assertion failure naming every preference. Split out so (i) can drive the real failure and skip paths
+ * with a stand-in `t`, without changing the box's fonts.
+ *
+ * @param {object} t the node:test context (`t.skip`)
+ * @param {{action: string, message?: string}} decision from preferredFontGuardDecision()
+ * @returns {boolean} true when the test must return early
+ */
+function applyPreferredFontDecision(t, decision) {
+  if (decision.action === "draw") return false;
+  if (decision.action === "fail") assert.fail(decision.message);
+  t.skip(decision.message);
+  return true;
+}
+
+/**
+ * Does this box have a preferred figure font to draw with?
+ *
+ * The tests that DRAW (a, c, d, g, h) can only run where the box has one of FIGURE_FONT_PREFERENCES
+ * installed: with none, `figureFontFamily()` throws NO_FIGURE_FONT by design (that is (e)'s contract),
+ * and asserting on the chosen family would be asserting on a font the machine does not have. On a DEV box
+ * (CI unset) they skip with one message; on CI a missing font is a FAILURE, never a skip, so the coverage
+ * cannot silently disappear (see preferredFontGuardDecision). What they assert when a font IS installed is
+ * unchanged.
+ *
+ * @param {object} t the node:test context (`t.skip`)
+ * @returns {boolean} true when the test was skipped and must return
+ */
+function skipWithoutPreferredFont(t) {
+  const installed = new Set(GlobalFonts.families.map((entry) => entry.family));
+  const anyInstalled = FIGURE_FONT_PREFERENCES.some((name) => installed.has(name));
+  let resolves = true;
+  try {
+    figureFontFamily();
+  } catch (error) {
+    if (error?.code === "NO_FIGURE_FONT") resolves = false;
+    else throw error;
+  }
+  return applyPreferredFontDecision(
+    t,
+    preferredFontGuardDecision({ anyInstalled, resolves, ci: process.env.CI }),
+  );
+}
+
 /** Is `code` an Error carrying the renderer's no-font refusal? */
 function isNoFontError(code, message) {
   return code === "NO_FIGURE_FONT" && /Liberation Sans/.test(message) && /DejaVu Sans/.test(message);
@@ -64,12 +138,13 @@ function isNoFontError(code, message) {
 
 /* ------------------------------------------------------------------------------------ the family */
 
-test("(a) figureFontFamily() is an INSTALLED family on the fixed preference list", () => {
+test("(a) figureFontFamily() is an INSTALLED family on the fixed preference list", (t) => {
   assert.deepEqual(
     [...FIGURE_FONT_PREFERENCES],
     ["Liberation Sans", "DejaVu Sans", "Noto Sans", "Arial", "Helvetica"],
     "the preference list is fixed, best Latin coverage first",
   );
+  if (skipWithoutPreferredFont(t)) return;
 
   const family = figureFontFamily();
   const installed = new Set(GlobalFonts.families.map((entry) => entry.family));
@@ -92,7 +167,8 @@ test("(b) the FIRST preference that is installed wins, and a CSS font string quo
   assert.equal(figureFontFamilyCss(), `"${family}"`, "and so is its quoted CSS form");
 });
 
-test("(c) every font the renderer builds names the chosen family (and Chart's default is it)", () => {
+test("(c) every font the renderer builds names the chosen family (and Chart's default is it)", (t) => {
+  if (skipWithoutPreferredFont(t)) return;
   const family = figureFontFamily();
   assert.equal(
     Chart.defaults.font.family,
@@ -142,6 +218,7 @@ function darkPixels(rgba) {
 }
 
 test("(d) the chosen family draws REAL glyphs: AAAA and BBBB leave different ink", (t) => {
+  if (skipWithoutPreferredFont(t)) return;
   const family = figureFontFamily();
   const css = `24px "${family}"`;
 
@@ -175,7 +252,8 @@ test("(d) the chosen family draws REAL glyphs: AAAA and BBBB leave different ink
   );
 });
 
-test("(g) a rendered chart's OWN text is glyphs: the label 'AAAA' and the label 'BBBB' make different PNGs", async () => {
+test("(g) a rendered chart's OWN text is glyphs: the label 'AAAA' and the label 'BBBB' make different PNGs", async (t) => {
+  if (skipWithoutPreferredFont(t)) return;
   // The end-to-end form of (d): chart.js turns the config's `font.family` into its own CSS font string and
   // draws the ticks and labels with it. With boxes those two charts are byte-for-byte the same picture.
   const render = (label) => renderChart({
@@ -499,4 +577,97 @@ test("(f) a republish --dry-run with a chart refuses when no figure font exists,
     POST_BODY,
     "the post was not touched",
   );
+});
+
+/* -------------------------------------------------- a new list re-applies Chart's default family */
+
+test("(h) setFigureFontFamilies() resets the cached Chart default, so the next render applies the new list's family", async (t) => {
+  if (skipWithoutPreferredFont(t)) return;
+  const before = figureFontFamily();
+  const other = FIGURE_FONT_PREFERENCES.find((name) => name !== before);
+  assert.ok(other, "the preference list names more than one family to choose between");
+
+  const render = () => renderChart({
+    config: { type: "bar", xCol: "district", yCol: "value" },
+    rows: [{ district: "Alpha", value: 3 }],
+  });
+
+  const restore = setFigureFontFamilies([other]);
+  try {
+    assert.equal(figureFontFamily(), other, `the override's own still-installed family wins: ${other}`);
+    const png = await render();
+    assert.equal(png.subarray(0, 8).toString("latin1"), "\x89PNG\r\n\x1a\n", "a real PNG is rendered");
+    assert.equal(
+      Chart.defaults.font.family,
+      other,
+      "Chart's default family is re-applied from the NEW list (the cached default was reset)",
+    );
+    const js = buildChartJsConfig(
+      { type: "bar", xCol: "district", yCol: "value" },
+      [{ district: "Alpha", value: 3 }],
+    );
+    assert.equal(js.options.plugins.legend.labels.font.family, other, "and so is every font the config names");
+  } finally {
+    restore();
+  }
+
+  // The restore puts the real list (and its choice) back, so the NEXT render re-applies that family.
+  await render();
+  assert.equal(Chart.defaults.font.family, before, "after the restore the box's own family is the default again");
+});
+
+/* ------------------------------------------ the guard itself: CI never skips, only a dev box may */
+
+test("(i) with no preferred font the guard FAILS on CI and only SKIPS when CI is unset", () => {
+  const noFont = { anyInstalled: false, resolves: false };
+
+  // CI SET (any non-empty value) and no font: the guard decides to FAIL, and its message names the list.
+  const onCi = preferredFontGuardDecision({ ...noFont, ci: "true" });
+  assert.equal(onCi.action, "fail", "a CI runner with no figure font must fail, never skip");
+  assert.equal(onCi.onCi, true, "CI is recognised as set");
+  assert.match(onCi.message, /^no preferred figure font is installed on this CI runner: /, onCi.message);
+  for (const name of FIGURE_FONT_PREFERENCES) {
+    assert.ok(onCi.message.includes(name), `the CI failure names the preference list (${name}): ${onCi.message}`);
+  }
+
+  // …and the ACTION really is a failure: driven with a stand-in context, the guard throws and never skips.
+  const skipsSeenOnCi = [];
+  assert.throws(
+    () => applyPreferredFontDecision({ skip: (reason) => skipsSeenOnCi.push(reason) }, onCi),
+    (error) => error?.code === "ERR_ASSERTION"
+      && /no preferred figure font is installed on this CI runner/.test(String(error?.message)),
+    "with CI set and no font the guard throws an assertion failure",
+  );
+  assert.deepEqual(skipsSeenOnCi, [], "and it never reports the test as skipped");
+
+  // `CI=false` / `CI=0` / a bare space are SET values by design: there is no opt-out that way.
+  for (const ci of ["false", "0", " "]) {
+    assert.equal(
+      preferredFontGuardDecision({ ...noFont, ci }).action,
+      "fail",
+      `CI=${JSON.stringify(ci)} still counts as set`,
+    );
+  }
+
+  // CI UNSET and the same absent font: a skip, which is what a dev box gets.
+  const devBox = preferredFontGuardDecision({ ...noFont, ci: undefined });
+  assert.equal(devBox.action, "skip", "with CI unset the guard skips");
+  assert.equal(devBox.onCi, false, "an unset CI is not CI");
+  assert.equal(preferredFontGuardDecision({ ...noFont, ci: "" }).action, "skip", "an empty CI is unset too");
+
+  const skipsSeen = [];
+  assert.equal(
+    applyPreferredFontDecision({ skip: (reason) => skipsSeen.push(reason) }, devBox),
+    true,
+    "the skip branch tells the test to return early",
+  );
+  assert.equal(skipsSeen.length, 1, "with exactly one skip message");
+  assert.match(skipsSeen[0], /no preferred figure font/, `naming the reason: ${skipsSeen[0]}`);
+  for (const name of FIGURE_FONT_PREFERENCES) {
+    assert.ok(skipsSeen[0].includes(name), `and the preference list (${name}): ${skipsSeen[0]}`);
+  }
+
+  // A font that IS there draws, whatever CI says — the guard only refuses when the box cannot draw.
+  assert.equal(preferredFontGuardDecision({ anyInstalled: true, resolves: true, ci: "true" }).action, "draw");
+  assert.equal(preferredFontGuardDecision({ anyInstalled: true, resolves: true, ci: undefined }).action, "draw");
 });
