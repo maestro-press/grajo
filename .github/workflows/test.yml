@@ -234,6 +234,18 @@ jobs:
             echo "no base commit: append-only check skipped"
             node scripts/build-skill-history.mjs --check
           fi
+      # A bundle whose shipped files change must bump manifest.json "version",
+      # or installed copies are never refreshed. Exempt paths are listed in the script.
+      - name: Bundle version bump check
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -n "$BASE_SHA" ] && [ "$BASE_SHA" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            node scripts/check-bundle-version-bump.mjs --base "$BASE_SHA"
+          else
+            echo "no base commit: bundle version bump check skipped"
+          fi
       # Vendored upstream payloads (bundles/<id>/payload/) must match the
       # payload_sha256 their vendor script stamped. Manifests without that
       # field are skipped by design — that is the pre-vendor draft state.
