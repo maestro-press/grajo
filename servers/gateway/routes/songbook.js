@@ -96,17 +96,24 @@ export default function songbookRouter() {
         return res.status(404).send("Setlist not found");
       }
 
-      // Only show public setlists (or all for now since no auth on songbook)
+      // Only a setlist that says, exactly, that it is public is served. A
+      // `songbook_setlists` row is bot-writable (crow.db is bound read-write
+      // into every contained bot), so `private` is not the only value that must
+      // be refused: an unknown or missing value fails closed too.
       const s = setlist.rows[0];
-      if (s.visibility === "private") {
+      if (s.visibility !== "public") {
         return res.status(404).send("Setlist not found");
       }
 
+      // The same rule for the songs it lists: a setlist is public, so it may
+      // show only posts that are published AND public. Without the visibility
+      // clause a setlist naming a private or unlisted song would publish that
+      // song's title, slug and key on the Funnel-public songbook.
       const items = await db.execute({
         sql: `SELECT si.*, bp.title, bp.slug, bp.content, bp.author
               FROM songbook_setlist_items si
               JOIN blog_posts bp ON bp.id = si.post_id
-              WHERE si.setlist_id = ? AND bp.status = 'published'
+              WHERE si.setlist_id = ? AND bp.status = 'published' AND bp.visibility = 'public'
               ORDER BY si.position`,
         args: [setlistId],
       });

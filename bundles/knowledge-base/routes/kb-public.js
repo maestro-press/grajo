@@ -88,6 +88,23 @@ function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+/**
+ * A language tag, and nothing else. `kb_collections.languages` is bot-writable
+ * text that is printed as the page's `lang`, as `hreflang` and as a label, and
+ * it also decides which `lang` query values are accepted — so it is parsed into
+ * an allowlist here rather than used as text. Anything that is not shaped like a
+ * language tag is dropped, and a collection with no usable tag falls back to
+ * "en".
+ */
+const LANGUAGE_TAG_RE = /^[a-z]{2,3}(-[a-z0-9]{2,8})*$/i;
+function languageCodes(value) {
+  const list = String(value || "")
+    .split(",")
+    .map((l) => l.trim())
+    .filter((l) => LANGUAGE_TAG_RE.test(l));
+  return list.length > 0 ? list : ["en"];
+}
+
 function formatDate(dateStr, lang = "en") {
   if (!dateStr) return "";
   try {
@@ -122,7 +139,7 @@ function kbPageShell({ title, lang, content, collection, breadcrumbs }) {
     : escapeHtml(title);
 
   return `<!DOCTYPE html>
-<html lang="${lang || "en"}">
+<html lang="${escapeHtml(lang || "en")}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
@@ -413,7 +430,9 @@ function breadcrumb(items) {
     if (i === items.length - 1) {
       return `<span aria-current="page">${escapeHtml(item.label)}</span>`;
     }
-    return `<a href="${item.href}">${escapeHtml(item.label)}</a>`;
+    // The href is built from a collection's slug and category slug (both
+    // bot-writable columns), so it is escaped like any other attribute value.
+    return `<a href="${escapeHtml(item.href)}">${escapeHtml(item.label)}</a>`;
   }).join(" / ");
 }
 
@@ -533,7 +552,7 @@ export default function kbPublicRouter() {
       }
 
       const cards = collections.rows.map(c => {
-        const langs = (c.languages || "en").split(",").map(l => `<span class="tag">${l.toUpperCase()}</span>`).join(" ");
+        const langs = languageCodes(c.languages).map(l => `<span class="tag">${escapeHtml(l.toUpperCase())}</span>`).join(" ");
         return `
           <article class="card">
             <h2><a href="/kb/${escapeHtml(c.slug)}">${escapeHtml(c.name)}</a></h2>
@@ -559,7 +578,7 @@ export default function kbPublicRouter() {
       const col = await getCollection(db, req.params.collection, req);
       if (!col) return res.status(404).send(kbPageShell({ title: "Not Found", lang: "en", content: "<p>Collection not found.</p>" }));
 
-      const availableLangs = (col.languages || "en").split(",");
+      const availableLangs = languageCodes(col.languages);
       const lang = detectLanguage(req, availableLangs);
 
       // Get categories with localized names
@@ -654,7 +673,7 @@ export default function kbPublicRouter() {
       if (!col) return res.status(404).send(kbPageShell({ title: "Not Found", lang: "en", content: "<p>Collection not found.</p>" }));
 
       const query = (req.query.q || "").trim();
-      const availableLangs = (col.languages || "en").split(",");
+      const availableLangs = languageCodes(col.languages);
       const lang = detectLanguage(req, availableLangs);
 
       let resultsHtml = "";
@@ -678,7 +697,7 @@ export default function kbPublicRouter() {
             const cards = results.rows.map(a => `
               <article class="card">
                 <h3><a href="/kb/${escapeHtml(col.slug)}/${escapeHtml(a.slug)}">${escapeHtml(a.title)}</a></h3>
-                <div class="meta">${a.language.toUpperCase()} · ${formatDate(a.published_at, lang)}</div>
+                <div class="meta">${escapeHtml(String(a.language || "").toUpperCase())} · ${formatDate(a.published_at, lang)}</div>
                 ${a.excerpt ? `<p class="excerpt">${escapeHtml(a.excerpt)}</p>` : ""}
               </article>`).join("\n");
             resultsHtml = `<p style="color:var(--crow-text-muted);margin-bottom:1rem">${results.rows.length} result${results.rows.length !== 1 ? "s" : ""}</p>
@@ -720,7 +739,7 @@ export default function kbPublicRouter() {
       const col = await getCollection(db, req.params.collection, req);
       if (!col) return res.status(404).send(kbPageShell({ title: "Not Found", lang: "en", content: "<p>Collection not found.</p>" }));
 
-      const availableLangs = (col.languages || "en").split(",");
+      const availableLangs = languageCodes(col.languages);
       const lang = detectLanguage(req, availableLangs);
 
       const category = await db.execute({
@@ -800,7 +819,7 @@ export default function kbPublicRouter() {
       const col = await getCollection(db, req.params.collection, req);
       if (!col) return res.status(404).send(kbPageShell({ title: "Not Found", lang: "en", content: "<p>Collection not found.</p>" }));
 
-      const availableLangs = (col.languages || "en").split(",");
+      const availableLangs = languageCodes(col.languages);
       const requestedLang = req.params.lang || detectLanguage(req, availableLangs);
 
       // Find the article
@@ -855,7 +874,7 @@ export default function kbPublicRouter() {
 
       // Language toggles
       const langLinks = translations.rows.map(t =>
-        languageToggle(a.language, t.language, `/kb/${col.slug}/${t.slug}/${t.language}`)
+        languageToggle(a.language, t.language, `/kb/${escapeHtml(col.slug)}/${escapeHtml(t.slug)}/${escapeHtml(t.language)}`)
       ).join(" ");
 
       // Tags

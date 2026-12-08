@@ -51,6 +51,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCHEMA_GENERATION } from "../../servers/shared/schema-version.js";
 import { isBotContextKey } from "../../servers/shared/sync-door-policy.js";
 import { maybeInstallHostOutboxSeal, setOutboxHighWaterSealed } from "../../servers/shared/sync-outbox-seam.js";
+import { safeBlogCss } from "../../servers/gateway/routes/blog-css.js";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -948,6 +949,15 @@ function importSettings(src, tgt, ctx) {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`);
     const insert = tgt.prepare(`INSERT OR IGNORE INTO dashboard_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))`);
     for (const r of src.prepare("SELECT key, value FROM dashboard_settings ORDER BY key").all()) {
+      // The blog's custom CSS is printed inside a <style> element on the public
+      // blog, so a value the blog would refuse to render is not carried over
+      // from the source database either: it is reported as skipped, never
+      // written. (The value itself is never echoed.)
+      if (r.key === "blog_custom_css" && safeBlogCss(r.value) === "" && r.value) {
+        out.skipped_keys.push(r.key);
+        ctx.skippedSettings.push({ ...r, value: "[refused: not renderable as blog custom CSS]" });
+        continue;
+      }
       const cur = get.get(r.key);
       if (SETTINGS_UPSERT.test(r.key)) {
         if (cur && cur.value === r.value) { out.kept_crow.push(r.key); continue; }

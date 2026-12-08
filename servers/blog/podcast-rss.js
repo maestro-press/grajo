@@ -7,6 +7,7 @@
 
 import https from "https";
 import http from "http";
+import { safePublicUrl, safePublicEmail } from "./public-setting-values.js";
 
 /**
  * Escape XML special characters.
@@ -145,12 +146,22 @@ export async function generatePodcastFeed(posts, settings) {
     language = "en",
   } = settings;
 
+  // The show artwork and the owner address are SETTINGS, so they are printed
+  // only when they are an http(s) URL and a plain address: a `javascript:` or
+  // `data:` value prints no element at all (`blog-public.js` judges them too,
+  // so a caller that passes raw settings cannot get one past this).
+  const showImageUrl = safePublicUrl(coverImageUrl);
+  const showOwnerEmail = safePublicEmail(ownerEmail);
+
   const blogUrl = `${siteUrl}/blog`;
   const feedUrl = `${siteUrl}/blog/podcast.xml`;
 
-  // Fetch content lengths for all audio URLs in parallel
+  // Fetch content lengths for all audio URLs in parallel. The enclosure is the
+  // post's own `**Audio:**` line (bot-written content), so only an `http:` or
+  // `https:` URL is printed or probed: a feed is read off this origin, where a
+  // relative path is not a target either, so this site's paths print nothing.
   const metas = posts.map((post) => parsePodcastMeta(post.content));
-  const audioUrls = metas.map((m) => m.audioUrl);
+  const audioUrls = metas.map((m) => safePublicUrl(m.audioUrl));
   const contentLengths = await Promise.all(audioUrls.map(fetchContentLength));
 
   const items = posts.map((post, i) => {
@@ -167,10 +178,10 @@ export async function generatePodcastFeed(posts, settings) {
       .join("\n");
 
     let enclosure = "";
-    if (meta.audioUrl) {
-      const mime = audioMimeType(meta.audioUrl);
+    if (audioUrls[i]) {
+      const mime = audioMimeType(audioUrls[i]);
       const fileSize = contentLengths[i] || 0;
-      enclosure = `      <enclosure url="${escapeXml(meta.audioUrl)}" type="${mime}" length="${fileSize}"/>`;
+      enclosure = `      <enclosure url="${escapeXml(audioUrls[i])}" type="${mime}" length="${fileSize}"/>`;
     }
 
     let itunesEpisode = "";
@@ -222,15 +233,15 @@ ${categories}
   }).join("\n");
 
   let channelImage = "";
-  if (coverImageUrl) {
-    channelImage = `    <itunes:image href="${escapeXml(coverImageUrl)}"/>`;
+  if (showImageUrl) {
+    channelImage = `    <itunes:image href="${escapeXml(showImageUrl)}"/>`;
   }
 
   let ownerBlock = "";
-  if (ownerEmail || author) {
+  if (showOwnerEmail || author) {
     ownerBlock = `    <itunes:owner>
       <itunes:name>${escapeXml(author)}</itunes:name>
-      <itunes:email>${escapeXml(ownerEmail)}</itunes:email>
+      <itunes:email>${escapeXml(showOwnerEmail)}</itunes:email>
     </itunes:owner>`;
   }
 

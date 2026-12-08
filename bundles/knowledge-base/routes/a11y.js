@@ -106,13 +106,21 @@ export function linkPhoneNumbers(html) {
 
 /**
  * Generate a language toggle link with proper hreflang and aria-label.
+ *
+ * `targetLang` and `targetUrl` both come from kb_collections/kb_articles rows,
+ * which are bot-writable, and they are printed into an attribute and the link
+ * text — so each is escaped here, at the one place they are printed. The label
+ * text itself is Crow's own, chosen by `currentLang`.
  */
 export function languageToggle(currentLang, targetLang, targetUrl, langNames) {
   const names = langNames || { en: "English", es: "Espa\u00f1ol" };
-  const targetName = names[targetLang] || targetLang.toUpperCase();
+  const tag = String(targetLang == null ? "" : targetLang);
   const label = currentLang === "en"
-    ? `Cambiar a ${targetName}`
-    : `Switch to ${targetName}`;
+    ? `Cambiar a ${tag}`
+    : `Switch to ${tag}`;
+  const targetName = names[targetLang] ? String(names[targetLang]) : tag.toUpperCase();
+  const e = (s) => String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
-  return `<a href="${targetUrl}" hreflang="${targetLang}" aria-label="${label}" class="lang-toggle">${targetName}</a>`;
+  return `<a href="${e(targetUrl)}" hreflang="${e(tag)}" aria-label="${e(label)}" class="lang-toggle">${e(targetName)}</a>`;
 }

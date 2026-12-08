@@ -16,6 +16,7 @@ import { createNotification } from "../shared/notifications.js";
 import { parseChordPro, transposeAst, renderChordProHtml, extractChords, isChordPro, parseSongMeta } from "./chordpro.js";
 import { getChordDiagram } from "./chord-diagrams.js";
 import { actorFromEnv } from "../research/actor.js";
+import { blogCssRefusal } from "../gateway/routes/blog-css.js";
 import { guardBlogServer } from "./bot-owner-only.js";
 import { editBlogPost, uniqueSlug, createBlogPost } from "./post-edit.js";
 
@@ -481,6 +482,17 @@ export function createBlogServer(dbPath, options = {}) {
       css: z.string().max(10000).describe("Custom CSS to apply as overrides"),
     },
     async ({ css }) => {
+      // The value is printed inside a <style> element on the public blog, so a
+      // value the blog would refuse to render is refused here too — nothing is
+      // written, and the refusal says what it objected to without repeating the
+      // value back.
+      const refusal = blogCssRefusal(css);
+      if (refusal) {
+        return {
+          content: [{ type: "text", text: `Custom CSS not saved (${refusal}): the public blog would refuse to render it. Nothing was written.` }],
+          isError: true,
+        };
+      }
       await db.execute({
         sql: "INSERT INTO dashboard_settings (key, value, updated_at) VALUES ('blog_custom_css', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = datetime('now')",
         args: [css, css],

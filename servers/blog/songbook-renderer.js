@@ -13,6 +13,7 @@
 import { parseChordPro, transposeAst, renderChordProHtml, extractChords, parseSongMeta } from "./chordpro.js";
 import { getChordDiagram } from "./chord-diagrams.js";
 import { parsePodcastMeta } from "./podcast-rss.js";
+import { safePublicUrlOrPath } from "./public-setting-values.js";
 import { LEGACY_FONT_IMPORT as FONT_IMPORT, legacyDesignTokensCss as designTokensCss } from "../gateway/dashboard/shared/design-tokens-legacy.js";
 
 const KEYS = ["C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"];
@@ -268,12 +269,17 @@ export function renderSongPage(post, options = {}) {
   const albumArtInitials = artist ? artist.split(/\s+/).map((w) => w[0]).join("").slice(0, 3).toUpperCase() : "♪";
   const tags = (post.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
 
-  // Audio URL
-  let audioUrl = null;
+  // Audio URL. The `**Audio:**` line is post CONTENT, which a contained bot can
+  // write, and the value is printed twice (an `<audio src>` and a download
+  // link), so it is judged before either: an `http:`/`https:` URL or a path on
+  // this site is printed, and anything else (`javascript:`, `data:`, `//host`)
+  // prints no player and no link at all.
+  let audioUrl = "";
   if (podcastMeta.audioUrl) {
-    audioUrl = podcastMeta.audioUrl.startsWith("storage:")
+    const raw = podcastMeta.audioUrl.startsWith("storage:")
       ? `/blog/media/${podcastMeta.audioUrl.replace("storage:", "")}`
       : podcastMeta.audioUrl;
+    audioUrl = safePublicUrlOrPath(raw);
   }
 
   // SunVox backing track (interactive player). Only storage-backed keys are

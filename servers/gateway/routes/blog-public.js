@@ -23,6 +23,8 @@ import { setMediaResponseHeaders } from "../../blog/media-policy.js";
 import { loadCollectionsConfig } from "../blog/collections-config.js";
 import { sanitizeLimitedHtml } from "../../blog/limited-html.js";
 import { t, SUPPORTED_LANGS } from "../dashboard/shared/i18n.js";
+import { safeBlogCss } from "./blog-css.js";
+import { safePublicUrl, safePublicEmail } from "../../blog/public-setting-values.js";
 
 // Slugs under /blog/* that other routers (or earlier routes in this
 // router) handle. Guards /blog/:slug from swallowing them if the mount
@@ -75,11 +77,19 @@ export async function getBlogSettings(db) {
     tagline: s.tagline || "",
     author: s.author || "",
     theme: s.theme || "dark",
-    customCss: s.custom_css || "",
+    // Judged here as well as at the print site (designCss): a caller that
+    // renders a page shell must never be handed a value that could close the
+    // <style> element. A refused value renders as no custom CSS at all.
+    customCss: safeBlogCss(s.custom_css || ""),
     podcastCategory: s.podcast_category || "Society & Culture",
     podcastType: s.podcast_type || "episodic",
-    podcastOwnerEmail: s.podcast_owner_email || "",
-    podcastCoverUrl: s.podcast_cover_url || "",
+    // Judged here as well as at the print site (podcast-rss.js), like
+    // customCss above: the two podcast values that end up as a URL and an
+    // address in the public feed are printed only when they really are one.
+    // Anything else (`javascript:`, `data:`, a scheme-relative target, a
+    // non-address) is omitted, never repaired.
+    podcastOwnerEmail: safePublicEmail(s.podcast_owner_email),
+    podcastCoverUrl: safePublicUrl(s.podcast_cover_url),
     podcastLanguage: s.podcast_language || "en",
     songbookOnIndex: s.songbook_on_index !== "false",
     hasSongbookPosts,
@@ -450,7 +460,7 @@ function designCss(settings) {
     to { opacity: 1; transform: translateY(0); }
   }
 
-  ${settings.customCss}
+  ${safeBlogCss(settings.customCss)}
 </style>`;
 }
 
@@ -1113,7 +1123,9 @@ export default function blogPublicRouter({ storage = {} } = {}) {
         ? `<figure style="margin:-0.5rem 0 2rem"><img src="/blog/media/${encodeURIComponent(post.cover_image_key)}" alt="${escapeHtml(post.title)}" style="width:100%;border-radius:12px;max-height:400px;object-fit:cover"></figure>`
         : "";
 
-      const siteUrl = getSiteUrl(req);
+      // The origin is derived from the request's forwarded host, so it is
+      // client-shaped text: escaped like every other value in an attribute.
+      const siteUrl = escapeHtml(getSiteUrl(req));
       const ogImage = post.cover_image_key
         ? `\n  <meta property="og:image" content="${siteUrl}/blog/media/${encodeURIComponent(post.cover_image_key)}">`
         : "";
