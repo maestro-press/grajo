@@ -5,9 +5,10 @@
 // delivers a round to a (stub) Perch engine.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import { startHeadlessChrome } from "./fixtures/headless-chrome.mjs";
 import { createDbClient } from "../servers/db.js";
@@ -22,6 +23,8 @@ import * as store from "../bundles/artifacts/server/store.js";
 import artifactsRouter from "../bundles/artifacts/panel/routes.js";
 import panel from "../bundles/artifacts/panel/artifacts.js";
 import { csrfTokenFor } from "./helpers/csrf-token.mjs";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // The server-bound token for the harness's owner session (`crow_session=good`).
 const CSRF = csrfTokenFor("good");
@@ -91,6 +94,16 @@ async function waitFor(fn, ms = 10000) { const end = Date.now() + ms; while (Dat
 // flight, so every wait here requires a literal true.
 const yes = (t, expr, ms) => waitFor(async () => (await t.evalIn(expr)) === true, ms);
 const click = async (t, x, y) => { for (const type of ["mousePressed", "mouseReleased"]) await t.send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 }); };
+
+// The standalone viewer page loads /csrf-client.js (bundles/artifacts/panel/viewer-page.js); the harness must serve
+// the real file, or the page runs without its CSRF client and nothing here notices.
+test("the harness serves /csrf-client.js (200, the real file)", async (ctx) => {
+  if (!s.port) return ctx.skip("the harness did not start");
+  const res = await fetch(`http://127.0.0.1:${s.port}/csrf-client.js`);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("content-type") || "", /javascript/);
+  assert.equal(await res.text(), readFileSync(join(ROOT, "servers/gateway/public/csrf-client.js"), "utf8"));
+});
 
 test("document: the frame loads from the artifact host, a section comment is added from the rail, Send feedback delivers a round", async (ctx) => {
   if (!chrome) return ctx.skip("no headless Chrome");
