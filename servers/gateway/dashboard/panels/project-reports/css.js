@@ -84,6 +84,35 @@ export function projectReportsCss() {
   }
   /* The settings form stacks its six fields at every width (the schedule form's one row is for two). */
   body.shell .rp-form[data-rp-settings] { flex-direction: column; }
+  /* The schedule picker stacks too: a repeat menu, the days, the day of the month, the time and the zone
+     are one column of labelled fields at every width (the phone-first rule). */
+  body.shell .rp-form[data-rp-schedule] { flex-direction: column; align-items: stretch; }
+  body.shell .rp-form[data-rp-schedule] .rp-field { flex: none; }
+  body.shell .rp-days { border: 0; margin: 0; padding: 0; }
+  body.shell .rp-days legend { padding: 0; }
+  body.shell .rp-day { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-right: 12px; }
+  body.shell .rp-advanced > summary { list-style: none; cursor: pointer; width: fit-content; }
+  body.shell .rp-advanced > summary::-webkit-details-marker { display: none; }
+  body.shell .rp-advanced[open] > summary { margin-bottom: 10px; }
+  body.shell .rp-advanced > .rp-field + .rp-field { margin-top: 10px; }
+  /* A row the picker does not need is hidden; the .rp-field display rule above would otherwise win. */
+  body.shell .rp [hidden] { display: none !important; }
+  /* What a preview says (an empty one may go live, a failed one says why): a bordered note, never colour
+     alone — the words carry it. */
+  body.shell .rp-note {
+    display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 12px 14px;
+    border: 1px solid var(--crow-border); border-radius: var(--crow-radius-card, 12px);
+    background: var(--crow-bg-surface); color: var(--crow-text-primary); font-size: 0.9rem;
+  }
+  body.shell .rp-note--error { border-color: var(--crow-error); }
+  body.shell .rp-note .rp-line { margin: 0; overflow-wrap: anywhere; }
+  body.shell .rp-next-runs { flex-direction: column; }
+  body.shell .rp-next-run { font-size: 0.85rem; color: var(--crow-text-secondary); overflow-wrap: anywhere; }
+  body.shell .rp-btn--danger { border-color: var(--crow-error); color: var(--crow-error); }
+  body.shell .rp-btn--danger:hover { border-color: var(--crow-error); color: var(--crow-error); }
+  /* A state word where a button would be (a live report says "Pause it first"): not pressable. */
+  body.shell .rp-btn--idle { opacity: 0.75; cursor: default; }
+  body.shell .rp-need-schedule { font-weight: 600; text-decoration: underline; }
   body.shell .rp-setting { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
   body.shell .rp-setting-label { color: var(--crow-text-secondary); }
   body.shell .rp-setting-value { font-weight: 600; overflow-wrap: anywhere; }

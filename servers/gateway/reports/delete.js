@@ -60,7 +60,8 @@
  *   - everything else is handed to `revokeCredential` unchanged (`loadSeed`, `now`). `now` is also the
  *     end time the cancelled runs are marked with; absent, this instance's clock is used.
  *
- * Every refusal is an Error with a `code`: `owner_only`, `not_found`, `bad_input`, `report_busy`,
+ * Every refusal is an Error with a `code`: `owner_only`, `not_found`, `bad_input`, `report_live`,
+ * `report_busy`,
  * `keychain_disconnect_failed`. The answer is `{ok, artifactId}`, plus `keychainSkipped` (one
  * `{connectionUuid, code}` per connection this module refused to remove) when there is one.
  */
@@ -75,6 +76,9 @@ import { REPORT_CREDENTIAL_ENV_KEY, listCredentials, revokeCredential } from "./
 
 const fail = approvalInternals.fail;
 const text = approvalInternals.text;
+
+/** The refusal a live report answers: the owner pauses it first, so nothing live is torn down. */
+export const REPORT_LIVE = "report_live";
 
 /** The refusal a report with a run in hand answers. */
 export const REPORT_BUSY = "report_busy";
@@ -312,12 +316,17 @@ async function reportScheduleIds(db, report) {
  * @param {{reportId: string, actor: {kind: "owner"}}} input
  * @returns {Promise<{ok: true, artifactId: string|null,
  *   keychainSkipped?: {connectionUuid: string, code: string}[]}>}
- * @throws {Error} `owner_only`, `bad_input`, `not_found`, `report_busy`, `keychain_disconnect_failed`
+ * @throws {Error} `owner_only`, `bad_input`, `not_found`, `report_live`, `report_busy`,
+ *   `keychain_disconnect_failed`
  */
 export async function deleteReport(db, deps, { reportId, actor } = {}) {
   approvalInternals.requireOwner(actor);
   const d = resolveDeps(deps);
   const report = await approvalInternals.requireReport(db, reportId);
+
+  // A live report is paused before it can be removed (the page says "Pause it first"): refused here
+  // before a single row, run or file is touched, so the API keeps the promise the page makes.
+  if (text(report.status) === "live") throw fail(REPORT_LIVE);
 
   // Confined first: a path this instance must not remove refuses before a single row is touched.
   const area = areaOf(d, report.id);

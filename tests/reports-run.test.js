@@ -467,6 +467,8 @@ test("a run whose report row is gone is not claimed, and nothing runs or goes ou
 test("a run queued before its report was deleted does nothing when it executes", async () => {
   const { db, report, deps } = await liveReport();
   const runId = await queueRun(db, report.id);
+  // A live report is paused before it can be deleted (deleteReport refuses `report_live`).
+  await pauseReport(db, deps, { reportId: report.id, actor: OWNER });
   await deleteReport(db, { now: () => T0, loadSeed: () => ({ seed: SEED }) }, {
     reportId: report.id, actor: OWNER,
   });

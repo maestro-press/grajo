@@ -189,6 +189,7 @@ const STATUS_BY_CODE = Object.freeze({
   dashboard_has_schedule: 409,
   dashboard_has_recipients: 409,
   keychain_key_missing: 409,
+  report_live: 409,
   report_busy: 409,
   keychain_disconnect_failed: 409,
 });

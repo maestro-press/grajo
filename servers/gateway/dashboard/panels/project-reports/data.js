@@ -38,6 +38,8 @@
 import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
 import { getSecretValues } from "../../../../shared/secret-values.js";
 import { redactSecrets } from "../../../../shared/redact-secrets.js";
+import { cronNext, zoneFor } from "../../../../shared/schedule-core.js";
+import { instanceZone } from "../../../../shared/schedule-store.js";
 import { isLive, listRecipients, DEFAULT_COMMENT_WINDOW_RUNS } from "../../../reports/approvals.js";
 import { buildApprovalsDeps } from "../../../reports/approvals-deps.js";
 import { buildReportCardView } from "../../../reports/card-view.js";
@@ -144,12 +146,16 @@ async function scheduleRow(db, report) {
 }
 
 /**
- * The report's schedule as a page reads it: the cron and the zone, and the next run's text when the row is
- * on, the report is approved to run (`running`: live AND its seal verifies) and that window is still ahead
- * of the clock this page reads against. An off row, a report whose approval does not verify, or one whose
- * stored window has already passed, has no next run to name.
+ * The report's schedule as a page reads it: the cron and the zone, the next run's text when the row is on,
+ * the report is approved to run (`running`: live AND its seal verifies) and that window is still ahead
+ * of the clock this page reads against, and the next THREE runs the cron itself stands for.
+ *
+ * An off row, a report whose approval does not verify, or one whose stored window has already passed, has
+ * no next run to name. The three runs are read from the CRON and not from the row's window, so a paused
+ * report still says when it would run, and they are the same walk `nextRuns` in schedule-catalog.js makes
+ * (cronNext over the row's own zone).
  */
-function scheduleView(row, { lang, now, running = false }) {
+function scheduleView(row, { lang, now, running = false, zone = null }) {
   if (!row) return null;
   const cron = text(row.cron_expression);
   const tz = text(row.tz) || null;
@@ -159,7 +165,31 @@ function scheduleView(row, { lang, now, running = false }) {
   const nextRunText = running && enabled && nextRunAt !== null && nextRunAt > now
     ? whenText(nextRunAt, lang, tz)
     : null;
-  return { cron, tz, enabled, nextRunAt, nextRunText };
+  return { cron, tz, enabled, nextRunAt, nextRunText, nextRuns: nextRunsOf(cron, tz, zone, lang, now) };
+}
+
+/** The next `count` occurrences of `cron` in its own zone (the instance zone when the row has none). */
+function nextRunsOf(cron, tz, zone, lang, now, count = 3) {
+  if (!cron) return [];
+  const at = zoneFor(tz, zone);
+  const out = [];
+  let from = now;
+  for (let i = 0; i < count; i++) {
+    const next = cronNext(cron, at, from);
+    if (next === null) break;
+    out.push({ at: next, iso: new Date(next).toISOString(), text: whenText(next, lang, at) });
+    from = next;
+  }
+  return out;
+}
+
+/** The instance's own zone (what a schedule with no zone of its own runs in), or null when unreadable. */
+async function instanceZoneOf(db) {
+  try {
+    return await instanceZone(db);
+  } catch {
+    return null;
+  }
 }
 
 /* ----------------------------------------------------------------------- versions */
@@ -291,16 +321,41 @@ async function historyOf(db, { project, report, viewer, lang, tz }) {
 }
 
 /**
- * A usable preview for go-live: the newest run with trigger "preview", status "ok" and the report's
- * CURRENT head revision. A preview of an older revision approves nothing, so it is not one.
+ * A usable preview for go-live: the newest run with trigger "preview", status "ok" OR "empty", and the
+ * report's CURRENT head revision. A preview of an older revision approves nothing, so it is not one.
+ *
+ * `empty` is USABLE on purpose: it is exactly what `approveGoLive` accepts (a run with nothing new to
+ * send), so the page and the go-live path agree on what a preview is. A failed preview is not usable and
+ * says why instead (`previewFailureOf`).
  */
 function previewOf(runs, report) {
   const head = Number(report.recipe_rev);
   for (const run of runs) {
     if (text(run.trigger) !== "preview") continue;
-    if (text(run.status) !== "ok") continue;
+    const status = text(run.status);
+    if (status !== "ok" && status !== "empty") continue;
     if (Number(run.recipeRev) !== head) continue;
-    return run.id;
+    return { runId: run.id, status };
+  }
+  return null;
+}
+
+/**
+ * The newest preview of the head revision that FAILED, as the page words it: a fixed reason code (the run
+ * could not run at all, or a source could not be read) and the run's own redacted line.
+ *
+ * The code is derived from the run's block log, never from the error text: a source error is the one thing
+ * the log records structurally (`sourceErrors`), and everything else is the run itself not finishing. The
+ * text is redacted here exactly as a history row's is, because it names the owner's sources.
+ */
+function previewFailureOf(runs, report, secrets) {
+  const head = Number(report.recipe_rev);
+  for (const run of runs) {
+    if (text(run.trigger) !== "preview") continue;
+    if (Number(run.recipeRev) !== head) continue;
+    if (text(run.status) !== "failed") continue;
+    const errors = Array.isArray(run.blockLog && run.blockLog.sourceErrors) ? run.blockLog.sourceErrors : [];
+    return { code: errors.length ? "sources" : "run_failed", text: errorLine(run, secrets) };
   }
   return null;
 }
@@ -445,12 +500,13 @@ export async function loadReportsList(db, { project, viewer = "member", lang = "
   const owner = viewer === "owner";
   const clock = Number.isFinite(now) ? Number(now) : Date.now();
   const deps = buildApprovalsDeps();
+  const instanceTz = await instanceZoneOf(db);
   const rows = await listReports(db, { projectId: project.id });
   const reports = [];
   for (const report of rows) {
     const live = await isLive(db, deps, report);
     const schedule = scheduleView(await scheduleRow(db, report), {
-      lang, now: clock, running: text(report.status) === "live" && live,
+      lang, now: clock, running: text(report.status) === "live" && live, zone: instanceTz,
     });
     const runs = await listRuns(db, report.id, { limit: 1 });
     const latest = runs[0] ?? null;
@@ -533,8 +589,9 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
 
   const deps = buildApprovalsDeps();
   const live = await isLive(db, deps, report);
+  const instanceTz = await instanceZoneOf(db);
   const schedule = scheduleView(await scheduleRow(db, report), {
-    lang, now: clock, running: text(report.status) === "live" && live,
+    lang, now: clock, running: text(report.status) === "live" && live, zone: instanceTz,
   });
   const tz = schedule ? schedule.tz : null;
 
@@ -555,8 +612,11 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
   }
 
   const runs = await historyOf(db, { project, report, viewer, lang, tz });
-  // A usable preview for go-live: the newest preview run of the revision the report is at now.
-  const previewRunId = previewOf(await listRuns(db, report.id, { limit: HISTORY_LIMIT }), report);
+  // The preview the page's go-live would use, and — when the newest one of the head revision did not
+  // finish — why. One read feeds both, and the go-live path takes exactly what previewOf accepts.
+  const runRows = await listRuns(db, report.id, { limit: HISTORY_LIMIT });
+  const usablePreview = previewOf(runRows, report);
+  const previewFailure = previewFailureOf(runRows, report, secretValues());
   // What a saved change is waiting for (the report card's own view). An OWNER read only: a reader's page
   // carries no card, no source and no settings at all.
   const pending = pendingOf(await cardOf(db, deps, report));
@@ -568,7 +628,12 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
     live,
     pauseReason: text(report.pause_reason) || null,
     nextRunText: schedule ? schedule.nextRunText : null,
-    schedule: schedule ? { cron: schedule.cron, tz: schedule.tz, nextRunText: schedule.nextRunText } : null,
+    schedule: schedule
+      ? { cron: schedule.cron, tz: schedule.tz, nextRunText: schedule.nextRunText, nextRuns: schedule.nextRuns }
+      : null,
+    // The zone a schedule with none of its own runs in: the picker's default, and the city name the
+    // page shows before the owner changes it.
+    instanceZone: instanceTz || null,
     deliveryMode: text(report.delivery_mode),
     commentTierDefault: text(report.comment_tier_default),
     commentVisibility: text(report.comment_visibility),
@@ -586,7 +651,8 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
     steps: await stepsOf(db, report, deps),
     hosts: await hostsOf(db, report, deps),
     runs,
-    preview: previewRunId ? { runId: previewRunId } : null,
+    preview: usablePreview ? { runId: usablePreview.runId, status: usablePreview.status } : null,
+    previewFailure,
     // `null` when nothing waits: the page then draws no pending section and no extra go-live.
     pending,
   };
