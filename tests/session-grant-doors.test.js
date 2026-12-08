@@ -209,7 +209,7 @@ test("the memory door: a grant stores into its home project and reads ONLY that 
     ]) {
       const r = await call(client, name, args);
       assert.ok(r.err, `${name} is refused for a grant`);
-      assert.match(r.err, /operator only/, `${name} says why`);
+      assert.match(r.err, /for the owner only/, `${name} says why`);
     }
   } finally { await client.close(); }
 });
@@ -244,7 +244,7 @@ test("the projects door: home only, another project refused, owner-only tools re
     ]) {
       const r = await call(client, name, args);
       assert.ok(r.err, `${name} is refused for a grant`);
-      assert.match(r.err, /operator only/, `${name} says why`);
+      assert.match(r.err, /for the owner only/, `${name} says why`);
     }
     assert.equal((await db.execute({ sql: "SELECT COUNT(*) AS n FROM project_spaces WHERE name='made by a session'", args: [] })).rows[0].n, 0);
   } finally { await client.close(); }

@@ -50,6 +50,12 @@
       "reason": "a distance"
     },
     {
+      "file": "docs/guide/report-public-links.md",
+      "label": "every link",
+      "kind": "not_a_control",
+      "reason": "emphasis, not a button"
+    },
+    {
       "file": "docs/guide/studio.md",
       "label": "Adds N ms",
       "kind": "not_a_control",
