@@ -1029,6 +1029,22 @@ export async function runPostListenSetup(server, app, deps) {
     });
   }
 
+  // Public report links are off after this update (Reports Task 6d): ONCE per install — the old
+  // bot-writable `dashboard_settings` row `reports.public_origin` is snapshotted into
+  // `<CROW_HOME>/secrets/reports-public-origin-legacy.json` at this first boot and never read live again
+  // (so a bot cannot create a late offer), and when that snapshot holds an address and there is no owner
+  // origin file yet, the owner hears it here instead of from a mail that no longer carries a link. Same
+  // one-shot shape as the nudge above (the claim is the snapshot's own `bellAt`, written before the send
+  // and given back if it fails), same skip on a --no-auth gateway. Own db client, closed inside. Never
+  // throws.
+  if (!noAuth) {
+    setImmediate(() => {
+      import("./reports-public-links-bell.js")
+        .then(({ runReportsPublicLinksBell }) => runReportsPublicLinksBell())
+        .catch((err) => console.warn(`[reports] public-links bell skipped: ${err?.message ?? err}`));
+    });
+  }
+
   // Start schedule executor
   startScheduler(createDbClient()).catch((err) => {
     console.error("[scheduler] Failed to start:", err.message);

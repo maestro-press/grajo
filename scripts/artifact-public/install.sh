@@ -27,9 +27,18 @@
 #   3. crow-artifact-public.service — the public-link listener on port 3093: an
 #      unprivileged, sandboxed process that can read node and its own two scripts
 #      and nothing else, and cannot see this instance's home at all;
-#   4. one scoped ufw rule — in on the sidecar bridge interface, from the
-#      sidecar's own address, to the bind address, port 3093/tcp. Nothing widens
-#      that port to any other source.
+#   4. one scoped ufw rule — in on the FRONT's own interface, from the FRONT's own address, to the
+#      bind address, port 3093/tcp. Nothing widens that port to any other source.
+#
+# "FRONT" IS WHATEVER ANSWERS THE PUBLIC ADDRESS: the Tailscale artifacts sidecar this installer was
+# first written for, a Caddy on this host (or on a VPS) reverse-proxying to the listener, or a
+# Cloudflare Tunnel. Only two facts about it matter here — the interface its packets arrive on and the
+# address they come from — which is all the firewall rule below uses. The four fronts, with the address
+# to save in Settings and the way to check it, are in docs/guide/report-public-links.md.
+#
+# A TAILSCALE SIDECAR NEEDS A CONTAINER RESTART AFTER ITS serve.json CHANGES: editing the file on the
+# host is not enough, because the sidecar reads it once at start. `docker restart` that container (or
+# recreate it) and then press Check in Settings → Public report links.
 #
 # WHERE THE NODE COMES FROM: the gateway's OWN unit, never PATH. Its ExecStart is
 # read with `systemctl show` and the binary taken when that is node — or the node
@@ -160,9 +169,22 @@
 # operator's own sudo is how that happens:
 #
 #   sudo CROW_ARTIFACT_PUBLIC_BIND=<dotted IPv4> \
-#        CROW_ARTIFACT_BRIDGE_IF=<the sidecar bridge interface> \
-#        CROW_ARTIFACT_SIDECAR_IP=<the sidecar's IPv4> \
+#        CROW_ARTIFACT_BRIDGE_IF=<the front's interface on this host> \
+#        CROW_ARTIFACT_SIDECAR_IP=<the front's own IPv4> \
 #        bash scripts/artifact-public/install.sh
+#
+# CROW_ARTIFACT_BRIDGE_IF and CROW_ARTIFACT_SIDECAR_IP are the original names and keep working. Each
+# has an alias with "FRONT" in it, for a front that is not a sidecar:
+#
+#   CROW_ARTIFACT_BRIDGE_IF  = CROW_ARTIFACT_FRONT_IF   (the interface the front's packets arrive on)
+#   CROW_ARTIFACT_SIDECAR_IP = CROW_ARTIFACT_FRONT_IP   (the IPv4 the front's packets come from)
+#
+# Set ONE name per pair, or both to the same value: an old name and its alias that are both set and
+# disagree are refused rather than silently picking one.
+#
+# `--check-env` validates the three inputs and exits (0 when they are well formed, 2 with the refusal
+# line when they are not). It needs no root, writes nothing and reads no unit, so it is safe to run
+# before the real install to see whether the variables are what this script wants.
 #
 # Optional: CROW_GATEWAY_HEALTH_URL (default http://127.0.0.1:3001/health) and
 # CROW_HOME (default: the invoking user's home + /.crow, looked up in passwd).
@@ -285,7 +307,7 @@ git_as_owner() { # git_as_owner <arguments for git...>
 
 # ── 1. The inputs, validated before a single file is written ─────────────────
 #
-# The bind address and the sidecar's address are dotted IPv4 and nothing else: the
+# The bind address and the FRONT's address are dotted IPv4 and nothing else: the
 # environment value below ends up in a systemd Environment= line and in a firewall
 # rule, so its shape is checked here (four octets, each one 0-255 by arithmetic,
 # not merely matched by the regex) rather than trusted. A hostname, a CIDR, an
@@ -312,21 +334,56 @@ valid_ifname() {
   [[ "${1:-}" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]
 }
 
+# ONE FRONT UNDER TWO NAMES. The original variables say "sidecar" in their names, which is only one of
+# the fronts this listener may sit behind, so each gets an alias with "front" in it. Both names write
+# the SAME variable (the rest of this script reads only the original), and a pair that is set twice
+# with different values is REFUSED rather than resolved: an interface or an address is not a detail to
+# guess at, and the wrong one quietly scopes the firewall rule to the wrong packets.
+resolve_front_input() { # resolve_front_input <existing name> <alias name> <what it is>
+  local existing_name="$1" alias_name="$2" what="$3"
+  local existing_value="" alias_value=""
+  eval "existing_value=\${$existing_name:-}"
+  eval "alias_value=\${$alias_name:-}"
+  if [ -n "$existing_value" ] && [ -n "$alias_value" ] && [ "$existing_value" != "$alias_value" ]; then
+    refuse "$existing_name is '$existing_value' and its alias $alias_name is '$alias_value'. They name the same thing ($what), so set only one of them, or set both to the same value. Nothing was changed."
+  fi
+  if [ -n "$alias_value" ]; then
+    printf -v "$existing_name" '%s' "$alias_value"
+    export "$existing_name"
+  fi
+  return 0
+}
+resolve_front_input CROW_ARTIFACT_BRIDGE_IF CROW_ARTIFACT_FRONT_IF "the interface the front's packets arrive on"
+resolve_front_input CROW_ARTIFACT_SIDECAR_IP CROW_ARTIFACT_FRONT_IP "the IPv4 address the front's packets come from"
+
+# `--check-env` (see the usage block): validate the inputs and exit, before the root check, before the
+# wall clock and before anything is read off this machine. Nothing else in this file depends on it.
+CHECK_ENV_ONLY=0
+for install_arg in "$@"; do
+  case "$install_arg" in
+    --check-env) CHECK_ENV_ONLY=1 ;;
+  esac
+done
+
 [ -n "${CROW_ARTIFACT_PUBLIC_BIND:-}" ] \
-  || refuse "CROW_ARTIFACT_PUBLIC_BIND is not set; set it to the dotted IPv4 address this listener binds (the address the sidecar reaches): sudo CROW_ARTIFACT_PUBLIC_BIND=<dotted IPv4> ... bash $0"
+  || refuse "CROW_ARTIFACT_PUBLIC_BIND is not set; set it to the dotted IPv4 address this listener binds (the address the front reaches): sudo CROW_ARTIFACT_PUBLIC_BIND=<dotted IPv4> ... bash $0"
 valid_ipv4 "${CROW_ARTIFACT_PUBLIC_BIND}" \
   || refuse "CROW_ARTIFACT_PUBLIC_BIND must be a dotted IPv4 address (four octets, each 0-255); got '${CROW_ARTIFACT_PUBLIC_BIND}'. A hostname, a CIDR, an IPv6 address and a wildcard (all-interfaces) address are all refused"
 
 [ -n "${CROW_ARTIFACT_BRIDGE_IF:-}" ] \
-  || refuse "CROW_ARTIFACT_BRIDGE_IF is not set; set it to the bridge interface the sidecar's container reaches this host on, so the firewall rule can be scoped to it"
+  || refuse "CROW_ARTIFACT_BRIDGE_IF (alias: CROW_ARTIFACT_FRONT_IF) is not set; set it to the interface the front's packets arrive on, so the firewall rule can be scoped to it"
 valid_ifname "${CROW_ARTIFACT_BRIDGE_IF}" \
-  || refuse "CROW_ARTIFACT_BRIDGE_IF must be an interface name (1-15 characters from A-Z a-z 0-9 _ . -); got '${CROW_ARTIFACT_BRIDGE_IF}'"
+  || refuse "CROW_ARTIFACT_BRIDGE_IF (alias: CROW_ARTIFACT_FRONT_IF) must be an interface name (1-15 characters from A-Z a-z 0-9 _ . -); got '${CROW_ARTIFACT_BRIDGE_IF}'"
 
 [ -n "${CROW_ARTIFACT_SIDECAR_IP:-}" ] \
-  || refuse "CROW_ARTIFACT_SIDECAR_IP is not set; set it to the sidecar's own IPv4 address, which is the only source the firewall rule allows"
+  || refuse "CROW_ARTIFACT_SIDECAR_IP (alias: CROW_ARTIFACT_FRONT_IP) is not set; set it to the front's own IPv4 address, which is the only source the firewall rule allows"
 valid_ipv4 "${CROW_ARTIFACT_SIDECAR_IP}" \
-  || refuse "CROW_ARTIFACT_SIDECAR_IP must be a dotted IPv4 address (four octets, each 0-255); got '${CROW_ARTIFACT_SIDECAR_IP}'"
+  || refuse "CROW_ARTIFACT_SIDECAR_IP (alias: CROW_ARTIFACT_FRONT_IP) must be a dotted IPv4 address (four octets, each 0-255); got '${CROW_ARTIFACT_SIDECAR_IP}'"
 
+if [ "$CHECK_ENV_ONLY" -eq 1 ]; then
+  log "inputs are valid: bind $CROW_ARTIFACT_PUBLIC_BIND, front address $CROW_ARTIFACT_SIDECAR_IP on $CROW_ARTIFACT_BRIDGE_IF, listener port $PUBLIC_PORT (--check-env: nothing was read, written or changed)"
+  exit 0
+fi
 if [ "$(id -u)" -ne 0 ]; then
   echo "artifact-public install: run with sudo — this writes systemd units under /etc/systemd/system, makes a system user and adds a firewall rule. Nothing was changed." >&2
   exit 2
@@ -623,7 +680,7 @@ refuse_on_active_deadman
 log "app dir:   $APP_DIR (the WorkingDirectory $GATEWAY_UNIT_NAME already runs in)"
 log "node:      $NODE_BIN ($NODE_VERSION_RAW, prefix $NODE_DIR, the node $GATEWAY_UNIT_NAME runs)"
 log "crow home: $CROW_HOME (not visible to the listener)"
-log "listener:  $CROW_ARTIFACT_PUBLIC_BIND:$PUBLIC_PORT, firewall from $CROW_ARTIFACT_SIDECAR_IP on $CROW_ARTIFACT_BRIDGE_IF"
+log "listener:  $CROW_ARTIFACT_PUBLIC_BIND:$PUBLIC_PORT, firewall from $CROW_ARTIFACT_SIDECAR_IP on $CROW_ARTIFACT_BRIDGE_IF (the front)"
 
 # ── 4. The backup, the undo and the deadman — before anything changes ──────
 #
@@ -1411,7 +1468,7 @@ if [ "$UFW_ACTIVE" -eq 1 ]; then
     fi
   fi
 else
-  log "ufw is not installed or not active here, so no firewall rule was added: allow $CROW_ARTIFACT_SIDECAR_IP to reach $CROW_ARTIFACT_PUBLIC_BIND port $PUBLIC_PORT/tcp yourself, or the sidecar cannot reach the listener"
+  log "ufw is not installed or not active here, so no firewall rule was added: allow $CROW_ARTIFACT_SIDECAR_IP to reach $CROW_ARTIFACT_PUBLIC_BIND port $PUBLIC_PORT/tcp yourself, or the front cannot reach the listener"
 fi
 
 # ── 9. Start it: the socket comes up with the gateway, then the door ────────
@@ -1556,6 +1613,7 @@ log "installed $DROP_IN_DEST (the gateway receives that fd by socket activation;
 log "installed $LISTENER_UNIT_NAME (user $PUBLIC_USER, port $PUBLIC_PORT, no access to $CROW_HOME)"
 log "pinned node: $NODE_BIN ($NODE_VERSION_RAW), the node $GATEWAY_UNIT_NAME itself runs"
 log "verified: the gateway answers /health and the listener answers a mailed report path with the sandboxed 404 page"
+log "next: map ONLY the listener's port on the front (the guide is docs/guide/report-public-links.md), save that https address in Settings → Public report links, and press Check there; a Tailscale sidecar reads its serve.json only when its container starts, so restart that container after editing serve.json"
 log "a re-run is safe; stopping the listener is 'systemctl disable --now $LISTENER_UNIT_NAME' plus removing $DROP_IN_DEST and $SOCKET_UNIT_DEST"
 log "KEEP THIS INSTALL, once you have read the checks above: sudo touch $RESTORE_KEEP"
 log "the deadman $DEADMAN_TIMER fires at $(deadman_fire_time_human) (epoch $DEADMAN_FIRE_AT), about $(deadman_remaining_minutes) minutes from now, and unless $RESTORE_KEEP exists by then it puts this host back exactly as it was before this run; a keep touched after the deadman has started does nothing (the restore has already begun), and a keep touched before the checks above passed was at your own risk"

@@ -98,7 +98,7 @@ import { sealLinkBinding, verifyLinkBinding, verifyRunMail } from "./mail-seal.j
 import { createNotification } from "../../shared/notifications.js";
 import { PRE_UPDATE_LINK_BODY, PRE_UPDATE_LINK_TITLE } from "./email/copy.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
-import { readReportsDashboardBase, readReportsPublicOrigin } from "../../shared/reports-link-files.js";
+import { readReportsDashboardBase, readReportsPublicOrigin, REPORTS_PUBLIC_ORIGIN_SETTING_KEY } from "../../shared/reports-link-files.js";
 import { privateListInUse, reportIsPrivate } from "./private-only.js";
 
 /** The link kinds a recipient may get. */
@@ -110,8 +110,10 @@ export const DASHBOARD_TIER = "c";
 /** The tier whose page lets the reader comment: every other public reader only views. */
 export const COMMENT_TIER = "a";
 
-/** The `dashboard_settings` key holding the origin a public report link is built on. */
-export const REPORTS_PUBLIC_ORIGIN_KEY = "reports.public_origin";
+/** The `dashboard_settings` key holding the origin a public report link is built on (LEGACY: ignored; the
+ * owner file is the source, and `servers/shared/reports-link-files.js` names the same key for the one-time
+ * owner prompt). */
+export const REPORTS_PUBLIC_ORIGIN_KEY = REPORTS_PUBLIC_ORIGIN_SETTING_KEY;
 
 /**
  * The `dashboard_settings` key holding how long a link stays open, in days, and the value used when the

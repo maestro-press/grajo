@@ -65,7 +65,15 @@ const TOKEN_RE = "[A-Za-z0-9_-]{43}";
 const VIEW_PATH = new RegExp(`^/r/(${TOKEN_RE})$`);
 const COMMENT_PATH = new RegExp(`^/r/(${TOKEN_RE})/comment$`);
 
-/** The sandbox every response carries. The comment page adds the two form permissions. */
+/**
+ * The sandbox every response carries. The comment page adds the two form permissions.
+ *
+ * THIS FILE DOES NOT IMPORT IT: this process is pinned to `node:` built-ins only (a test reads this source
+ * and refuses any other specifier), so the two values are also pinned as the frozen constants in
+ * `servers/shared/artifact-public-csp.js`, which the gateway's Check imports to decide whether a front
+ * really reaches this listener. A test asserts these two pairs are equal, so changing one without the
+ * other turns it red.
+ */
 export const BASE_CSP =
   "sandbox allow-popups allow-popups-to-escape-sandbox; default-src 'none'; img-src data:; style-src 'unsafe-inline'";
 export const FORM_CSP =

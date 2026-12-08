@@ -278,7 +278,10 @@ Two addresses, both owner files in `<CROW_HOME>/secrets`, never database setting
   guesses this address from the instance registry or `CROW_GATEWAY_URL`.
 
 Each command also takes `show` and `clear`. Run them in the instance's own environment, so they write
-that instance's Crow home.
+that instance's own Crow home. The owner sets the public address (and can check or turn it off) on
+**Settings → Remote tool exposure → Public report links**; `node scripts/cli/reports-public-origin.mjs
+check` is the same check from a shell, and answers with the one approved sentence (it exits 0 only when
+the address reaches ONLY the public link page).
 
 ## Private projects
 
