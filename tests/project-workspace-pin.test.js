@@ -166,10 +166,18 @@ test("noDb plan: no pin refuses, a mismatched pin refuses (row retargeted), a ma
   assert.deepEqual(ok.refused, []);
 });
 
-test("a non-noDb plan is unchanged by a pin (it is not judged)", () => {
-  const without = buildContainPlan(base({ workspaceDir: mine, cwd: mine }));
-  const withPin = buildContainPlan(base({ workspaceDir: mine, cwd: mine, workspacePin: null }));
-  assert.deepEqual(withPin.args, without.args);
+test("a database-bound plan is judged by the pin too: pinned path binds, a differing path and no pin refuse", () => {
+  const pinned = buildContainPlan(base({ workspaceDir: mine, cwd: mine, workspacePin: mine }));
+  assert.deepEqual(pinned.refused, []);
+  assert.ok(pinned.args.includes(mine), "the pinned workspace is bound");
+  // The row repointed at ANOTHER project's folder is refused, and the message names no path.
+  assert.throws(() => buildContainPlan(base({ workspaceDir: theirs, cwd: theirs, workspacePin: mine })),
+    (e) => e instanceof ContainRefused && /pinned workspace/.test(e.message) && !e.message.includes(planData));
+  // No pin at all (null, empty, or the key not stated) refuses: fail closed.
+  for (const over of [{ workspacePin: null }, { workspacePin: "" }, {}]) {
+    assert.throws(() => buildContainPlan(base({ workspaceDir: mine, cwd: mine, ...over })),
+      (e) => e instanceof ContainRefused && /has no pin/.test(e.message) && !e.message.includes(planData), JSON.stringify(over));
+  }
 });
 
 // ---- fail closed: a noDb plan with no workspacePin key refuses ----
@@ -179,21 +187,21 @@ test("noDb plan with NO workspacePin key refuses like 'no pin'", () => {
 });
 
 // ---- the bridge supplies the pin ----
-test("bridge noDbWorkspacePinInput: pinned project -> its path, unpinned -> null, non-noDb -> nothing; containInputs uses it", async () => {
-  const { noDbWorkspacePinInput } = await import("../scripts/pi-bots/bridge.mjs");
+test("bridge workspacePinInput: pinned project -> its path (database-bound too), unpinned -> null, no workspace -> nothing; containInputs uses it", async () => {
+  const { workspacePinInput } = await import("../scripts/pi-bots/bridge.mjs");
   const home = newHome("br");
   const data = mk(T, "br", "data");
   const ws = mk(data, "projects", "p-1", "workspace");
   pinProjectWorkspace(1, ws, { crowHome: home, dataDir: data });
   const o = (projectId, extra = {}) => ({ noDb: true, projectWorkspaceDir: ws, projectId, ...extra });
-  assert.deepEqual(noDbWorkspacePinInput(o(1), home), { workspacePin: ws });
-  assert.deepEqual(noDbWorkspacePinInput(o(2), home), { workspacePin: null });
-  assert.deepEqual(noDbWorkspacePinInput(o(null), home), { workspacePin: null });
-  assert.deepEqual(noDbWorkspacePinInput(o(1, { noDb: false }), home), {});
-  assert.deepEqual(noDbWorkspacePinInput(o(1, { projectWorkspaceDir: null }), home), {});
+  assert.deepEqual(workspacePinInput(o(1), home), { workspacePin: ws });
+  assert.deepEqual(workspacePinInput(o(2), home), { workspacePin: null });
+  assert.deepEqual(workspacePinInput(o(null), home), { workspacePin: null });
+  assert.deepEqual(workspacePinInput(o(1, { noDb: false }), home), { workspacePin: ws }, "database-bound states the pin too");
+  assert.deepEqual(workspacePinInput(o(1, { projectWorkspaceDir: null }), home), {});
   const src = readFileSync(new URL("../scripts/pi-bots/bridge.mjs", import.meta.url), "utf8");
   const body = src.slice(src.indexOf("function containInputs("));
-  assert.ok(body.slice(0, body.indexOf("\n}\n")).includes("...noDbWorkspacePinInput(opts, crowHome)"), "containInputs spreads the helper");
+  assert.ok(body.slice(0, body.indexOf("\n}\n")).includes("...workspacePinInput(opts, crowHome)"), "containInputs spreads the helper");
 });
 
 test("backfill: a row rewritten to another project's folder (slug set to that folder name) is skipped, the owner is pinned", async () => {

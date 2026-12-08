@@ -199,7 +199,7 @@ test("the recorded golden shows the retired unmaskIdentity input no longer chang
 test("bot paths: session and cwd rw, workspace rw, write_paths rw, read_paths ro, all realpath'd", () => {
   const link = join(T, "link-to-notes");
   symlinkSync(notes, link);
-  const { args } = buildContainPlan(base({ workspaceDir: work, writePaths: [out], readPaths: [link] }));
+  const { args } = buildContainPlan(base({ workspaceDir: work, workspacePin: work, writePaths: [out], readPaths: [link] }));
   assert.ok(has(args, "--bind", session));
   assert.ok(has(args, "--bind", work));
   assert.ok(has(args, "--bind", out));
@@ -273,7 +273,7 @@ test("bot cache: one per instance, read-write, and the cache env points at it", 
 });
 
 test("mount order: parents before children, masks after the dirs they sit in", () => {
-  const { args } = buildContainPlan(base({ workspaceDir: work }));
+  const { args } = buildContainPlan(base({ workspaceDir: work, workspacePin: work }));
   const ps = pairs(args);
   const idx = (f, p) => ps.findIndex((q) => q[0] === f && (q[2] || q[1]) === p);
   assert.ok(idx("--tmpfs", H) < idx("--ro-bind", app));
@@ -288,7 +288,7 @@ test("C9: the data dir keeps only the DBs, the bot's own project and the keep-li
   for (const f of ["crow.db", "crow.db-wal", "tasks.db", "crow.db.CORRUPT-1", "identity.json", "notes.txt"]) writeFileSync(join(d, f), "");
   for (const x of ["backups", "peers", "instance-sync", "artifacts", join("projects", "mine", "workspace"), join("projects", "theirs")]) mk(d, x);
   const ws = join(d, "projects", "mine", "workspace");
-  const { args } = buildContainPlan(base({ dataDir: d, workspaceDir: ws, dataKeep: ["artifacts"] }));
+  const { args } = buildContainPlan(base({ dataDir: d, workspaceDir: ws, workspacePin: ws, dataKeep: ["artifacts"] }));
   const masked = (p) => has(args, "--tmpfs", p) || has(args, "--ro-bind", "/dev/null", p);
   for (const p of ["crow.db.CORRUPT-1", "identity.json", "notes.txt", "backups", "peers", "instance-sync", "projects"]) {
     assert.ok(masked(join(d, p)), p + " masked");
@@ -306,7 +306,7 @@ test("C9: the data dir keeps only the DBs, the bot's own project and the keep-li
 
 const dataBinds = (args, d) => pairs(args).filter((q) => ["--bind", "--ro-bind", "--tmpfs", "--bind-try", "--ro-bind-try"].includes(q[0]) && [q[1], q[2]].some((x) => x && (x === d || x.startsWith(d + "/"))));
 
-test("noDb: the data dir is not bound at all; only the workspace (and what is under it) and the pi-bots dir are", () => {
+test("noDb: the data dir is not bound at all; only the workspace (and what is under it) and the pi-bots dir are (PR 0: judged on every bind)", () => {
   const top = mk(T, "nodb");
   const d = mk(top, "data");
   for (const f of ["crow.db", "crow.db-wal", "tasks.db", "identity.json"]) writeFileSync(join(d, f), "");
@@ -321,20 +321,22 @@ test("noDb: the data dir is not bound at all; only the workspace (and what is un
   assert.ok(has(on.args, "--bind", own, own), "the pi-bots dir is bound read-write");
   for (const f of ["crow.db", "identity.json", "backups", "secrets", "artifacts"]) assert.ok(dataBinds(on.args, join(d, f)).length === 0, f + " has no bind or mask (absent by construction)");
   assert.deepEqual(on.mountPoints.filter((m) => m === d || m.startsWith(d + "/") && !(m === ws || m.startsWith(ws + "/"))), []);
-  // Without noDb the plan still binds the data root.
-  const off = buildContainPlan(base({ dataDir: d, workspaceDir: ws }));
-  assert.ok(has(off.args, "--bind", d));
+  // PR 0: without noDb the workspace bind is judged by the same pin rule — this plan states no
+  // pin, so it is refused (the wording that fits a database-bound spawn, never the noDb one).
+  assert.throws(() => buildContainPlan(base({ dataDir: d, workspaceDir: ws })),
+    (e) => e instanceof ContainRefused && /has no pin/.test(e.message) && !/noDb/.test(e.message)
+      && !e.message.includes(top), "database-bound, no pin: refused by the same rule");
 });
 
-test("noDb: a write/read path under the data dir (not the workspace), the data dir or an ancestor, or a database folder is a ContainRefused; the same inputs without noDb are not a noDb refusal", () => {
+test("noDb: a write/read path under the data dir (not the workspace), the data dir or an ancestor, or a database folder is a ContainRefused; the same inputs without noDb are not a noDb refusal (PR 0: judged on every bind)", () => {
   const top = mk(T, "h1");
   const d = mk(top, "inst", "data");
   writeFileSync(join(d, "crow.db"), "");
   const tdir = mk(top, "tasks-elsewhere");
   writeFileSync(join(tdir, "tasks.db"), "");
   const dbPaths = [join(d, "crow.db"), join(tdir, "tasks.db")];
-  mk(d, "projects", "x"); mk(d, "other");
-  const ws = join(d, "projects", "x");
+  mk(d, "projects", "x", "workspace"); mk(d, "other");
+  const ws = join(d, "projects", "x", "workspace");
   const cases = {
     "workspace = data dir": { workspaceDir: d },
     "workspace = <data>/projects/x/../..": { workspaceDir: join(d, "projects", "x", "..", "..") },
@@ -351,6 +353,9 @@ test("noDb: a write/read path under the data dir (not the workspace), the data d
     let off;
     try { off = buildContainPlan(base({ dataDir: d, dbPaths, ...over })); } catch (e) { off = e; }
     assert.ok(!(off instanceof ContainRefused && /noDb/.test(off.message)), name + " without noDb is not a noDb refusal");
+    // PR 0: a plan that binds a workspace is judged without noDb too, so with no pin it is refused
+    // by the pin rule (not bound, as it used to be).
+    if (over.workspaceDir) assert.ok(off instanceof ContainRefused, name + " without noDb is refused by the workspace pin rule");
   }
   // A path under the workspace is fine.
   const sub = mk(ws, "out");
@@ -700,7 +705,7 @@ test("B4: every masked data folder is an empty mount remounted READ-ONLY, after 
   const token = join(bundle, "token.json");
   writeFileSync(token, "{}");
   const { args } = buildContainPlan(base({
-    dataDir: d, workspaceDir: mine,
+    dataDir: d, workspaceDir: mine, workspacePin: mine,
     mcpServers: [{ command: "node", cwd: addon, env: { GOOGLE_TOKEN_FILE: token } }],
   }));
   for (const p of [join(d, "projects"), join(d, "backups"), bundle]) {
@@ -1682,7 +1687,7 @@ test("H1: nested .env under a writable bind: every folder above it becomes its o
   assert.ok(!has(ro, "--bind", join(rd, "a")), "a read-only bind's folders are not made writable");
   // The bot's workspace gets the same chain, and `projects` is the one wholesale mask.
   const ws = mk(d, "projects", "mine", "workspace"); mk(ws, "x"); writeFileSync(join(ws, "x", ".env"), "S=1");
-  const own = buildContainPlan(base({ dataDir: d, workspaceDir: ws })).args;
+  const own = buildContainPlan(base({ dataDir: d, workspaceDir: ws, workspacePin: ws })).args;
   assert.ok(has(own, "--bind", join(ws, "x")) && has(own, "--ro-bind", "/dev/null", join(ws, "x", ".env")));
   assert.ok(has(own, "--tmpfs", join(d, "projects")) && has(own, "--bind", ws));
 });

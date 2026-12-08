@@ -117,12 +117,27 @@ process.env.PIBOT_PI_CLI = STUB_PI;
 
 const { handleInbound, PiRpc, loadBotShares } = await import("../scripts/pi-bots/bridge.mjs");
 const {
-  buildBotWorld, prepareSpawn, shareWorkspaceRoots, botsHoldout,
+  buildBotWorld, prepareSpawn, shareWorkspaceRoots: shareWorkspaceRootsRaw, botsHoldout,
   BOTS_TREE_MAX_DEPTH, BOTS_TREE_MAX_ENTRIES, SHARE_ENTRY_MAX_DEPTH, SHARE_ENTRY_MAX_ENTRIES,
 } = await import("../scripts/pi-bots/bot-world.mjs");
 const { effectiveReadPaths } = await import("../scripts/pi-bots/bot-read-paths.mjs");
 const { buildContainPlan, ContainRefused } = await import("../scripts/pi-bots/pi_contain.mjs");
 const { createInteractiveEngine, _resetInteractiveEngineForTest } = await import("../servers/gateway/perch-interactive.js");
+const { pinProjectWorkspace } = await import("../servers/shared/project-workspace-pins.js");
+// #95 PR 0: shareWorkspaceRoots grants nothing without a pin store. These unit calls judge hand-made
+// share objects, so each call states an explicit store that pins ONLY what its own shares name (each
+// share's project id -> the real path of its own workspace_dir, when that resolves); every other rule
+// (projects area, dangerous roots, entry walk) is judged exactly as before. An explicit store wins.
+const pinsNamedBy = (shares) => {
+  const pins = {};
+  for (const sh of Array.isArray(shares) ? shares : []) {
+    if (!sh || sh.project_id == null || typeof sh.workspace_dir !== "string") continue;
+    try { pins[String(sh.project_id)] = { path: realpathSync(sh.workspace_dir) }; } catch { /* unresolvable: no pin */ }
+  }
+  return { pins, reason: null };
+};
+const shareWorkspaceRoots = (shares, opts = {}) =>
+  shareWorkspaceRootsRaw(shares, { workspacePins: pinsNamedBy(shares), ...opts });
 
 // ---- fixture ----------------------------------------------------------------
 // The instance's projects area (bot-world/job_runner pass exactly this root): a
@@ -174,6 +189,13 @@ before(() => {
   proj.run(P_SUSP, "suspended-one", "Suspended One", W_SUSP, "active", null);
   symlinkSync(process.env.HOME, W_HOMELINK);
   proj.run(P_HOMELINK, "link-to-home", "Link To Home", W_HOMELINK, "active", null);
+  // #95 PR 0 (F1): a share's workspace counts only when it is its project's PINNED workspace (outside
+  // crow.db). Pin the projects whose shares these tests expect to grant; the drop cases (archived,
+  // tombstoned, no workspace, the link to home) stay unpinned, as on a real instance.
+  for (const [id, w] of [[P_HOME, W_HOME], [P_X, W_X], [P_SUSP, W_SUSP]]) {
+    const r = pinProjectWorkspace(id, w, { crowHome: process.env.CROW_HOME, dataDir: dir });
+    assert.equal(r.ok, true, "fixture pin for project " + id);
+  }
 
   const ins = c.prepare("INSERT INTO pi_bot_defs (bot_id, display_name, definition, enabled, project_id) VALUES (?,?,?,?,?)");
   const def = (id) => JSON.stringify({ ...baseDef(), session_dir: join(dir, "bots", id) });

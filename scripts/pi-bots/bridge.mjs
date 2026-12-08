@@ -384,12 +384,18 @@ export function lockedTurnPin(rows, key) {
 }
 
 /**
- * The `workspacePin` plan input for a spawn: `{ workspacePin: <pinned real path | null> }` for a noDb
- * spawn that binds a project workspace (null = this project has no pin, which the plan refuses),
- * `{}` for every other spawn so their plans are untouched.
+ * The `workspacePin` plan input for a spawn: `{ workspacePin: <pinned real path | null> }` whenever the
+ * spawn binds a project workspace (null = this project has no pin, which the plan refuses), `{}` for a
+ * spawn with no workspace so its plan is untouched.
+ *
+ * EVERY contained spawn states it, database-bound or noDb: the workspace rule
+ * (scripts/pi-bots/pi_contain.mjs judgeWorkspaceBind) judges the bind against this pin on every path,
+ * so a `workspace_dir` row repointed at another project's folder can never be bound. The pin is read
+ * from `<CROW_HOME>/secrets/project-workspaces.json` (servers/shared/project-workspace-pins.js), a
+ * file outside crow.db and outside every bot's reach.
  */
-export function noDbWorkspacePinInput(opts, crowHome) {
-  if (!(opts && opts.noDb === true && opts.projectWorkspaceDir)) return {};
+export function workspacePinInput(opts, crowHome) {
+  if (!(opts && opts.projectWorkspaceDir)) return {};
   return { workspacePin: readWorkspacePin(opts.projectId, { crowHome }) };
 }
 
@@ -487,9 +493,12 @@ function containInputs({ nodeBin, cliPath, sessionDir, spawnCwd, piPolicy, opts,
     dbPaths: [CROW_DB, TASKS_DB],
     dataKeep: String(process.env.CROW_PI_CONTAIN_DATA_KEEP || "").split(",").map((x) => x.trim()).filter((x) => x && !x.includes("/")),
     sessionDir, cwd: spawnCwd, workspaceDir: opts.projectWorkspaceDir || null,
-    // noDb only: the project's workspace real path pinned OUTSIDE crow.db (null = no pin, which the
-    // plan refuses). Other spawns never carry it, so their plans are unchanged.
-    ...noDbWorkspacePinInput(opts, crowHome),
+    // The spawner's own bot id: the contain plan accepts the bot's per-bot world root
+    // (`<crowHome>/pi-bots/<id>`) as a place its world dir/cwd may live (#95 PR 0, F2).
+    botId: opts.botId || null,
+    // EVERY spawn that binds a project workspace: its real path pinned OUTSIDE crow.db (null = no
+    // pin, which the plan refuses). A spawn with no workspace never carries the key.
+    ...workspacePinInput(opts, crowHome),
     botStateDir,
     writePaths: [...(piPolicy.write_paths || []), ...extraRw], readPaths: piPolicy.read_paths || [],
     mcpServers: servers,

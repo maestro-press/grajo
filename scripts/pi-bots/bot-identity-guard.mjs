@@ -69,6 +69,7 @@ import { buildContainPlan, ContainRefused } from "./pi_contain.mjs";
 import { probePiSandbox, piSandboxMode, wrapPiSpawn } from "./pi_sandbox.mjs";
 import { secretFilesFor } from "./hidden_files.mjs";
 import { identityAnchors, identityCandidates } from "./identity-candidates.mjs";
+import { readWorkspacePin } from "../../servers/shared/project-workspace-pins.js";
 import { BOT_IDENTITY_TEXT, COULD_NOT_RUN_PREFIX } from "./bot-identity-text.mjs";
 
 /**
@@ -384,6 +385,13 @@ export function checkBotIdentityExposure(o = {}) {
         sessionDir: bot && bot.workspaceDir ? bot.workspaceDir : (crowHome || home),
         cwd: bot && bot.workspaceDir ? bot.workspaceDir : (crowHome || home),
         workspaceDir: (bot && bot.workspaceDir) || null,
+        // The dry plan is judged by the SAME rule a real spawn is (#95 PR 0): a workspace bind needs
+        // the project's pin, kept OUTSIDE crow.db and read here exactly as the bridge reads it
+        // (bridge.mjs workspacePinInput). Without it the plan would be refused as "no pin" and the
+        // mask check this guard exists for would be skipped. Only a bot that carries a workspace
+        // needs one; `botId` is what lets the plan accept the bot's own per-bot world root.
+        ...(bot && bot.workspaceDir ? { workspacePin: readWorkspacePin(bot.projectId, { crowHome }) } : {}),
+        botId: (bot && bot.botId) || null,
         writePaths, readPaths, mcpServers: [],
         dataKeep: String(env.CROW_PI_CONTAIN_DATA_KEEP || "").split(",").map((x) => x.trim()).filter(Boolean),
         otherHomes,
@@ -461,14 +469,14 @@ export function formatBotIdentityLine(result) {
  * parse is skipped: it cannot be spawned at all.
  *
  * @param {{execute: Function}} db
- * @returns {Promise<Array<{botId: string, def: object}>>}
+ * @returns {Promise<Array<{botId: string, def: object, projectId: number|null}>>}
  */
 export async function readEnabledBotDefs(db) {
   const out = [];
   if (!db || typeof db.execute !== "function") return out;
   let rows = [];
   try {
-    const r = await db.execute({ sql: "SELECT bot_id, definition, enabled FROM pi_bot_defs WHERE enabled = 1", args: [] });
+    const r = await db.execute({ sql: "SELECT bot_id, definition, enabled, project_id FROM pi_bot_defs WHERE enabled = 1", args: [] });
     rows = (r && Array.isArray(r.rows)) ? r.rows : [];
   } catch {
     return out;
@@ -477,7 +485,9 @@ export async function readEnabledBotDefs(db) {
     if (!row || typeof row.bot_id !== "string" || !row.bot_id) continue;
     let def = null;
     try { def = JSON.parse(row.definition); } catch { def = null; }
-    if (def && typeof def === "object") out.push({ botId: row.bot_id, def });
+    // `project_id` travels with the row so a dry plan can state the project's workspace pin
+    // (project-workspace-pins.js) the same way a real spawn does.
+    if (def && typeof def === "object") out.push({ botId: row.bot_id, def, projectId: row.project_id == null ? null : Number(row.project_id) });
   }
   return out;
 }

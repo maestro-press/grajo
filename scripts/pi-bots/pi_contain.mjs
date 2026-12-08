@@ -132,7 +132,9 @@
  * Never bound, whatever a policy says: ~/.ssh, ~/.gnupg, ~/.claude, ~/.config
  * /gcloud (the Google Cloud CLI's credentials), ~/.config/systemd, the whole
  * $HOME, other /home users, other Crow instance homes,
- * a bot's git key dir (the contain tier has no git in v1), /etc/crow,
+ * <crowHome>/secrets, env/, the token files, <crowHome>/sessions and <crowHome>/bin
+ * (instanceSecretPaths — one list, also what #95's session deny rules are built
+ * from), a bot's git key dir (the contain tier has no git in v1), /etc/crow,
  * /run/credentials, /run/user, docker sockets; nor is the checkout
  * or engine ever writable. "/" in write_paths/read_paths (permissionMode
  * bypass) cannot be contained: ContainRefused.
@@ -449,6 +451,111 @@ function otherInstanceHomes(home, crowHome, exists) {
 // --- pieces shared by the bot plan and the add-on plan ---------------------
 
 /**
+ * Every path under `<CROW_HOME>` a sandbox must NEVER bind, neither read-write nor read-only:
+ * the token dir and files, the env dir, the keystore material, and the folders whose
+ * contents decide what a bot is told or what the gateway does (`sessions/` — #95's session
+ * folders and their configs — and `bin/`, where `crow-session-header` lives).
+ *
+ * ONE source of truth: `makeBindPolicy` puts this list in a plan's `never` set, and #95's
+ * `--settings` deny rules for a level 1-2 session are generated from the same export, so the
+ * two can never drift. Paths are lexical here (the caller resolves them: `never` holds real
+ * paths where the entry exists); nothing is created, read or repaired.
+ *
+ * @param {string|null} crowHome
+ * @param {{ownerStatePaths?: string[]}} [o] the add-on state folders an OWNER wall may bind
+ *   (never a bot plan): a listed folder is left out of the list.
+ * @returns {string[]}
+ */
+export function instanceSecretPaths(crowHome, { ownerStatePaths = [] } = {}) {
+  const out = [];
+  if (!crowHome) return out;
+  // `sessions` (a session's own folder, its CLAUDE.md and generated configs) and `bin`
+  // (`crow-session-header`, which prints a grant's bearer token) are never a bind source:
+  // before this list held them, a bot could bind `bin/` writable and replace the helper.
+  // `instances.json` (the same-machine instance registry in the Crow home) is the list of this
+  // box's instances and their paths — the map a bot would need to reach a CO-HOSTED instance's
+  // home — so it is never a bind source either (F3).
+  for (const n of ["secrets", "env", "peer-tokens.json", "android-keystore", ".keystore-env", "sessions", "bin", "instances.json"]) out.push(join(crowHome, n));
+  // A bundle's install token folder is a secret too, and it is NOT a
+  // top-level name: `<crowHome>/<id>` is otherwise an ordinary data sibling,
+  // so the refusal has to name the nested folder itself. Only the token's own
+  // folder is listed — the rest of `<crowHome>/<id>` stays bindable.
+  out.push(join(crowHome, "coinbase", "install"));
+  // Perch's gateway-owned files (23b): the scratch-folder records (which decide what the
+  // gateway removes) and each session's system-prompt copy (what the bot is told). A bot that
+  // could write either could steer a removal or its own prompt, so neither is ever bound.
+  out.push(join(crowHome, "perch-scratch"), join(crowHome, "perch-briefings"));
+  // pm-workspace's send ledger: the one file that decides whether the owner's digest mail
+  // goes out (bundles/pm-workspace/server/send-ledger.js). A bot that could write it could
+  // stop or reset the cap, so no write_paths entry may ever bind it. The ONE exception is the
+  // add-on wall of pm-workspace's own OWNER copy, whose plan names it as a core state folder
+  // (`ownerStatePaths`: ADDON_STATE_DIRS minus OWNER_ONLY_STATE_DIRS for a broker child);
+  // a bot plan never passes it.
+  const ledgerDir = join(crowHome, "pm-workspace-state");
+  const ownerState = new Set((Array.isArray(ownerStatePaths) ? ownerStatePaths : []).map((p) => resolve(String(p))));
+  if (!ownerState.has(resolve(ledgerDir))) out.push(ledgerDir);
+  try { for (const e of readdirSync(crowHome)) if (/-token$/.test(e)) out.push(join(crowHome, e)); } catch {}
+  return out;
+}
+
+/** The operator's re-pin command, named at the end of every workspace refusal. */
+export const WORKSPACE_REPIN_COMMAND = "node scripts/cli/project-workspace-pin.js";
+
+/** A refusal message's tail: the command that fixes the pin, no path in it. */
+const repinHint = (sub = "<project_id> --yes") => " (re-pin it with: " + WORKSPACE_REPIN_COMMAND + " " + sub + ")";
+
+/**
+ * Judge one project workspace bind: the ONE rule EVERY contain plan applies (#95 PR 0, spec §6
+ * "Workspace pin on every bind"), database-bound or not.
+ *
+ * `project_spaces.workspace_dir` lives in crow.db, which a database-bound contained bot can write,
+ * so a rewritten row used to steer the bind anywhere the uid can write — ANOTHER project's
+ * workspace, the project folder itself, the Crow home. The pin
+ * (servers/shared/project-workspace-pins.js) is kept OUTSIDE crow.db and is what the row is judged
+ * against:
+ *   - the workspace's REAL path must be strictly below the REAL `<data>/projects/` (an operator may
+ *     have made `projects` a symlink to another disk; judging the target is the point);
+ *   - it must sit INSIDE a project folder, never at one (a workspace of `<data>/projects/<folder>`
+ *     would bind the project folder itself) and never at or above `<data>/projects/` or `<CROW_HOME>`;
+ *   - it must EQUAL the pinned real path. No pin refuses (fail closed).
+ * No message names a path (the same style as the plan's other refusals); each one ends with the
+ * re-pin command, so the operator line a refused bot gets says what to run.
+ *
+ * A workspace that is simply not there is `missing`: the plan refuses that bind as "does not
+ * exist" anyway, so there is nothing to protect and nothing to refuse the spawn over.
+ *
+ * @param {{workspaceDir?: string|null, workspacePin?: string|null, dataDir?: string|null, crowHome?: string|null, exists?: Function}} o
+ * @returns {{ok: true, path: string|null, reason: "none"|"missing", message: null}
+ *   | {ok: false, path: null, reason: "not-under-projects"|"above-a-project"|"no-pin"|"differs-from-pin", message: string}}
+ */
+export function judgeWorkspaceBind({ workspaceDir, workspacePin, dataDir, crowHome, exists = existsSync } = {}) {
+  const fine = { ok: true, path: null, reason: "none", message: null };
+  if (!workspaceDir) return fine;
+  const rdWs = real(String(workspaceDir), exists);
+  if (!rdWs) return { ...fine, reason: "missing" };
+  const rdData = dataDir ? (real(String(dataDir), exists) || resolve(String(dataDir))) : null;
+  const rdProjects = rdData ? (real(join(rdData, "projects"), exists) || join(rdData, "projects")) : null;
+  const rdHome = crowHome ? (real(String(crowHome), exists) || resolve(String(crowHome))) : null;
+  const refuse = (reason, message) => ({ ok: false, path: null, reason, message });
+  if (!rdProjects || rdWs === rdProjects || !under(rdWs, rdProjects)) {
+    return refuse("not-under-projects", "contain refused: the project's workspace is not inside the projects folder" + repinHint("<project_id> --path <dir> --yes"));
+  }
+  // Strictly BELOW a project folder: at least two components under projects/, and never an
+  // ancestor of the Crow home.
+  const below = rdWs.slice(rdProjects.length + 1).split(sep).filter(Boolean);
+  if (below.length < 2 || (rdHome && under(rdHome, rdWs))) {
+    return refuse("above-a-project", "contain refused: the project's workspace is a project folder, or an ancestor of one, or the Crow home" + repinHint("<project_id> --path <dir> --yes"));
+  }
+  if (typeof workspacePin !== "string" || !workspacePin) {
+    return refuse("no-pin", "contain refused: the project's workspace has no pin" + repinHint());
+  }
+  if (rdWs !== workspacePin) {
+    return refuse("differs-from-pin", "contain refused: the workspace differs from the project's pinned workspace" + repinHint("<project_id> --replace --yes"));
+  }
+  return { ok: true, path: rdWs, reason: "none", message: null };
+}
+
+/**
  * One sandbox's bind policy: what is never a bind source (`never`), the
  * co-hosted Crow homes (`others`), and the two closures a plan builder uses —
  * `forbidden(p, {write, policy})` (a reason, or null) and
@@ -456,29 +563,7 @@ function otherInstanceHomes(home, crowHome, exists) {
  * record the refusal in `refused`).
  */
 export function makeBindPolicy({ home, crowHome, crowHomeReal, dataDir, appRoot, nodeBin, piLabDir, otherHomes, exists = existsSync, refused = [], ownerStatePaths = [] } = {}) {
-  const instanceSecrets = [];
-  if (crowHome) {
-    for (const n of ["secrets", "env", "peer-tokens.json", "android-keystore", ".keystore-env"]) instanceSecrets.push(join(crowHome, n));
-    // A bundle's install token folder is a secret too, and it is NOT a
-    // top-level name: `<crowHome>/<id>` is otherwise an ordinary data sibling,
-    // so the refusal has to name the nested folder itself. Only the token's own
-    // folder is listed — the rest of `<crowHome>/<id>` stays bindable.
-    instanceSecrets.push(join(crowHome, "coinbase", "install"));
-    // Perch's gateway-owned files (23b): the scratch-folder records (which decide what the
-    // gateway removes) and each session's system-prompt copy (what the bot is told). A bot that
-    // could write either could steer a removal or its own prompt, so neither is ever bound.
-    instanceSecrets.push(join(crowHome, "perch-scratch"), join(crowHome, "perch-briefings"));
-    // pm-workspace's send ledger: the one file that decides whether the owner's digest mail
-    // goes out (bundles/pm-workspace/server/send-ledger.js). A bot that could write it could
-    // stop or reset the cap, so no write_paths entry may ever bind it. The ONE exception is the
-    // add-on wall of pm-workspace's own OWNER copy, whose plan names it as a core state folder
-    // (`ownerStatePaths`: ADDON_STATE_DIRS minus OWNER_ONLY_STATE_DIRS for a broker child);
-    // a bot plan never passes it.
-    const ledgerDir = join(crowHome, "pm-workspace-state");
-    const ownerState = new Set((Array.isArray(ownerStatePaths) ? ownerStatePaths : []).map((p) => resolve(String(p))));
-    if (!ownerState.has(resolve(ledgerDir))) instanceSecrets.push(ledgerDir);
-    try { for (const e of readdirSync(crowHome)) if (/-token$/.test(e)) instanceSecrets.push(join(crowHome, e)); } catch {}
-  }
+  const instanceSecrets = instanceSecretPaths(crowHome, { ownerStatePaths });
   const never = [...neverBound(home), ...instanceSecrets].map((p) => (exists(p) ? (() => { try { return realpathSync(p); } catch { return p; } })() : p));
   // No read-write bind may BE the Crow home or its secrets dir, or an ancestor
   // of either: any of those puts the instance's tokens, secrets/ and env/
@@ -1634,19 +1719,21 @@ export function buildContainPlan(o) {
     const rdProjects = rdData ? (real(join(rdData, "projects"), exists) || join(rdData, "projects")) : null;
     const rdWs = rdWsRaw && rdProjects && rdWsRaw !== rdProjects && under(rdWsRaw, rdProjects) ? rdWsRaw : null;
     if (rdWsRaw && rdData && !rdWs && (under(rdWsRaw, rdData) || under(rdData, rdWsRaw) || under(rdProjects, rdWsRaw))) {
-      throw new ContainRefused("contain refused: the workspace is not a project folder while the database is withheld (noDb)");
+      throw new ContainRefused("contain refused: the workspace is not a project folder while the database is withheld (noDb)" + repinHint("<project_id> --path <dir> --yes"));
     }
     // The workspace must also be the one PINNED for its project outside crow.db
     // (servers/shared/project-workspace-pins.js): a row retargeted at ANOTHER project's workspace is
     // still below projects/ and would otherwise bind. `workspacePin` is the pinned real path, or null
-    // for "this project has no pin"; the bridge always states it for a noDb spawn; an
-    // absent key is "no pin" (fail closed). The message names no path.
+    // for "this project has no pin"; the bridge states it for EVERY spawn that binds a workspace, noDb
+    // or not; an absent key is "no pin" (fail closed). The same rule runs for every plan below, with
+    // the wording that fits a database-bound spawn; these two carry the noDb wording because it is
+    // the one an operator of a noDb bot has seen since the pin landed. The message names no path.
     if (o.workspaceDir) {
       if (typeof o.workspacePin !== "string" || !o.workspacePin) {
-        throw new ContainRefused("contain refused: the project's workspace has no pin while the database is withheld (noDb)");
+        throw new ContainRefused("contain refused: the project's workspace has no pin while the database is withheld (noDb)" + repinHint());
       }
       if (rdWsRaw !== o.workspacePin) {
-        throw new ContainRefused("contain refused: the workspace differs from the project's pinned workspace while the database is withheld (noDb)");
+        throw new ContainRefused("contain refused: the workspace differs from the project's pinned workspace while the database is withheld (noDb)" + repinHint("<project_id> --replace --yes"));
       }
     }
     const kindOf = (w) => {
@@ -1662,6 +1749,53 @@ export function buildContainPlan(o) {
     for (const w of dests) {
       const kind = kindOf(w);
       if (kind) throw new ContainRefused("contain refused: a bind would cover " + kind + " while the database is withheld (noDb)");
+    }
+  }
+  // ---- the project workspace pin, on EVERY bind (#95 PR 0, spec §6) ----
+  // The rule used to run only under `noDb`. It is every plan's: `workspace_dir` comes from a
+  // project_spaces row in crow.db, which a database-bound contained bot can write, so on that path a
+  // rewritten row bound any folder the uid could write — another project's workspace, the project
+  // folder, the Crow home. judgeWorkspaceBind is the one judge (and the dry-run report CLI prints
+  // its answers): the real path must be strictly below <data>/projects/, inside a project folder and
+  // never at one or above it, and EQUAL to the pin kept outside crow.db. No pin refuses (fail
+  // closed). The noDb block above keeps its own extra checks; this one covers everything else.
+  if (o.workspaceDir) {
+    const j = judgeWorkspaceBind({
+      workspaceDir: o.workspaceDir, workspacePin: o.workspacePin,
+      dataDir: o.dataDir, crowHome: o.crowHome, exists,
+    });
+    if (!j.ok) throw new ContainRefused(j.message);
+  }
+  // ---- the WORLD DIR and cwd never reach ANOTHER project (#95 PR 0, F2) ----
+  // `sessionDir` is `<workspace>/bots/<botId>` and `cwd` defaults to it; both are bound writable at
+  // their REALPATH further up. The bot can write its own workspace, so it can replace
+  // `<workspace>/bots/<botId>` with a symlink into another project's workspace (brokenWorldLink, in
+  // bot-world.mjs, refuses only a BROKEN link) — and the bind would then hand it that folder
+  // read-write. So the real path of each must be inside the PINNED workspace (or the bot's own
+  // per-bot home, `<crowHome>/pi-bots/<botId>`, the same root worldRootFor falls back to).
+  // Judged only when a project workspace is bound (there is a pin to judge against), and only for a
+  // path that is project-land at all: one that LOOKS like it is in the workspace but resolves out of
+  // it, or one that really lands under `<data>/projects`. A legacy `def.session_dir`, a temp dir or
+  // an operator-chosen folder elsewhere is not this rule's business (the plan's other rules still
+  // judge it), so no install that runs from such a root is refused. The message names no path.
+  if (o.workspaceDir) {
+    const rdPin = typeof o.workspacePin === "string" && o.workspacePin ? (real(o.workspacePin, exists) || o.workspacePin) : null;
+    const ownHome = containOwnWorldRoot({ crowHome: o.crowHome, botId: o.botId });
+    const rdOwnHome = ownHome ? (real(ownHome, exists) || ownHome) : null;
+    const rdData = o.dataDir ? (real(o.dataDir, exists) || resolve(String(o.dataDir))) : null;
+    const rdProjects = rdData ? (real(join(rdData, "projects"), exists) || join(rdData, "projects")) : null;
+    for (const [what, p] of [["world dir", o.sessionDir], ["cwd", o.cwd]]) {
+      if (!p) continue;
+      const rd = real(String(p), exists);
+      if (!rd) continue; // absent: the bind's own "does not exist", not a retarget
+      if (rdPin && under(rd, rdPin)) continue;
+      if (rdOwnHome && under(rd, rdOwnHome)) continue;
+      // It escaped: either the path itself is inside the workspace and its realpath is not (a
+      // planted symlink), or it really lands in the projects area elsewhere (another project).
+      const escaped = !!(rdPin && under(resolve(String(p)), rdPin));
+      const inProjects = !!(rdProjects && under(rd, rdProjects));
+      if (!escaped && !inProjects) continue;
+      throw new ContainRefused("contain refused: the bot's " + what + " is outside its project's workspace");
     }
   }
   args.push(...assembleBindArgs({ ro, rw, masks, extraEntries: agentEntries, readonlyDirMasks: true }));

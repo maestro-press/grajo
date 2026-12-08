@@ -48,6 +48,10 @@ import { turnScopeFor, WARN_UNSEALED_JOB } from "./service-blocks.mjs";
 import { primeBareServerTools } from "./bare-server-tools.mjs";
 import { mcpConfigDelivery } from "./mcp-delivery.mjs";
 import { botsDbPath, botsProjectsRoot } from "./instance-paths.mjs";
+// The project workspace pins kept OUTSIDE crow.db (#95 PR 0, F1): a share's workspace
+// (`project_spaces.workspace_dir`, bot-writable) is judged against them, exactly as the
+// channel turn's world builder does.
+import { readWorkspacePins } from "../../servers/shared/project-workspace-pins.js";
 import { BOT_JOBS_DDL, missingBotJobsColumns } from "./bot-jobs-schema.mjs";
 // S26: the sealed-job writer/verifier, through the import-free seam (this module is bot-loadable;
 // the host-only seal is installed by servers/shared/bot-job-seal.js, which bridge.mjs and the
@@ -572,13 +576,19 @@ export async function runJob(job, { log = () => {}, bridge: injectedBridge = nul
   // the same read a channel turn does (bot-world.mjs): the live shares are read once here for the
   // file roots, and holdsShare (below) keeps the remote-proxy blocks out of the job's config.
   // The projects area (botsProjectsRoot, the anchor project creation writes under) is the allowlist
-  // a share's workspace_dir and each of its entries must really sit in; outside it, nothing.
+  // a share's workspace_dir and each of its entries must really sit in; outside it, nothing. AND
+  // the workspace must be the one PINNED for that share's project outside crow.db (#95 PR 0, F1) —
+  // the same judgement bot-world.mjs makes, through the same function, so a repointed share row
+  // grants no root on a job turn either. A store that cannot be read drops every share.
   // Never throws: no shares (or an older DB) is an empty list.
   let jobShares = [];
   try {
     if (typeof bridge.loadBotShares === "function") jobShares = bridge.loadBotShares(job.bot_id) || [];
   } catch { jobShares = []; }
-  const jobShareRoots = shareWorkspaceRoots(jobShares, { crowHome, projectsRoot: botsProjectsRoot(), log });
+  const jobShareRoots = shareWorkspaceRoots(jobShares, {
+    crowHome, projectsRoot: botsProjectsRoot(), log, botId: job.bot_id,
+    workspacePins: readWorkspacePins({ crowHome }),
+  });
   // holdsShare is NOT jobShares.length > 0: that list drives the file roots and leaves out
   // archived/tombstoned projects, while the remote-proxy rule is "does the bot hold any live
   // project_bot_shares row" — the same rule the channel world, the regen panel and the server-side

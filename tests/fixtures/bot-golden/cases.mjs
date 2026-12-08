@@ -199,7 +199,7 @@ export function buildContainCases() {
     // The bot-paths test creates its symlink inside the test body.
     const linkToNotes = join(P, "link-to-notes");
     symlinkSync(notes, linkToNotes);
-    record("bot paths: session and cwd rw, workspace rw, write_paths rw, read_paths ro, all realpath'd", () => buildContainPlan(base({ workspaceDir: work, writePaths: [out], readPaths: [linkToNotes] })));
+    record("bot paths: session and cwd rw, workspace rw, write_paths rw, read_paths ro, all realpath'd", () => buildContainPlan(base({ workspaceDir: work, workspacePin: work, writePaths: [out], readPaths: [linkToNotes] })));
 
     record("never bound, whatever the policy says: key dirs, assistant config, other instances, the whole home", () => buildContainPlan(base({
       writePaths: [join(H, ".ssh"), otherInst], readPaths: [join(H, ".claude"), join(H, ".gnupg", "x")],
@@ -225,13 +225,13 @@ export function buildContainCases() {
     ] })));
 
     record("bot cache: one per instance, read-write, and the cache env points at it", () => buildContainPlan(base()));
-    record("mount order: parents before children, masks after the dirs they sit in", () => buildContainPlan(base({ workspaceDir: work })));
+    record("mount order: parents before children, masks after the dirs they sit in", () => buildContainPlan(base({ workspaceDir: work, workspacePin: work })));
 
     const c9 = mk(P, "c9", "data");
     for (const f of ["crow.db", "crow.db-wal", "tasks.db", "crow.db.CORRUPT-1", "identity.json", "notes.txt"]) writeFileSync(join(c9, f), "");
     for (const x of ["backups", "peers", "instance-sync", "artifacts", join("projects", "mine", "workspace"), join("projects", "theirs")]) mk(c9, x);
     const c9ws = join(c9, "projects", "mine", "workspace");
-    record("C9: the data dir keeps only the DBs, the bot's own project and the keep-list; everything else present is masked", () => buildContainPlan(base({ dataDir: c9, workspaceDir: c9ws, dataKeep: ["artifacts"] })));
+    record("C9: the data dir keeps only the DBs, the bot's own project and the keep-list; everything else present is masked", () => buildContainPlan(base({ dataDir: c9, workspaceDir: c9ws, workspacePin: c9ws, dataKeep: ["artifacts"] })));
 
     const appX = mk(P, "c3", "app");
     writeFileSync(join(appX, ".env"), "SECRET=1");

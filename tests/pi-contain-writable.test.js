@@ -71,7 +71,7 @@ function plan(over = {}) {
     home: H, uid: process.getuid(), nodeBin: process.execPath,
     appRoot: app, piAgentDir: mk(H, ".pi", "agent"), shadowAgentDir: mk(T, "shadow"),
     crowHome, dataDir: data, botCacheDir: cache,
-    sessionDir: session, cwd: session, workspaceDir: mine,
+    sessionDir: session, cwd: session, workspaceDir: mine, workspacePin: mine,
     writePaths: [], readPaths: [],
     mcpServers: [{ command: "node", args: [join(app, "servers", "memory", "index.js")], cwd: app,
       env: { CROW_DB_PATH: join(data, "crow.db"), CROW_DB: join(data, "crow.db") } },

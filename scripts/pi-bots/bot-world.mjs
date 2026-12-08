@@ -60,6 +60,9 @@ import { primeBareServerTools } from "./bare-server-tools.mjs";
 import { worldRootFor, carriedReadRoots, brokenWorldLink } from "./world-root.mjs";
 import { isValidReadPath, normalizeReadPath } from "./bot-read-paths.mjs";
 import { botsProjectsRoot } from "./instance-paths.mjs";
+// The project workspace pins kept OUTSIDE crow.db: what a share's workspace (and the bot's own
+// workspace, in the contain plan) is judged against (#95 PR 0).
+import { readWorkspacePins } from "../../servers/shared/project-workspace-pins.js";
 import { installedKitDir, readKitThemes, readHouseStyleSync, houseStyleLinks } from "../../servers/shared/design-kit.js";
 
 /** Project services (Task 18): THE seam every rail calls (service-blocks.mjs). */
@@ -275,6 +278,28 @@ export function projectShowsCards(projectId, def) {
  * oddly): `/`, the user's home or any parent of it, the projects root's parent,
  * the Crow home (equal to it or above it), and <crowHome>/secrets.
  *
+ * THE PROJECT'S WORKSPACE PIN (#95 PR 0, F1). `workspace_dir` reaches this
+ * function from `loadBotShares`, which joins bot-writable crow.db tables
+ * (`project_bot_shares`, `project_spaces`), so a rewritten row could name
+ * ANOTHER project's workspace and, at `read_write`, hand a bot a write root
+ * there. The pin kept OUTSIDE crow.db
+ * (`<CROW_HOME>/secrets/project-workspaces.json`,
+ * servers/shared/project-workspace-pins.js) is what a share's workspace is
+ * judged against, exactly as the contain plan judges the bot's OWN workspace
+ * (`judgeWorkspaceBind`): the share workspace's REAL path must EQUAL the pin of
+ * `share.project_id`, and it must sit strictly below the projects area as
+ * before. A share whose project has NO pin grants nothing, and so does every
+ * share when the pin store cannot be read (missing or faulty: fail closed) —
+ * one log line names the bot id and the project id, never a path.
+ *
+ * `workspacePins` is that store, read by the caller through
+ * `readWorkspacePins({ crowHome })`. BOTH production callers state it —
+ * bot-world.mjs's buildBotWorld (channel, board and perch turns) and
+ * job_runner.mjs's runJob (background/card jobs) — and
+ * tests/contain-workspace-pin-shares.test.js pins that they do. It is required
+ * for every caller: an omitted or null store grants nothing (fail closed), so
+ * unit tests of hand-made share objects pass an explicit store too.
+ *
  * The entries are listed at SPAWN time, so a top-level file or directory
  * created after this spawn is outside the running child's reach until the next
  * spawn. The roots are per-SPAWN in any case: pi's native file tools get them
@@ -283,17 +308,23 @@ export function projectShowsCards(projectId, def) {
  *
  * @param {{workspace_dir?: string|null, level?: string, suspended?: boolean}[]|null} shares
  * @param {{crowHome?: string|null, projectsRoot?: string|null, log?: (m: string) => void,
- *   botsTreeMaxEntries?: number}} [opts]
+ *   botsTreeMaxEntries?: number, botId?: string|null,
+ *   workspacePins?: {pins: Object<string, {path: string}>, reason: string|null}|null}} [opts]
  *   `crowHome` is the active Crow instance home and `projectsRoot` this
  *   instance's projects area (`botsProjectsRoot()`), both for the refusal
  *   rules; `log` gets one line per share that granted nothing for a reason
  *   worth naming; `botsTreeMaxEntries` overrides the holdout walk's entry
  *   bound (defaults to BOTS_TREE_MAX_ENTRIES — tests pass a small one instead
- *   of building a six-figure tree).
+ *   of building a six-figure tree); `botId` only names the bot in the pin
+ *   refusal line (no path is ever named); `workspacePins` is the project
+ *   workspace pin store this instance read with `readWorkspacePins()`, and
+ *   every share is judged against it (see the doc above) — a store whose
+ *   `reason` is set (absent or faulty) drops every share.
  * @returns {{read: string[], write: string[]}}
  */
 export function shareWorkspaceRoots(shares, {
   crowHome = null, projectsRoot = null, log = () => {}, botsTreeMaxEntries = BOTS_TREE_MAX_ENTRIES,
+  botId = null, workspacePins = null,
 } = {}) {
   const read = [];
   const write = [];
@@ -305,6 +336,20 @@ export function shareWorkspaceRoots(shares, {
     log("share workspace not granted (no projects root to check it against)");
     return { read, write };
   }
+  // The pin store, when the caller stated one: a store that could not be read (no file, a fault)
+  // grants nothing at all — fail closed, one line, no path.
+  // No store stated at all grants nothing either (fail closed): a caller that forgets the argument
+  // must never get the unpinned listing back (#95 PR 0 review).
+  const pins = workspacePins && typeof workspacePins === "object" ? workspacePins : null;
+  if (!pins) {
+    log("share workspace not granted (no project workspace pins were given)");
+    return { read, write };
+  }
+  if (pins.reason) {
+    log("share workspace not granted (the project workspace pins could not be read)");
+    return { read, write };
+  }
+  const pinFor = (projectId) => (pins && pins.pins && projectId != null ? pins.pins[String(projectId)] : null)?.path || null;
   for (const s of list) {
     if (!s || s.suspended === true || !isValidReadPath(s.workspace_dir)) continue;
     const dir = normalizeReadPath(s.workspace_dir);
@@ -322,6 +367,22 @@ export function shareWorkspaceRoots(shares, {
     if (!strictlyUnder(realDir, root)) {
       log("share workspace not granted (outside the projects area): " + dir);
       continue;
+    }
+    // THE PIN (#95 PR 0, F1): the workspace must be the one PINNED for THIS share's project, outside
+    // crow.db. A repointed row (another project's workspace) and a project with no pin grant nothing;
+    // the line names the bot and the project only, never a path.
+    {
+      const pin = pinFor(s.project_id);
+      if (!pin) {
+        const who = (botId == null ? "a bot" : "bot " + String(botId)) + " project " + String(s.project_id);
+        log("share workspace not granted (the project has no pinned workspace): " + who);
+        continue;
+      }
+      if (realDir !== pin) {
+        const who = (botId == null ? "a bot" : "bot " + String(botId)) + " project " + String(s.project_id);
+        log("share workspace not granted (the project's workspace is not its pinned folder): " + who);
+        continue;
+      }
     }
     for (const entryRoot of shareEntryRoots(dir, { realDir, projectsRoot: root, crowHome, log, botsTreeMaxEntries })) {
       if (!read.includes(entryRoot)) read.push(entryRoot);
@@ -1051,8 +1112,16 @@ export async function buildBotWorld({ botId, threadId, gatewayType = null, log =
   const projectShares = B.loadBotShares(botId);
   // The projects area this instance creates its project workspaces under
   // (botsProjectsRoot): a share's workspace_dir, and each entry it contributes,
-  // must really sit there — see shareWorkspaceRoots' allowlist.
-  const shareRoots = shareWorkspaceRoots(projectShares, { crowHome, projectsRoot: botsProjectsRoot(), log });
+  // must really sit there — see shareWorkspaceRoots' allowlist. AND it must be
+  // the workspace PINNED for that share's project outside crow.db (#95 PR 0,
+  // F1): `workspace_dir` comes from bot-writable tables, so a repointed row
+  // would otherwise hand the bot (at `read_write`) a write root in ANOTHER
+  // project's workspace. The store is read once per world build; a store that
+  // cannot be read drops every share (fail closed, one line).
+  const shareRoots = shareWorkspaceRoots(projectShares, {
+    crowHome, projectsRoot: botsProjectsRoot(), log, botId,
+    workspacePins: readWorkspacePins({ crowHome }),
+  });
   // The remote-proxy rule is a different question with a different answer: NOT "does this list have
   // an entry" (it leaves out archived/tombstoned projects and dead bot defs) but "does the bot hold
   // any live project_bot_shares row" — the one rule mcp_writer's CLI, the regen panel and

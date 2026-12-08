@@ -149,7 +149,7 @@ function containPlan() {
     home: H, uid: process.getuid(), nodeBin: process.execPath,
     appRoot: REPO, piAgentDir: piAgent, shadowAgentDir: shadow,
     crowHome, dataDir: data, botCacheDir: cache,
-    sessionDir: session, cwd: session, workspaceDir: mine,
+    sessionDir: session, cwd: session, workspaceDir: mine, workspacePin: mine,
     writePaths: [], readPaths: DEPS ? [DEPS] : [],
     // A symlinked dependency tree is bound read-only above, and the .env scan walks every bound
     // dir. Its production caps (entries AND depth) would DROP so large a policy path, so this

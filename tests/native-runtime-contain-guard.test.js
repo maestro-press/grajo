@@ -107,7 +107,7 @@ function plans() {
   const cases = [
     ["default", {}],
     ["noDb (core doors)", { noDb: true, dbPaths: [join(data, "crow.db")] }],
-    ["workspace bound", { workspaceDir: work }],
+    ["workspace bound", { workspaceDir: work, workspacePin: work }],
     ["keep-list naming them", { dataKeep: ["runtimes", "models", "native-units"] }],
     ["write_paths naming them", { writePaths: [runtimesRoot, blobs, units, join(runtimes, "llama-server")] }],
     ["read_paths naming them", { readPaths: [runtimesRoot, blobs, units, modelsRoot] }],
@@ -125,6 +125,9 @@ for (const [label, over] of plans()) {
     } catch (err) {
       // A refused spawn binds nothing at all.
       assert.ok(err instanceof ContainRefused, `${label}: ${err && err.message}`);
+      // This case states the matching pin, so the plan must be BUILT and masked below,
+      // never refused: the catch branch would hide a regression behind a passing test.
+      assert.notEqual(label, "workspace bound", `${label}: the pinned workspace must build a plan`);
       return;
     }
     assertNothingProtectedBound(plan, label);
