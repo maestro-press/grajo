@@ -40,7 +40,7 @@ winget install Git.Git
 Verify your installation:
 
 ```bash
-node --version   # Should be 18.x or later
+node --version   # Should be 24.x or later (Crow needs Node 24+)
 npm --version
 git --version
 ```
