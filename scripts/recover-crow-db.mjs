@@ -6,10 +6,23 @@
  * single, gated, one-command tool: `npm run recover-db`.
  *
  * What it does (OFFLINE only — never against a live gateway):
+ *   0. TARGET + CONSENT — the resolved DB path AND the source that decided it
+ *      (--db, CROW_DB_PATH, CROW_DATA_DIR, CROW_HOME or the built-in default)
+ *      are printed before anything else. With no --db, a NON-dry-run REFUSES
+ *      unless --yes is given: the default target is this instance's database and
+ *      a recovery must never install itself over one the operator did not mean.
+ *      --dry-run and an explicit --db never need --yes.
  *   1. LIVENESS GATE — refuses to run unless the DB file (and its -wal/-shm
  *      sidecars) have NO open handles (lsof/fuser). pi-bots bot_jobs IPC, the
  *      WAL keeper, and other same-host instances all open crow.db, so a TCP
  *      port check is NOT sufficient (review C3). Override with --force.
+ *      The gate FAILS CLOSED: a checker counts only when it actually RAN and
+ *      exited 0 or 1 ("found something" / "found nothing"); a missing binary,
+ *      a spawn error, a signal or any other exit status (2 = usage/permission
+ *      error) means that tool did NOT check, so the next one is tried. When
+ *      neither checked, nothing proves the DB is stopped, so the run refuses
+ *      (neither "ran and found nothing" nor "could not check" may print "no
+ *      open handles"). --force logs that the check was skipped.
  *   2. BACKUP — copies the corrupt db (+ -wal/-shm) to <db>.CORRUPT-<ts>.
  *   3. FRESH SCHEMA — builds an empty, current schema into a temp file by
  *      running the in-repo `scripts/init-db.js` with CROW_DB_PATH=<temp>.
@@ -28,14 +41,20 @@
  *   7. TWO SWAP GATES — (a) PRAGMA integrity_check MUST be 'ok'; (b) per-table
  *      row-count completeness (every readable source table's count must equal
  *      the copied count). Any shortfall → LOUD diff + ABORT, no swap.
- *   8. SWAP — atomically renames the rebuilt file over <db>, removes stale
- *      -wal/-shm. Prints the full runbook, every row count, and (if
- *      crow_instances had to be skipped) a LOUD re-enroll warning.
+ *   8. SWAP — MOVES the old -wal/-shm aside (<db>-wal.pre-swap-<ts>, …) BEFORE
+ *      renaming the rebuilt file over <db> (a -wal left beside the destination
+ *      would be replayed against the fresh file). A sidecar that cannot be moved
+ *      aside aborts BEFORE the rename — never swallowed — leaving the original
+ *      DB in place; a failed swap also removes this run's temp artifacts. Then
+ *      prints the full runbook, every row count, and (if crow_instances had to
+ *      be skipped) a LOUD re-enroll warning.
  *
  * Flags:
  *   --db <path>   DB to recover (default: THIS instance's crow.db, exactly as the gateway
  *                 resolves it — CROW_DB_PATH, else CROW_DATA_DIR, else <CROW_HOME>/data —
  *                 via servers/db.js resolveDbPath(); never another instance's ~/.crow)
+ *   --yes         confirm the DEFAULT target. Required for a non-dry-run that has no --db;
+ *                 a --dry-run or an explicit --db never needs it.
  *   --force       bypass the liveness gate (you asserted the gateway is stopped)
  *   --dry-run     do everything EXCEPT the swap; leaves the rebuilt temp file
  *                 in place for inspection and never touches the original.
@@ -46,7 +65,7 @@
 import Database from "better-sqlite3";
 import { spawnSync } from "node:child_process";
 import {
-  existsSync, copyFileSync, renameSync, rmSync, readFileSync, mkdtempSync,
+  existsSync, copyFileSync, renameSync, rmSync, readFileSync, mkdtempSync, statSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
@@ -59,12 +78,13 @@ const REPO_ROOT = resolve(__dirname, "..");
 // arg parsing
 // ---------------------------------------------------------------------------
 function parseArgs(argv) {
-  const out = { db: null, force: false, dryRun: false };
+  const out = { db: null, force: false, dryRun: false, yes: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--db") out.db = argv[++i];
     else if (a === "--force") out.force = true;
     else if (a === "--dry-run") out.dryRun = true;
+    else if (a === "--yes") out.yes = true;
     else if (a === "-h" || a === "--help") out.help = true;
     else {
       console.error(`Unknown argument: ${a}`);
@@ -76,16 +96,56 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 if (args.help) {
-  console.log("Usage: node scripts/recover-crow-db.mjs [--db <path>] [--force] [--dry-run]");
+  console.log("Usage: node scripts/recover-crow-db.mjs [--db <path>] [--yes] [--force] [--dry-run]");
   process.exit(0);
 }
 
 // The default is THIS instance's database, resolved the way the gateway resolves it. A co-hosted instance
 // (its own CROW_HOME) must never default to the main instance's ~/.crow/data/crow.db.
 const { resolveDbPath } = await import("../servers/db.js");
+const {
+  resolveCrowHome, isDefaultCrowHome, resolveInstanceDataDir,
+} = await import("../servers/shared/crow-home.js");
 const DB = resolve(args.db || resolveDbPath());
 // A CLI script may use new Date() directly (per Task 3 note).
 const TS = new Date().toISOString().replace(/[:.]/g, "-");
+
+/**
+ * WHICH SOURCE decided the target, mirroring servers/db.js resolveDbPath():
+ * `--db`, else CROW_DB_PATH, else CROW_DATA_DIR/crow.db, else (a non-default
+ * CROW_HOME) <CROW_HOME>/data/crow.db, else ~/.crow/data/crow.db when that dir
+ * exists, else this checkout's ./data/crow.db. The mirror is checked against the
+ * path servers/db.js actually produced — if the two ever disagree the answer
+ * falls back to naming the env vars that are set, never a guess.
+ */
+function describeDbSource() {
+  if (args.db) return "the --db argument";
+  const env = process.env;
+  const set = ["CROW_DB_PATH", "CROW_DATA_DIR", "CROW_HOME"].filter((k) => env[k]);
+  let source;
+  let same;
+  if (env.CROW_DB_PATH) {
+    source = "CROW_DB_PATH";
+    same = resolve(env.CROW_DB_PATH) === DB;
+  } else if (env.CROW_DATA_DIR) {
+    source = "CROW_DATA_DIR";
+    same = resolve(env.CROW_DATA_DIR, "crow.db") === DB;
+  } else if (!isDefaultCrowHome(env)) {
+    source = "CROW_HOME (a non-default instance: <CROW_HOME>/data/crow.db)";
+    same = resolve(resolveInstanceDataDir(env), "crow.db") === DB;
+  } else {
+    const home = env.HOME || env.USERPROFILE || "";
+    if (home && existsSync(resolve(home, ".crow", "data"))) {
+      source = "the built-in default (~/.crow/data/crow.db)";
+      same = resolve(home, ".crow", "data", "crow.db") === DB;
+    } else {
+      source = "the built-in default (this checkout's ./data/crow.db)";
+      same = resolve(REPO_ROOT, "data", "crow.db") === DB;
+    }
+  }
+  if (same) return source;
+  return `servers/db.js from ${set.length ? set.join(", ") : "its built-in default"}`;
+}
 
 function log(...a) { console.log(...a); }
 function bail(msg, code = 1) {
@@ -93,16 +153,31 @@ function bail(msg, code = 1) {
   process.exit(code);
 }
 
+// ---------------------------------------------------------------------------
+// 0a. TARGET + CONSENT — printed before anything else, so a recovery can never
+// run against (or install itself over) a database the operator did not mean. A
+// NON-dry-run with no explicit --db is the dangerous shape: the target is then
+// this instance's own database, chosen silently. Require --yes for it.
+// ---------------------------------------------------------------------------
+const dbSource = describeDbSource();
 log("=== crow.db recovery ===");
 log("db:      ", DB);
+log("source:  ", dbSource);
 log("mode:    ", args.dryRun ? "DRY-RUN (no swap)" : "LIVE (will swap on pass)");
 log("force:   ", args.force);
 log("");
 
+if (!args.db && !args.dryRun && !args.yes) {
+  bail(
+    `No --db was given, so this recovery would install itself over ${DB} (decided by ${dbSource}) — ` +
+    `re-run with --yes to confirm that is the database you mean, or pass --db <path>. Nothing was changed.`,
+  );
+}
+
 if (!existsSync(DB)) bail(`DB not found: ${DB}`);
 
 // ---------------------------------------------------------------------------
-// 0. TOKEN SOURCE — decided BEFORE anything is touched. The checkout's .env belongs to
+// 0b. TOKEN SOURCE — decided BEFORE anything is touched. The checkout's .env belongs to
 // the instance that runs from the checkout with the DEFAULT CROW_HOME; a co-hosted instance
 // (its own CROW_HOME) shares that file, so taking the token from it would write the main
 // instance's token into this instance's database. Order: the environment, then
@@ -116,7 +191,6 @@ function envFileValue(path, key) {
   }
   return null;
 }
-const { resolveCrowHome, isDefaultCrowHome } = await import("../servers/shared/crow-home.js");
 // CROW_RECOVER_CHECKOUT_ENV is a test seam only (tests/recover-crow-db.test.js); production reads <repo>/.env.
 const CHECKOUT_ENV = process.env.CROW_RECOVER_CHECKOUT_ENV || join(REPO_ROOT, ".env");
 let token = null;
@@ -142,32 +216,68 @@ if (process.env.CROW_LOCAL_MCP_TOKEN) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. LIVENESS GATE — no open handles on db / -wal / -shm (review C3)
+// 0c. SIDECAR SANITY — a -wal/-shm is always a plain file. Anything else under
+// that name is not something SQLite wrote: it cannot be copied into the backup,
+// cannot be moved aside before the swap, and renaming the rebuilt DB over <db>
+// under an unclassifiable sidecar is exactly the state that corrupts a WAL db.
+// Refuse before anything is touched.
 // ---------------------------------------------------------------------------
+for (const ext of ["-wal", "-shm"]) {
+  const p = `${DB}${ext}`;
+  if (!existsSync(p)) continue;
+  const st = statSync(p);
+  if (!st.isFile()) {
+    bail(
+      `${p} is not a regular file (${st.isDirectory() ? "a directory" : "a special file"}), so it cannot be ` +
+      `backed up or moved aside before the swap. A SQLite sidecar is always a plain file — move it out of the ` +
+      `way by hand and re-run. Nothing was changed.`,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. LIVENESS GATE — no open handles on db / -wal / -shm (review C3). FAILS
+// CLOSED: "neither tool could run" is NOT "no handles".
+// ---------------------------------------------------------------------------
+
+// A run is a CHECK only when the tool actually executed and exited with its own
+// "some holder" (0) / "no holder" (1) code. A spawn error (ENOENT), a signal, or
+// any other status (lsof's 2 = usage/permission error, e.g. it cannot see another
+// user's files) proves NOTHING about this file, so it must not read as "checked".
+function checkerRan(r) {
+  return !r.error && !r.signal && (r.status === 0 || r.status === 1);
+}
+
 function openHandles(path) {
-  // Prefer lsof; fall back to fuser. Return list of "pid command" strings.
+  // Prefer lsof; fall back to fuser. `tool` names the checker that actually RAN
+  // (null when neither could be executed); `holders` are "pid command" strings.
   const lsof = spawnSync("lsof", ["-t", "-w", "--", path], { encoding: "utf8" });
-  if (lsof.status === 0 && lsof.stdout.trim()) {
-    const pids = lsof.stdout.trim().split(/\s+/).filter(Boolean);
-    return pids.map((pid) => {
-      const cmd = spawnSync("ps", ["-p", pid, "-o", "comm="], { encoding: "utf8" });
-      return `pid ${pid} (${(cmd.stdout || "").trim() || "?"})`;
-    });
+  if (checkerRan(lsof)) {
+    const out = (lsof.stdout || "").trim();
+    const holders = lsof.status === 0 && out
+      ? out.split(/\s+/).filter(Boolean).map((pid) => {
+        const cmd = spawnSync("ps", ["-p", pid, "-o", "comm="], { encoding: "utf8" });
+        return `pid ${pid} (${(cmd.stdout || "").trim() || "?"})`;
+      })
+      : [];
+    return { tool: "lsof", holders };
   }
-  // lsof missing (status null / ENOENT) → try fuser as a fallback signal.
-  if (lsof.error) {
-    const fuser = spawnSync("fuser", [path], { encoding: "utf8" });
-    if (fuser.status === 0 && (fuser.stdout.trim() || fuser.stderr.trim())) {
-      return [`(fuser) ${(fuser.stdout + " " + fuser.stderr).trim()}`];
-    }
+  // lsof did not check (missing, killed, or a status other than 0/1) → try fuser.
+  const fuser = spawnSync("fuser", [path], { encoding: "utf8" });
+  if (checkerRan(fuser)) {
+    const out = `${fuser.stdout || ""} ${fuser.stderr || ""}`.trim();
+    return { tool: "fuser", holders: fuser.status === 0 && out ? [`(fuser) ${out}`] : [] };
   }
-  return [];
+  return { tool: null, holders: [] };
 }
 
 const targets = [DB, `${DB}-wal`, `${DB}-shm`].filter(existsSync);
 const holders = [];
+const unchecked = [];
 for (const t of targets) {
-  for (const h of openHandles(t)) holders.push(`${t}: ${h}`);
+  const { tool, holders: h } = openHandles(t);
+  if (tool) for (const x of h) holders.push(`${t}: ${x}`);
+  else unchecked.push(t);
 }
 if (holders.length) {
   log("⚠️  Open handles detected on the DB file(s):");
@@ -182,7 +292,24 @@ if (holders.length) {
   } else {
     log("   (--force: proceeding despite open handles — you asserted this is safe)");
   }
-} else {
+}
+if (unchecked.length) {
+  // Neither lsof nor fuser could be executed, so nothing proved these files are closed. A
+  // recovery that "checked" nothing must never read as a clean gate.
+  log("⚠️  The open-handle check could not run — neither lsof nor fuser could be executed for:");
+  for (const t of unchecked) log("   -", t);
+  if (args.dryRun) {
+    log("   (dry-run: continuing anyway — no swap will occur)");
+  } else if (!args.force) {
+    bail(
+      "The open-handle check could not run, so nothing proves the DB is closed. Install lsof (or psmisc, " +
+      "which ships fuser) and re-run, or pass --force once the gateway and the bots are stopped.",
+    );
+  } else {
+    log("   (--force: open-handle check SKIPPED — you asserted the gateway and bots are stopped)");
+  }
+}
+if (!holders.length && !unchecked.length) {
   log("Liveness gate: no open handles ✓");
 }
 
@@ -448,23 +575,80 @@ if (args.dryRun) {
   process.exit(0);
 }
 
-// Atomic-ish swap: rename the rebuilt file over the destination, then remove
-// the old WAL sidecars. rename within the same fs is atomic; if TEMP is on a
-// different filesystem, copy+rename via a same-dir staging file.
+// Only files THIS run created are ever removed below: the rebuilt temp build and,
+// in the cross-filesystem path, the same-directory staging file.
+let stagingCreated = null;
+function removeSwapLeftovers() {
+  const removed = [];
+  for (const p of [stagingCreated, workDir]) {
+    if (!p || !existsSync(p)) continue;
+    try {
+      rmSync(p, { recursive: true, force: true });
+      removed.push(p);
+    } catch (e) {
+      log(`⚠️  could not remove ${p}: ${e.message}`);
+    }
+  }
+  if (removed.length) log("Removed this run's temp artifacts:", removed.join(", "));
+}
+
+/**
+ * Abort a swap that never landed: put back any sidecar already moved aside (the
+ * original DB is still in place and must keep its WAL beside it), drop this run's
+ * temp artifacts, then exit non-zero. Nothing here is swallowed silently.
+ */
+function failSwap(msg, movedAside) {
+  for (const [src, dst] of movedAside) {
+    try {
+      renameSync(dst, src);
+      log("Restored", dst, "→", src);
+    } catch (e) {
+      log(`⚠️  could not restore ${dst} → ${src}: ${e.message} — it is still there`);
+    }
+  }
+  removeSwapLeftovers();
+  bail(msg);
+}
+
+// Move the OLD sidecars aside BEFORE the rebuilt file takes their place. A -wal
+// left beside the destination would be replayed against the fresh file (a
+// generation it never belonged to). Every failure aborts here — BEFORE the rename
+// — so the original DB stays exactly where it is.
+const movedAside = [];
+for (const ext of ["-wal", "-shm"]) {
+  const src = `${DB}${ext}`;
+  if (!existsSync(src)) continue;
+  const dst = `${src}.pre-swap-${TS}`;
+  try {
+    renameSync(src, dst);
+  } catch (e) {
+    failSwap(
+      `could not move ${src} aside (${e.message}) — refusing to swap. The original DB is in place.`,
+      movedAside,
+    );
+  }
+  movedAside.push([src, dst]);
+  log("Moved aside:", src, "→", dst);
+}
+
+// Atomic-ish swap: rename the rebuilt file over the destination. rename within the
+// same fs is atomic; if TEMP is on a different filesystem, copy+rename via a
+// same-dir staging file.
 try {
   renameSync(TEMP, DB);
 } catch (e) {
   if (e.code === "EXDEV") {
-    const staging = `${DB}.rebuilt-${TS}`;
-    copyFileSync(TEMP, staging);
-    renameSync(staging, DB);
+    stagingCreated = `${DB}.rebuilt-${TS}`;
+    try {
+      copyFileSync(TEMP, stagingCreated);
+      renameSync(stagingCreated, DB);
+    } catch (e2) {
+      failSwap(`swap failed: ${e2.message}`, movedAside);
+    }
     try { rmSync(TEMP); } catch { /* best-effort */ }
   } else {
-    bail(`swap failed: ${e.message}`);
+    failSwap(`swap failed: ${e.message}`, movedAside);
   }
-}
-for (const ext of ["-wal", "-shm"]) {
-  try { rmSync(`${DB}${ext}`, { force: true }); } catch { /* best-effort */ }
 }
 try { rmSync(workDir, { recursive: true, force: true }); } catch { /* best-effort */ }
 
@@ -473,6 +657,10 @@ log("✅ RECOVERY COMPLETE — rebuilt DB installed at", DB);
 log("");
 log("Runbook / next steps:");
 log("  1. Corrupt original preserved at:", BACKUP, "(delete once you trust the recovery).");
+if (movedAside.length) {
+  log("     Its sidecar(s) were moved aside before the swap and kept for evidence:");
+  for (const [src, dst] of movedAside) log(`       ${src} → ${dst}`);
+}
 log("  2. Restart the gateway + pi-bots so they reopen the fresh file:");
 log("       sudo systemctl restart crow-gateway   # + crow-pi-bots, etc.");
 log("  3. cross_host_calls was intentionally dropped (expendable audit); it now");

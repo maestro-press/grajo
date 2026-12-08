@@ -40,8 +40,33 @@ function buildDb(s, path) {
   return path;
 }
 
+// Does this PATH hold an executable `lsof` or `fuser`? Those are the two tools the script's liveness gate shells
+// out to, so a box with neither cannot see a holder at all.
+function pathHasOpenHandleChecker(pathValue) {
+  for (const dir of String(pathValue || "").split(delimiter).filter(Boolean)) {
+    for (const name of ["lsof", "fuser"]) {
+      try {
+        accessSync(join(dir, name), fsConstants.X_OK);
+        return true;
+      } catch { /* not here (or not executable): keep looking */ }
+    }
+  }
+  return false;
+}
+
+// This machine's own PATH, as the `run` helper inherits it.
+const hasOpenHandleChecker = () => pathHasOpenHandleChecker(process.env.PATH);
+
 function run(s, args, extra = {}) {
-  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, env: envFor(s, extra), encoding: "utf8", timeout: 120_000 });
+  const { noAutoForce, ...envExtra } = extra;
+  const argv = [...args];
+  // These tests are about the recovery itself, so on a box with no lsof and no fuser (CI) ask for --force rather
+  // than let the fail-closed gate refuse every live run. The refusal on an unchecked machine is proven by the gate
+  // tests, which build their own PATH (extra.PATH) and therefore opt out here; a machine that has lsof or fuser
+  // gets exactly the args the test wrote.
+  if (!noAutoForce && !("PATH" in extra) && !argv.includes("--force") && !argv.includes("--dry-run")
+    && !hasOpenHandleChecker()) argv.push("--force");
+  const r = spawnSync(process.execPath, [SCRIPT, ...argv], { cwd: ROOT, env: envFor(s, envExtra), encoding: "utf8", timeout: 120_000 });
   return { status: r.status, out: (r.stdout || "") + (r.stderr || "") };
 }
 
@@ -176,20 +201,6 @@ test("schema drift: a column only the old DB has is dropped, the shared columns 
   assert.equal(ro.prepare("SELECT count(*) c FROM pragma_table_info('memories') WHERE name = 'legacy_only'").get().c, 0);
   ro.close();
 });
-
-// The script's liveness gate shells out to lsof or fuser; a box with neither cannot see a holder at all.
-function hasOpenHandleChecker() {
-  const dirs = (process.env.PATH || "").split(delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    for (const name of ["lsof", "fuser"]) {
-      try {
-        accessSync(join(dir, name), fsConstants.X_OK);
-        return true;
-      } catch { /* not here (or not executable): keep looking */ }
-    }
-  }
-  return false;
-}
 
 test("liveness gate: an open handle refuses a live run, --force proceeds, --dry-run continues", async (t) => {
   if (!hasOpenHandleChecker()) {
@@ -337,3 +348,214 @@ test("the default instance still takes the token from the checkout .env", (t) =>
   assert.match(r.out, /token: +re-injected \+ validated .*checkout/);
   assert.equal(verifierRows(db).length, 1);
 });
+
+// --- three safety gates (lane A follow-up) ---------------------------------------------------------------
+// 1. the DEFAULT target needs consent (--yes) before a live run will swap;
+// 2. the liveness gate fails CLOSED when neither lsof nor fuser can be executed;
+// 3. the swap moves the old -wal/-shm ASIDE before the rename and never swallows that failure.
+import { symlinkSync } from "node:fs";
+
+// Never read the real checkout .env: point the seam at a path that does not exist.
+const noCheckoutEnv = (s) => ({ CROW_RECOVER_CHECKOUT_ENV: join(s.dir, "no-such-checkout.env") });
+
+// Same as run(), but able to UNSET inherited instance vars (envFor always sets CROW_DATA_DIR) and to set
+// vars envFor deliberately strips (CROW_DB_PATH).
+function runEnv(s, args, { unset = [], env = {} } = {}) {
+  const e = envFor(s);
+  for (const k of unset) delete e[k];
+  for (const [k, v] of Object.entries(env)) if (!unset.includes(k)) e[k] = v;
+  const r = spawnSync(process.execPath, [SCRIPT, ...args], { cwd: ROOT, env: e, encoding: "utf8", timeout: 120_000 });
+  return { status: r.status, out: (r.stdout || "") + (r.stderr || "") };
+}
+
+// A real WAL left beside the DB: write from a child in WAL mode, then SIGKILL it so SQLite never
+// checkpoints/unlinks -wal/-shm on close. This is the state a crashed gateway leaves behind.
+async function leaveWalBehind(db) {
+  const child = spawn(process.execPath, ["-e", `const D=require(${JSON.stringify(join(ROOT, "node_modules", "better-sqlite3"))});` +
+    `const d=new D(${JSON.stringify(db)});d.pragma("journal_mode=WAL");d.pragma("wal_autocheckpoint=0");` +
+    `d.prepare("INSERT INTO memories (content) VALUES (?)").run("wal-only memory kestrel");` +
+    `console.log("wal-written");setInterval(()=>{},1000)`], { stdio: ["ignore", "pipe", "ignore"] });
+  await new Promise((res, rej) => { child.stdout.once("data", res); child.once("error", rej); });
+  const exited = new Promise((res) => child.once("exit", res));
+  child.kill("SIGKILL");
+  await exited;
+}
+
+test("gate 1: no --db and no --yes — a LIVE run refuses before touching anything; --yes proceeds", (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.crowHome, "data", "crow.db")); // the default target (CROW_DATA_DIR)
+  seed(db, { memories: 3 });
+  const before = readFileSync(db);
+  const refused = run(s, [], noCheckoutEnv(s));
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.out, /No --db was given/);
+  assert.match(refused.out, /--yes/);
+  assert.deepEqual(readFileSync(db), before, "refused before anything was touched");
+  assert.equal(backups(dirname(db)).length, 0, "no backup was made");
+  // The same run WITH --yes is the whole point of the gate: it proceeds and swaps.
+  const yessed = run(s, ["--yes"], noCheckoutEnv(s));
+  assert.equal(yessed.status, 0, yessed.out);
+  assert.match(yessed.out, /RECOVERY COMPLETE/);
+  assert.equal(count(db, "memories"), 3);
+  assert.equal(backups(dirname(db)).length, 1);
+});
+
+test("gate 1: --dry-run on the default target needs no --yes and leaves the DB untouched", (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.crowHome, "data", "crow.db"));
+  seed(db, { memories: 2 });
+  const before = readFileSync(db);
+  const r = run(s, ["--dry-run"], noCheckoutEnv(s));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /DRY-RUN PASSED/);
+  assert.deepEqual(readFileSync(db), before);
+  assert.ok(!/No --db was given/.test(r.out), "a dry run never asks for --yes");
+});
+
+test("gate 1: the printed source line names what decided the target", (t) => {
+  const s = scratch(t);
+  const env = noCheckoutEnv(s);
+
+  // an explicit --db
+  const dbExplicit = buildDb(s, join(s.dir, "explicit", "crow.db"));
+  let r = runEnv(s, ["--db", dbExplicit, "--dry-run"], { env });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /source: +the --db argument/);
+
+  // CROW_DB_PATH
+  const dbByPath = buildDb(s, join(s.dir, "dbpath", "crow.db"));
+  r = runEnv(s, ["--dry-run"], { env: { ...env, CROW_DB_PATH: dbByPath } });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /source: +CROW_DB_PATH/);
+  assert.ok(r.out.includes(dbByPath), `names the CROW_DB_PATH database:\n${r.out}`);
+
+  // CROW_DATA_DIR (envFor's own default)
+  const dbByData = buildDb(s, join(s.crowHome, "data", "crow.db"));
+  r = runEnv(s, ["--dry-run"], { env });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /source: +CROW_DATA_DIR/);
+  assert.ok(r.out.includes(dbByData), r.out);
+
+  // CROW_HOME only (a non-default instance: <CROW_HOME>/data)
+  r = runEnv(s, ["--dry-run"], { unset: ["CROW_DATA_DIR", "CROW_DB_PATH"], env });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /source: +CROW_HOME/);
+  assert.ok(r.out.includes(dbByData), r.out);
+
+  // the built-in default (~/.crow/data), default CROW_HOME, nothing else set
+  const dbDefault = buildDb(s, join(s.home, ".crow", "data", "crow.db"));
+  r = runEnv(s, ["--dry-run"], {
+    unset: ["CROW_DATA_DIR", "CROW_DB_PATH"],
+    env: { ...env, CROW_HOME: join(s.home, ".crow") },
+  });
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /source: +the built-in default \(~\/\.crow\/data/);
+  assert.ok(r.out.includes(dbDefault), r.out);
+});
+
+test("gate 2: with neither lsof nor fuser on PATH a live run REFUSES; --force skips the check and proceeds", (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.dir, "crow.db"));
+  seed(db, { memories: 2 });
+  // A PATH holding only a `node` entry: the script's own init-db child still runs, lsof/fuser cannot.
+  const bin = join(s.dir, "bin-no-tools");
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, "node"));
+  const env = { PATH: bin, ...noCheckoutEnv(s) };
+
+  const refused = run(s, ["--db", db], env);
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.out, /open-handle check could not run/);
+  assert.match(refused.out, /--force/);
+  assert.ok(!/Liveness gate: no open handles/.test(refused.out), "an unchecked gate never reads as clean");
+  assert.equal(backups(s.dir).length, 0, "refused before the backup");
+
+  const dry = run(s, ["--db", db, "--dry-run"], env);
+  assert.equal(dry.status, 0, dry.out);
+  assert.match(dry.out, /dry-run: continuing anyway/);
+  assert.equal(backups(s.dir).length, 1, "the dry run backed up (as it always does)");
+
+  const forced = run(s, ["--db", db, "--force"], env);
+  assert.equal(forced.status, 0, forced.out);
+  assert.match(forced.out, /open-handle check SKIPPED/);
+  assert.equal(count(db, "memories"), 2);
+  assert.equal(backups(s.dir).length, 2, "one backup per run that got past the gate");
+});
+
+test("gate 3: the swap moves the old -wal/-shm ASIDE before the rename; none stands beside the new DB", async (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.dir, "crow.db"));
+  seed(db, { memories: 3 });
+  await leaveWalBehind(db);
+  assert.ok(existsSync(`${db}-wal`), "precondition: a WAL stands beside the DB");
+  const hadShm = existsSync(`${db}-shm`);
+  assert.ok(hadShm, "precondition: a -shm stands beside the WAL");
+  const before = readFileSync(`${db}-wal`);
+
+  const r = run(s, ["--db", db], noCheckoutEnv(s));
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /RECOVERY COMPLETE/);
+  // Nothing that SQLite would replay stands beside the installed file...
+  assert.equal(existsSync(`${db}-wal`), false, "no -wal beside the new DB");
+  assert.equal(existsSync(`${db}-shm`), false, "no -shm beside the new DB");
+  // ...and the old sidecars are kept under their pre-swap names.
+  const names = readdirSync(s.dir);
+  const preWal = names.filter((n) => n.startsWith("crow.db-wal.pre-swap-"));
+  const preShm = names.filter((n) => n.startsWith("crow.db-shm.pre-swap-"));
+  assert.equal(preWal.length, 1, `exactly one moved-aside -wal: ${names.join(", ")}`);
+  assert.equal(preShm.length, hadShm ? 1 : 0, `moved-aside -shm matches what existed: ${names.join(", ")}`);
+  assert.deepEqual(readFileSync(join(s.dir, preWal[0])), before, "the moved-aside -wal is the original byte for byte");
+  // The WAL's committed row survived, so the salvage really read through the (backed-up) WAL.
+  assert.equal(count(db, "memories"), 4);
+  assert.match(r.out, /Moved aside:/);
+});
+
+test("gate 3: a sidecar that cannot be moved aside aborts with the original DB intact", (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.dir, "crow.db"));
+  seed(db, { memories: 3 });
+  // A directory named -wal is not something SQLite wrote: it cannot be backed up or moved aside.
+  mkdirSync(`${db}-wal`);
+  writeFileSync(join(`${db}-wal`, "junk"), "not a sqlite wal");
+  const before = readFileSync(db);
+
+  const r = run(s, ["--db", db], noCheckoutEnv(s));
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /is not a regular file/);
+  assert.match(r.out, /Nothing was changed/);
+  assert.deepEqual(readFileSync(db), before, "the original DB is byte-identical");
+  assert.ok(existsSync(join(`${db}-wal`, "junk")), "the sidecar was left exactly where it was");
+  assert.equal(backups(s.dir).length, 0, "refused before the backup");
+});
+
+// A tool that RAN but could not answer (lsof exits 2 on a usage error, or because it cannot see another
+// user's files) is not a check either. The gate must fall through to fuser, and with no fuser behind it the
+// target is UNCHECKED: a file whose only "checker" failed must never read as closed.
+test("liveness gate: an lsof that exits 2 did NOT check, and with no fuser the run refuses (--force proceeds)", (t) => {
+  const s = scratch(t);
+  const db = buildDb(s, join(s.dir, "crow.db"));
+  seed(db, { memories: 2 });
+  // A PATH whose `lsof` exists and exits 2, and which has no `fuser` at all.
+  const bin = join(s.dir, "bin-broken-lsof");
+  mkdirSync(bin, { recursive: true });
+  symlinkSync(process.execPath, join(bin, "node")); // the script's own init-db child still runs
+  const fakeLsof = join(bin, "lsof");
+  writeFileSync(fakeLsof, "#!/bin/sh\nexit 2\n", { mode: 0o755 });
+  const probe = spawnSync(fakeLsof, [], { encoding: "utf8" });
+  assert.equal(probe.status, 2, "precondition: the fake lsof is executable and exits 2");
+  const env = { PATH: bin, ...noCheckoutEnv(s) };
+
+  const refused = run(s, ["--db", db], env);
+  assert.equal(refused.status, 1, refused.out);
+  assert.match(refused.out, /open-handle check could not run/);
+  assert.match(refused.out, /--force/);
+  assert.ok(!/Liveness gate: no open handles/.test(refused.out), "an unchecked gate never reads as clean");
+  assert.ok(!/Open handles detected/.test(refused.out), "a failed lsof is not read as a holder either");
+  assert.equal(backups(s.dir).length, 0, "refused before the backup");
+
+  const forced = run(s, ["--db", db, "--force"], env);
+  assert.equal(forced.status, 0, forced.out);
+  assert.match(forced.out, /open-handle check SKIPPED/);
+  assert.equal(count(db, "memories"), 2);
+});
+
