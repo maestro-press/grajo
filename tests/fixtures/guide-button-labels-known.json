@@ -1,0 +1,161 @@
+{
+  "about": "Bold control labels in the guides that match no UI string, each with a reason (tests/guide-button-labels.test.js). kind drift is a real mismatch waiting on a docs or UI fix: remove its entry in that fix.",
+  "known": [
+    {
+      "file": "docs/guide/bot-builder-tutorial.md",
+      "label": "New Application",
+      "kind": "external",
+      "reason": "Discord Developer Portal, not Crow"
+    },
+    {
+      "file": "docs/guide/bot-builder-tutorial.md",
+      "label": "Reset Token",
+      "kind": "external",
+      "reason": "Discord Developer Portal, not Crow"
+    },
+    {
+      "file": "docs/guide/crow-messages.md",
+      "label": "\"allow paired instances\"",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/guide/crow-messages.md",
+      "label": "deep link",
+      "kind": "not_a_control",
+      "reason": "names a kind of link, not a button"
+    },
+    {
+      "file": "docs/guide/crows-nest.md",
+      "label": "Dark Editorial",
+      "kind": "not_a_control",
+      "reason": "a design system name"
+    },
+    {
+      "file": "docs/guide/dashscope-coding.md",
+      "label": "Create API Key",
+      "kind": "external",
+      "reason": "DashScope console, not Crow"
+    },
+    {
+      "file": "docs/guide/notifications.md",
+      "label": "Enable Push Notifications",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/guide/ramble.md",
+      "label": "75 m",
+      "kind": "not_a_control",
+      "reason": "a distance"
+    },
+    {
+      "file": "docs/guide/studio.md",
+      "label": "Adds N ms",
+      "kind": "not_a_control",
+      "reason": "composed label: 'Adds ' + n + ' ms' (bundles/studio/panel/client.js)"
+    },
+    {
+      "file": "docs/es/guide/bot-builder-tutorial.md",
+      "label": "New Application",
+      "kind": "external",
+      "reason": "Discord Developer Portal, not Crow"
+    },
+    {
+      "file": "docs/es/guide/bot-builder-tutorial.md",
+      "label": "Reset Token",
+      "kind": "external",
+      "reason": "Discord Developer Portal, not Crow"
+    },
+    {
+      "file": "docs/es/guide/bot-builder.md",
+      "label": "opcionalmente elige un directorio de trabajo",
+      "kind": "not_a_control",
+      "reason": "emphasis on a step, not a label"
+    },
+    {
+      "file": "docs/es/guide/crow-messages.md",
+      "label": "\"permitir instancias emparejadas\"",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/crow-messages.md",
+      "label": "enlace directo",
+      "kind": "not_a_control",
+      "reason": "names a kind of link, not a button"
+    },
+    {
+      "file": "docs/es/guide/dashscope-coding.md",
+      "label": "Create API Key",
+      "kind": "external",
+      "reason": "DashScope console, not Crow"
+    },
+    {
+      "file": "docs/es/guide/meta-glasses.md",
+      "label": "Emparejar lentes nuevos",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/meta-glasses.md",
+      "label": "👓 Reproducir en los lentes",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/music.md",
+      "label": "👓 Reproducir en los lentes",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/music.md",
+      "label": "Escuchas recientes",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/notifications.md",
+      "label": "Activar notificaciones push",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/podcast.md",
+      "label": "Subir imagen",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/ramble.md",
+      "label": "Contar mis pasos",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/ramble.md",
+      "label": "Caminé hoy",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/ramble.md",
+      "label": "75 m",
+      "kind": "not_a_control",
+      "reason": "a distance"
+    },
+    {
+      "file": "docs/es/guide/ramble.md",
+      "label": "Tomar el huevo",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    },
+    {
+      "file": "docs/es/guide/ramble.md",
+      "label": "Mirar alrededor",
+      "kind": "drift",
+      "reason": "TO REVIEW: no UI string matches (backlog #89 list, 2026-11-30)"
+    }
+  ]
+}
