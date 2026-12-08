@@ -41,6 +41,8 @@ import { forgetTokenMacKey } from "../servers/shared/token-mac.js";
 import { runBotDefMacBoot } from "../servers/gateway/boot/bot-def-mac.js";
 import { botReadScope } from "../servers/shared/project-share-scope.js";
 import { resolveBotAccess, grantShare } from "../servers/shared/project-bot-shares.js";
+// The rows decide here (pre-era): the owner share ledger is not what this file tests.
+import { markBotSharePreEra } from "./helpers/bot-share-pre-era.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
@@ -66,6 +68,7 @@ function scratch() {
   process.env.CROW_HOME = home;
   process.env.CROW_DATA_DIR = dataDir;
   process.env.CROW_DB_PATH = join(dataDir, "crow.db");
+  markBotSharePreEra(home);
   forgetTokenMacKey();
   execFileSync(process.execPath, ["scripts/init-db.js"], {
     env: process.env, cwd: ROOT, stdio: "pipe", timeout: 120_000,

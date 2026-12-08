@@ -14,6 +14,8 @@ import { disconnectProjectConnections } from "./service-connections.js";
 import { serviceById, isPanelService } from "./service-catalog.js";
 import { CROW_VOICE_BOT_ID } from "./voice-bot.js";
 import { spendBotJobSealed } from "./bot-job-seam.js";
+import { botShareDecisionSealed, botShareRevokeAllForProjectSealed } from "./bot-share-seam.js";
+import { shareLedgerUnavailable } from "./project-bot-shares.js";
 import { resolveSqlitePath, tasksDbPath as defaultTasksDbPath } from "../../scripts/pi-bots/instance-paths.mjs";
 
 const ACTORS = ["local", "contact", "bot", "system"];
@@ -435,6 +437,19 @@ async function purgeCrowDb(db, project, { actor, counts, beforeTombstone }) {
       sql: "SELECT DISTINCT bot_id FROM project_bot_shares WHERE project_id = ? AND revoked_at IS NULL ORDER BY bot_id",
       args: [id],
     })).rows.map((r) => String(r.bot_id)), []);
+    // The owner ledger goes first, inside this transaction (after every refusal): a share of a
+    // deleted project can never be read again, whatever a later row says. This path only ever
+    // REMOVES authority, so the ledger is attempted whenever this process has it, whatever the era
+    // says (a held era with a readable file still gets its tombstones) — but a ledger that cannot
+    // record the revoke throws here, which rolls the whole delete back: the project and its share
+    // rows stay exactly as they were, and the owner retries once the ledger answers.
+    if (botShareDecisionSealed() !== null) {
+      try {
+        botShareRevokeAllForProjectSealed(id);
+      } catch {
+        throw shareLedgerUnavailable();
+      }
+    }
     await txWrite(db, "UPDATE project_bot_shares SET revoked_at = datetime('now') WHERE project_id = ? AND revoked_at IS NULL", [id]);
     for (const botId of shareBots) {
       const home = await tolerant(async () => (await db.execute({

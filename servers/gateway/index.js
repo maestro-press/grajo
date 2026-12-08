@@ -697,6 +697,28 @@ try {
   console.error("[bot-schedule] boot failed:", err.message);
 }
 
+// The OWNER SHARE LEDGER: create it empty (never adopting a share row), record the era and say how
+// many live rows are now waiting for the owner's approval. Importing the boot also installs the
+// ledger's seam in this process, so every share read and write in the gateway decides from the
+// ledger. Never takes the gateway down; a failure leaves the era held (no shares at all).
+try {
+  const { runBotShareLedgerBoot } = await import("./boot/bot-share-ledger.js");
+  const _shareDb = createDbClient();
+  try {
+    const _shares = await runBotShareLedgerBoot({ db: _shareDb });
+    if (_shares.state !== "converted") console.error(`[bot-shares] boot did not complete (${_shares.reason || _shares.state}); no project shares apply`);
+  } finally {
+    _shareDb.close();
+  }
+} catch (err) {
+  // Fail closed: without the ledger module no reader may fall back to the rows.
+  try {
+    const seam = await import("../shared/bot-share-seam.js");
+    seam.installBotShareLedger({ decision: () => "none", snapshot: () => ({ ok: false, doc: null, reason: "unavailable" }) });
+  } catch { /* the readers still refuse by their own rules */ }
+  console.error("[bot-shares] boot failed:", err.message);
+}
+
 // Keyed token verifiers, the PAIRED-INSTANCE family (§1b/§8 PR 4 of the same design): convert every
 // legacy (bare sha256) `crow_instances.auth_token_hash` to its `h1.` form, record the pre-conversion
 // value the re-pair proof is keyed by (design D4) in `secrets/peer-tokens.json`, and alarm on any

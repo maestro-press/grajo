@@ -12,6 +12,8 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+// The rows decide here (pre-era): the owner share ledger is not what this file tests.
+import { markBotSharePreEra } from "./helpers/bot-share-pre-era.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "crow-shares-"));
 const DATA = join(dir, "data");
@@ -19,6 +21,7 @@ const HOME = join(dir, "home");
 mkdirSync(DATA, { recursive: true });
 mkdirSync(HOME, { recursive: true });
 process.env.CROW_HOME = HOME;
+markBotSharePreEra(process.env.CROW_HOME);
 process.env.CROW_DATA_DIR = DATA;
 delete process.env.CROW_DB_PATH;
 process.env.CROW_TASKS_DB_PATH = join(DATA, "tasks.db");
@@ -261,6 +264,9 @@ test("a remote-block helper that cannot be loaded reports remoteInvocationOn fal
     `const { createDbClient } = await import(${JSON.stringify(DB_URL)});`,
     "const db = createDbClient();",
     `const { createProjectSpace } = await import(${JSON.stringify(PROJECT_SPACES_URL)});`,
+    // This child is a fresh process: it installs the owner share ledger the way a host does, and the
+    // era record this file already wrote is "pre-era", so the rows decide as they always did here.
+    'await import("./tests/helpers/bot-share-pre-era.mjs");',
     `const S = await import(${JSON.stringify(STORE_URL)});`,
     "const project = await createProjectSpace(db, { name: 'Failing helper target' });",
     "await db.execute({ sql: \"INSERT OR REPLACE INTO pi_bot_defs (bot_id, display_name, definition, project_id, enabled) VALUES ('probe-wired-bot', 'Probe Bot', ?, NULL, 1)\", args: [JSON.stringify({ tools: { remote_mcp: ['abcdef1234567890::crow-memory'] } })] });",

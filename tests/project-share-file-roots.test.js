@@ -45,6 +45,7 @@
  * Hermetic: CROW_DATA_DIR/CROW_HOME/HOME are scratch, the bot engine is a stub.
  */
 import { markBotDefPreEra } from "./helpers/bot-def-pre-era.mjs";
+import { markBotSharePreEra } from "./helpers/bot-share-pre-era.mjs";
 import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -62,6 +63,7 @@ const dir = realpathSync(mkdtempSync(join(tmpdir(), "share-roots-")));
 process.env.CROW_DATA_DIR = dir;
 process.env.CROW_HOME = join(dir, "home");
 markBotDefPreEra(process.env.CROW_HOME);
+markBotSharePreEra(process.env.CROW_HOME);
 delete process.env.CROW_DB_PATH;
 // No sandbox wrapper: the stub must be the process pi is handed.
 process.env.CROW_PI_SANDBOX = "off";

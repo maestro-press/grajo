@@ -39,6 +39,8 @@
  */
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
+// The rows decide here (pre-era): the owner share ledger is not what this file tests.
+import { markBotSharePreEra } from "./helpers/bot-share-pre-era.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -53,6 +55,7 @@ mkdirSync(HOME, { recursive: true });
 mkdirSync(CROW_HOME, { recursive: true });
 process.env.HOME = HOME;
 process.env.CROW_HOME = CROW_HOME;
+markBotSharePreEra(process.env.CROW_HOME);
 process.env.CROW_DATA_DIR = DATA;
 process.env.CROW_DB_PATH = join(DATA, "crow.db");
 process.env.CROW_TASKS_DB_PATH = join(DATA, "tasks.db");

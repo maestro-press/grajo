@@ -122,6 +122,9 @@ import "../../servers/shared/bot-job-seal.js";
 // S26 round 5: the bot-cron SCHEDULE seal too (host-only; installs into bot-schedule-seam.js), so the
 // cron scheduler in this host verifies each schedule before it enqueues.
 import "../../servers/shared/bot-schedule-seal.js";
+// The OWNER SHARE LEDGER (host-only; installs into bot-share-seam.js): this host decides a bot's
+// project shares from it, never from the bot-writable project_bot_shares row alone.
+import "../../servers/shared/bot-share-ledger.js";
 
 // The provider-key display source (design §1.2, review round 1 L2): the masking
 // set includes every sealed `providers.api_key` this home can open, and only a
@@ -201,6 +204,10 @@ export function resolveSandboxedPiPid(rpc, initPid, opts = {}) {
 import { TRUSTED_PEER_SQL } from "../../servers/shared/peer-trust.js";
 import { containNetDecision, defOptsIntoContainNet } from "../../servers/shared/contain-net-flag.js";
 import { roleSnapshotPath } from "../../servers/shared/model-roles-env.js";
+// The owner share ledger seam (import-free): this host decides a bot's project shares from the
+// ledger, never from the bot-writable row alone. Nothing installed (a bot's own child) keeps the
+// plain row read.
+import { botHoldsAnyShareSealed, botShareDecisionSealed, botShareEntrySealed, botShareSnapshotSealed } from "../../servers/shared/bot-share-seam.js";
 
 const HOME = process.env.HOME || homedir();
 /** fd the contain tier's seccomp program reaches bwrap on (3 = --info-fd, 4 = MCP config, 5 = secret values). */
@@ -2290,13 +2297,38 @@ export function loadProjectMembers(projectId) {
 // SPAWN, while the MCP tools are rechecked per call.
 // Never throws: an older DB without the table, or any read error, is "no
 // shares" (a bot must still be spawnable).
+
+/** The ledger document when the ledger decides this host's shares, else null. */
+function shareLedgerDoc() {
+  const snap = botShareSnapshotSealed();
+  return snap && snap.ok ? snap.doc : null;
+}
+
+/**
+ * The row filter for `loadBotShares`: null → the rows decide (pre-era, or no ledger in this
+ * process); otherwise a predicate that keeps only rows the ledger holds an entry for, with the
+ * LEVEL taken from the ledger.
+ */
+function shareRowFilter(decision, botId) {
+  if (decision === null || decision === "rows") return null;
+  if (decision !== "ledger") return () => false;
+  const doc = shareLedgerDoc();
+  if (!doc) return () => false;
+  return (row) => {
+    const entry = botShareEntrySealed(doc, row.project_id, String(botId), row.project_uuid);
+    if (!entry) return false;
+    row.level = entry.level;
+    return true;
+  };
+}
+
 export function loadBotShares(botId) {
   if (botId == null || String(botId) === "") return [];
   let c = null;
   try {
     c = db(CROW_DB);
     const rows = c.prepare(`
-      SELECT s.project_id, s.level, p.name, p.workspace_dir,
+      SELECT s.project_id, s.level, p.uuid AS project_uuid, p.name, p.workspace_dir,
              (SELECT COUNT(*) FROM project_members m
                WHERE m.project_id = s.project_id AND m.contact_id IS NOT NULL AND m.revoked_at IS NULL) AS project_outside,
              (SELECT COUNT(*) FROM project_members m
@@ -2308,7 +2340,12 @@ export function loadBotShares(botId) {
          AND p.archived_at IS NULL AND p.status <> 'archived'
        ORDER BY s.project_id ASC
     `).all(String(botId));
-    return rows.map((r) => {
+    // THE OWNER LEDGER IS THE AUTHORITY where this host has one: a row is a share only with a live
+    // ledger entry for (project, bot) whose project uuid is the row's, and the LEVEL is the ledger's
+    // (a row edited to read_write adds nothing). "none" = nothing grants; "rows" = the pre-era read.
+    const decision = botShareDecisionSealed();
+    const filter = shareRowFilter(decision, botId);
+    return (filter ? rows.filter(filter) : rows).map((r) => {
       const suspended = Number(r.project_outside) > 0 || Number(r.home_outside) > 0;
       return {
         project_id: Number(r.project_id),
@@ -2334,11 +2371,22 @@ export function loadBotShares(botId) {
 // archived project still minted remote-proxy blocks while the MCP side already refused it.
 // FAIL CLOSED: only a DB that predates the table (`no such table`) is "no share"; any other read
 // error reports a share, because a broken read must never hand the proxy blocks back.
+// Where this host has the owner share ledger, the ledger answers instead (any live entry for the
+// bot); the row read below is the pre-era path.
 // Never throws: this runs inside a spawn.
 export function botHoldsLiveShareSync(botId) {
   if (botId == null || String(botId) === "") return false;
   let c = null;
   try {
+    // The owner ledger decides where this host has one (any live entry for the bot, suspended ones
+    // included — a suspension must never be used to regain the proxy blocks).
+    const decision = botShareDecisionSealed();
+    if (decision !== null && decision !== "rows") {
+      if (decision !== "ledger") return false; // held: no share applies
+      const doc = shareLedgerDoc();
+      // The ledger went unreadable between the two reads: report a share, so the blocks stay off.
+      return doc ? botHoldsAnyShareSealed(doc, String(botId)) : true;
+    }
     c = db(CROW_DB);
     const row = c.prepare("SELECT 1 AS x FROM project_bot_shares WHERE bot_id=? AND revoked_at IS NULL LIMIT 1").get(String(botId));
     return !!row;

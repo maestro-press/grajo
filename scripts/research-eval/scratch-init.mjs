@@ -45,6 +45,11 @@ try {
     // changes for these runs. A caller that seeds its own bot row is left alone.
     if (env.CROW_EVAL_BOT_GRANT === "1" && env.CROW_ACTOR_BOT_ID) {
       const { grantShare } = await import("../../servers/shared/project-bot-shares.js");
+      // An eval scratch is a throwaway instance whose ONE share this script seeds, so its rows decide
+      // here: the owner share ledger belongs to a real instance and this home has none. The record is
+      // written before the grant, and it travels with the copied crow.db like the other secrets.
+      const { writeBotShareEraState } = await import("../../servers/shared/bot-share-ledger.js");
+      writeBotShareEraState("pre-era", { reason: "research eval scratch" });
       const { writeBotDef } = await import("../../servers/shared/bot-def-store.js");
       // The ONE write path: the row carries a keyed MAC over its whole definition, so the bot this
       // eval runs as verifies at its own spawn. A row that already exists is left alone.

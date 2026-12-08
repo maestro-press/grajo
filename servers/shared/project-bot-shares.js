@@ -22,10 +22,25 @@
 // Grant and revoke are owner-only at the caller (the dashboard session check) and are written to
 // BOTH projects' `project_audit_log` via appendAudit, naming the other project by id only.
 //
+// THE ROW IS A MIRROR, THE OWNER LEDGER IS THE AUTHORITY. The row is bot-writable (crow.db is bound
+// read-write into every contained bot), so where this process has the owner share ledger
+// (`servers/shared/bot-share-seam.js`, installed by the gateway and the bot host), a share exists
+// only with a live ledger entry for (project, bot) whose `project_uuid` matches the project row, and
+// its LEVEL comes from the ledger. A grant or revoke writes the ledger FIRST and the row second, and
+// a ledger write that fails changes no row at all (fail closed, `ledger_unavailable`).
+//
+// A process WITHOUT the ledger (a bot's own stdio MCP child) keeps the plain row read: that is not
+// a boundary for a process that can already write the row, and it can only affect its own call.
+//
 // See the private engineering notes for the Phase 1 share design.
 
 import { AclError, appendAudit, assertProjectExists } from "./project-acl.js";
 import { botDefVerifyInstalled, verifyBotDefSealed } from "./bot-def-seal.js";
+import {
+  BOT_SHARE_LEDGER_UNAVAILABLE, botHoldsAnyShareSealed, botShareDecisionSealed, botShareEntrySealed,
+  botShareGrantSealed, botSharePairSealed, botShareRevokeAllForBotSealed, botShareRevokeSealed,
+  botShareSnapshotSealed,
+} from "./bot-share-seam.js";
 
 export const SHARE_LEVELS = Object.freeze(["read", "read_write"]);
 
@@ -43,10 +58,85 @@ const noAccess = () => ({ kind: "none", level: null, suspended: false, reason: n
 
 async function loadProjectRow(db, projectId) {
   const { rows } = await db.execute({
-    sql: "SELECT id, name, status, archived_at FROM project_spaces WHERE id = ? LIMIT 1",
+    sql: "SELECT id, uuid, name, status, archived_at FROM project_spaces WHERE id = ? LIMIT 1",
     args: [Number(projectId)],
   });
   return rows[0] || null;
+}
+
+// ─── the owner ledger ──────────────────────────────────────────────────────
+// `null` = this process has no ledger (plain row read); otherwise the ledger's own decision for
+// this instance: "rows" (pre-era), "ledger" (the ledger decides) or "none" (nothing grants).
+const shareDecision = () => botShareDecisionSealed();
+
+/** The ledger document when the ledger decides, else null. */
+function ledgerDoc(decision) {
+  if (decision !== "ledger") return null;
+  const snap = botShareSnapshotSealed();
+  return snap && snap.ok ? snap.doc : null;
+}
+
+/**
+ * The filter a READER applies to a joined share row: null → the row decides (today's read), a
+ * function → it says whether the row is a share, and stamps the LEDGER's level onto it.
+ */
+function ledgerFilter(decision, doc) {
+  if (decision === null || decision === "rows") return null;
+  if (decision !== "ledger" || !doc) return () => false;
+  return (row) => {
+    const entry = botShareEntrySealed(doc, row.project_id, row.bot_id, row.project_uuid);
+    if (!entry) return false;
+    row.level = entry.level;
+    return true;
+  };
+}
+
+/** A refused owner write: the ledger is the only thing that can grant or record, and it is not answering. */
+export function shareLedgerUnavailable() {
+  return new ShareError(
+    "Crow couldn't save this sharing change because its sharing records can't be read right now. Try again, or check the gateway log.",
+    "ledger_unavailable",
+  );
+}
+
+/**
+ * Record an owner GRANT in the ledger, translating "no ledger in this process" into the store's
+ * `ledger_unavailable`. Any other failure (locked, corrupt, unreadable) propagates as it is: the
+ * caller then writes no row, so a share is never granted without its record.
+ */
+function writeLedger(fn) {
+  try {
+    return fn();
+  } catch (err) {
+    if (err && err.code === BOT_SHARE_LEDGER_UNAVAILABLE) throw shareLedgerUnavailable();
+    throw err;
+  }
+}
+
+/**
+ * Record a REVOKE in the ledger, and stop when it cannot be recorded: since the ledger is the
+ * authority, a revoke that is not in it did not happen, so the caller must then leave the row as it
+ * is (the owner retries once the ledger answers). Every ledger failure — unsafe, corrupt, missing
+ * after the conversion, locked — is the store's one `ledger_unavailable` refusal.
+ */
+function writeLedgerRevoke(fn) {
+  try {
+    fn();
+    return null;
+  } catch {
+    return shareLedgerUnavailable();
+  }
+}
+
+/**
+ * After a revoke the ledger could not record: when the ledger still READS (a held lock, a secrets
+ * dir that cannot take the temp file), the row is revoked anyway, because readers need the row AND
+ * the entry, so reach ends now; the live entry then shows as `ledger-only` until the owner retries.
+ * An unreadable ledger already grants nothing, so its rows are left as they are.
+ */
+function ledgerStillReads() {
+  const snap = botShareSnapshotSealed();
+  return Boolean(snap && snap.ok);
 }
 
 /**
@@ -166,6 +256,7 @@ async function remoteInvocationOn(db, bot) {
  * @param {{ projectId: number|string, botId: string, level: string }} opts
  * @returns {Promise<{ id: number, changed: "created"|"level_changed"|"unchanged", remoteInvocationOn: boolean }>}
  * @throws {ShareError} bad_level | bot_not_found | project_not_found | same_project | outside_members
+ *   | ledger_unavailable (no owner share ledger here, or it cannot be read: nothing is granted)
  */
 export async function grantShare(db, { projectId, botId, level, botRow } = {}) {
   if (!SHARE_LEVELS.includes(level)) {
@@ -196,6 +287,17 @@ export async function grantShare(db, { projectId, botId, level, botRow } = {}) {
   }
   if (home && (await outsideMembers(db, home.id)).count > 0) {
     throw new ShareError(`The bot's own project #${home.id} has an outside member`, "outside_members");
+  }
+
+  // LEDGER FIRST, then the row: a grant that cannot be recorded grants nothing, and the project uuid
+  // read here binds the entry to THIS project row (a reused id inherits nothing).
+  const decision = shareDecision();
+  if (decision === "ledger") {
+    const projectUuid = project.uuid == null ? "" : String(project.uuid);
+    if (!projectUuid) throw shareLedgerUnavailable();
+    writeLedger(() => botShareGrantSealed({ projectId: id, botId: String(botId), level, projectUuid }));
+  } else if (decision !== "rows") {
+    throw shareLedgerUnavailable();
   }
 
   const { rows } = await db.execute({
@@ -232,33 +334,61 @@ export async function grantShare(db, { projectId, botId, level, botRow } = {}) {
 }
 
 /**
- * Revoke the bot's live share of a project: `revoked_at`, never a delete. Audited to both logs.
- * @throws {ShareError} no_such_share
+ * Revoke the bot's share of a project: `revoked_at`, never a delete. Audited to both logs.
+ *
+ * The LEDGER goes FIRST. A revoke it cannot record refuses (`ledger_unavailable`); the row is still
+ * revoked when the ledger reads (so reach ends now and the entry lists as `ledger-only`), and left
+ * live when it does not (an unreadable ledger grants nothing). A pair whose row is already gone (a bot can revoke or delete its
+ * own row) is still revoked when the ledger holds a live entry for it, so a share can never be
+ * hidden from the owner by editing the bot-writable table.
+ * @throws {ShareError} no_such_share (neither a live row nor a live ledger entry)
+ *   | ledger_unavailable (no owner share ledger here, or it cannot record the revoke)
  */
 export async function revokeShare(db, { projectId, botId, botRow } = {}) {
   const id = Number(projectId);
+  const key = String(botId);
+  const decision = shareDecision();
+  // No ledger in this process at all (a bot's own MCP child): an owner action is never taken here.
+  if (decision === null) throw shareLedgerUnavailable();
+
   const { rows } = await db.execute({
     sql: `SELECT id, level FROM project_bot_shares
            WHERE project_id = ? AND bot_id = ? AND revoked_at IS NULL LIMIT 1`,
-    args: [id, String(botId)],
+    args: [id, key],
   });
   const live = rows[0];
-  if (!live) throw new ShareError(`No live share of project #${id} with bot ${botId}`, "no_such_share");
+  const doc = ledgerDoc(decision);
+  const entry = doc ? botSharePairSealed(doc, id, key) : null;
+  if (!live && !entry) throw new ShareError(`No live share of project #${id} with bot ${botId}`, "no_such_share");
 
-  await db.execute({
-    sql: "UPDATE project_bot_shares SET revoked_at = datetime('now') WHERE id = ? AND revoked_at IS NULL",
-    args: [Number(live.id)],
-  });
+  // LEDGER FIRST, whatever the decision is (a revoke can only remove reach). A ledger that cannot
+  // record it stops the call: before the row when it cannot be read, after the row when it can.
+  const ledgerFailed = writeLedgerRevoke(() => botShareRevokeSealed({ projectId: id, botId: key }));
+  if (ledgerFailed && !ledgerStillReads()) throw ledgerFailed;
+
+  const revokeRow = live
+    ? await db.execute({
+      sql: "UPDATE project_bot_shares SET revoked_at = datetime('now') WHERE id = ? AND revoked_at IS NULL",
+      args: [Number(live.id)],
+    })
+    : null;
 
   const bot = await loadBotRow(db, botId, botRow);
   const homeId = homeOf(bot);
   const project = await loadProjectRow(db, id);
   const home = homeId == null || homeId === id ? null : await loadProjectRow(db, homeId);
+  const level = live ? String(live.level) : (entry && entry.level ? String(entry.level) : null);
   await auditBoth(db, {
     action: "share.revoke",
     project: project || { id },
-    home, botId, payload: { level: String(live.level) },
+    home,
+    botId,
+    payload: level ? { level } : {},
   });
+  // A revoked row is audited FIRST, then the call refuses (the same order as revokeAllSharesForBot):
+  // the owner's retry finishes the entry that is still `ledger-only`.
+  if (ledgerFailed) throw ledgerFailed;
+  return { ledgerOnly: !live, rowRevoked: Boolean(revokeRow) };
 }
 
 /**
@@ -281,7 +411,7 @@ export async function resolveBotAccess(db, botId, projectId, { botRow } = {}) {
     if (!injected) return noAccess();
   }
   const { rows } = await db.execute({
-    sql: `SELECT p.status, p.archived_at, d.bot_id, d.project_id AS home_project_id,
+    sql: `SELECT p.status, p.archived_at, p.uuid AS project_uuid, d.bot_id, d.project_id AS home_project_id,
                  s.id AS share_id, s.level AS share_level,
                  (SELECT COUNT(*) FROM project_members m
                    WHERE m.project_id = p.id AND m.contact_id IS NOT NULL AND m.revoked_at IS NULL) AS project_outside,
@@ -316,6 +446,16 @@ export async function resolveBotAccess(db, botId, projectId, { botRow } = {}) {
     return { kind: "home", level: null, suspended: false, reason: null };
   }
   if (row.share_id == null) return noAccess();
+  // The share side follows the owner ledger where this process has one, and the LEVEL is the
+  // ledger's: a row edited to `read_write` grants nothing more than the owner granted.
+  const decision = shareDecision();
+  if (decision !== null && decision !== "rows") {
+    if (decision !== "ledger") return noAccess();
+    const doc = ledgerDoc(decision);
+    const entry = doc ? botShareEntrySealed(doc, projectId, row.bot_id, row.project_uuid) : null;
+    if (!entry) return noAccess();
+    row.share_level = entry.level;
+  }
   const suspended = Number(row.project_outside) > 0 || Number(row.home_outside) > 0;
   return {
     kind: "share", level: String(row.share_level), suspended,
@@ -327,23 +467,40 @@ export async function resolveBotAccess(db, botId, projectId, { botRow } = {}) {
  * Revoke every live share the bot holds, auditing `share.revoke` (payload `{ reason }`) to each
  * shared project's log. A no-op when it holds none. Used when the bot itself is deleted, so a bot
  * later created with the same id inherits nothing.
+ *
+ * The ledger goes first (a bot re-created with this id inherits nothing). This path only ever
+ * REMOVES authority, so wherever this process has the ledger it is ATTEMPTED whatever the era says
+ * (a held era with a readable file still gets its tombstones). A ledger that cannot record it
+ * REFUSES — the caller (the bot delete) then stops before the definition row goes — after revoking
+ * the rows when the ledger still reads (reach ends; the entries list as `ledger-only`), before
+ * touching them when it does not. A process with no ledger at
+ * all (a bot's own MCP child) has nothing to record and revokes the rows it can see.
+ * @throws {ShareError} ledger_unavailable (this process has a ledger that cannot record the revoke)
  */
 export async function revokeAllSharesForBot(db, botId, { reason = "bot_deleted" } = {}) {
+  const decision = shareDecision();
+  const ledgerFailed = decision !== null
+    ? writeLedgerRevoke(() => botShareRevokeAllForBotSealed(String(botId)))
+    : null;
+  if (ledgerFailed && !ledgerStillReads()) throw ledgerFailed;
   const { rows } = await db.execute({
     sql: "SELECT DISTINCT project_id FROM project_bot_shares WHERE bot_id = ? AND revoked_at IS NULL ORDER BY project_id",
     args: [String(botId)],
   });
-  if (!rows.length) return;
-  await db.execute({
-    sql: "UPDATE project_bot_shares SET revoked_at = datetime('now') WHERE bot_id = ? AND revoked_at IS NULL",
-    args: [String(botId)],
-  });
-  for (const row of rows) {
-    await appendAudit(db, {
-      project_id: Number(row.project_id), actor_type: "local", action: "share.revoke",
-      target: auditTarget(botId), payload: { reason },
+  if (rows.length) {
+    await db.execute({
+      sql: "UPDATE project_bot_shares SET revoked_at = datetime('now') WHERE bot_id = ? AND revoked_at IS NULL",
+      args: [String(botId)],
     });
+    for (const row of rows) {
+      await appendAudit(db, {
+        project_id: Number(row.project_id), actor_type: "local", action: "share.revoke",
+        target: auditTarget(botId), payload: { reason },
+      });
+    }
   }
+  // The bot delete still stops here: the definition row stays until the ledger records the revoke.
+  if (ledgerFailed) throw ledgerFailed;
 }
 
 /**
@@ -352,6 +509,15 @@ export async function revokeAllSharesForBot(db, botId, { reason = "bot_deleted" 
  * regain them.
  */
 export async function botHoldsLiveShare(db, botId) {
+  // A suspended share does not grant access but still blocks the remote proxy, so this asks the
+  // ledger for "any live entry", never the joined, lifecycle-filtered list.
+  const decision = shareDecision();
+  if (decision !== null && decision !== "rows") {
+    if (decision !== "ledger") return false; // held: no share applies
+    const doc = ledgerDoc(decision);
+    // The ledger went unreadable between the two reads: report a share, so the blocks stay off.
+    return doc ? botHoldsAnyShareSealed(doc, String(botId)) : true;
+  }
   const { rows } = await db.execute({
     sql: "SELECT 1 AS x FROM project_bot_shares WHERE bot_id = ? AND revoked_at IS NULL LIMIT 1",
     args: [String(botId)],
@@ -362,7 +528,7 @@ export async function botHoldsLiveShare(db, botId) {
 // Live rows joined to their project and bot, with the outside-member counts of both sides, so one
 // query answers "what is shared, and is it currently suspended".
 const LIST_SQL = `
-  SELECT s.id, s.project_id, p.name AS project_name, s.bot_id,
+  SELECT s.id, s.project_id, p.uuid AS project_uuid, p.name AS project_name, s.bot_id,
          COALESCE(d.display_name, s.bot_id) AS bot_name, s.level, s.granted_at,
          (SELECT COUNT(*) FROM project_members m
            WHERE m.project_id = s.project_id AND m.contact_id IS NOT NULL AND m.revoked_at IS NULL) AS project_outside,
@@ -388,13 +554,72 @@ function listRow(row) {
   };
 }
 
+// The names a ledger-only share is listed with: the project row's name and the bot's display name,
+// the same joins LIST_SQL makes, plus the outside-member counts of both sides.
+const LEDGER_ONLY_SQL = `
+  SELECT p.name AS project_name, COALESCE(d.display_name, ?) AS bot_name,
+         (SELECT COUNT(*) FROM project_members m
+           WHERE m.project_id = p.id AND m.contact_id IS NOT NULL AND m.revoked_at IS NULL) AS project_outside,
+         (SELECT COUNT(*) FROM project_members m
+           WHERE m.project_id = d.project_id AND m.contact_id IS NOT NULL AND m.revoked_at IS NULL) AS home_outside
+    FROM project_spaces p
+    LEFT JOIN pi_bot_defs d ON d.bot_id = ?
+   WHERE p.id = ?
+   LIMIT 1`;
+
+/**
+ * Live LEDGER entries whose crow.db row is revoked or gone: a share a bot hid by editing the one
+ * table it can write. Listed in the ROW SHAPE with the ledger's level (`id: null`, `ledger_only:
+ * true`), so every existing listing shows it as a share. Only the ledger's own decision can see
+ * one, and it grants nothing on its own: the readers still require a live row.
+ *
+ * @param {{projectId?: number, botId?: string, have: Set<string>}} where `have` is the pairs the
+ *   live rows already listed (never listed twice).
+ */
+async function ledgerOnlyShares(db, doc, { projectId = null, botId = null, have = new Set() } = {}) {
+  const out = [];
+  for (const [key, entry] of Object.entries(doc && doc.live ? doc.live : {})) {
+    if (have.has(key)) continue;
+    const at = key.indexOf(":");
+    const pid = Number(key.slice(0, at));
+    const bid = key.slice(at + 1);
+    if (!Number.isSafeInteger(pid) || pid < 1 || bid === "") continue;
+    if (projectId != null && pid !== Number(projectId)) continue;
+    if (botId != null && bid !== String(botId)) continue;
+    const { rows } = await db.execute({ sql: LEDGER_ONLY_SQL, args: [bid, bid, pid] });
+    const joined = rows[0] || null;
+    const suspended = Number(joined && joined.project_outside) > 0 || Number(joined && joined.home_outside) > 0;
+    out.push({
+      id: null,
+      project_id: pid,
+      project_name: joined && joined.project_name != null ? String(joined.project_name) : null,
+      bot_id: bid,
+      bot_name: joined && joined.bot_name != null ? String(joined.bot_name) : bid,
+      level: String(entry.level),
+      granted_at: entry.granted_at == null ? null : String(entry.granted_at),
+      suspended,
+      reason: suspended ? "outside_member" : null,
+      ledger_only: true,
+    });
+  }
+  return out;
+}
+
+/** The pairs a set of live rows names (the dedupe key of a listing). */
+const pairsOf = (rows) => new Set(rows.map((r) => `${Number(r.project_id)}:${String(r.bot_id)}`));
+
 /** Live shares of one project, oldest grant first. */
 export async function listSharesForProject(db, projectId) {
   const { rows } = await db.execute({
     sql: LIST_SQL + "s.project_id = ? ORDER BY s.granted_at, s.id",
     args: [Number(projectId)],
   });
-  return rows.map(listRow);
+  const decision = shareDecision();
+  const doc = ledgerDoc(decision);
+  const keep = ledgerFilter(decision, doc);
+  const listed = (keep ? rows.filter(keep) : rows).map(listRow);
+  if (!doc) return listed;
+  return listed.concat(await ledgerOnlyShares(db, doc, { projectId, have: pairsOf(rows) }));
 }
 
 /** Live shares held by one bot, oldest grant first. */
@@ -403,5 +628,10 @@ export async function listSharesForBot(db, botId) {
     sql: LIST_SQL + "s.bot_id = ? ORDER BY s.granted_at, s.id",
     args: [String(botId)],
   });
-  return rows.map(listRow);
+  const decision = shareDecision();
+  const doc = ledgerDoc(decision);
+  const keep = ledgerFilter(decision, doc);
+  const listed = (keep ? rows.filter(keep) : rows).map(listRow);
+  if (!doc) return listed;
+  return listed.concat(await ledgerOnlyShares(db, doc, { botId, have: pairsOf(rows) }));
 }

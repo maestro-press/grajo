@@ -81,6 +81,11 @@ import { BOT_STORAGE_KEY_MISSING, botStorageEnv, readBotStorageKey } from "../..
 // A service add-on's derived env (Render's AUTH_HEADER) must be rendered from the values the
 // child will actually get — the unsealed ones — not from the stripped plaintext (Task 2.1).
 import { addonDerivedEnv } from "../../servers/gateway/services/legacy-sources.js";
+// The owner share ledger seam (import-free). This file is bot-loadable, so it never imports the
+// ledger itself: where this process has one (the bot host, the gateway) the ledger decides whether
+// the bot holds a share; a process with none (this file run as its own CLI) counts the bot as
+// holding one, so no row of the bot-writable table can hand the proxy blocks back.
+import { botHoldsAnyShareSealed, botShareDecisionSealed, botShareSnapshotSealed } from "../../servers/shared/bot-share-seam.js";
 
 const HOME = process.env.HOME || homedir();
 export const CANONICAL_MCP_PATH = HOME + "/.pi/agent/mcp.json";
@@ -1939,9 +1944,25 @@ if (import.meta.url === "file://" + process.argv[1]) {
       // keep the remote-proxy blocks out of the config it writes. FAIL CLOSED: a read error counts
       // as a share, so a broken read can never hand the proxy blocks back; only a DB that predates
       // the table (`no such table`) is "no share".
+      // THE OWNER SHARE LEDGER answers where this process HAS one: the bot host runs this file
+      // IN-process, with bridge.mjs's ledger installed. Run as its OWN process (`write <bot>` from a
+      // shell) it has no ledger, and it may not import one: the ledger module loads the token-mac
+      // key, so this bot-loadable file would only reach it through the import-free seam. With no
+      // ledger in the process a row decides nothing — a bot can write, revoke or delete its own —
+      // so the bot counts as HOLDING a share and the proxy blocks stay off.
       let holdsShare = true;
       try {
-        holdsShare = !!d.prepare("SELECT 1 AS x FROM project_bot_shares WHERE bot_id=? AND revoked_at IS NULL LIMIT 1").get(arg);
+        const decision = botShareDecisionSealed();
+        if (decision === null || decision === "ledger") {
+          const snap = decision === null ? null : botShareSnapshotSealed();
+          // No ledger here (this CLI's own process), or one that could not be read: report a share,
+          // so neither a forged row nor a broken read ever hands the blocks back.
+          holdsShare = snap && snap.ok ? botHoldsAnyShareSealed(snap.doc, String(arg)) : true;
+        } else if (decision === "rows") {
+          holdsShare = !!d.prepare("SELECT 1 AS x FROM project_bot_shares WHERE bot_id=? AND revoked_at IS NULL LIMIT 1").get(arg);
+        } else {
+          holdsShare = false; // held: no share applies
+        }
       } catch (err) { holdsShare = !/no such table/i.test(String((err && err.message) || "")); }
       d.close();
       if (!row) {
