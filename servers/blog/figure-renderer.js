@@ -146,6 +146,441 @@ try {
   // No usable font on this box: every render path below refuses with NO_FIGURE_FONT.
 }
 
+// ── Series marks: a multi-series chart reads WITHOUT colour ──────────
+//
+// OWNER REQUEST: the owner is colourblind. A chart with two or more series used to tell them apart by
+// COLOUR ALONE (`COLORS.chart_palette`), so a five-district line chart, or a blue-vs-red grouped bar, was
+// unreadable to him. Every series now carries a second, NON-COLOUR cue, at the SAME index everywhere
+// (legend included):
+//
+//   - a LINE series: a dash pattern (`SERIES_DASHES`) and a point shape (`SERIES_SHAPES`), with a point
+//     big enough to see; the series is ALSO labelled at its last point (LINE_END_LABEL_PLUGIN).
+//   - a POINT/scatter series: the point shape.
+//   - a BAR series: a fill PATTERN (`SERIES_PATTERNS`) over its colour, plus a solid 1.5px edge.
+//
+// Colour stays as a redundant cue. A SINGLE-series chart is untouched: there is nothing to tell apart, and
+// its chart.js config must stay exactly what it was. Beyond six series the styles wrap (`%`), so a 7th
+// series reads like the 1st; the end labels (lines) and the legend carry it from there.
+
+/** The line dash patterns, by series index. Index 0 is the solid line. */
+export const SERIES_DASHES = Object.freeze([
+  Object.freeze([]),
+  Object.freeze([8, 4]),
+  Object.freeze([2, 3]),
+  Object.freeze([12, 4, 2, 4]),
+  Object.freeze([4, 4]),
+  Object.freeze([1, 4]),
+]);
+
+/** The point shapes, by series index (chart.js `pointStyle` names). */
+export const SERIES_SHAPES = Object.freeze(["circle", "triangle", "rect", "rectRot", "star", "crossRot"]);
+
+/** The bar fill patterns, by series index. Index 0 is the solid fill. */
+export const SERIES_PATTERNS = Object.freeze([
+  "solid",
+  "diagonal",
+  "dots",
+  "cross-hatch",
+  "horizontal",
+  "vertical",
+]);
+
+/** A line series' end label is capped at this many characters (then "…"). */
+export const LINE_END_LABEL_MAX_CHARS = 28;
+
+/** The px size of a line series' end label (and of its legend text). */
+export const LINE_END_LABEL_FONT_SIZE = 13;
+
+/** The id of the plugin that writes each line series' label at its last point. */
+export const LINE_END_LABEL_PLUGIN_ID = "blog_figure_line_end_labels";
+
+/**
+ * The style index a series uses: its 0-based dataset index, wrapped past the end of the style lists (so
+ * the 7th series is drawn like the 1st).
+ *
+ * @param {number} index the dataset's index
+ * @returns {number} an index into SERIES_DASHES / SERIES_SHAPES / SERIES_PATTERNS
+ */
+export function seriesStyleIndex(index) {
+  const count = SERIES_SHAPES.length;
+  const n = Number(index);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.trunc(n) % count;
+}
+
+/** Every bar pattern is painted from a tile this many px square, repeated. */
+const PATTERN_TILE_SIZE = 10;
+
+/** Set on a pattern object to keep its tile canvas alive as long as the pattern is used. */
+const PATTERN_TILE_CANVAS = Symbol("blogFigurePatternTile");
+
+/** A scratch context, only ever used to BUILD patterns (a pattern is not tied to the ctx that made it). */
+const patternScratchContext = createCanvas(PATTERN_TILE_SIZE, PATTERN_TILE_SIZE).getContext("2d");
+
+/** A TEST SEAM over "createPattern works here" — production never calls it. */
+let figurePatternsSupported = true;
+let patternFallbackLogged = false;
+
+/**
+ * Pretend the runtime has (or has not) `createPattern`, to pin the documented fallback. Production never
+ * calls this.
+ *
+ * @param {boolean} supported
+ * @returns {() => void} restores the previous setting
+ */
+export function setFigurePatternSupport(supported) {
+  const previous = figurePatternsSupported;
+  figurePatternsSupported = supported !== false;
+  return () => { figurePatternsSupported = previous; };
+}
+
+/** Did a bar pattern fall back to a solid fill (the one warning already logged)? */
+export function figurePatternFallbackLogged() {
+  return patternFallbackLogged;
+}
+
+/**
+ * A colour string as `{r, g, b, a}` (0-255, alpha 0-1), or null when it is not one of the shapes the
+ * palette / a `colorMap` uses (`#rgb`, `#rrggbb`, `rgb(...)`, `rgba(...)`).
+ *
+ * @param {unknown} value
+ * @returns {{r: number, g: number, b: number, a: number}|null}
+ */
+function parseFigureColor(value) {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  const hex = /^#([0-9a-f]{3,8})$/i.exec(text);
+  if (hex) {
+    const digits = hex[1];
+    const expand = (d) => parseInt(d.length === 1 ? d + d : d, 16);
+    if (digits.length === 3 || digits.length === 4) {
+      return {
+        r: expand(digits[0]), g: expand(digits[1]), b: expand(digits[2]),
+        a: digits.length === 4 ? expand(digits[3]) / 255 : 1,
+      };
+    }
+    if (digits.length === 6 || digits.length === 8) {
+      return {
+        r: expand(digits.slice(0, 2)), g: expand(digits.slice(2, 4)), b: expand(digits.slice(4, 6)),
+        a: digits.length === 8 ? expand(digits.slice(6, 8)) / 255 : 1,
+      };
+    }
+    return null;
+  }
+  const rgb = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*(?:,\s*([0-9.]+)\s*)?\)$/i.exec(text);
+  if (!rgb) return null;
+  const clamp = (n, max) => Math.min(Math.max(n, 0), max);
+  return {
+    r: clamp(Number(rgb[1]), 255),
+    g: clamp(Number(rgb[2]), 255),
+    b: clamp(Number(rgb[3]), 255),
+    a: rgb[4] === undefined ? 1 : clamp(Number(rgb[4]), 1),
+  };
+}
+
+/** The opaque form of a series colour (`rgba(…, 0.85)` → `rgba(…, 1)`), for a bar's edge. */
+function opaqueFigureColor(value) {
+  return typeof value === "string" ? value.replace(/0\.85\)$/, "1)") : value;
+}
+
+/** The tile paints the series colour LIGHT and its ink DARK, so the pattern reads at a glance. */
+function patternInks(colour) {
+  const rgb = parseFigureColor(colour);
+  if (!rgb) return { base: colour, ink: COLORS.chart_text };
+  const dark = (channel) => Math.round(channel * 0.55);
+  return {
+    base: `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, 0.45)`,
+    ink: `rgba(${dark(rgb.r)}, ${dark(rgb.g)}, ${dark(rgb.b)}, 0.95)`,
+  };
+}
+
+/** Paint one pattern tile (10x10) for `kind`, or null for the solid fill. */
+function paintPatternTile(kind, colour) {
+  if (kind === "solid") return null;
+  const inks = patternInks(colour);
+  const size = PATTERN_TILE_SIZE;
+  const tile = createCanvas(size, size);
+  const ctx = tile.getContext("2d");
+  ctx.fillStyle = inks.base;
+  ctx.fillRect(0, 0, size, size);
+  ctx.strokeStyle = inks.ink;
+  ctx.fillStyle = inks.ink;
+  ctx.lineWidth = 2;
+  ctx.lineCap = "butt";
+  const diagonalDown = () => {
+    ctx.beginPath();
+    ctx.moveTo(-2, size + 2); ctx.lineTo(size + 2, -2);
+    ctx.moveTo(-2, 2); ctx.lineTo(2, -2);
+    ctx.moveTo(size - 2, size + 2); ctx.lineTo(size + 2, size - 2);
+    ctx.stroke();
+  };
+  const lines = (horizontal) => {
+    ctx.beginPath();
+    for (const at of [2.5, 7.5]) {
+      if (horizontal) { ctx.moveTo(0, at); ctx.lineTo(size, at); }
+      else { ctx.moveTo(at, 0); ctx.lineTo(at, size); }
+    }
+    ctx.stroke();
+  };
+  switch (kind) {
+    case "diagonal":
+      diagonalDown();
+      break;
+    case "dots":
+      ctx.beginPath();
+      ctx.arc(2.5, 2.5, 1.8, 0, Math.PI * 2);
+      ctx.arc(7.5, 7.5, 1.8, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    case "cross-hatch":
+      diagonalDown();
+      ctx.beginPath();
+      ctx.moveTo(-2, -2); ctx.lineTo(size + 2, size + 2);
+      ctx.moveTo(-2, size - 2); ctx.lineTo(2, size + 2);
+      ctx.moveTo(size - 2, -2); ctx.lineTo(size + 2, 2);
+      ctx.stroke();
+      break;
+    case "horizontal":
+      lines(true);
+      break;
+    case "vertical":
+      lines(false);
+      break;
+    default:
+      return null;
+  }
+  return tile;
+}
+
+/**
+ * The documented fallback: one warning (per process) and the bar keeps its solid colour.
+ *
+ * @param {unknown} reason why a pattern could not be made
+ */
+function warnPatternFallback(reason) {
+  if (patternFallbackLogged) return;
+  patternFallbackLogged = true;
+  console.warn(
+    "[blog-figure] bar fill patterns are unavailable here ("
+      + `${reason?.message ?? reason}); series bars keep their solid colour`,
+  );
+}
+
+/**
+ * A repeatable fill pattern for one bar series, or null when the runtime cannot make one (the documented
+ * fallback: the bar keeps its solid colour, one warning is logged, nothing throws).
+ *
+ * @param {string} kind one of SERIES_PATTERNS (other than "solid")
+ * @param {string} colour the series' colour
+ * @returns {object|null} a CanvasPattern chart.js accepts as `backgroundColor`
+ */
+function buildSeriesPattern(kind, colour) {
+  if (!figurePatternsSupported) {
+    warnPatternFallback("createPattern is not available");
+    return null;
+  }
+  try {
+    const tile = paintPatternTile(kind, colour);
+    if (!tile) return null;
+    if (typeof patternScratchContext.createPattern !== "function") {
+      throw new Error("createPattern is not available");
+    }
+    const pattern = patternScratchContext.createPattern(tile, "repeat");
+    if (!pattern) throw new Error("createPattern returned nothing");
+    // chart.js decides "is this a pattern or a gradient?" by `value.toString()`; @napi-rs/canvas's
+    // CanvasPattern has no `Symbol.toStringTag` of its own, so it answers "[object Object]" and chart.js
+    // would try to parse it as a colour. Naming the tag makes chart.js pass it straight to `fillStyle`.
+    Object.defineProperty(pattern, Symbol.toStringTag, { value: "CanvasPattern", configurable: true });
+    // Keep the tile canvas alive for as long as the pattern can be drawn from it.
+    Object.defineProperty(pattern, PATTERN_TILE_CANVAS, { value: tile });
+    return pattern;
+  } catch (error) {
+    warnPatternFallback(error);
+    return null;
+  }
+}
+
+/** The text of one series' end label: the series' own label, capped at LINE_END_LABEL_MAX_CHARS. */
+function endLabelText(label) {
+  const text = String(label ?? "").trim();
+  if (!text) return "";
+  return text.length > LINE_END_LABEL_MAX_CHARS
+    ? `${text.slice(0, LINE_END_LABEL_MAX_CHARS - 1)}…`
+    : text;
+}
+
+/** The CSS font of an end label (and of the legend text), in the family the renderer resolved. */
+function endLabelFont() {
+  return `${LINE_END_LABEL_FONT_SIZE}px ${figureFontFamilyCss()}`;
+}
+
+/** A scratch context, only ever used to MEASURE label text for the layout's right padding. */
+const labelMeasureContext = createCanvas(8, 8).getContext("2d");
+
+/**
+ * How wide the right layout padding must be so the longest end label fits beside the last point.
+ *
+ * @param {Array<object>} datasets the chart's datasets
+ * @returns {number} px (0 when no dataset has a label)
+ */
+function lineEndLabelPadding(datasets) {
+  const font = endLabelFont();
+  labelMeasureContext.font = font;
+  let widest = 0;
+  for (const dataset of datasets) {
+    const text = endLabelText(dataset?.label);
+    if (!text) continue;
+    widest = Math.max(widest, labelMeasureContext.measureText(text).width);
+  }
+  return widest > 0 ? Math.ceil(widest) + 8 : 0;
+}
+
+/** The solid colour a series is drawn (and labelled) in. */
+function seriesSolidColor(dataset) {
+  if (typeof dataset?.borderColor === "string") return dataset.borderColor;
+  if (typeof dataset?.backgroundColor === "string") return opaqueFigureColor(dataset.backgroundColor);
+  return COLORS.chart_text;
+}
+
+/** The last point of a line dataset that carries a real value, or null. */
+function lastDrawnPoint(chart, dataset, index) {
+  const meta = chart.getDatasetMeta(index);
+  if (!meta || meta.hidden || !Array.isArray(meta.data)) return null;
+  for (let at = meta.data.length - 1; at >= 0; at -= 1) {
+    const element = meta.data[at];
+    if (!element) continue;
+    const raw = dataset?.data ? dataset.data[at] : null;
+    const value = raw && typeof raw === "object" ? raw.y : raw;
+    if (value == null || !Number.isFinite(Number(value))) continue;
+    if (!Number.isFinite(element.x) || !Number.isFinite(element.y)) continue;
+    return element;
+  }
+  return null;
+}
+
+/**
+ * Write every line series' label just right of its LAST point, in that series' colour, nudging labels that
+ * would overlap apart (and keeping them inside the chart area). The legend stays; this is the glyph cue a
+ * colourblind reader needs.
+ */
+function drawLineEndLabels(chart) {
+  const area = chart?.chartArea;
+  if (!area) return;
+  const datasets = chart.data?.datasets ?? [];
+  const labels = [];
+  datasets.forEach((dataset, index) => {
+    const point = lastDrawnPoint(chart, dataset, index);
+    if (!point) return;
+    const text = endLabelText(dataset?.label);
+    if (!text) return;
+    labels.push({ text, x: point.x + 6, y: point.y, colour: seriesSolidColor(dataset) });
+  });
+  if (labels.length === 0) return;
+
+  const gap = LINE_END_LABEL_FONT_SIZE + 2;
+  const top = area.top + LINE_END_LABEL_FONT_SIZE / 2;
+  const bottom = area.bottom - LINE_END_LABEL_FONT_SIZE / 2;
+  const clamp = (value) => Math.min(Math.max(value, top), bottom);
+  labels.sort((a, b) => a.y - b.y);
+  for (let i = 0; i < labels.length; i += 1) labels[i].y = clamp(labels[i].y);
+  for (let i = 1; i < labels.length; i += 1) labels[i].y = Math.max(labels[i].y, labels[i - 1].y + gap);
+  for (let i = labels.length - 2; i >= 0; i -= 1) labels[i].y = Math.min(labels[i].y, labels[i + 1].y - gap);
+  for (let i = 0; i < labels.length; i += 1) labels[i].y = clamp(labels[i].y);
+
+  const ctx = chart.ctx;
+  ctx.save();
+  ctx.font = endLabelFont();
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  for (const label of labels) {
+    ctx.fillStyle = label.colour;
+    ctx.fillText(label.text, label.x, label.y);
+  }
+  ctx.restore();
+}
+
+/** The per-render plugin that labels each line series at its end (see drawLineEndLabels). */
+export const LINE_END_LABEL_PLUGIN = Object.freeze({
+  id: LINE_END_LABEL_PLUGIN_ID,
+  afterDatasetsDraw: (chart) => drawLineEndLabels(chart),
+});
+
+/**
+ * The legend items for a multi-series line/point chart: the SAME shape (and the same dash) each series is
+ * drawn with, so the legend is a second place to read the cue. `datasetIndex` is what chart.js's own
+ * legend click toggles.
+ */
+function seriesLegendGenerateLabels(chart) {
+  return (chart.data?.datasets ?? []).map((dataset, index) => {
+    const colour = seriesSolidColor(dataset);
+    return {
+      text: String(dataset?.label ?? ""),
+      fillStyle: colour,
+      strokeStyle: colour,
+      lineWidth: 2,
+      lineDash: Array.isArray(dataset?.borderDash) ? [...dataset.borderDash] : [],
+      lineDashOffset: 0,
+      pointStyle: dataset?.pointStyle,
+      hidden: !chart.isDatasetVisible(index),
+      datasetIndex: index,
+      index,
+      textAlign: "left",
+    };
+  });
+}
+
+/**
+ * Apply the non-colour cues to a chart.js config with TWO OR MORE datasets. A single-series config is
+ * returned untouched (its output must stay exactly what it was).
+ *
+ * @param {object} config the chart.js config buildChartJsConfig just built
+ * @param {object} [options]
+ * @param {boolean} [options.patterns] false: bars keep solid fills (a test seam)
+ * @param {boolean} [options.endLabels] false: no line-end labels and no right padding (a test seam)
+ * @returns {object} the same config, decorated
+ */
+function applySeriesMarks(config, { patterns = true, endLabels = true } = {}) {
+  const datasets = config?.data?.datasets;
+  if (!Array.isArray(datasets) || datasets.length < 2) return config;
+
+  if (config.type === "bar") {
+    datasets.forEach((dataset, index) => {
+      const colour = dataset.backgroundColor;
+      const styleIndex = seriesStyleIndex(index);
+      // The edge keeps the bar's own outline visible ON TOP of the pattern.
+      dataset.borderColor = opaqueFigureColor(colour);
+      dataset.borderWidth = 1.5;
+      if (styleIndex === 0 || !patterns) return;
+      const pattern = buildSeriesPattern(SERIES_PATTERNS[styleIndex], colour);
+      if (pattern) dataset.backgroundColor = pattern;
+    });
+    return config;
+  }
+
+  // line / scatter: the point shape (and, for a line, the dash) carries the series.
+  const line = config.type === "line";
+  datasets.forEach((dataset, index) => {
+    const styleIndex = seriesStyleIndex(index);
+    dataset.pointStyle = SERIES_SHAPES[styleIndex];
+    if (line) dataset.borderDash = [...SERIES_DASHES[styleIndex]];
+    dataset.pointRadius = Math.max(Number(dataset.pointRadius) || 0, line ? 4 : 5);
+  });
+
+  const legendLabels = config.options?.plugins?.legend?.labels;
+  if (legendLabels) {
+    legendLabels.usePointStyle = true;
+    legendLabels.pointStyleWidth = 18;
+    legendLabels.generateLabels = seriesLegendGenerateLabels;
+  }
+
+  if (line && endLabels) {
+    const padding = lineEndLabelPadding(datasets);
+    if (padding > 0) config.options.layout = { padding: { right: padding } };
+    config.plugins = [LINE_END_LABEL_PLUGIN];
+  }
+  return config;
+}
+
 const DEFAULT_W = 1200;
 const DEFAULT_H = 800;
 const PY_SCRIPT = resolve(process.env.HOME || "/root", "spring-2026/scripts/build_section_map.py");
@@ -176,9 +611,9 @@ const PY_BIN = (() => {
 // readers keep seeing stale PNGs. Changing this string forces a new
 // cacheKey → new s3 filename → fresh fetch.
 // v4-figure-font-2026-12-07: figures now draw text with an installed family (see the font block above).
-// The output changes for every existing config, so the key must change too — otherwise a figure rendered
-// with empty boxes would keep being served from the immutable browser cache under its old name.
-const RENDERER_VERSION = "v4-figure-font-2026-12-07";
+// v5-series-marks-2026-12-08: a chart with 2+ series carries a non-colour cue per series (dash + point
+// shape + end label for lines, a fill pattern for bars), so its PNG changes and its key must too.
+const RENDERER_VERSION = "v5-series-marks-2026-12-08";
 
 export function cacheKey({ sectionId, config, sql, dataDigestInput }) {
   const h = createHash("sha256");
@@ -200,7 +635,10 @@ export function s3KeyFor(sectionId, key) {
 
 // ── Chart renderer (Node, Chart.js) ──────────────────────────────────
 
-export function buildChartJsConfig(sectionConfig, rows) {
+export function buildChartJsConfig(sectionConfig, rows, buildOptions = {}) {
+  // A multi-series chart gets its non-colour cues from applySeriesMarks; `patterns` / `endLabels` are the
+  // seams the tests use to render the same chart with the cue off.
+  const { patterns = true, endLabels = true } = buildOptions || {};
   // The dashboard stores two schema variants (reference_chart_config_schema):
   //   1. {type, xCol, yCol, backend_id}                     — bar / scatter
   //   2. {chart_type: 'grouped_bar', x_field, y_fields: []} — grouped bar
@@ -232,11 +670,11 @@ export function buildChartJsConfig(sectionConfig, rows) {
             : COLORS.chart_palette[i % COLORS.chart_palette.length]),
       };
     });
-    return {
+    return applySeriesMarks({
       type: "bar",
       data: { labels, datasets },
       options: buildChartOptions(sectionConfig, { grouped: true, horizontal }),
-    };
+    }, { patterns, endLabels });
   }
   // variant 1 — bar or scatter. Config shapes encountered in the wild:
   //   {type: 'bar',     xCol,    yCol}         (early-2026 sync)
@@ -288,7 +726,7 @@ export function buildChartJsConfig(sectionConfig, rows) {
         if (!groups[g]) { groups[g] = []; groupOrder.push(g); }
         groups[g].push({ x: toNum(r[xCol]), y: toNum(r[yCol]) });
       }
-      return {
+      return applySeriesMarks({
         type: "scatter",
         data: {
           datasets: groupOrder.map((name, i) => {
@@ -302,7 +740,7 @@ export function buildChartJsConfig(sectionConfig, rows) {
           }),
         },
         options: buildChartOptions(sectionConfig, { scatter: true, grouped: true }),
-      };
+      }, { patterns, endLabels });
     }
     const groups = {};
     const groupOrder = [];
@@ -315,7 +753,7 @@ export function buildChartJsConfig(sectionConfig, rows) {
       if (!groups[g]) { groups[g] = {}; groupOrder.push(g); }
       groups[g][x] = toNum(r[yCol]);
     }
-    return {
+    return applySeriesMarks({
       type,
       data: {
         labels,
@@ -333,7 +771,7 @@ export function buildChartJsConfig(sectionConfig, rows) {
         }),
       },
       options: buildChartOptions(sectionConfig, { grouped: true, horizontal }),
-    };
+    }, { patterns, endLabels });
   }
   if (type === "scatter") {
     return {
@@ -437,9 +875,13 @@ const BG_PLUGIN = {
  * @param {Array}  args.rows      Query result rows
  * @param {number} [args.width]   Default 1200
  * @param {number} [args.height]  Default 800
+ * @param {boolean} [args.endLabels] false: draw a multi-series line chart with NO end labels (a test seam)
+ * @param {boolean} [args.patterns]  false: draw a multi-series bar chart with solid fills (a test seam)
  * @returns {Promise<Buffer>}
  */
-export async function renderChart({ config, rows, width = DEFAULT_W, height = DEFAULT_H }) {
+export async function renderChart({
+  config, rows, width = DEFAULT_W, height = DEFAULT_H, endLabels = true, patterns = true,
+}) {
   // Before anything is drawn (the placeholder draws text too): a box with no figure font gets a refusal,
   // never a picture whose labels are empty boxes.
   figureFontFamily();
@@ -448,8 +890,8 @@ export async function renderChart({ config, rows, width = DEFAULT_W, height = DE
   }
   const canvas = createCanvas(width, height);
   const ctx = canvas.getContext("2d");
-  const chartConfig = buildChartJsConfig(config, rows);
-  chartConfig.plugins = [BG_PLUGIN];
+  const chartConfig = buildChartJsConfig(config, rows, { endLabels, patterns });
+  chartConfig.plugins = [BG_PLUGIN, ...(Array.isArray(chartConfig.plugins) ? chartConfig.plugins : [])];
   const chart = new Chart(ctx, chartConfig);
   const buf = canvas.toBuffer("image/png");
   chart.destroy();
