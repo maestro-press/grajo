@@ -769,12 +769,19 @@ async function deliverToRecipient(db, d, {
 export async function deliver(db, deps, payload = {}) {
   const d = resolveDeps(db, deps);
   const given = payload != null && typeof payload === "object" ? payload : {};
-  // A first send builds its mail from ONE read: the report row the run started with, with its delivery
-  // mode and default comment tier taken from the VERIFIED live set the run executed (the same values the
-  // run's mail seal carries), never from a later read of the bot-writable `reports` columns.
+  // A first send builds its mail from ONE read: the report row the run started with, with its project,
+  // delivery mode and default comment tier taken from the VERIFIED live set the run executed (the same
+  // values the run's mail seal carries), never from a later read of the bot-writable `reports` columns. The
+  // project is the live set's because the private-only gate, the per-recipient check and the link mint all
+  // judge it: the row's own `project_id` could say a report is not private.
   const live = given.live ?? null;
   const report = given.report != null && live != null && typeof live.deliveryMode === "string"
-    ? { ...given.report, delivery_mode: live.deliveryMode, comment_tier_default: text(live.commentTierDefault) }
+    ? {
+      ...given.report,
+      project_id: live.projectId ?? null,
+      delivery_mode: live.deliveryMode,
+      comment_tier_default: text(live.commentTierDefault),
+    }
     : (given.report ?? null);
   const run = given.run ?? null;
   const result = given.result ?? null;

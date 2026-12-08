@@ -1030,3 +1030,34 @@ test("(e) the old-link notice rings at most once per report per day", async () =
   await notifyPreUpdateLink(w.db, { reportId: w.reportId, runId: "run-d" }, T0 + 25 * 60 * 60 * 1000);
   assert.equal(await count(), before + 2, "a new day may ring again");
 });
+
+/* --------------------------------------------------------------------------------- lane A */
+
+test("the mail seal takes the project from the verified live set, not from the row the run holds", async () => {
+  const w = await ranWorld();
+  // The other project the rewritten row will name. `ranWorld` took the report live over PROJECT (7), so the
+  // verified live set names 7 and every live-set column (project_id included) is inside go-live's seal.
+  await w.db.execute({
+    sql: "INSERT INTO project_spaces (id, uuid, slug, name) VALUES (?, ?, ?, ?)",
+    args: [8, "cccccccccccccccccccccccccccccccc", "other-project", "other-project"],
+  });
+  const { runId } = await startRun(w.db, { now: () => T0 + 1 }, { reportId: w.reportId, trigger: "manual", requestedBy: "owner" });
+  const sealed = [];
+  await executeRun(w.db, {
+    approvals: approvalsDeps(), now: () => T0 + 1, getSecrets: () => [],
+    runBlocks: async ({ report }) => {
+      // AFTER the live set verified (project 7), the row is rewritten to project 8: the report the run is
+      // holding says 8 too by the time the one outgoing step is reached.
+      await w.db.execute({ sql: "UPDATE reports SET project_id = 8 WHERE id = ?", args: [w.reportId] });
+      report.project_id = 8;
+      return { items: [], sections: [], warnings: [], sourceErrors: [], stateWrites: [] };
+    },
+    autoResolveRecipientThreads: async () => {},
+    sealRunMail: async (_db, input) => { sealed.push(input); return false; },
+    deliver: async () => {},
+  }, runId, { trigger: "manual", requestedBy: "owner" });
+  const [row] = await rowsOf(w.db, "SELECT project_id FROM reports WHERE id = ?", [w.reportId]);
+  assert.equal(row.project_id, 8, "the row the run read says the other project");
+  assert.equal(sealed.length, 1, "the run sealed its mail");
+  assert.equal(sealed[0].projectId, PROJECT, "the project go-live approved, never the rewritten row's");
+});

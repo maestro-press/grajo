@@ -760,7 +760,9 @@ async function runClaimed(db, d, runId, processRunId, expected) {
         trigger: run.trigger,
         requestedBy: run.requestedBy,
         title: report.title,
-        projectId: report.project_id ?? null,
+        // The project comes from the VERIFIED live set too (`reports.project_id` is bot-writable): the seal is
+        // only ever made for a run that holds a verified live set, so the row's own value is never needed.
+        projectId: live?.projectId ?? null,
         // The verified live set's mode and tier: what this run was approved to send, sealed so a resend and
         // the send door never read the bot-writable `reports` columns again.
         deliveryMode: live?.deliveryMode,

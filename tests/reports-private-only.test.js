@@ -846,6 +846,33 @@ test("deliverPending on a private report with a refused mode settles its rows pr
   clearList();
 });
 
+test("a first send judges the project the VERIFIED live set names, not the row's", async () => {
+  const w = await world({ tier: "c" });
+  await addProject(w.db);
+  // The project the live set names is the private one; the row delivery is handed names another project.
+  await addProject(w.db, { id: 8, slug: "secret-project", uuid: "b".repeat(32) });
+  setEntries([{ id: 8, uuid: "b".repeat(32), slug: "secret-project" }]);
+  assert.equal(await reportIsPrivate(w.db, w.report), false, "the row's own project is not private");
+  assert.equal(await reportIsPrivate(w.db, { ...w.report, project_id: 8 }), true, "the live set's is");
+  const calls = [];
+  const notes = [];
+  const counts = await deliver(w.db, deliveryDeps({
+    sendMail: async (_db, _door, input) => { calls.push(input); return { status: "sent" }; },
+    notify: async (_db, note) => { notes.push(note); },
+  }), {
+    report: { ...w.report, delivery_mode: "both" },
+    run: { ...w.run, trigger: "schedule", status: "ok", late: 0 },
+    live: { deliveryMode: "both", commentTierDefault: "c", projectId: 8 },
+    status: "ok",
+    artifactVersion: null,
+    result: { items: ITEMS, document: DOC, allowedLinks: [] },
+  });
+  assert.equal(calls.length, 0, JSON.stringify([counts, notes]));
+  assert.equal(counts.sent, 0);
+  assert.equal(notes.find((n) => n.metadata && n.metadata.reason)?.metadata.reason, "private_project_full_email");
+  clearList();
+});
+
 /* ------------------------------------------------------------------- the owner CLI */
 
 function fakeDb(known) {
