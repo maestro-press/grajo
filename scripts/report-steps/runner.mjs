@@ -305,6 +305,7 @@ export async function runCustomStep(o = {}) {
       relay = createRelay({
         ...relayOptionsFor(deps),
         dir: relayDir,
+        refusalContext: "report-step",
         botId: "report:" + String(o.reportId || "?") + ":" + String(o.stepKey || "?"),
         gatewayPort: 0,
         egressPorts: [443],

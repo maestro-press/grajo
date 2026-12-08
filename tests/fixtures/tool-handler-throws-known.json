@@ -1,0 +1,116 @@
+{
+  "known": [
+    {
+      "file": "bundles/browser/server/server.js",
+      "tool": "crow_browser_launch",
+      "message": "done.error",
+      "kind": "internal",
+      "reason": "propagates the launch worker's own error object; not a refusal"
+    },
+    {
+      "file": "bundles/navidrome/server/server.js",
+      "tool": "crow_navidrome_get_album",
+      "message": "Album not found",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/paperless/server/server.js",
+      "tool": "crow_paperless_correspondents",
+      "message": "Correspondent name is required for create action",
+      "kind": "input",
+      "reason": "names the missing argument, which is the next step"
+    },
+    {
+      "file": "bundles/paperless/server/server.js",
+      "tool": "crow_paperless_tags",
+      "message": "Tag name is required for create action",
+      "kind": "input",
+      "reason": "names the missing argument, which is the next step"
+    },
+    {
+      "file": "bundles/paperless/server/server.js",
+      "tool": "crow_paperless_update",
+      "message": "No fields to update — provide at least one of: title, tags, correspondent, document_type, archive_serial_number",
+      "kind": "input",
+      "reason": "names the missing argument, which is the next step"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_library",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_midi",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_mix",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_render",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_samples",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_session_summary",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/studio/server/mcp.js",
+      "tool": "studio_takes",
+      "message": "`There is no song \"${args.song_id}\".`",
+      "kind": "input",
+      "reason": "names the id that does not exist; the next step (a valid id) is plain"
+    },
+    {
+      "file": "bundles/trilium/server/server.js",
+      "tool": "crow_trilium_clip_web",
+      "message": "Web page fetch timed out after 15s",
+      "kind": "upstream",
+      "reason": "reports a failure of the remote page fetch, with its cause; not a refusal"
+    },
+    {
+      "file": "bundles/trilium/server/server.js",
+      "tool": "crow_trilium_clip_web",
+      "message": "`Failed to fetch URL: ${err.message}`",
+      "kind": "upstream",
+      "reason": "reports a failure of the remote page fetch, with its cause; not a refusal"
+    },
+    {
+      "file": "bundles/trilium/server/server.js",
+      "tool": "crow_trilium_clip_web",
+      "message": "`HTTP ${res.status}: ${res.statusText}`",
+      "kind": "upstream",
+      "reason": "reports a failure of the remote page fetch, with its cause; not a refusal"
+    },
+    {
+      "file": "bundles/wallabag/server/server.js",
+      "tool": "crow_wallabag_update",
+      "message": "No fields to update — provide at least one of: starred, archive, tags, title",
+      "kind": "input",
+      "reason": "names the missing argument, which is the next step"
+    }
+  ]
+}

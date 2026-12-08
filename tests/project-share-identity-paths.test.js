@@ -844,7 +844,7 @@ test("a router gives the memory and storage servers the same base actor it gives
 test("a router built for a bot actor refuses crow_blog create_post with no per-call _meta", async () => {
   const { createRouterServer } = await import("../servers/gateway/router.js");
   const { OWNER } = actorMod;
-  const OWNER_ONLY = "Error: That tool is for the operator only.";
+  const OWNER_ONLY = "Error: Tool refused: this tool is for the owner only, and bots may not call it. This is never allowed. Next: tell the user to do this themselves from the Crow dashboard.";
   const title = "A router blog post " + Date.now().toString(36);
 
   const botRouter = createRouterServer({ actor: { kind: "bot", id: BOT } });

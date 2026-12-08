@@ -231,7 +231,34 @@ test("403: unverified def, disabled, not opted in, not selected, credentialed an
       s.read = fn;
       const r = await raw(s.url("a"), good("a"));
       assert.equal(r.status, 403, name);
-      assert.equal(JSON.parse(r.text).error.message, "This add-on is not available to this bot.", name);
+      // #73: the owner-changeable gates now say which one (pinned by the #73 test below); the rest stay generic.
+      assert.match(JSON.parse(r.text).error.message, /^(This add-on is not available to this bot\.|Add-on refused: )/, name);
+    }
+  } finally { s.read = prev; console.warn = warn; }
+});
+
+test("#73: the gates a bot's owner can change say which one and where; the rest stay generic", async () => {
+  const prev = s.read;
+  const row = { enabled: 1, display_name: "Bot One", project_id: 7 };
+  const cases = [
+    ["not opted in", async () => ({ ok: true, def: defOf({ addon_broker: undefined }), row }),
+      /does not run add-ons outside its sandbox.*Next: .*Bot Builder › Advanced › "Run this bot's add-ons outside its sandbox"/],
+    ["not selected", async () => ({ ok: true, def: defOf({ tools: { crow_mcp: ["b"] } }), row }),
+      /not selected for this bot.*Next: ask the owner to add it in Bot Builder › Abilities/],
+    ["no grant", async () => ({ ok: true, def: defOf({ addon_grants: ["b"] }), row }),
+      /uses the owner's account, and this bot has no grant for it.*Bot Builder › Abilities/],
+    ["unverified", async () => ({ ok: false, reason: "mac-mismatch" }), /^This add-on is not available to this bot\.$/],
+    ["disabled", async () => ({ ok: true, def: defOf(), row: { ...row, enabled: 0 } }), /^This add-on is not available to this bot\.$/],
+  ];
+  const warn = console.warn; console.warn = () => {};
+  try {
+    for (const [name, fn, re] of cases) {
+      s.read = fn;
+      const r = await raw(s.url("a"), good("a"));
+      assert.equal(r.status, 403, name);
+      const msg = JSON.parse(r.text).error.message;
+      assert.match(msg, re, name);
+      assert.doesNotMatch(msg, /\ba\b.*account|Bot One/, "never echoes the request or the def: " + name);
     }
   } finally { s.read = prev; console.warn = warn; }
 });

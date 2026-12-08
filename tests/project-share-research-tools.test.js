@@ -362,7 +362,7 @@ test("member writes are the operator's alone: a bot may not add or remove a memb
       ["crow_remove_member", { project_id: project, contact_id: 1 }],
     ]) {
       const refused = await refuses(await call(bot, name, args));
-      assert.match(refused, /operator only/, `${name} on #${project}: ${refused}`);
+      assert.match(refused, /for the owner only/, `${name} on #${project}: ${refused}`);
       assert.ok(!refused.includes("Shared Bravo") && !refused.includes("Home Alpha"), refused);
     }
   }
@@ -412,7 +412,7 @@ test("crow_project_stats counts the bot's home project only", async () => {
 test("crow_create_project is refused for a bot", async () => {
   const bot = await botClient(BOT_NO);
   const refused = await refuses(await call(bot, "crow_create_project", { name: "Bot project" }));
-  assert.match(refused, /operator only/);
+  assert.match(refused, /for the owner only/);
   const made = (await db.execute({ sql: "SELECT COUNT(*) AS n FROM project_spaces WHERE name = 'Bot project'", args: [] })).rows[0];
   assert.equal(Number(made.n), 0);
 });

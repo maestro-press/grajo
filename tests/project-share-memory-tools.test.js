@@ -521,7 +521,7 @@ test("dream quotes home rows only in a dry run and is refused as a live run for 
 
     const live = await s.call("crow_dream", { stale_days: 30, low_importance_threshold: 10, dry_run: false });
     assert.equal(live.isError, true);
-    assert.match(live.text, /operator only/);
+    assert.match(live.text, /for the owner only/);
   } finally { await s.close(); }
 });
 
@@ -532,7 +532,7 @@ test("regenerate_embeddings is refused for a bot", async () => {
   try {
     const r = await s.call("crow_regenerate_embeddings", {});
     assert.equal(r.isError, true);
-    assert.match(r.text, /operator only/);
+    assert.match(r.text, /for the owner only/);
   } finally { await s.close(); }
 });
 
@@ -703,7 +703,7 @@ test("a bot is refused every schedule tool; the owner is unchanged", async () =>
     for (const [tool, args] of calls) {
       const r = await s.call(tool, args);
       assert.equal(r.isError, true, tool);
-      assert.match(r.text, /operator only/, tool);
+      assert.match(r.text, /for the owner only/, tool);
     }
     assert.equal(await count("SELECT COUNT(*) AS n FROM schedules"), before, "no schedule was created");
 
@@ -728,7 +728,7 @@ test("a bot's update_schedule answers an existing routine id and a missing id id
     assert.equal(existing.isError, true);
     assert.equal(existing.text, missing.text,
       "a bot must not learn from the answer whether an id exists or is a routine");
-    assert.match(existing.text, /operator only/);
+    assert.match(existing.text, /for the owner only/);
     assert.doesNotMatch(existing.text, /Bot Builder/);
     const still = await rows("SELECT enabled FROM schedules WHERE id = ?", [routineId]);
     assert.equal(Number(still[0].enabled), 1, "nothing was changed");
@@ -743,7 +743,7 @@ test("a bot is refused the notification tools; sending one is still allowed", as
     for (const tool of ["crow_check_notifications", "crow_dismiss_all_notifications"]) {
       const r = await s.call(tool, {});
       assert.equal(r.isError, true, tool);
-      assert.match(r.text, /operator only/, tool);
+      assert.match(r.text, /for the owner only/, tool);
     }
     const sent = await s.call("crow_create_notification", { title: "Bot status", body: "done" });
     assert.equal(sent.isError, false, sent.text);

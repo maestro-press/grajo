@@ -6,6 +6,7 @@
  * Transport-agnostic: used by both stdio (index.js) and HTTP (gateway).
  */
 
+import { refusal } from "../shared/refusal.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { existsSync } from "node:fs";
@@ -44,6 +45,14 @@ import { fetchPage as defaultFetchPage, splitFetchedText, storedTextMaybeTruncat
 import { matchQuote } from "./quote-match.js";
 import { braveSearch } from "../shared/brave-search.js";
 import { PROVENANCE_COLUMNS } from "./provenance-schema.js";
+
+/** #73 step 3 (audit item 10): what a bot is told when this Crow has no search key. Model-facing. */
+const WEB_SEARCH_NOT_CONFIGURED = refusal({
+  what: "Web search refused",
+  why: "no search API key is set on this Crow, so web search is not configured",
+  next: "if you already know a URL, open it with crow_add_source; Crow fetches the page before anything can be cited. "
+    + "Otherwise tell the user that the owner can add a Brave Search API key (BRAVE_API_KEY)",
+});
 
 /**
  * W4: a contact whose membership is Crow-to-Crow (`project_members.mode='live'`) is
@@ -856,7 +865,8 @@ export function createProjectServer(dbPath, options = {}) {
       const r = await webSearchImpl({ query, count });
       if (!r.ok) {
         if (r.reason === "not_configured") {
-          return { content: [{ type: "text", text: "Web search is not configured on this Crow (no search API key). If you already know a URL, open it with crow_add_source; Crow fetches the page before anything can be cited." }] };
+          // Not isError: no key is a fact about this Crow, not a failed call (pinned by research-web-search).
+          return { content: [{ type: "text", text: WEB_SEARCH_NOT_CONFIGURED }] };
         }
         if (r.reason === "no_results") {
           return { content: [{ type: "text", text: `No results found for "${query}".` }] };

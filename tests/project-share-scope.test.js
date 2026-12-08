@@ -624,6 +624,8 @@ test("an unverified bot is refused every registered tool with owner_only", async
       const d = await S.decideProjectAccess(db, unverified, { tool, projectId, args: { dry_run: true } });
       assert.equal(d.allowed, false, `${tool} (project ${projectId})`);
       assert.equal(d.code, "owner_only", tool);
+      assert.match(d.message, /could not verify/, tool);
+      assert.doesNotMatch(d.message, /never allowed|for the owner only/, tool);
     }
     const row = await S.decideRowAccess(db, unverified, { tool, rowProjectId: X });
     assert.equal(row.allowed, false, tool);
@@ -657,6 +659,9 @@ test("I3: a HOME_ONLY call with no project_id becomes the home project, and is r
     const byDevice = await S.decideProjectAccess(db, actor, { tool, projectId: null, deviceId: "device-1" });
     assert.equal(byDevice.allowed, false, tool);
     assert.equal(byDevice.code, "owner_only", tool);
+    // #73: the code (and its audit) stays owner_only; the text says only the argument is refused.
+    assert.match(byDevice.message, /bots may not name a device_id.*Next: call the tool again without device_id/, tool);
+    assert.doesNotMatch(byDevice.message, /never allowed|for the owner only/, tool);
 
     const viaGate = await S.makeShareGate(db, tool, { baseActor: actor }).check(home, { device_id: "device-1" });
     assert.equal(viaGate.isError, true, tool);

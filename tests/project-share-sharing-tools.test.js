@@ -72,7 +72,7 @@ const HDR_BOT = "sharing-header-bot";
 const ROUTER_BOT = "sharing-router-bot";
 const UNVERIFIED_SESSION = "sharing-unverified-session";
 
-const OWNER_ONLY_TEXT = "Error: That tool is for the operator only.";
+const OWNER_ONLY_TEXT = "Error: Tool refused: this tool is for the owner only, and bots may not call it. This is never allowed. Next: tell the user to do this themselves from the Crow dashboard.";
 
 let db = null;
 let createSharingServer = null;

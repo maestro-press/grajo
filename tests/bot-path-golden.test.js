@@ -78,6 +78,30 @@
 // moved; egress-transcripts.json is byte-identical. Pinned directly by
 // tests/pi-contain-plan.test.js (C9, B4) and tests/contain-structural-masks.test.js (real bwrap).
 //
+// A SIXTH recorded exception (#73 step 3, teaching refusals): egress-transcripts.json was
+// re-recorded because the relay now TELLS a bot why it refused, where it used to write a bare
+// status line. contain-plans.json is byte-identical. What the re-record was checked against
+// (scripted, before writing): the same 36 exchanges in the same cases and order, every `sent` and
+// every log line identical, and every status CODE identical. Exactly 25 exchanges changed, and each
+// was a bare refusal before ("HTTP/1.1 403 Forbidden\r\nConnection: close" with no body, or a door's
+// bare {"error":...}). Each now carries a reason phrase plus a text body, or a `message` beside the
+// unchanged `error` code, saying why and the next step or "never allowed". Every non-public address
+// gets ONE text ("resolves to a non-public address"): which kind it was stays in the operator log, so
+// the golden carries no word such as loopback, private or metadata. A diff that moves anything
+// else is a bug. The texts are pinned directly by tests/pi-egress-refusals.test.js, so they are not
+// only golden-derived.
+//
+// A SEVENTH recorded exception (#219, bot-facing refusal fixes): egress-transcripts.json moved again, and
+// contain-plans.json is byte-identical. What changed, and nothing else: in the case whose bot has a narrowed
+// egress list, the 2 unlisted HOST NAMES keep their phrase, their log line and their "is not on this bot's
+// egress list" why, and lose only the second sentence of their next step (it named the definition field
+// `permission_policy.egress`, which a bot can only break its MAC by editing) — now "ask the owner to allow
+// this site"; and the 5 exchanges of "a narrowed egress list cannot be bypassed with an IP literal in any IPv6
+// form of a private address" now get the SAME one non-public-address text the relay already gave such an
+// address on a listed target, because listing an address can never make it reachable, so no log line invites
+// it: phrase, body and the 5 log reasons changed, every status code stayed 403, and every `sent` line and all
+// other cases are untouched. The new texts are pinned directly by tests/pi-egress-refusals.test.js.
+//
 // The count, so a reviewer knows the `--tmpfs` volume is the intended one and
 // not a leak: 33 masks per case that binds a data dir (35 reserved names minus
 // the two FILE-shaped ones — `identity.json` and `instance-id` are never

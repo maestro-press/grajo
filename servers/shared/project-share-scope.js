@@ -42,6 +42,7 @@
 // Shares are resolved on every call through `resolveBotAccess` (project-bot-shares.js); nothing
 // here caches. See the private engineering notes for the Phase 1 share design.
 
+import { refusal } from "./refusal.js";
 import { appendAudit } from "./project-acl.js";
 import { resolveBotAccess, verifiedBotRowOrNull } from "./project-bot-shares.js";
 import { CROW_VOICE_BOT_ID } from "./voice-bot.js";
@@ -57,7 +58,9 @@ const REFUSAL_MESSAGES = Object.freeze({
   read_only: "This bot's share of that project is read-only.",
   suspended: "This bot's share of that project is suspended while a project has an outside member.",
   home_only: "That tool is for the bot's own project only.",
-  owner_only: "That tool is for the operator only.",
+  // #73 step 3 (audit item 9): reused by every blog and sharing tool's owner-only guard. Model-facing.
+  owner_only: refusal({ what: "Tool refused", why: "this tool is for the owner only, and bots may not call it", never: true,
+    next: "tell the user to do this themselves from the Crow dashboard" }),
 });
 
 /** A bot write with no project and no home project of its own. */
@@ -274,10 +277,19 @@ export function isOperatorVoice(actor) {
  *  tools' bot path rule) binds exactly the same actors. */
 export const boundByBotRules = (actor) => (isBot(actor) && !isOperatorVoice(actor)) || isGrant(actor);
 
-const deny = (code) => {
+const deny = (code, variant) => {
   const refusal = new ShareRefusal(code);
-  return { allowed: false, code: refusal.code, message: refusal.message };
+  // A variant changes only the words (#73): the code, and so the audit and every caller, is unchanged.
+  const message = variant && Object.hasOwn(OWNER_ONLY_VARIANTS, variant) ? OWNER_ONLY_VARIANTS[variant] : refusal.message;
+  return { allowed: false, code: refusal.code, message };
 };
+
+/** owner_only's words for the two cases that are not "this tool is owner-only". Model-facing. */
+const OWNER_ONLY_VARIANTS = Object.freeze({
+  unverified: refusal({ what: "Tool refused", why: "Crow could not verify which bot is calling, or its settings",
+    next: "tell the user; the owner needs to look at this bot" }),
+  device: refusal({ what: "Tool refused", why: "bots may not name a device_id", next: "call the tool again without device_id" }),
+});
 
 const asId = (value) => {
   if (value == null || value === "") return null;
@@ -372,8 +384,8 @@ export async function decideProjectAccess(db, actor, { tool, projectId, args = {
   const requested = asId(projectId);
   if (!boundByBotRules(actor)) return { allowed: true, projectId: requested };
 
-  if (actor.unverified) return deny("owner_only");
-  if (deviceNamed(deviceId)) return deny("owner_only");
+  if (actor.unverified) return deny("owner_only", "unverified");
+  if (deviceNamed(deviceId)) return deny("owner_only", "device");
 
   const policy = toolPolicyFor(tool, args);
   if (!policy || policy.kind === "owner_only") return deny("owner_only");
@@ -449,7 +461,7 @@ export async function botWriteProject(db, actor, requestedProjectId, { botRow } 
  */
 export async function decideRowAccess(db, actor, { tool, rowProjectId, args = {}, deviceId = null, botRow } = {}) {
   if (!boundByBotRules(actor)) return { allowed: true, projectId: asId(rowProjectId) };
-  if (actor.unverified) return deny("owner_only");
+  if (actor.unverified) return deny("owner_only", "unverified");
   const policy = toolPolicyFor(tool, args);
   if (!policy || policy.kind === "owner_only") return deny("owner_only");
   if (rowProjectId == null) return deny("no_share");

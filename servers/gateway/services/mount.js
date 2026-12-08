@@ -145,7 +145,9 @@ export async function authorizeServiceCall(db, actor, uuid, { crowHome = resolve
     // 5. the bot's selection.
     let def;
     try { def = await botDef(db, actor.botId); } catch { def = null; }
-    if (!def) return refuse("not_selected");
+    // No verified definition: fail closed with the generic text (not_selected would name a fix,
+    // "select it in Bot Builder", that cannot work for a definition that does not verify).
+    if (!def) return refuse("not_granted");
     const sel = serviceSelection(effectiveCrowMcp(def, { crowHome, repoSkillsDir }), connection.serviceId);
     if (!sel) return refuse("not_selected");
     // 6. servable: the one rule children.js serves by (servableConnection's owner + archive

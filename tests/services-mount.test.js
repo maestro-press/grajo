@@ -24,6 +24,9 @@ import { fileURLToPath } from "node:url";
 import express from "express";
 import Database from "better-sqlite3";
 import { rmScratch } from "./helpers/safe-rm.js";
+import { loopbackErrorText } from "../servers/gateway/loopback-tool-mount.js";
+/** Any tool refusal the mount gives for a turn (#73: the text now names why, per code). */
+const TURN_REFUSED = /^Tool refused: /;
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = join(REPO, "tests", "fixtures", "echo-mcp-server.mjs");
@@ -252,18 +255,18 @@ test("refusals never start the child: every refused initialize leaves the child 
     ["the board token", U.gh, { get token() { return BOARD; } }, 401, null, "bad_token"],
     ["a bad signature", U.gh, { actor: { ...sessActor("perch"), sig: "0".repeat(64) } }, 403, "A signed bot is required.", "unattributed"],
     ["s:<perch> signed, s:<perch2> sent", U.gh, { actor: sessActor("perch", { sendAs: S.perch2 }) }, 403, "A signed bot is required.", "unattributed"],
-    ["a Crow messages session", U.gh, { actor: sessActor("msgs") }, 403, "Not available on this turn.", "not_owner_turn"],
-    ["a Discord session", U.gh, { actor: sessActor("discord") }, 403, "Not available on this turn.", "not_owner_turn"],
-    ["a Gmail session", U.gh, { actor: sessActor("gmail") }, 403, "Not available on this turn.", "not_owner_turn"],
-    ["a Perch session not serving the owner (sessionServicesLive false)", U.gh, { actor: sessActor("other") }, 403, "Not available on this turn.", "not_owner_turn"],
-    ["an owner job of a bot whose def is in another project", U.gh, { actor: jobActor("jb5", "b5") }, 403, "Not available on this turn.", "wrong_project"],
-    ["a cron job (principal NULL)", U.gh, { actor: jobActor("jcron") }, 403, "Not available on this turn.", "not_owner_turn"],
-    ["a session in another project", U.gh, { actor: sessActor("home") }, 403, "Not available on this turn.", "wrong_project"],
-    ["a bot with no project", U.gh, { actor: sessActor("b4") }, 403, "Not available on this turn.", "wrong_project"],
-    ["unselected service refused", U.gh, { actor: sessActor("b3") }, 403, "Not available on this turn.", "not_selected"],
+    ["a Crow messages session", U.gh, { actor: sessActor("msgs") }, 403, loopbackErrorText("not_owner_turn"), "not_owner_turn"],
+    ["a Discord session", U.gh, { actor: sessActor("discord") }, 403, loopbackErrorText("not_owner_turn"), "not_owner_turn"],
+    ["a Gmail session", U.gh, { actor: sessActor("gmail") }, 403, loopbackErrorText("not_owner_turn"), "not_owner_turn"],
+    ["a Perch session not serving the owner (sessionServicesLive false)", U.gh, { actor: sessActor("other") }, 403, loopbackErrorText("not_owner_turn"), "not_owner_turn"],
+    ["an owner job of a bot whose def is in another project", U.gh, { actor: jobActor("jb5", "b5") }, 403, loopbackErrorText("wrong_project"), "wrong_project"],
+    ["a cron job (principal NULL)", U.gh, { actor: jobActor("jcron") }, 403, loopbackErrorText("not_owner_turn"), "not_owner_turn"],
+    ["a session in another project", U.gh, { actor: sessActor("home") }, 403, loopbackErrorText("wrong_project"), "wrong_project"],
+    ["a bot with no project", U.gh, { actor: sessActor("b4") }, 403, loopbackErrorText("wrong_project"), "wrong_project"],
+    ["unselected service refused", U.gh, { actor: sessActor("b3") }, 403, loopbackErrorText("not_selected"), "not_selected"],
     ["disconnected", U.old, {}, 409, "This connection is turned off.", "not_active"],
     ["archived project", U.attic, { actor: sessActor("b2") }, 409, "This connection is turned off.", "not_active"],
-    ["owner_contact_id = 1", U.contact, {}, 403, "Not available on this turn.", "owner_mismatch"],
+    ["owner_contact_id = 1", U.contact, {}, 403, loopbackErrorText("owner_mismatch"), "owner_mismatch"],
     ["a sensitive connection (Task 16c: notion is private by default)", U.notion, {}, 403, "This connection is private. Bots can't read it yet.", "private_unavailable"],
     ["unknown uuid", "00000000-0000-4000-8000-00000000dead", {}, 404, null, "not_found"],
   ];
@@ -291,7 +294,9 @@ test("authorizeServiceCall: the codes behind the fixed texts, request-independen
     assert.equal(await code(a({ defProjectId: P.home, sessionProjectId: P.home })), "wrong_project");
     assert.equal(await code(a({ defProjectId: null })), "wrong_project");
     assert.equal(await code(a({ botId: "b3" })), "not_selected");
-    assert.equal(await code(a({ botId: "nobody" })), "not_selected");
+    // #73: no verified definition is the fail-closed not_granted; not_selected would name a fix (select it in
+    // Bot Builder) that cannot work.
+    assert.equal(await code(a({ botId: "nobody" })), "not_granted");
     assert.equal(await code(a(), U.old), "not_active");
     assert.equal(await code(a(), U.contact), "owner_mismatch");
     assert.equal(await code(a(), "nope"), "not_found");
@@ -350,7 +355,7 @@ test("moved bot refused: the def moves to another project; the old s: row and it
   try {
     const r = await callTool(U.gh, sid, "whoami");
     assert.equal(r.status, 403);
-    assert.equal(errMsg(r), "Not available on this turn.");
+    assert.match(errMsg(r), TURN_REFUSED);
     const again = await init(U.gh);
     assert.equal(again.status, 403);
     // Its new project's connection is refused too: the session still sits in the old project.
@@ -365,14 +370,14 @@ test("tool outside the selection refused: not listed, and calling it errors; a s
   assert.ok(!names(await listTools(U.gh, sid)).includes("envhash"));
   const r = await callTool(U.gh, sid, "envhash", { name: GH });
   assert.equal(r.json?.result?.isError, true);
-  assert.equal(textOf(r), "Not available on this turn.");
+  assert.match(textOf(r), TURN_REFUSED);
   assert.equal((await callTool(U.gh, sid, "crash")).json?.result?.isError, true);
   // Only the exact registered name: other spellings never reach the child.
   for (const name of ["Whoami", "github__whoami", "github/whoami", "whoami "]) {
     audit.length = 0;
     const m = await callTool(U.gh, sid, name);
     assert.equal(m.json?.result?.isError, true, name);
-    assert.equal(textOf(m), "Not available on this turn.", name);
+    assert.match(textOf(m), TURN_REFUSED, name);
     assert.equal(lastOutcome(), "refused:not_granted", name);
   }
 
@@ -380,7 +385,7 @@ test("tool outside the selection refused: not listed, and calling it errors; a s
   try {
     const s2 = await open(U.gh);
     assert.deepEqual(names(await listTools(U.gh, s2)), ["whoami"], "a skill declaring github/envhash grants nothing");
-    assert.equal(textOf(await callTool(U.gh, s2, "envhash", { name: GH })), "Not available on this turn.");
+    assert.match(textOf(await callTool(U.gh, s2, "envhash", { name: GH })), TURN_REFUSED);
     setDef("b1", ["github/whoami", "github/envhash"]);
     const s3 = await open(U.gh);
     assert.deepEqual(names(await listTools(U.gh, s3)), ["envhash", "whoami"]);
@@ -397,7 +402,7 @@ test("unselected service refused inside a live session: the selection is dropped
   try {
     const r = await callTool(U.gh, sid, "whoami");
     assert.equal(r.status, 403);
-    assert.equal(errMsg(r), "Not available on this turn.");
+    assert.match(errMsg(r), TURN_REFUSED);
   } finally {
     setDef("b1", ["github/whoami", "github/reveal", "notion"]);
   }
@@ -410,7 +415,7 @@ test("later refusal applies to a live MCP session: the Perch session stops servi
   try {
     const r = await callTool(U.gh, sid, "whoami", {}, { actor: sessActor("perch2") });
     assert.equal(r.status, 403);
-    assert.equal(errMsg(r), "Not available on this turn.");
+    assert.match(errMsg(r), TURN_REFUSED);
   } finally {
     live.add(S.perch2);
   }

@@ -300,6 +300,7 @@ export async function runWarmup(o = {}) {
   try {
     relay = createRelay({
       dir: relayDir,
+      refusalContext: "report-step",
       botId: "report-env:" + String(o.reportId || "?"),
       gatewayPort: 0,
       egressPorts: [443],

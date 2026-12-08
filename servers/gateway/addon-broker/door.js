@@ -35,13 +35,22 @@ import { loadEnv } from "../../../scripts/server-registry.js";
 import { ADDON_BOT_TOKEN, ADDON_BOT_PATH_RE, localOperatorAuth } from "../local-token.js";
 import { carriesCredentials } from "./policy.js";
 import { defaultReadEntry } from "./broker.js";
+import { refusal } from "../../shared/refusal.js";
 
 export const ADDON_BOT_ACTOR_KIND = "addon";
 export const ADDON_BOT_TOKEN_SCOPE = "addon-bot";
 export const ADDON_BOT_PREFIX = "/addon-bot/:id";
 
-/** The three user-visible refusal messages (and nothing else). */
+/** The refusal messages the calling bot reads (and nothing else). */
 export const ADDON_MSG_UNAVAILABLE = "This add-on is not available to this bot.";
+// #73 step 3 (audit item 8): the three gates the bot's owner can change say which one, and where. Fixed
+// text: no add-on id, bot name or anything else from the request or the definition. Model-facing.
+export const ADDON_MSG_NOT_OPTED = refusal({ what: "Add-on refused", why: "this bot does not run add-ons outside its sandbox",
+  next: "the owner can turn on Bot Builder › Advanced › \"Run this bot's add-ons outside its sandbox\"" });
+export const ADDON_MSG_NOT_SELECTED = refusal({ what: "Add-on refused", why: "this add-on is not selected for this bot",
+  next: "ask the owner to add it in Bot Builder › Abilities" });
+export const ADDON_MSG_NO_GRANT = refusal({ what: "Add-on refused", why: "this add-on uses the owner's account, and this bot has no grant for it",
+  next: "the owner can allow it in Bot Builder › Abilities, with \"Let <this bot> use your <add-on> account\"" });
 export const ADDON_MSG_BUSY = "This add-on is busy. Try again in a moment.";
 export const ADDON_MSG_STOPPED = "This add-on stopped. Try again later.";
 
@@ -66,8 +75,8 @@ function unauthorized(res) {
   res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "unauthorized" } });
 }
 
-function refuse(res, status) {
-  res.status(status).json({ jsonrpc: "2.0", id: null, error: { code: -32003, message: ADDON_MSG_UNAVAILABLE } });
+function refuse(res, status, message = ADDON_MSG_UNAVAILABLE) {
+  res.status(status).json({ jsonrpc: "2.0", id: null, error: { code: -32003, message } });
 }
 
 function threadUsable(threadId) {
@@ -177,9 +186,10 @@ export function addonBotDoorAuth(deps = {}) {
         }
         return refuse(res, 403);
       }
-      if (Number(read.row?.enabled) !== 1 || !defOptsIntoAddonBroker(read.def)) return refuse(res, 403);
-      if (!defSelectsAddon(read.def, pathId)) return refuse(res, 403);
-      if (carriesCredentials(pathId) && !defGrantsAddon(read.def, pathId)) return refuse(res, 403);
+      if (Number(read.row?.enabled) !== 1) return refuse(res, 403);
+      if (!defOptsIntoAddonBroker(read.def)) return refuse(res, 403, ADDON_MSG_NOT_OPTED);
+      if (!defSelectsAddon(read.def, pathId)) return refuse(res, 403, ADDON_MSG_NOT_SELECTED);
+      if (carriesCredentials(pathId) && !defGrantsAddon(read.def, pathId)) return refuse(res, 403, ADDON_MSG_NO_GRANT);
 
       let entry = null;
       try { entry = await readEntry(pathId); } catch { entry = null; }

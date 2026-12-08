@@ -32,6 +32,8 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { rmScratch } from "./helpers/safe-rm.js";
+/** Any tool refusal the mount gives for a turn (#73: the text now names why, per code). */
+const TURN_REFUSED = /^Tool refused: /;
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const FIXTURE = join(REPO, "tests", "fixtures", "echo-mcp-server.mjs");
@@ -493,7 +495,7 @@ test("replaying (a)'s headers once the Perch session is not the owner's turn is 
   audit.length = 0;
   const r = await initOf(S.perch.blocks["github-work"]);
   assert.equal(r.status, 403, r.text);
-  assert.equal(errMsg(r), "Not available on this turn.");
+  assert.match(errMsg(r), TURN_REFUSED);
   assert.equal(lastOutcome(), "refused:not_owner_turn");
   await ENG.stop(S.perch.sessionId);
 });
@@ -513,7 +515,7 @@ test("a moved bot: the old s: headers are 403 wrong_project, and the next Perch 
   audit.length = 0;
   const refused = await initOf(before["github-work"]);
   assert.equal(refused.status, 403, refused.text);
-  assert.equal(errMsg(refused), "Not available on this turn.");
+  assert.match(errMsg(refused), TURN_REFUSED);
   assert.equal(lastOutcome(), "refused:wrong_project");
 
   const moved = await ENG.spawn({ botId: "b1", principal: "owner" });

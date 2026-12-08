@@ -38,6 +38,7 @@ import { createServer, connect as netConnect, isIP, BlockList } from "node:net";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isDoorPath, RELAY_SOURCE_V4, ADDON_RELAY_SOURCE_V4 } from "../../servers/shared/bot-doors.js";
+import { refusal, refusalPhrase } from "../../servers/shared/refusal.js";
 import { ADDON_MODEL_HEADER, ADDON_MODEL_STRIP_HEADERS } from "../../servers/shared/addon-model-door.js";
 import { ADDON_SYNC_DOOR_HEADER, ADDON_SYNC_DOOR_STRIP_HEADERS } from "../../servers/shared/addon-sync-door.js";
 import { createStreamRedactor, createTaintDetector, redactHeaderValues } from "./pi_inject_redact.mjs";
@@ -482,6 +483,17 @@ function localView(o = {}) {
     }
   }
   return { addrs, nets4, nets6, onLink4, onLink6, failed, failed6, deny4, deny6, denyBroken };
+}
+
+/**
+ * The view that knows NOTHING about this host: no own addresses, no attached
+ * networks, no operator deny list, nothing unreadable. Judging an address in it
+ * decides only what the ADDRESS ALONE shows (its range class); every other
+ * target is "not this box's business". Used where the live view must not be
+ * consulted, because an answer built from it is an oracle about this box (#219).
+ */
+function addressOnlyView() {
+  return localView({ local: { v4: [], v6: [], v4Failed: false, v6Failed: false }, denyNets: [] });
 }
 
 function v4Reason(a, L) {
@@ -1108,6 +1120,67 @@ const dropsDerivedCredential = (name) => {
 };
 
 /**
+ * What a contained bot is told when the relay refuses it (#73 step 3). Before this, every one of these
+ * was a bare status line, and the reason went only to the operator log. Model-facing; the phrase is
+ * the short form (some clients show only that), the body the whole refusal.
+ */
+const NET = "Network request refused";
+/** Reasons that are a fault of the relay's own view, not a fact about the target. */
+const RELAY_FAULT = /own-host view unreadable|unreadable entry/;
+export const EGRESS_REFUSAL = Object.freeze({
+  onlyConnect: () => ({
+    phrase: "Plain HTTP is not relayed; use https://",
+    text: refusal({ what: NET, why: "Plain HTTP is not relayed. This bot's network carries only HTTPS (CONNECT to port 443)",
+      next: "use the https:// address. No bot setting allows plain HTTP" }),
+  }),
+  port: (port) => ({
+    phrase: `port ${port} is not relayed; only HTTPS on port 443`,
+    text: refusal({ what: NET, why: `port ${port} is not relayed. This bot's network carries only HTTPS on port 443`,
+      next: "use the https:// address on port 443. No bot setting allows other ports" }),
+  }),
+  notListed: (host, context) => (context === "report-step" ? {
+    phrase: `${host} is not one of this report's approved hosts`,
+    text: refusal({ what: NET, why: `${host} is not one of this report's approved hosts`,
+      next: "ask the owner to approve the host for this report" }),
+  } : {
+    // Bot-facing, and a bot editing its own definition only breaks its MAC: the next step names no definition
+    // field, only the owner.
+    phrase: `${host} is not on this bot's egress list`,
+    text: refusal({ what: NET, why: `${host} is not on this bot's egress list`,
+      next: "ask the owner to allow this site" }),
+  }),
+  // ONE text for every non-public kind: which kind (this host, its network, an operator-denied range,
+  // loopback, metadata ...) is a map of the walls, so it stays in the operator log (note()) and is
+  // never told to the bot. The raw reason is never interpolated.
+  address: (host, reason) => (RELAY_FAULT.test(String(reason)) ? {
+    phrase: "the relay cannot check addresses right now",
+    text: refusal({ what: NET, why: `the relay could not check where ${host} points, so it refuses every target until that is fixed`,
+      next: "tell the user; this is a fault on the Crow host for the owner to fix, not a setting of this bot" }),
+  } : {
+    phrase: `${host} resolves to a non-public address; never relayed`,
+    text: refusal({ what: NET, why: `${host} resolves to a non-public address, and contained bots can reach only public addresses`,
+      never: true, next: "use Crow's own tools for Crow services" }),
+  }),
+  unresolved: (host) => ({
+    phrase: `${host} does not resolve`,
+    text: refusal({ what: NET, why: `${host} does not resolve`, next: "check the host name" }),
+  }),
+});
+
+/** What a bot is told when the gateway doors refuse it. Model-facing. */
+export const DOOR_REFUSAL = Object.freeze({
+  notDoor: (path, addon) => (addon
+    ? refusal({ what: "Request refused", why: `${path} is not a route this add-on may call on the Crow gateway`, never: true })
+    : refusal({ what: "Request refused", why: `${path} is not one of Crow's bot doors on the gateway`,
+      next: "use the Crow tool for that service instead of calling the gateway directly" })),
+  upgrade: () => refusal({ what: "Request refused", why: "WebSocket upgrades and CONNECT are not relayed to the Crow gateway", never: true }),
+  pipelined: (max) => refusal({ what: "Request refused", why: `more than ${max} requests are already waiting on this connection`,
+    next: "wait for answers before sending more, or send fewer requests at once" }),
+  upstreamCap: (max) => refusal({ what: "Request refused", why: `this bot already has ${max} requests in flight through the relay`,
+    next: "wait for some to finish, then retry" }),
+});
+
+/**
  * @param {object} o
  * @param {string} o.dir            fresh dir for the socket (created 0700, removed on close)
  * @param {string} o.botId
@@ -1154,6 +1227,8 @@ export function createEgressRelay(o) {
   // Test seam: false still forwards through node:http and still sets the mark,
   // but skips the door check — the way to prove the gateway-side guard alone.
   const doorFilter = o.doorFilter !== false;
+  // Whose relay this is, for the words of a refusal only (#73): "bot" (default) or "report-step".
+  const refusalContext = o.refusalContext === "report-step" ? "report-step" : "bot";
   // CONNECT is for TLS; plain http:// needs an absolute-form GET, which this
   // relay does not proxy. 443 by default.
   const ports = new Set((o.egressPorts || DEFAULT_EGRESS_PORTS).map(Number));
@@ -1271,6 +1346,13 @@ export function createEgressRelay(o) {
   };
 
   const refuse = (c, status, text) => { try { c.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n\r\n`); } catch {} };
+  /** A refusal the bot is told: the short form as the reason phrase, the whole refusal as the body. */
+  const refuseTold = (c, status, { phrase, text }) => {
+    try {
+      c.end(`HTTP/1.1 ${status} ${refusalPhrase(phrase)}\r\nContent-Type: text/plain; charset=utf-8\r\n`
+        + `Content-Length: ${Buffer.byteLength(text)}\r\nConnection: close\r\n\r\n${text}`);
+    } catch {}
+  };
 
   // ---- the doors (containment PR 6) ---------------------------------------
   // The gateway port is no longer spliced. One node:http parser terminates the
@@ -1318,9 +1400,9 @@ export function createEgressRelay(o) {
 
   /** A refusal the relay writes itself: nothing is opened upstream, and the
    *  connection does not survive it (`Connection: close`). */
-  function refuseWith(req, res, status, code, reason) {
+  function refuseWith(req, res, status, code, reason, message) {
     note("deny", targetOf(req), reason);
-    const body = JSON.stringify({ error: code });
+    const body = JSON.stringify(message ? { error: code, message } : { error: code });
     try {
       res.shouldKeepAlive = false;
       res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(body), connection: "close" });
@@ -1329,16 +1411,24 @@ export function createEgressRelay(o) {
   }
 
   /** A path/method the doors do not serve. */
-  function refuseDoor(req, res, reason) { refuseWith(req, res, 403, "forbidden", reason); }
+  function refuseDoor(req, res, reason) {
+    const message = reason === "upgrade refused" ? DOOR_REFUSAL.upgrade()
+      : DOOR_REFUSAL.notDoor(String(req.url || "").slice(0, 80), addon);
+    refuseWith(req, res, 403, "forbidden", reason, message);
+  }
 
   /** More work than the relay will carry (a full pipeline queue, the upstream
    *  cap): nothing is opened upstream. */
-  function refuseUnavailable(req, res, reason) { refuseWith(req, res, 503, "unavailable", reason); }
+  function refuseUnavailable(req, res, reason, message) { refuseWith(req, res, 503, "unavailable", reason, message); }
 
   /** A raw-socket refusal ('upgrade', 'connect'): no HTTP parser owns it yet. */
   function refuseRaw(req, socket, reason) {
     note("deny", targetOf(req), reason);
-    try { socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"); } catch {}
+    const text = DOOR_REFUSAL.upgrade();
+    try {
+      socket.end(`HTTP/1.1 403 ${refusalPhrase("WebSocket upgrades are not relayed")}\r\nConnection: close\r\n`
+        + `Content-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(text)}\r\n\r\n${text}`);
+    } catch {}
     const t = setTimeout(() => { try { socket.destroy(); } catch {} }, 1000);
     if (t.unref) t.unref();
   }
@@ -1385,7 +1475,7 @@ export function createEgressRelay(o) {
   function forwardDoor(req, res, injected = null) {
     // Relay-wide: a flood of bot connections must not become a flood of
     // upstream sockets either.
-    if (upstreamLive >= maxUpstream) return refuseUnavailable(req, res, "relay upstream cap " + maxUpstream);
+    if (upstreamLive >= maxUpstream) return refuseUnavailable(req, res, "relay upstream cap " + maxUpstream, DOOR_REFUSAL.upstreamCap(maxUpstream));
     let up;
     try {
       up = httpRequest({
@@ -2258,7 +2348,7 @@ export function createEgressRelay(o) {
     if (ht) { clearTimeout(ht); headTimers.delete(req.socket); }
     const st = connState(req.socket);
     if (st.busy) {
-      if (st.queue.length >= MAX_QUEUED) return refuseUnavailable(req, res, "too many pipelined requests");
+      if (st.queue.length >= MAX_QUEUED) return refuseUnavailable(req, res, "too many pipelined requests", DOOR_REFUSAL.pipelined(MAX_QUEUED));
       st.queue.push({ req, res });
       return;
     }
@@ -2302,7 +2392,7 @@ export function createEgressRelay(o) {
     // inject mode: a plain-HTTP absolute-form request to an approved host is
     // the only shape that gets a credential, and CONNECT never is.
     if (injectOn && m[1] !== "CONNECT") return handleInject(c, head);
-    if (m[1] !== "CONNECT") { note("deny", m[1] + " " + m[2].slice(0, 80), "only CONNECT"); return refuse(c, 405, "Method Not Allowed"); }
+    if (m[1] !== "CONNECT") { note("deny", m[1] + " " + m[2].slice(0, 80), "only CONNECT"); return refuseTold(c, 405, EGRESS_REFUSAL.onlyConnect()); }
     const hp = m[2].match(/^\[([0-9a-fA-F:.]+)\]:(\d+)$/) || m[2].match(/^([^:\[\]]+):(\d+)$/);
     if (!hp) return refuse(c, 400, "Bad Request");
     const host = norm(hp[1]), port = Number(hp[2]);
@@ -2312,19 +2402,32 @@ export function createEgressRelay(o) {
     // A tunnel would carry the step's own TLS: the credential is only ever
     // attached by this relay to a request it wrote itself.
     if (injectRules.has(host)) { note("deny", host, "inject_host_requires_http_form"); return refuse(c, 403, "Forbidden"); }
-    if (!ports.has(port)) { note("deny", target, "port not allowed"); return refuse(c, 403, "Forbidden"); }
-    if (!hostAllowed(host, allow)) { note("deny", target, "host not in the bot's egress list"); return refuse(c, 403, "Forbidden"); }
+    if (!ports.has(port)) { note("deny", target, "port not allowed"); return refuseTold(c, 403, EGRESS_REFUSAL.port(port)); }
+    if (!hostAllowed(host, allow)) {
+      // An IP literal whose address is not public can never be listed into reach (the address check refuses it
+      // whatever the egress list says), so it is told the relay's ONE non-public-address text instead of being
+      // sent to add an address to a list that cannot help it. The address is judged on the ADDRESS ALONE here: a
+      // narrowed egress list must not become an oracle, and the live own-host view and the operator deny list
+      // would tell a bot with no listed host this box's own public address, the networks it is attached to and
+      // the ranges the operator refuses. Those reasons stay in the log of their own path (below, a listed target).
+      if (refusalContext !== "report-step" && isIP(host)) {
+        const why = egressDenyReason(host, { view: addressOnlyView() });
+        if (why) { note("deny", target, why); return refuseTold(c, 403, EGRESS_REFUSAL.address(host, why)); }
+      }
+      note("deny", target, "host not in the bot's egress list");
+      return refuseTold(c, 403, EGRESS_REFUSAL.notListed(host, refusalContext));
+    }
     let addrs;
     if (isIP(host)) addrs = [{ address: host, family: isIP(host) }];
     else {
-      try { addrs = await lookup(host); } catch { note("deny", target, "does not resolve"); return refuse(c, 502, "Bad Gateway"); }
+      try { addrs = await lookup(host); } catch { note("deny", target, "does not resolve"); return refuseTold(c, 502, EGRESS_REFUSAL.unresolved(host)); }
     }
     const view = localView(local); // one host view per CONNECT
     noteOwnHostView(view);
     const why = addrs.length ? addrs.map((a) => egressDenyReason(a.address, { view })).find(Boolean) : "no address";
     if (why) {
       note("deny", target, why);
-      return refuse(c, 403, "Forbidden");
+      return refuseTold(c, 403, why === "no address" ? EGRESS_REFUSAL.unresolved(host) : EGRESS_REFUSAL.address(host, why));
     }
     // The client left during the lookup (half-open sockets see only 'end'):
     // no tunnel is worth opening for a client that has nothing more to send.

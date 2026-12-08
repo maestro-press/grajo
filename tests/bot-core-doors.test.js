@@ -413,7 +413,7 @@ test("projects door: member and data-backend writes stay refused or home-scoped 
     ]) {
       const r = await call(client, name, args);
       assert.equal(r.isError, true, `${name} on #${project}: ${text(r)}`);
-      assert.match(text(r), /operator only/, `${name} on #${project}`);
+      assert.match(text(r), /for the owner only/, `${name} on #${project}`);
     }
   }
   assert.equal(await members(), 0, "no membership row was written");

@@ -184,7 +184,9 @@ process.stdin.resume();
     // The RELAY's own body, not the gateway's 404: this proves which layer
     // answered, without which a relay that forwarded the request and a gateway
     // that refused it look the same from in here.
-    assert.deepEqual(JSON.parse(r.internal.body), { error: "forbidden" }, "the relay's own refusal body");
+    const refused = JSON.parse(r.internal.body);
+    assert.equal(refused.error, "forbidden", "the relay's own refusal body");
+    assert.match(refused.message, /is not one of Crow's bot doors/, "the relay's own teaching refusal (#73)");
     assert.equal(dbQueries, queriesBefore, "the signing route's database was never queried");
     assert.equal(r.board.status, 200, "a door from the allowlist still works from inside the sandbox");
   } finally {

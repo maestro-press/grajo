@@ -74,11 +74,12 @@
  * "<tool> failed.". Tool descriptions, and the description / title / enum /
  * const / default / examples strings of an input schema, are redacted with the
  * same secrets and capped (2 KiB per string) before tools/list shows them. An
- * unknown tool name gets "Not available on this turn." and an audit event.
+ * unknown tool name gets the generic turn refusal (not_granted) and an audit event.
  *
  * One audit event per tools/call and per refusal, never arguments, results,
  * headers or tokens.
  */
+import { refusal } from "../shared/refusal.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isInitializeRequest, CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { createMcpHandler } from "./routes/mcp.js";
@@ -98,12 +99,41 @@ import { SCOPE_ACTOR_KINDS, verifyScopeActorSig } from "../../scripts/pi-bots/ac
 // {tool}, {kib}, {secs}, {n} are filled in by loopbackErrorText. bad_token,
 // method_not_allowed, batch and dropped are this helper's own lines (the spec
 // table names no text for them). not_found is always an empty body.
-const NOT_THIS_TURN = { en: "Not available on this turn.", es: "No disponible en este turno." };
+// #73 step 3 (audit item 7): one "Not available on this turn." used to cover six codes. Each code whose
+// meaning is certain now says why and the next step; not_granted and scope_unknown are also the
+// fail-closed answer for anything unexpected, so they claim no reason they cannot know. Model-facing.
+// Each text holds {tool} at most once (loopbackErrorText fills the first).
+const NEUTRAL_TOOL = Object.freeze({ en: "this tool", es: "esta herramienta" });
+const TURN_CODES = new Set(["not_owner_turn", "scope_unknown", "wrong_project", "not_selected", "owner_mismatch", "not_granted"]);
+const TURN_TEXT = Object.freeze({
+  en: Object.freeze({
+    // Bot-facing: this text reaches a bot on a STRANGER's turn (an email, a Discord message), so it says only
+    // that the tool needs the owner. It never names the Bot Builder switch that could allow it: a bot cannot open
+    // a setting, and naming one teaches whoever can steer the bot where the wall is. The switch keeps its name on
+    // the dashboard (Bot Builder › Safety); this text does not.
+    not_owner_turn: refusal({ what: "Tool refused", why: "{tool} runs only on the owner's own turns",
+      next: "tell the user this needs the owner" }),
+    not_selected: refusal({ what: "Tool refused", why: "this bot is not set up to use {tool}",
+      next: "tell the user this needs the owner" }),
+    wrong_project: refusal({ what: "Tool refused", why: "{tool} belongs to a different project than this bot's or this conversation's, and a bot can use only its own project's services" }),
+    owner_mismatch: refusal({ what: "Tool refused", why: "{tool} uses another person's connection", never: true }),
+    generic: refusal({ what: "Tool refused", why: "{tool} is not available to this bot on this turn" }),
+  }),
+  es: Object.freeze({
+    not_owner_turn: refusal({ lang: "es", what: "Herramienta rechazada", why: "{tool} solo funciona en los turnos del propietario",
+      next: "dile al usuario que esto necesita al propietario" }),
+    not_selected: refusal({ lang: "es", what: "Herramienta rechazada", why: "este bot no está configurado para usar {tool}",
+      next: "dile al usuario que esto necesita al propietario" }),
+    wrong_project: refusal({ lang: "es", what: "Herramienta rechazada", why: "{tool} pertenece a un proyecto distinto del de este bot o de esta conversación, y un bot solo puede usar los servicios de su propio proyecto" }),
+    owner_mismatch: refusal({ lang: "es", what: "Herramienta rechazada", why: "{tool} usa la conexión de otra persona", never: true }),
+    generic: refusal({ lang: "es", what: "Herramienta rechazada", why: "{tool} no está disponible para este bot en este turno" }),
+  }),
+});
 export const LOOPBACK_ERROR_TEXT = Object.freeze({
   en: Object.freeze({
     unattributed: "A signed bot is required.",
-    not_owner_turn: NOT_THIS_TURN.en, scope_unknown: NOT_THIS_TURN.en, wrong_project: NOT_THIS_TURN.en,
-    not_selected: NOT_THIS_TURN.en, owner_mismatch: NOT_THIS_TURN.en, not_granted: NOT_THIS_TURN.en,
+    not_owner_turn: TURN_TEXT.en.not_owner_turn, scope_unknown: TURN_TEXT.en.generic, wrong_project: TURN_TEXT.en.wrong_project,
+    not_selected: TURN_TEXT.en.not_selected, owner_mismatch: TURN_TEXT.en.owner_mismatch, not_granted: TURN_TEXT.en.generic,
     not_found: "",
     not_active: "This connection is turned off.",
     private_unavailable: "This connection is private. Bots can't read it yet.",
@@ -123,8 +153,8 @@ export const LOOPBACK_ERROR_TEXT = Object.freeze({
   }),
   es: Object.freeze({
     unattributed: "Se requiere un bot firmado.",
-    not_owner_turn: NOT_THIS_TURN.es, scope_unknown: NOT_THIS_TURN.es, wrong_project: NOT_THIS_TURN.es,
-    not_selected: NOT_THIS_TURN.es, owner_mismatch: NOT_THIS_TURN.es, not_granted: NOT_THIS_TURN.es,
+    not_owner_turn: TURN_TEXT.es.not_owner_turn, scope_unknown: TURN_TEXT.es.generic, wrong_project: TURN_TEXT.es.wrong_project,
+    not_selected: TURN_TEXT.es.not_selected, owner_mismatch: TURN_TEXT.es.owner_mismatch, not_granted: TURN_TEXT.es.generic,
     not_found: "",
     not_active: "Esta conexión está desactivada.",
     private_unavailable: "Esta conexión es privada. Los bots todavía no pueden leerla.",
@@ -145,14 +175,23 @@ export const LOOPBACK_ERROR_TEXT = Object.freeze({
 });
 
 /** The fixed text for a code (unknown codes read as "<tool> failed."). */
-export function loopbackErrorText(code, { lang = "en", tool = "The tool", kib = 0, secs = 60, n = 0 } = {}) {
+export function loopbackErrorText(code, { lang = "en", tool, kib = 0, secs = 60, n = 0 } = {}) {
   const table = LOOPBACK_ERROR_TEXT[lang] || LOOPBACK_ERROR_TEXT.en;
   const raw = Object.hasOwn(table, code) ? table[code] : table.failed;
-  return raw.replace("{tool}", String(tool)).replace("{kib}", String(kib)).replace("{secs}", String(secs)).replace("{n}", String(n));
+  // The turn texts (#73) name the tool mid-sentence, so an unnamed one is "this tool" in the caller's
+  // own language; every other text keeps its old default.
+  if (tool == null) tool = TURN_CODES.has(code) ? NEUTRAL_TOOL[lang] || NEUTRAL_TOOL.en : "The tool";
+  // Function replacers: a string replacement reads `$&` / `$1` in the VALUE, and a tool name is text a caller
+  // chose, so it must arrive literally.
+  return raw
+    .replace("{tool}", () => String(tool))
+    .replace("{kib}", () => String(kib))
+    .replace("{secs}", () => String(secs))
+    .replace("{n}", () => String(n));
 }
 
 // authorize's codes and their HTTP status; anything else it returns is a 403
-// with "Not available on this turn." (fail closed).
+// with the generic turn refusal (fail closed).
 const AUTHZ_STATUS = Object.freeze({
   not_owner_turn: 403, scope_unknown: 403, wrong_project: 403, not_selected: 403, owner_mismatch: 403, not_granted: 403,
   not_found: 404, not_active: 409, private_unavailable: 403,
@@ -285,7 +324,9 @@ async function runTool(m, tool, args, extra) {
     }, st?.sid);
     return result;
   };
-  const refuse = (code) => done(`refused:${code}`, errResult(loopbackErrorText(code, { lang })));
+  // A name this session never registered is a caller-chosen string: the fixed text says "this tool" rather
+  // than echoing it (the audit event below still records the name, capped at buildServer).
+  const refuse = (code) => done(`refused:${code}`, errResult(loopbackErrorText(code, { lang, tool: tool.unknown ? null : tool.name })));
   const fail = (code, o = {}) => done(`error:${code}`, errResult(loopbackErrorText(code, { lang, tool: tool.name, ...o })));
 
   // 1. the LIVE caller (a store this mount made for this request), never a closure.

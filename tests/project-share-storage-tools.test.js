@@ -833,10 +833,10 @@ test("the background tools refuse an unverified bot and let a normal bot through
     for (const [tool, args] of calls) {
       const refused = await unverified.call(tool, args);
       assert.equal(refused.isError, true, tool);
-      assert.match(refused.text, /That tool is for the operator only/, tool);
+      assert.match(refused.text, /Crow could not verify which bot is calling/, tool);
 
       const allowed = await normal.call(tool, args);
-      assert.doesNotMatch(allowed.text, /That tool is for the operator only/, tool);
+      assert.doesNotMatch(allowed.text, /this tool is for the owner only, and bots may not call it/, tool);
     }
   } finally { await unverified.close(); await normal.close(); }
 });

@@ -60,7 +60,7 @@ process.env.CROW_DISABLE_HEALTH_MONITOR = "1";
 delete process.env.CROW_SKIP_CONFIRM_GATES;
 
 const REPO = join(import.meta.dirname, "..");
-const OWNER_ONLY_TEXT = "Error: That tool is for the operator only.";
+const OWNER_ONLY_TEXT = "Error: Tool refused: this tool is for the owner only, and bots may not call it. This is never allowed. Next: tell the user to do this themselves from the Crow dashboard.";
 const CONTACT_CROW_ID = "crowrelaycontact001";
 const FAST = "crow-voice/qwen3.5-4b";
 const VOICE = { bot_id: "crow.voice", kind: "voice", display_name: "Crow", fast_voice_model: FAST, handoff: { enabled: true, allowed_bots: [] } };

@@ -56,7 +56,7 @@ const DB_FILE = join(DATA, "crow.db");
 const BOT = "blog-gate-bot";
 const META_BOT = "blog-meta-bot";
 const CONTACT_CROW_ID = "crowblogcontact001";
-const OWNER_ONLY_TEXT = "Error: That tool is for the operator only.";
+const OWNER_ONLY_TEXT = "Error: Tool refused: this tool is for the owner only, and bots may not call it. This is never allowed. Next: tell the user to do this themselves from the Crow dashboard.";
 const DRAFT_TITLE = "A heron draft the bot must not touch";
 
 let db = null;

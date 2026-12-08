@@ -62,6 +62,9 @@ test("no key: a clear not-configured result, not an error", async () => {
   assert.ok(!r.isError);
   assert.match(text(r), /search is not configured/);
   assert.match(text(r), /crow_add_source/);
+  // #73 step 3 (audit item 10): says why, and names the key the owner can add.
+  assert.match(text(r), /^Web search refused: no search API key is set on this Crow/);
+  assert.match(text(r), /the owner can add a Brave Search API key \(BRAVE_API_KEY\)/);
 });
 
 test("braveSearch sends the key header and strips snippet HTML", async () => {

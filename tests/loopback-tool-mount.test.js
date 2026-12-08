@@ -35,6 +35,8 @@ import {
 import {
   mountLoopbackMcp, loopbackErrorText, LOOPBACK_ERROR_TEXT, _buildLoopbackServerForTest,
 } from "../servers/gateway/loopback-tool-mount.js";
+/** Any tool refusal the mount gives for a turn (#73: the text now names why, per code). */
+const TURN_REFUSED = /^Tool refused: /;
 
 const UUID = "11111111-2222-4333-8444-555555555555";
 const PATH = `/example-tools/${UUID}/mcp`;
@@ -303,7 +305,8 @@ test("mount-time validation: required options, family shape, kind, exactly one o
 
 test("the error table: en + es, every code, KiB and tool substitution", () => {
   assert.equal(loopbackErrorText("unattributed"), "A signed bot is required.");
-  for (const c of ["not_owner_turn", "scope_unknown", "wrong_project", "not_selected", "owner_mismatch", "not_granted"]) assert.equal(loopbackErrorText(c), "Not available on this turn.");
+  for (const c of ["not_owner_turn", "scope_unknown", "wrong_project", "not_selected", "owner_mismatch", "not_granted"]) assert.match(loopbackErrorText(c), TURN_REFUSED, c);
+  for (const c of ["scope_unknown", "not_granted"]) assert.equal(loopbackErrorText(c), "Tool refused: this tool is not available to this bot on this turn.", c);
   assert.equal(loopbackErrorText("not_active"), "This connection is turned off.");
   assert.equal(loopbackErrorText("private_unavailable"), "This connection is private. Bots can't read it yet.");
   assert.equal(loopbackErrorText("private_unavailable", { lang: "es" }), "Esta conexión es privada. Los bots todavía no pueden leerla.");
@@ -471,7 +474,7 @@ test("Spanish text via Accept-Language", async () => {
   state.hide.add("echo");
   const t = await callTool(sid, "echo", { text: "x" }, { headers: { "accept-language": "es" } });
   assert.equal(t.json.result.isError, true);
-  assert.equal(textOf(t), "No disponible en este turno.");
+  assert.equal(textOf(t), loopbackErrorText("not_granted", { lang: "es", tool: "echo" }));
 });
 
 // ---------------------------------------------------------------- MCP sessions
@@ -491,9 +494,9 @@ test("sessions are bound to bot + scope: another bot's session id -> 404, the sa
 
 test("authorize runs on every request: refusal at initialize and later inside an open session", async () => {
   for (const [code, status, msg] of [
-    ["not_active", 409, "This connection is turned off."], ["not_owner_turn", 403, "Not available on this turn."],
+    ["not_active", 409, "This connection is turned off."], ["not_owner_turn", 403, loopbackErrorText("not_owner_turn")],
     ["private_unavailable", 403, "This connection is private. Bots can't read it yet."],
-    ["something_new", 403, "Not available on this turn."], ["null", 403, "Not available on this turn."], ["throw", 403, "Not available on this turn."],
+    ["something_new", 403, loopbackErrorText("not_granted")], ["null", 403, loopbackErrorText("not_granted")], ["throw", 403, loopbackErrorText("not_granted")],
   ]) {
     state.deny = code;
     const r = await send(initBody());
@@ -534,7 +537,7 @@ test("the tool filter applies on tools/list and on every tools/call (live contex
   // Hidden when the session opened: still refused with the fixed text, and audited.
   const r = await callTool(sid, "hidden");
   assert.equal(r.json.result.isError, true);
-  assert.equal(textOf(r), "Not available on this turn.");
+  assert.match(textOf(r), TURN_REFUSED);
   assert.ok(audit.some((e) => e.tool === "hidden" && e.outcome === "refused:not_granted"), "hidden call audited");
   // and un-hiding it inside the session makes it callable (registered, filtered live)
   state.hide.delete("hidden");
@@ -546,7 +549,7 @@ test("the tool filter applies on tools/list and on every tools/call (live contex
   state.hide.add("echo");
   names = (await listTools(sid)).json.result.tools.map((t) => t.name);
   assert.ok(!names.includes("echo"), "echo now filtered at list");
-  assert.equal(textOf(await callTool(sid, "echo", { text: "x" })), "Not available on this turn.");
+  assert.match(textOf(await callTool(sid, "echo", { text: "x" })), TURN_REFUSED);
   assert.equal(calls.length, 0, "a filtered tool never reaches the upstream");
   assert.ok(audit.some((e) => e.tool === "echo" && e.outcome === "refused:not_granted"));
 });
@@ -768,7 +771,7 @@ test("I2: tool calls read the LIVE request ctx, not the one the session opened w
   assert.ok(!names.includes("echo"), "a ctx-based filter hides it at list");
   calls.length = 0;
   const r = await callTool(sid, "echo", { text: "b" }, { headers: { "x-test-nonce": "deny-echo" } });
-  assert.equal(textOf(r), "Not available on this turn.");
+  assert.match(textOf(r), TURN_REFUSED);
   assert.equal(calls.length, 0);
   assert.equal(textOf(await callTool(sid, "echo", { text: "c" }, { headers: { "x-test-nonce": "n3" } })), "ECHO c");
 });
@@ -856,7 +859,7 @@ test("I4: by default a NULL-principal job and a Gmail session fail not_owner_tur
     state.authorized = 0;
     const r = await send(initBody(), { actor: a });
     assert.equal(r.status, 403, name);
-    assert.equal(r.json?.error?.message, "Not available on this turn.", name);
+    assert.match(r.json?.error?.message, TURN_REFUSED, name);
     assert.equal(state.authorized, 0, `${name}: authorize never ran`);
     assert.ok(audit.some((e) => e.outcome === "refused:not_owner_turn"), name);
   }
@@ -1005,7 +1008,7 @@ test("M5: an unknown tool name gets the fixed text and an audit event, never the
   const sid = await open(jobActor());
   const r = await callTool(sid, "nope");
   assert.equal(r.json.result.isError, true);
-  assert.equal(textOf(r), "Not available on this turn.");
+  assert.match(textOf(r), TURN_REFUSED);
   assert.ok(!/not found|-32602/i.test(r.text), r.text);
   assert.ok(audit.some((e) => e.method === "tools/call" && e.tool === "nope" && e.outcome === "refused:not_granted"), JSON.stringify(audit));
   assert.equal(calls.length, 0);
@@ -1118,4 +1121,21 @@ test("M10: the session binding is separator-safe JSON, and a botId outside BOT_I
   const r = await send(initBody(), { actor: bad });
   assert.equal(r.status, 403);
   assert.equal(r.json?.error?.message, "A signed bot is required.");
+});
+
+// #219: the name of a tool this session never registered is a caller-chosen string of any length. It is not
+// echoed into the bot-facing text (the fixed refusal says "this tool"), and nothing it contains is expanded.
+test("#219: an unknown tool's 5000-char name containing $& is neither echoed nor expanded", async () => {
+  const sid = await open(jobActor());
+  const name = "a".repeat(5000) + "$&";
+  const r = await callTool(sid, name);
+  assert.equal(r.status, 200);
+  assert.equal(r.json.result.isError, true);
+  const text = textOf(r);
+  assert.match(text, TURN_REFUSED);
+  assert.ok(text.length <= 300, `the refusal stays short (${text.length} chars): ${text.slice(0, 120)}`);
+  assert.doesNotMatch(text, /\$&/, text);
+  assert.doesNotMatch(text, /\{tool\}/, text);
+  assert.ok(!text.includes("aaaa"), "no part of the sent name is echoed");
+  assert.equal(calls.length, 0);
 });

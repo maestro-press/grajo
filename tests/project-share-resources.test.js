@@ -208,7 +208,7 @@ test("crow_web_search: a normal bot answers exactly like the owner, an unverifie
 
     const refused = await unverified.call("crow_web_search", { query: "crow project shares" });
     assert.equal(refused.isError, true);
-    assert.equal(refused.text, "Error: That tool is for the operator only.");
+    assert.equal(refused.text, "Error: Tool refused: Crow could not verify which bot is calling, or its settings. Next: tell the user; the owner needs to look at this bot.");
   } finally { await owner.close(); await bot.close(); await unverified.close(); }
 });
 
@@ -225,7 +225,7 @@ test("crow_create_notification: a normal bot's notification is stored, an unveri
 
     const no = await unverified.call("crow_create_notification", { title: refused, body: "planted" });
     assert.equal(no.isError, true);
-    assert.equal(no.text, "Error: That tool is for the operator only.");
+    assert.equal(no.text, "Error: Tool refused: Crow could not verify which bot is calling, or its settings. Next: tell the user; the owner needs to look at this bot.");
     assert.equal(await count("SELECT COUNT(*) AS n FROM notifications WHERE title = ?", [refused]), 0,
       "an unverified bot leaves no notification behind");
   } finally { await bot.close(); await unverified.close(); }

@@ -23,6 +23,8 @@ import { join } from "node:path";
 import express from "express";
 import Database from "better-sqlite3";
 import { rmScratch } from "./helpers/safe-rm.js";
+/** Any tool refusal the mount gives for a turn (#73: the text now names why, per code). */
+const TURN_REFUSED = /^Tool refused: /;
 
 const HOME = mkdtempSync(join(tmpdir(), "crow-sattools-home-"));
 const DATA = mkdtempSync(join(tmpdir(), "crow-sattools-data-"));
@@ -251,7 +253,7 @@ test("a satellite-tools signature on an owner Perch turn is accepted; the list i
 test("Q2: a Discord turn is not_owner_turn for an opted-out bot, and the same bot with the opt-in is allowed", async () => {
   let r = await send(initBody(), { actor: sessActor("discord") });
   assert.equal(r.status, 403);
-  assert.equal(errMsg(r), "Not available on this turn.");
+  assert.match(errMsg(r), TURN_REFUSED);
   assert.equal(lastOutcome(), "refused:not_owner_turn");
   // Gmail is the same rule.
   assert.equal((await send(initBody(), { actor: sessActor("gmail") })).status, 403);
@@ -269,7 +271,7 @@ test("Q2: a Discord turn is not_owner_turn for an opted-out bot, and the same bo
   try {
     r = await send(initBody(), { actor: sessActor("ungranted") });
     assert.equal(r.status, 403);
-    assert.equal(errMsg(r), "Not available on this turn.");
+    assert.match(errMsg(r), TURN_REFUSED);
     assert.equal(lastOutcome(), "refused:not_granted");
   } finally {
     await withDb((d) => store.setBotOptin(d, UNGRANTED, false));
@@ -279,7 +281,7 @@ test("Q2: a Discord turn is not_owner_turn for an opted-out bot, and the same bo
 test("a Perch session the engine does not report as serving the owner is not_owner_turn", async () => {
   const r = await send(initBody(), { actor: sessActor("perchOther") });
   assert.equal(r.status, 403);
-  assert.equal(errMsg(r), "Not available on this turn.");
+  assert.match(errMsg(r), TURN_REFUSED);
   assert.equal(lastOutcome(), "refused:not_owner_turn");
 });
 
@@ -363,7 +365,7 @@ test("an ungranted bot is not_granted before any session exists: no list, no cal
   const before = mcpCalls().length;
   const r = await send(initBody(), { actor: sessActor("ungranted") });
   assert.equal(r.status, 403);
-  assert.equal(errMsg(r), "Not available on this turn.");
+  assert.match(errMsg(r), TURN_REFUSED);
   assert.equal(lastOutcome(), "refused:not_granted");
   assert.equal(r.sid, null, "no MCP session is opened");
   assert.equal(mcpCalls().length, before, "nothing reached the satellite for an ungranted bot");
@@ -377,7 +379,7 @@ test("the grant is the filter: only granted tools are listed, another name is re
     const before = mcpCalls().length;
     const call = await callTool(sid, "demo_create");
     assert.equal(call.json?.result?.isError, true);
-    assert.equal(textOf(call), "Not available on this turn.");
+    assert.match(textOf(call), TURN_REFUSED);
     assert.equal(lastOutcome(), "refused:not_granted");
     assert.equal(mcpCalls().length, before, "a name outside the grant never leaves the gateway");
   } finally {
@@ -391,7 +393,7 @@ test("the grant is the filter: only granted tools are listed, another name is re
   try {
     const r = await listTools(sid2);
     assert.equal(r.status, 403);
-    assert.equal(errMsg(r), "Not available on this turn.");
+    assert.match(errMsg(r), TURN_REFUSED);
     assert.equal(lastOutcome(), "refused:not_granted");
   } finally {
     setDef(OWNER, ["demo/demo_list", "demo/demo_create"]);

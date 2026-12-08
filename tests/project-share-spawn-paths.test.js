@@ -89,7 +89,9 @@ writeFileSync(join(CROW_HOME, "secrets", "peer-relay-token"), "spawn-relay-token
 
 const NO_SHARE = /No share grants this bot access to that project\./;
 const SUSPENDED = /suspended while a project has an outside member\./;
-const NOT_OPERATOR = /That tool is for the operator only\./;
+const NOT_OPERATOR = /this tool is for the owner only, and bots may not call it\./;
+/** #73: an unverified bot is told the bot could not be verified (the code stays owner_only). */
+const UNVERIFIED = /Crow could not verify which bot is calling/;
 const HOME_ONLY = /That tool is for the bot's own project only\./;
 
 let db = null;
@@ -231,7 +233,7 @@ async function hostileBlock(label, block, projectId) {
   try {
     const r = await call(c, "crow_search_memories", { query: "hostile", project_id: projectId, semantic: false });
     assert.equal(r.isError, true, `${label}: a block that claims kind=unknown is still refused`);
-    assert.match(r.text, NOT_OPERATOR, `${label}: refused as the unverified bot`);
+    assert.match(r.text, UNVERIFIED, `${label}: refused as the unverified bot`);
     assert.doesNotMatch(r.text, NO_SHARE, `${label}: never read as an ordinary share miss`);
   } finally {
     await c.close();
