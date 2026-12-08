@@ -357,7 +357,7 @@ test("styleField and styleMap pick a style per feature; unmapped values keep the
   assert.equal(styleFor({ ZONE_SUBTY: "f" }, layer), "hatch", "the mapping is exact, never a prefix match");
   assert.equal(styleFor({}, layer), "hatch");
   assert.equal(styleFor(null, { style: "dashed" }), "dashed");
-  assert.deepEqual(LAYER_STYLES, ["outline", "dashed", "hatch", "crosshatch"]);
+  assert.deepEqual(LAYER_STYLES, ["outline", "dashed", "hatch", "crosshatch", "line"]);
 });
 
 test("one styleMap layer lists one key line per style it actually used", async () => {
@@ -936,6 +936,7 @@ test("the copy table is exactly the approved strings, in both languages", () => 
       other: "● other",
       hatched: "hatched",
       cross_hatched: "cross-hatched",
+      line: "line",
       dashed_outline: "dashed outline",
       outline: "outline",
       map_not_drawn: "The map could not be drawn this time.",
@@ -947,6 +948,7 @@ test("the copy table is exactly the approved strings, in both languages", () => 
       other: "● otra",
       hatched: "rayado",
       cross_hatched: "rayado cruzado",
+      line: "línea",
       dashed_outline: "contorno discontinuo",
       outline: "contorno",
       map_not_drawn: "Esta vez no se pudo dibujar el mapa.",

@@ -4,8 +4,8 @@
  * pin list under the image, and a PNG copy for the report email.
  *
  * LAYERS ARE BOUNDARY SETS, never a pin's own label. Each entry of `layers` names a set
- * (`boundarySet`, an ID checked against `BOUNDARY_SET_ID_RE`, never a path and never a URL), one of four
- * styles (`outline`, `dashed`, `hatch`, `crosshatch`), and the owner's own `label` for the key. The set is
+ * (`boundarySet`, an ID checked against `BOUNDARY_SET_ID_RE`, never a path and never a URL), one of five
+ * styles (`outline`, `dashed`, `hatch`, `crosshatch`, `line`), and the owner's own `label` for the key. The set is
  * read from the report's OWN project folder through `ctx.boundaryDir` (`boundaryDirFor(projectId)` in
  * `servers/shared/boundary-sets.js`), the exact folder `choropleth` reads, with the same confined read and
  * the same refusal codes. `labelField` draws a small escaped text at a feature's centroid (a centroid
@@ -14,8 +14,24 @@
  * does not name keeps the layer's own `style` (hatched, say) — the mapping is exact, never a prefix match.
  * `styleLabels` names, per style, the line the KEY writes after that pattern's word (`crosshatch: "Floodway"`),
  * so a cross-hatched floodway and a hatched floodplain do not both read as the layer's one label; a style
- * with no entry of its own keeps the layer's `label`. Its keys are the four style names and its values the
+ * with no entry of its own keeps the layer's `label`. Its keys are the five style names and its values the
  * owner's own text (1–120 characters), escaped exactly the way `label` is.
+ *
+ * LINES ARE THE ONE STYLE GEOMETRY DECIDES. A `line` layer draws a solid, heavier stroke (1.8 px, `BOUNDARY_INK`,
+ * no fill) for roads: a `LineString`/`MultiLineString` feature is always an OPEN path (`M … L …`, never a `Z`)
+ * painted `fill="none"`, and a POLYGON feature in a `line` layer is drawn as its rings stroked in that same
+ * style. A line feature in any of the four AREA styles (hatch, cross-hatch, outline, dashed) is SKIPPED — a line
+ * has no area to hatch, and an outline-styled road would read as a boundary — and counted ONCE PER LAYER as
+ * `layer_lines_skipped:<boundarySet>:<n>` (a line wholly outside the frame is neither drawn nor counted). A
+ * `styleField`/`styleMap` and `styleLabels` work on a line layer as on any layer, but every style a line layer's
+ * `styleMap` names must be `line`; any other value is `bad_settings`. Road NAMES are not drawn in this version:
+ * a line feature carries no centroid, so `labelField` draws nothing for it. Lines are clipped to the frame box
+ * ONE SEGMENT AT A TIME (Liang-Barsky), so a road that runs off the frame and back becomes several pieces of one
+ * `MultiLineString` and a piece with fewer than two positions is dropped; a grouped map clips its lines to that
+ * group's own box the same way. `featureBox`/`layersBox` measure line positions too, so a line layer frames a
+ * `frame: "layers"` map like any other, and the byte budget re-simplifies lines in the same passes as rings.
+ * The `line` style is set apart from `outline` and `dashed` by WEIGHT and by its own key word, never by colour
+ * (the drawing's ink does not change), which is what keeps a map readable for a colourblind reader.
  *
  * THE FRAME is the box the drawing is fitted to. `frame: "points"` (the default) fits the pins, so a
  * boundary set that misses them is warned as `layer_out_of_view:<id>` and left out — the pins are drawn
@@ -88,8 +104,8 @@
  * never owner text), the layer's own label as that group's `<title>` FIRST CHILD (escaped: the run pages
  * read it back to label the layer switches, so the switch text is the owner's label and never derived
  * from anything else), one `<path>` per feature, one `<g class="lm-pins">` LAST, and the hatch `<pattern>`
- * defs those layers actually use. Draw order is hatch and cross-hatch layers first, then outlines, then
- * dashed outlines, then the pins on top. Every attribute value is written BY THIS MODULE; every text node
+ * defs those layers actually use. Draw order is hatch and cross-hatch layers first, then lines (so a road never
+ * hides an edge), then outlines, then dashed outlines, then the pins on top. Every attribute value is written BY THIS MODULE; every text node
  * and data-bearing attribute goes through `escXml`. There is no `<script>`, no `<a>`, no
  * `href`/`xlink:href`, no `<image>`, no `<foreignObject>`, no `<!ENTITY>`, no event attribute, no font or
  * CSS import, and no `url(...)` but a `url(#lm-…)` pattern of the drawing's own — which is what
@@ -105,7 +121,7 @@
  * `png_not_drawn:<code>`. The report still goes out with its SVG.
  *
  * THE COPY lives in `LAYERED_MAP_COPY` (EN and ES, the shape `reports/recipient-copy.js` uses): the four
- * pin key lines, the four pattern words and the one failure sentence, and nothing else — the title, the
+ * pin key lines, the five pattern words and the one failure sentence, and nothing else — the title, the
  * layer labels and the attribution are the owner's own text. The document writes the EN column today,
  * because no report document anywhere carries a language (every other fixed line is English); the ES
  * column ships complete and pinned so a language field can switch it on without new wording.
@@ -187,14 +203,17 @@ const BASE_TOLERANCE = 0.0005;
 /** A frame box with no measurable span on an axis is widened to this many degrees, centred on it. */
 const MIN_FRAME_SPAN = 0.005;
 
-/** The four layer styles, in the order the settings document them. */
-export const LAYER_STYLES = Object.freeze(["outline", "dashed", "hatch", "crosshatch"]);
+/** The five layer styles, in the order the settings document them. */
+export const LAYER_STYLES = Object.freeze(["outline", "dashed", "hatch", "crosshatch", "line"]);
 
-/** Which style block a layer is drawn in: both hatch patterns first, then outline, then dashed. */
-const DRAW_RANK = Object.freeze({ hatch: 0, crosshatch: 0, outline: 1, dashed: 2 });
+/**
+ * Which style block a layer is drawn in: both hatch patterns first, then lines, then outline, then dashed. A
+ * road paints BEFORE an outline, so it never hides the edge that frames the map.
+ */
+const DRAW_RANK = Object.freeze({ hatch: 0, crosshatch: 0, line: 1, outline: 2, dashed: 3 });
 
 /** The order the key lists a styleMap layer's used styles in (the same order the drawing paints them). */
-const LIST_ORDER = Object.freeze(["hatch", "crosshatch", "outline", "dashed"]);
+const LIST_ORDER = Object.freeze(["hatch", "crosshatch", "line", "outline", "dashed"]);
 
 /** The key's word for each style, as `LAYERED_MAP_COPY` spells it. */
 const STYLE_COPY = Object.freeze({
@@ -202,6 +221,7 @@ const STYLE_COPY = Object.freeze({
   dashed: "dashed_outline",
   hatch: "hatched",
   crosshatch: "cross_hatched",
+  line: "line",
 });
 
 /** The glyph each shape is drawn and listed with. */
@@ -222,8 +242,10 @@ const FRAME_INK = "#d0d0d0";
 
 /**
  * Every word this block writes into a document, in one table (both languages complete). The four pin key
- * lines and the four pattern words are whole lines and whole words — a caller appends a layer label after a
- * pattern word, and nothing else — and `map_not_drawn` is the one failure sentence.
+ * lines and the five pattern words are whole lines and whole words — a caller appends a layer label after a
+ * pattern word, and nothing else — and `map_not_drawn` is the one failure sentence. `line` is a line layer's
+ * key word: the key line reads `line: <the owner's own layer label>` (`línea: …` in ES), like every other
+ * style's, so the word is the only new copy and the label stays the owner's.
  */
 export const LAYERED_MAP_COPY = Object.freeze({
   en: Object.freeze({
@@ -233,6 +255,7 @@ export const LAYERED_MAP_COPY = Object.freeze({
     other: "● other",
     hatched: "hatched",
     cross_hatched: "cross-hatched",
+    line: "line",
     dashed_outline: "dashed outline",
     outline: "outline",
     map_not_drawn: "The map could not be drawn this time.",
@@ -244,6 +267,7 @@ export const LAYERED_MAP_COPY = Object.freeze({
     other: "● otra",
     hatched: "rayado",
     cross_hatched: "rayado cruzado",
+    line: "línea",
     dashed_outline: "contorno discontinuo",
     outline: "contorno",
     map_not_drawn: "Esta vez no se pudo dibujar el mapa.",
@@ -360,6 +384,11 @@ function validate(settings) {
                 errors.push(`${path}.styleMap`);
                 break;
               }
+            }
+            // A line layer's mapping may only say `line`: a road drawn as an outline would read as a boundary,
+            // and a line has no area to hatch.
+            if (layer.style === "line" && entries.some(([, style]) => style !== "line")) {
+              errors.push(`${path}.styleMap`);
             }
           }
         }
@@ -491,21 +520,52 @@ function polygonsOf(geometry) {
   return [];
 }
 
+/**
+ * The open lines a LineString/MultiLineString carries, or null for a geometry that is not a line. This is what
+ * decides how a feature is drawn: a line is an open path, and an area style skips it.
+ */
+function linesOf(geometry) {
+  if (!isPlainObject(geometry) || !Array.isArray(geometry.coordinates)) return null;
+  if (geometry.type === "LineString") return [geometry.coordinates];
+  if (geometry.type === "MultiLineString") return geometry.coordinates;
+  return null;
+}
+
+/** Is this geometry a line (a road) rather than an area? */
+function isLineGeometry(geometry) {
+  return linesOf(geometry) !== null;
+}
+
+/**
+ * Every position one geometry carries, line or area, handed to `visit` in the geometry's own order. A line's
+ * positions are visited exactly as a ring's are, so a box measured over a line layer is the box over its roads.
+ */
+function forEachPosition(geometry, visit) {
+  const lines = linesOf(geometry);
+  if (lines) {
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue;
+      for (const position of line) if (Array.isArray(position)) visit(position);
+    }
+    return;
+  }
+  for (const polygon of polygonsOf(geometry)) {
+    if (!Array.isArray(polygon)) continue;
+    for (const ring of polygon) {
+      if (!Array.isArray(ring)) continue;
+      for (const position of ring) if (Array.isArray(position)) visit(position);
+    }
+  }
+}
+
 /** The bounds of every feature of every loaded set, or null when there is nothing to measure. */
 function layersBox(layers) {
   const box = emptyBox();
+  const visit = (position) => {
+    extendBox(box, position[0], position[1]);
+  };
   for (const layer of layers) {
-    for (const feature of layer.set.features) {
-      for (const polygon of polygonsOf(feature.geometry)) {
-        for (const ring of polygon) {
-          if (!Array.isArray(ring)) continue;
-          for (const position of ring) {
-            if (!Array.isArray(position)) continue;
-            extendBox(box, position[0], position[1]);
-          }
-        }
-      }
-    }
+    for (const feature of layer.set.features) forEachPosition(feature.geometry, visit);
   }
   return boxIsSet(box) ? box : null;
 }
@@ -637,8 +697,102 @@ function clipRing(ring, box) {
   return closed;
 }
 
-/** One geometry clipped to the box, as a MultiPolygon, or null when nothing of it is inside. */
+/**
+ * Liang-Barsky: the parameter range `[t0, t1]` of the segment `from`->`to` that lies inside the box, or null
+ * when no part of it does. This is what turns a road that runs off the frame into the pieces inside it.
+ *
+ * @param {number[]} from
+ * @param {number[]} to
+ * @param {object} box
+ * @returns {{t0: number, t1: number}|null}
+ */
+function clipSegmentRange(from, to, box) {
+  const dx = to[0] - from[0];
+  const dy = to[1] - from[1];
+  let t0 = 0;
+  let t1 = 1;
+  // One [p, q] pair per edge: left, right, bottom and top of the box.
+  const edges = [
+    [-dx, from[0] - box.minLon],
+    [dx, box.maxLon - from[0]],
+    [-dy, from[1] - box.minLat],
+    [dy, box.maxLat - from[1]],
+  ];
+  for (const [p, q] of edges) {
+    if (p === 0) {
+      // Parallel to this edge: wholly inside it, or wholly outside the box.
+      if (q < 0) return null;
+      continue;
+    }
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return null;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return null;
+      if (r < t1) t1 = r;
+    }
+  }
+  return { t0, t1 };
+}
+
+/**
+ * One open line clipped to the box: the pieces of it that are inside, each with at least two positions AND at
+ * least two DISTINCT ones. A line that leaves the frame and comes back is two pieces, which is what makes one
+ * road several `MultiLineString` members; a line that only grazes an edge or a corner is no piece at all.
+ */
+function clipLine(line, box) {
+  const pieces = [];
+  let current = [];
+  const flush = () => {
+    // A piece whose every position is the same one draws nothing: a segment that only TOUCHES the box has
+    // `t0 === t1`, so both of its ends are that one touch point, and one point is not a road.
+    const first = current[0];
+    if (current.length >= 2
+      && current.some((point) => point[0] !== first[0] || point[1] !== first[1])) {
+      pieces.push(current);
+    }
+    current = [];
+  };
+  for (let index = 0; index < line.length - 1; index += 1) {
+    const from = line[index];
+    const to = line[index + 1];
+    const range = clipSegmentRange(from, to, box);
+    if (!range) {
+      // The segment is wholly outside the box, so the run being built ends here.
+      flush();
+      continue;
+    }
+    const at = (t) => [from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t];
+    // A parameter AT AN END keeps the input position itself. `from + (to - from) * 1` is not always the same
+    // double as `to`, and ONE ulp of difference is enough for the `last !== start` test below to flush and
+    // split a continuous road into fragments. Only a real crossing is interpolated.
+    const start = range.t0 === 0 ? [from[0], from[1]] : at(range.t0);
+    const end = range.t1 === 1 ? [to[0], to[1]] : at(range.t1);
+    const last = current[current.length - 1];
+    if (last && (last[0] !== start[0] || last[1] !== start[1])) flush();
+    if (!current.length) current.push(start);
+    current.push(end);
+  }
+  flush();
+  return pieces;
+}
+
+/** One LineString/MultiLineString's lines clipped to the box, as a MultiLineString, or null. */
+function clipLines(lines, box) {
+  const out = [];
+  for (const line of lines) {
+    if (!Array.isArray(line) || line.length < 2) continue;
+    for (const piece of clipLine(line, box)) out.push(piece);
+  }
+  if (!out.length) return null;
+  return { type: "MultiLineString", coordinates: out };
+}
+
+/** One geometry clipped to the box: rings as a MultiPolygon, lines as a MultiLineString, or null. */
 function clipGeometry(geometry, box) {
+  const lines = linesOf(geometry);
+  if (lines) return clipLines(lines, box);
   const polygons = [];
   for (const polygon of polygonsOf(geometry)) {
     if (!Array.isArray(polygon)) continue;
@@ -656,15 +810,9 @@ function clipGeometry(geometry, box) {
 /** The bounds of one feature's positions, so a feature far outside the frame is skipped unclipped. */
 function featureBox(geometry) {
   const box = emptyBox();
-  for (const polygon of polygonsOf(geometry)) {
-    for (const ring of polygon) {
-      if (!Array.isArray(ring)) continue;
-      for (const position of ring) {
-        if (!Array.isArray(position)) continue;
-        extendBox(box, position[0], position[1]);
-      }
-    }
-  }
+  forEachPosition(geometry, (position) => {
+    extendBox(box, position[0], position[1]);
+  });
   return boxIsSet(box) ? box : null;
 }
 
@@ -748,20 +896,32 @@ function centroidOf(geometry) {
  * empty answer is what `layer_out_of_view` reports. Labels are capped at `MAX_FEATURE_LABELS` and a label
  * whose feature centroid is outside the frame is skipped, so a label always sits over its own region.
  *
+ * GEOMETRY DECIDES HOW A FEATURE DRAWS. A line (road) feature whose style resolves to anything but `line` is
+ * SKIPPED and counted in `skippedLines` — the caller warns `layer_lines_skipped:<boundarySet>:<n>` once per
+ * layer — because a line has no area to hatch and an outline-styled road would read as a boundary. A line that
+ * is wholly outside the frame is not drawn and is NOT counted: nothing was dropped that the frame would show.
+ * A line feature whose style is `line` is clipped like any feature and drawn as an open path; a polygon in a
+ * `line` layer keeps its rings and is stroked in the line style.
+ *
  * @param {object} layer the layer's entry in the settings
  * @param {object} set the loaded boundary set
  * @param {object} box the frame box
- * @returns {{features: object[]}}
+ * @returns {{features: object[], skippedLines: number}}
  */
 export function prepareLayer(layer, set, box) {
   const features = [];
   let labels = 0;
+  let skippedLines = 0;
   for (const feature of set.features) {
     const bounds = featureBox(feature.geometry);
     if (!bounds || !boxesTouch(bounds, box)) continue;
+    const style = styleFor(feature.properties, layer);
+    if (isLineGeometry(feature.geometry) && style !== "line") {
+      skippedLines += 1;
+      continue;
+    }
     const geometry = clipGeometry(feature.geometry, box);
     if (!geometry) continue;
-    const style = styleFor(feature.properties, layer);
     let label = "";
     let centroid = null;
     if (layer.labelField && labels < MAX_FEATURE_LABELS) {
@@ -778,7 +938,7 @@ export function prepareLayer(layer, set, box) {
     }
     features.push({ key: feature.key, properties: feature.properties, geometry, style, label, centroid });
   }
-  return { features };
+  return { features, skippedLines };
 }
 
 /* -------------------------------------------------------------------------------------- the pins */
@@ -876,8 +1036,12 @@ function patternDef(id, style) {
     + "</pattern>";
 }
 
-/** How one style is painted: a pattern of the drawing's own, an outline, or a dashed outline. */
+/** How one style is painted: a pattern of the drawing's own, an outline, or a dashed outline. A `line` is the
+ *  road style: no fill and a heavier solid stroke, told apart from `outline` by weight and by its key word. */
 function paintFor(style, prefix) {
+  if (style === "line") {
+    return { fill: "none", stroke: BOUNDARY_INK, width: 1.8, dash: "" };
+  }
   if (style === "hatch") {
     return { fill: `url(#${prefix}-hatch)`, stroke: HATCH_INK, width: 0.5, dash: "" };
   }
@@ -890,8 +1054,25 @@ function paintFor(style, prefix) {
   return { fill: "none", stroke: BOUNDARY_INK, width: 0.8, dash: "" };
 }
 
-/** One geometry's rings as one path's `d`, with `fill-rule="evenodd"` so a hole stays a hole. */
+/**
+ * One geometry's rings as one path's `d`, with `fill-rule="evenodd"` so a hole stays a hole. A line geometry
+ * becomes OPEN subpaths instead — one `M` per line, `L` for every position after it and never a `Z` — so a road
+ * is a stroke and never an area.
+ */
 function pathData(geometry, project) {
+  const lines = linesOf(geometry);
+  if (lines) {
+    let d = "";
+    for (const line of lines) {
+      if (!Array.isArray(line)) continue;
+      for (let index = 0; index < line.length; index += 1) {
+        const position = line[index];
+        const at = project(position[1], position[0]);
+        d += `${index === 0 ? "M" : "L"}${n2(at.x)},${n2(at.y)}`;
+      }
+    }
+    return d;
+  }
   let d = "";
   for (const polygon of polygonsOf(geometry)) {
     for (const ring of polygon) {
@@ -1068,7 +1249,9 @@ export function drawSvg({
     // own forbidden-construct check) to label this layer's switch.
     parts.push(`<title>${escXml(layer.label)}</title>`);
     for (const feature of layer.features) {
-      const paint = paintFor(feature.style, prefix);
+      // A line feature is drawn as a road whatever its own style says (a hatch-styled road is skipped long
+      // before it gets here); every other feature paints in its own style, exactly as it always has.
+      const paint = paintFor(isLineGeometry(feature.geometry) ? "line" : feature.style, prefix);
       const path = `<path d="${pathData(feature.geometry, project)}" fill-rule="evenodd"`
         + ` fill="${paint.fill}" stroke="${paint.stroke}" stroke-width="${paint.width}"`
         + `${paint.dash} stroke-linejoin="round"/>`;
@@ -1309,6 +1492,17 @@ function groupSectionMarkdown({ title, groups, frameLabel, attribution }) {
 }
 
 /**
+ * One advisory warning per layer that had line features left out. A grouped map prepares each layer once per
+ * group drawing, so the counts are summed per layer and warned ONCE per layer, in the settings' own order.
+ */
+function warnSkippedLines(loaded, skippedByLayer, warn) {
+  for (const entry of loaded) {
+    const count = skippedByLayer.get(entry.index) || 0;
+    if (count > 0) warn(`layer_lines_skipped:${entry.layer.boundarySet}:${count}`);
+  }
+}
+
+/**
  * The grouped pass: one small drawn map per value of `groupBy.field`, each fitted to its own frame feature
  * and carrying only its own pins, and ONE section that names them all.
  *
@@ -1365,6 +1559,9 @@ async function groupedRun(ctx, {
   let droppedTotal = dropped;
   let regionsDropped = 0;
 
+  /** How many line features each layer had to leave out, summed over every group drawing. */
+  const skippedByLayer = new Map();
+
   for (const entry of groups) {
     const feature = frameSet ? frameFeatureOf(frameSet, group.frameKey, entry.value) : null;
     const natural = feature ? featureBox(feature.geometry) : null;
@@ -1377,9 +1574,13 @@ async function groupedRun(ctx, {
     // Every configured layer, clipped to THIS group's box by the path the ungrouped map uses.
     const groupLayers = [];
     for (const layerEntry of loaded) {
-      const { features } = prepareLayer(layerEntry.layer, layerEntry.set, box);
+      const { features, skippedLines } = prepareLayer(layerEntry.layer, layerEntry.set, box);
+      if (skippedLines > 0) {
+        skippedByLayer.set(layerEntry.index, (skippedByLayer.get(layerEntry.index) || 0) + skippedLines);
+      }
       if (!features.length) {
-        warn(`layer_out_of_view:${layerEntry.layer.boundarySet}`);
+        // A layer whose only features were lines in an area style is already named by its skip code.
+        if (skippedLines === 0) warn(`layer_out_of_view:${layerEntry.layer.boundarySet}`);
         continue;
       }
       groupLayers.push({
@@ -1460,11 +1661,13 @@ async function groupedRun(ctx, {
       items,
       sections: [...sections, { type: "layered_map", blockId: ctx.blockId, markdown: COPY.map_not_drawn }],
     };
+    warnSkippedLines(loaded, skippedByLayer, warn);
     if (droppedTotal > 0) warn(`points_dropped:${droppedTotal}`);
     if (codes.length) out.warnings = codes.map((code) => ({ code }));
     return out;
   }
 
+  warnSkippedLines(loaded, skippedByLayer, warn);
   if (droppedTotal > 0) warn(`points_dropped:${droppedTotal}`);
   if (regionsDropped > 0) warn(`choropleth_regions_dropped:${regionsDropped}`);
 
@@ -1577,9 +1780,11 @@ async function run(ctx, input) {
       pins = inside;
     }
     for (const entry of loaded) {
-      const { features } = prepareLayer(entry.layer, entry.set, frameBox);
+      const { features, skippedLines } = prepareLayer(entry.layer, entry.set, frameBox);
+      if (skippedLines > 0) warn(`layer_lines_skipped:${entry.layer.boundarySet}:${skippedLines}`);
       if (!features.length) {
-        warn(`layer_out_of_view:${entry.layer.boundarySet}`);
+        // A layer whose only in-frame features were lines in an area style already has its own code.
+        if (skippedLines === 0) warn(`layer_out_of_view:${entry.layer.boundarySet}`);
         continue;
       }
       drawnLayers.push({

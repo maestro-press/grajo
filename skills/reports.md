@@ -139,13 +139,18 @@ line, and it is never translated. A pin's address is listed only when `points.ad
 item field that carries one.
 
 **One pattern, one name.** A layer drawn in more than one pattern can name each pattern's line in the
-key: `styleLabels` maps one of the four style names (`hatch`, `crosshatch`, `outline`, `dashed`) to your
-own text of 1–120 characters, and that line reads the pattern's word and then your name. A style you do
-not name keeps the layer's own `label`. So a FEMA layer labelled `FEMA 100-year floodplain` whose
+key: `styleLabels` maps one of the five style names (`hatch`, `crosshatch`, `outline`, `dashed`, `line`)
+to your own text of 1–120 characters, and that line reads the pattern's word and then your name. A style
+you do not name keeps the layer's own `label`. So a FEMA layer labelled `FEMA 100-year floodplain` whose
 `styleMap` draws the floodway cross-hatched, with `"styleLabels": {"crosshatch": "Floodway"}`, reads
 `hatched: FEMA 100-year floodplain` and `cross-hatched: Floodway` — the cross-hatching means the floodway
-and nothing else. A `styleLabels` key that is not one of the four styles, or a label that is empty or
+and nothing else. A `styleLabels` key that is not one of the five styles, or a label that is empty or
 past 120 characters, is refused when the recipe is saved.
+
+**Lines are their own style.** A `line` layer draws a boundary set's `LineString`/`MultiLineString`
+features (roads) as a heavier solid line with no fill; a polygon in a `line` layer is drawn as its
+stroked outline. A line feature in any other style's layer is skipped and noted as
+`layer_lines_skipped:<set>:<n>`, and a `styleMap` on a line layer may only name `line`.
 
 A run with nothing to draw does not fail: the document carries one line saying the map could not be
 drawn this time, and the run records why.

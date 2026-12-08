@@ -582,6 +582,6 @@ test("the group constants are the approved ones", () => {
   assert.equal(GROUP_HEIGHT, 240);
   assert.equal(MAX_GROUP_MAPS, 12);
   assert.equal(MAX_GROUP_PNG_BYTES, 80_000);
-  assert.deepEqual(LAYER_STYLES, ["outline", "dashed", "hatch", "crosshatch"],
+  assert.deepEqual(LAYER_STYLES, ["outline", "dashed", "hatch", "crosshatch", "line"],
     "the frame outline is drawn with a style the block already knows");
 });

@@ -39,22 +39,29 @@
  *   written at).
  *
  * THE FILE, checked after the parse: a `FeatureCollection` whose `features` is a non-empty array; every
- * feature a plain object with a plain `properties` and a `Polygon`/`MultiPolygon` geometry whose every
- * ring is closed, has at least four positions, and whose every coordinate is a FINITE number in range
- * (lon -180..180, lat -90..90). A feature whose `properties[joinKey]` is absent or empty, a duplicate
- * join-key value, and a feature count that disagrees with the receipt are all `boundary_set_mismatch`: the
- * file and the receipt must describe the same map.
+ * feature a plain object with a plain `properties` and a `Polygon`/`MultiPolygon`/`LineString`/
+ * `MultiLineString` geometry. A polygon's every ring is closed and has at least four positions; a
+ * `LineString` is an OPEN path of at least two positions, and a `MultiLineString` is a non-empty array of
+ * such lines. Every coordinate of either kind is a FINITE number in range (lon -180..180, lat -90..90).
+ * Lines are allowed because a road layer is a line layer: the map block draws a `line`-styled layer as an
+ * open stroke and refuses to draw a line feature in any of its area styles. A feature whose
+ * `properties[joinKey]` is absent or empty, a duplicate join-key value, and a feature count that disagrees
+ * with the receipt are all `boundary_set_mismatch`: the file and the receipt must describe the same map.
  *
  * THE SIZE IS CAPPED, before anything is simplified: a set carrying more than `MAX_BOUNDARY_VERTICES`
- * (200,000) positions in total, or more than `MAX_BOUNDARY_RINGS` (20,000) rings, is `too_large`. `bad_shape`
- * is the code word for a file that is not a polygon FeatureCollection at all; a set that is well formed but
- * bigger than this product will draw is the same refusal as a file over its byte cap, which is `too_large`
- * already. The map block turns either into its one honest sentence plus that code word.
+ * (200,000) positions in total, or more than `MAX_BOUNDARY_RINGS` (20,000) rings, is `too_large`. A line
+ * counts as ONE ring for that second cap and its positions toward the first, so a set of lines cannot dodge
+ * either bound by having no area. `bad_shape` is the code word for a file that is neither a polygon nor a
+ * line FeatureCollection at all; a set that is well formed but bigger than this product will draw is the
+ * same refusal as a file over its byte cap, which is `too_large` already. The map block turns either into
+ * its one honest sentence plus that code word.
  *
  * SIMPLIFICATION is Ramer-Douglas-Peucker, and it happens when a set is ADDED (the CLI), not per run. A
  * closed ring stays closed, and a ring the tolerance would leave with fewer than four positions is refused
- * (`ring_emptied`) rather than written as a degenerate shape. The map block may simplify again at draw time
- * to stay inside its own byte budget; that is a rendering detail and changes no stored file.
+ * (`ring_emptied`) rather than written as a degenerate shape. A LINE runs through the same pass as an OPEN
+ * path: its two endpoints are always kept and it never drops below two positions, so a line can never be
+ * emptied the way a ring can. The map block may simplify again at draw time to stay inside its own byte
+ * budget; that is a rendering detail and changes no stored file.
  */
 import {
   closeSync, constants, fstatSync, openSync, readSync, readlinkSync, realpathSync, statSync,
@@ -306,7 +313,15 @@ function isRing(value) {
   return first[0] === last[0] && first[1] === last[1];
 }
 
-/** A Polygon's coordinate array (rings) or a MultiPolygon's (polygons of rings), every ring checked. */
+/** One LineString: an OPEN path of at least two positions, every one in range (a road, never an area). */
+function isLine(value) {
+  return Array.isArray(value) && value.length >= 2 && value.every(isPosition);
+}
+
+/**
+ * A Polygon's coordinate array (rings), a MultiPolygon's (polygons of rings), a LineString's (one open path)
+ * or a MultiLineString's (a non-empty array of open paths), every ring and every line checked.
+ */
 function isGeometry(value) {
   if (!isPlainObject(value)) return false;
   if (value.type === "Polygon") {
@@ -318,15 +333,41 @@ function isGeometry(value) {
       && value.coordinates.every((polygon) => Array.isArray(polygon) && polygon.length > 0
         && polygon.every(isRing));
   }
+  if (value.type === "LineString") return isLine(value.coordinates);
+  if (value.type === "MultiLineString") {
+    return Array.isArray(value.coordinates) && value.coordinates.length > 0
+      && value.coordinates.every(isLine);
+  }
   return false;
+}
+
+/** The lines one LineString/MultiLineString carries, or null for a geometry that is not a line. */
+function linesOf(geometry) {
+  if (!isPlainObject(geometry)) return null;
+  if (geometry.type === "LineString") return [geometry.coordinates];
+  if (geometry.type === "MultiLineString") return geometry.coordinates;
+  return null;
 }
 
 /**
  * Add one already-validated geometry's rings and positions to `total`, and refuse the set (`too_large`) the
  * moment either cap is passed. Counting happens while the file is validated and BEFORE anything is
  * simplified, so one oversized set costs a bounded read and no RDP pass.
+ *
+ * A LINE counts as one ring for the ring cap and every position it carries toward the vertex cap: a set of
+ * lines has no enclosed area, so it must not be able to slip past either bound by being made of lines.
  */
 function countGeometry(geometry, total) {
+  const lines = linesOf(geometry);
+  if (lines) {
+    for (const line of lines) {
+      total.rings += 1;
+      if (total.rings > MAX_BOUNDARY_RINGS) throw fail("too_large");
+      total.vertices += line.length;
+      if (total.vertices > MAX_BOUNDARY_VERTICES) throw fail("too_large");
+    }
+    return;
+  }
   const polygons = geometry.type === "Polygon" ? [geometry.coordinates] : geometry.coordinates;
   for (const polygon of polygons) {
     total.rings += polygon.length;
@@ -492,10 +533,31 @@ export function simplifyRing(ring, tolerance) {
 }
 
 /**
- * One Polygon/MultiPolygon's coordinates, each ring simplified. With `keepWhole`, a ring the tolerance would
- * empty is kept as it was; without it, the refusal is passed on (the CLI writes what it is given).
+ * One open line, simplified. Ramer-Douglas-Peucker always keeps a path's first and last position, so the
+ * two endpoints survive and the answer can never hold fewer than two positions; the guard below is the
+ * promise written down (with `keepWhole` a line is kept as it was rather than shortened, and the CLI's
+ * write path refuses), exactly the way a ring the tolerance would empty is treated.
+ */
+function simplifyLine(line, tolerance, keepWhole) {
+  const simplified = douglasPeucker(line, tolerance);
+  if (simplified.length >= 2) return simplified;
+  if (keepWhole) return line.map((position) => position.slice());
+  throw fail("ring_emptied");
+}
+
+/**
+ * One Polygon/MultiPolygon's coordinates, each ring simplified, or one LineString/MultiLineString's lines,
+ * each run through the same pass as an OPEN path. With `keepWhole`, a shape the tolerance would empty is
+ * kept as it was; without it, the refusal is passed on (the CLI writes what it is given).
  */
 function simplifyCoordinates(geometry, tolerance, keepWhole) {
+  const lines = linesOf(geometry);
+  if (lines) {
+    const simplifiedLines = lines.map((line) => simplifyLine(line, tolerance, keepWhole));
+    return geometry.type === "LineString"
+      ? { type: "LineString", coordinates: simplifiedLines[0] }
+      : { type: "MultiLineString", coordinates: simplifiedLines };
+  }
   const simplifyRings = (rings) => rings.map((ring) => {
     try {
       return simplifyRing(ring, tolerance);
@@ -517,7 +579,8 @@ function simplifyCoordinates(geometry, tolerance, keepWhole) {
 
 /**
  * One geometry, simplified at this tolerance. Used at draw time to keep a map inside its byte budget; a
- * ring that would be emptied is kept whole rather than dropped.
+ * ring that would be emptied is kept whole rather than dropped, and a line is never shortened below two
+ * positions. A LineString/MultiLineString is simplified as an OPEN path, its endpoints always kept.
  *
  * @param {{type: string, coordinates: *}} geometry
  * @param {number} tolerance degrees
@@ -535,7 +598,8 @@ export function simplifyGeometry(geometry, tolerance) {
  * A whole FeatureCollection as the CLI writes it: every feature's geometry simplified at this tolerance,
  * its properties kept as they are. A ring the tolerance would empty is REFUSED (`ring_emptied`), because
  * this answer is written to disk, and a set over the vertex/ring cap is refused (`too_large`) BEFORE the
- * first ring is simplified.
+ * first ring is simplified (a line counts as one ring and its positions toward the vertex cap, and never
+ * drops below two positions).
  *
  * @param {object} collection a parsed FeatureCollection
  * @param {number} tolerance degrees
@@ -564,9 +628,19 @@ export function simplifyCollection(collection, tolerance) {
   return { type: "FeatureCollection", features };
 }
 
-/** Every position one geometry carries, for a receipt's own point count and for size measurements. */
+/**
+ * Every position one geometry carries, for a receipt's own point count and for size measurements. A line's
+ * positions count exactly as a ring's do (each line is measured on its own, so one unreadable entry in a
+ * MultiLineString is measured as nothing rather than breaking the count).
+ */
 export function geometryPointCount(geometry) {
   if (!isPlainObject(geometry)) return 0;
+  const lines = linesOf(geometry);
+  if (lines) {
+    let lineTotal = 0;
+    for (const line of lines) if (Array.isArray(line)) lineTotal += line.length;
+    return lineTotal;
+  }
   const rings = geometry.type === "Polygon" ? [geometry.coordinates]
     : (geometry.type === "MultiPolygon" ? geometry.coordinates : []);
   let total = 0;
