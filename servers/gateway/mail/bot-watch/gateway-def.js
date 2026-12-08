@@ -1,7 +1,7 @@
 /**
  * #61 PR 1: a bot definition's mail gateways. The shape Bot Builder will write (PR 3):
  *   { type: "mail", accountId: "<mail_accounts.id>", address: "<the address mail to the bot is sent to>",
- *     allowlist: ["<sender>", ...] }
+ *     allowlist: ["<sender>", ...], authservId?: "<the receiving provider's authserv-id>" }
  * `address` is a full address (a +alias works); `allowlist` is the senders whose mail the bot may see.
  * An EMPTY allowlist is valid and refuses everyone (fail closed, the old Gmail gateway's rule). Every
  * address is lower-cased and an allowlist is de-duplicated. A malformed entry is reported in `invalid`
@@ -13,6 +13,8 @@ export const MAIL_GATEWAY_TYPE = "mail";
 const MAX_ADDRESS = 254;
 const MAX_ACCOUNT_ID = 128;
 const MAX_ALLOWLIST = 200;
+/** RFC 8601 authserv-id: the receiving provider's name for itself (a host name in practice). */
+const AUTHSERV_RE = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/;
 const ADDRESS_RE = /^[^\s@<>"(),;:\\[\]]+@[^\s@<>"(),;:\\[\]]+\.[^\s@<>"(),;:\\[\]]+$/;
 
 /** One address, lower-cased, or null when it is not a plain address. */
@@ -40,7 +42,14 @@ export function mailGatewaysOf(definition) {
     if (!Array.isArray(g.allowlist) || g.allowlist.length > MAX_ALLOWLIST) return void out.invalid.push({ index, reason: "bad_allowlist" });
     const allow = g.allowlist.map(normalAddress);
     if (allow.some((a) => a == null)) return void out.invalid.push({ index, reason: "bad_allowlist" });
-    out.gateways.push({ accountId, address, allowlist: [...new Set(allow)] });
+    // #61 PR 2: the receiving provider's authserv-id, whose Authentication-Results the reply door
+    // trusts (held-verify.js). Optional here; absent, the door refuses every reply (auth_unconfigured).
+    let authservId;
+    if (g.authservId !== undefined) {
+      authservId = typeof g.authservId === "string" ? g.authservId.trim().toLowerCase() : "";
+      if (!AUTHSERV_RE.test(authservId)) return void out.invalid.push({ index, reason: "bad_authserv_id" });
+    }
+    out.gateways.push({ accountId, address, allowlist: [...new Set(allow)], ...(authservId ? { authservId } : {}) });
   });
   return out;
 }
