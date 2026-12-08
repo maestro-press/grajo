@@ -7,7 +7,10 @@
 //   - the post is written as a DRAFT and stays one: the CLI never writes `status`, and a target that is
 //     already `published` is REFUSED ("post <id> is published; unpublish it first") with nothing written;
 //   - the target is the study's EXISTING post (`data_case_studies.blog_post_id`), keeping its slug byte for
-//     byte, and a study with no post is refused ("study <id> has no blog post; not created");
+//     byte; a study with NO post gets a NEW DRAFT post (owner decision Q4 = A) — titled with the study's
+//     title, `public`, slug from `generateSlug(title)`, body from the rendered dashboards, figures named
+//     `p<newId>-…`, linked with `UPDATE … WHERE blog_post_id IS NULL`, all in ONE transaction, and rolled
+//     back whole if that link matches no row (a post was linked meanwhile);
 //   - a study converted into parts (`<id>#1`, `<id>#2`, …) becomes ONE post: Part 1's body, then Part 2's;
 //   - charts are mapped onto the blog's OWN chart.js renderer, and anything outside the supported subset
 //     refuses the WHOLE publish by block id (a chart is never drawn wrong);
@@ -527,17 +530,51 @@ test("(e) a published target post is refused: nothing put, no content or status 
   assert.equal(after.status, "published", "and it is still published");
 });
 
-/* ------------------------------------------------------------- (f) a study with no post */
+/* --------------------------------------------------- (f) a study with no post gets a NEW DRAFT post */
 
-test("(f) a study with no blog post is refused, and nothing is written", async () => {
+test("(f) a study with no blog post gets a NEW draft post: draft + public, slug from the title, linked, with its figures", async () => {
   const { home } = await makeWorld({ withPost: false });
-  const before = dumpDb(home);
+  addDashboardSettings(home);
+  assert.equal(row(home, "SELECT COUNT(*) AS n FROM blog_posts")[0].n, 0, "the world starts with no post at all");
 
   const run = await runCli(["--study", String(STUDY), "--apply"], { home });
-  assert.equal(run.code, 1);
-  assert.match(run.stderr, new RegExp(`study ${STUDY} has no blog post; not created`));
-  assert.equal(run.puts.length, 0, "no figure was written");
-  assert.equal(dumpDb(home), before, "no row moved");
+  assert.equal(run.code, 0, run.stderr);
+
+  const posts = row(home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "exactly one post was created");
+  const created = posts[0];
+  assert.notEqual(created.status, "published", "the new post is NOT published");
+  assert.equal(created.status, "draft", "it is the column default: a draft");
+  assert.equal(created.visibility, "public", "case-study posts are public");
+  assert.equal(created.title, "Chapter X study", "titled with the study's own title");
+  assert.equal(created.slug, "chapter-x-study", "the slug is generateSlug(title)");
+  assert.equal(created.published_at, null, "nothing was published");
+
+  assert.match(
+    run.stdout,
+    new RegExp(`study ${STUDY}: created draft post ${created.id} \\(slug chapter-x-study\\)`),
+    `the apply says what it created: ${run.stdout}`,
+  );
+
+  assert.equal(run.puts.length, 1, "its one figure was put");
+  const name = run.puts[0].key.slice("figures/".length);
+  assert.match(name, /^p\d+-[0-9a-f]{16}\.png$/);
+  assert.ok(name.startsWith(`p${created.id}-`), `the figure is named after the NEW post's id: ${name}`);
+  assert.equal(run.puts[0].key, `figures/${name}`);
+
+  assert.equal(created.content.includes("Part one words."), true, "the rendered body is the content");
+  assert.ok(
+    created.content.includes(`/blog/figures/${name}`),
+    `the body carries the figure that was put: ${created.content}`,
+  );
+  assert.match(created.content, /<figure class="crow-chart">/);
+  assert.ok(
+    typeof created.excerpt === "string" && created.excerpt.length > 0,
+    "the excerpt follows the body, as the blog's own edit path makes it",
+  );
+
+  const study = row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0];
+  assert.equal(Number(study.blog_post_id), created.id, "the study names the new post");
 });
 
 /* ------------------------------------------- (g) one unsupported chart refuses the publish */
@@ -1243,4 +1280,328 @@ test("(t8c-10) a duplicate lookup key keeps the FIRST row's label, as Vega-Lite'
     ["Operational", "Instructional"],
     "the dataset carries the first row's label, never the later duplicate",
   );
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * Q4 = A: A STUDY WITH NO BLOG POST GETS A NEW DRAFT POST.
+ *
+ * The creation is the CLI's one write of a NEW `blog_posts` row, and it happens only under `--apply`:
+ *   - the row is a DRAFT (`status` is never written: the column default makes it one) and `public`, like the
+ *     case-study posts around it, titled with the study's own title and slugged `generateSlug(title)`;
+ *   - the post id does not exist until the row does, and a figure is named `p<postId>-…`, so the row is
+ *     inserted first, then the figures are PUT, then the body is written, then the study is linked — all in
+ *     ONE transaction, so a failure leaves neither a post nor a link;
+ *   - the link is `UPDATE … WHERE id = ? AND blog_post_id IS NULL`: if a post was linked meanwhile, the whole
+ *     transaction is rolled back and the run refuses (a study never ends up named by two posts);
+ *   - `--dry-run` writes nothing and prints the title and slug of the draft it WOULD create.
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * The one settings table a real `crow.db` always has (`scripts/init-db.js`), added to a scratch home so the
+ * blog's own create path reads a table that exists (`blog_author` is absent, so the post has no author).
+ *
+ * @param {string} home the scratch home `makeWorld` made
+ */
+function addDashboardSettings(home) {
+  const raw = new Database(join(home, "data", "crow.db"));
+  try {
+    raw.exec(`
+      CREATE TABLE IF NOT EXISTS dashboard_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT DEFAULT (datetime('now'))
+      );
+    `);
+  } finally {
+    raw.close();
+  }
+}
+
+test("(k) --dry-run for a study with no post prints the would-create line and writes nothing", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+  const before = dumpDb(home);
+
+  const run = await runCli(["--study", String(STUDY), "--dry-run"], { home });
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(
+    run.stdout,
+    /would create a new draft post "Chapter X study" \(slug chapter-x-study\)/,
+    `the dry run says what it would create: ${run.stdout}`,
+  );
+  assert.match(run.stdout, /[Nn]othing was written/);
+
+  assert.equal(run.puts.length, 0, "no figure was uploaded (the fake putFigure was never called)");
+  assert.equal(row(home, "SELECT COUNT(*) AS n FROM blog_posts")[0].n, 0, "no post was created");
+  assert.equal(
+    row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id,
+    null,
+    "and the study is still unlinked",
+  );
+  assert.equal(dumpDb(home), before, "no row and no ledger line moved");
+});
+
+test("(l) a second --apply on that study REWRITES the post it created (no second post)", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+
+  const first = await runCli(["--study", String(STUDY), "--apply"], { home });
+  assert.equal(first.code, 0, first.stderr);
+  const created = row(home, "SELECT * FROM blog_posts ORDER BY id")[0];
+  assert.ok(created && created.id > 0, "the first run created the post");
+
+  // A stale body, as if something else had edited the draft since: the second run must replace it in THIS
+  // post, not make another one.
+  const raw = new Database(join(home, "data", "crow.db"));
+  try {
+    raw.prepare("UPDATE blog_posts SET content = 'Stale body.' WHERE id = ?").run(created.id);
+  } finally {
+    raw.close();
+  }
+
+  const second = await runCli(["--study", String(STUDY), "--apply"], { home });
+  assert.equal(second.code, 0, second.stderr);
+  assert.match(second.stdout, new RegExp(`Updated post ${created.id}`), "the second run edits that post");
+  assert.equal(/created draft post/.test(second.stdout), false, "and creates nothing");
+
+  const posts = row(home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "still exactly one post");
+  assert.equal(posts[0].id, created.id, "the same post");
+  assert.equal(posts[0].slug, created.slug, "with the same slug (the study's URL does not move)");
+  assert.equal(posts[0].status, "draft", "still a draft");
+  assert.equal(posts[0].content.includes("Stale body."), false, "the stale body is gone");
+  assert.match(posts[0].content, /Part one words\./, "the body is the rendered dashboards again");
+  assert.equal(second.puts.length, 1, "its figure was written again (content-addressed: the same name)");
+  assert.ok(
+    posts[0].content.includes(`/blog/figures/${second.puts[0].key.slice("figures/".length)}`),
+    `the body carries the figure: ${posts[0].content}`,
+  );
+});
+
+test("(m) a post linked meanwhile is refused: the run's own post is rolled back and the link is left alone", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+
+  // Another writer links a post to this study AFTER the run has read the study and BEFORE its own
+  // transaction: exactly the window `UPDATE … WHERE blog_post_id IS NULL` exists to close.
+  let rival = null;
+  const run = await runCli(["--study", String(STUDY), "--apply"], {
+    home,
+    deps: {
+      afterStudyRead: async () => {
+        const raw = new Database(join(home, "data", "crow.db"));
+        try {
+          rival = Number(raw.prepare(
+            `INSERT INTO blog_posts (slug, title, content, excerpt, status, visibility)
+             VALUES ('linked-by-someone-else', 'chapter x test', 'Linked by someone else.', 'other',
+                     'draft', 'public')`,
+          ).run().lastInsertRowid);
+          raw.prepare("UPDATE data_case_studies SET blog_post_id = ? WHERE id = ?").run(rival, STUDY);
+        } finally {
+          raw.close();
+        }
+      },
+    },
+  });
+
+  assert.equal(run.code, 1, "the run refuses");
+  assert.match(
+    run.stderr,
+    new RegExp(`study ${STUDY} was linked to a blog post while this run was preparing`),
+    `the refusal says what happened: ${run.stderr}`,
+  );
+  assert.equal(/created draft post/.test(run.stdout), false, "no new post was announced");
+
+  const posts = row(home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "the run's own post row was rolled back: only the other writer's post is left");
+  assert.equal(posts[0].id, rival, "and it is the other writer's post");
+  assert.equal(posts[0].content, "Linked by someone else.", "which the run did not write into");
+  assert.equal(posts[0].status, "draft");
+  assert.equal(
+    Number(row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id),
+    rival,
+    "the study still names the post the other writer linked",
+  );
+  // A figure may already have been put before the rollback: that is the acceptable half (an orphan object,
+  // never a post without its figures). The DB half is what must be all-or-nothing, and is asserted above.
+});
+
+/* ------------------------------------------------------------------------------------------------
+ * NEVER HOLD crow.db's WRITE LOCK ACROSS RENDERING OR UPLOADS (reviewer F1).
+ *
+ * The gateway shares crow.db with busy_timeout 30 s, so every gateway write (bot jobs, report runs, sync,
+ * sessions) waits behind a writer that holds the lock. A create-path run used to take `BEGIN IMMEDIATE`
+ * BEFORE it rendered and BEFORE it uploaded a single figure, so one 30-40 chart study could stall — and
+ * then fail with SQLITE_BUSY — writes it has nothing to do with. The create path is now three short steps:
+ * render every PNG to a buffer, INSERT the empty draft, upload the figures (bounded), then write the body
+ * and the link in one more short transaction. A failure after the INSERT takes the draft back out.
+ * ---------------------------------------------------------------------------------------------- */
+
+/** The table the concurrent writer in (n) writes to: created before a run, so the run only sees an INSERT. */
+function addScratchTable(home) {
+  const raw = new Database(join(home, "data", "crow.db"));
+  try {
+    raw.exec("CREATE TABLE IF NOT EXISTS scratch_writes (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT)");
+  } finally {
+    raw.close();
+  }
+}
+
+/** Poll until `ready()` is true (or the budget runs out), so a test can wait on another promise's state. */
+async function until(ready, { tries = 4000, waitMs = 5 } = {}) {
+  for (let index = 0; index < tries; index += 1) {
+    if (ready()) return true;
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+  return ready();
+}
+
+test("(n) the uploads run with NO transaction open: another writer commits while a figure is pending", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+  addScratchTable(home);
+
+  let uploading = null;
+  let releaseUpload = null;
+  const held = new Promise((resolve) => { releaseUpload = resolve; });
+  const runPromise = runCli(["--study", String(STUDY), "--apply"], {
+    home,
+    deps: {
+      putFigure: async (key, buffer) => {
+        uploading = { key, bytes: Buffer.from(buffer) };
+        await held;
+      },
+      // Generous: the point of this test is the lock, and a stuck upload is (o)'s subject.
+      uploadTimeoutMs: 60_000,
+    },
+  });
+
+  const reached = await until(() => uploading !== null);
+  assert.ok(reached && uploading, "the run reached its figure upload (and is waiting on it)");
+
+  // A SECOND CONNECTION, exactly like the gateway: a plain write. Under the old order the publish held
+  // `BEGIN IMMEDIATE` here, so this INSERT waited out its busy_timeout and failed with SQLITE_BUSY.
+  let writeError = null;
+  let scratchId = null;
+  const writer = new Database(join(home, "data", "crow.db"));
+  try {
+    writer.pragma("busy_timeout = 250");
+    scratchId = Number(writer.prepare("INSERT INTO scratch_writes (note) VALUES ('while a figure uploads')")
+      .run().lastInsertRowid);
+  } catch (failure) {
+    writeError = failure;
+  } finally {
+    try { writer.close(); } catch { /* gone */ }
+  }
+
+  releaseUpload();
+  const run = await runPromise;
+
+  assert.equal(
+    writeError,
+    null,
+    `a concurrent crow.db write was blocked by the publish: ${writeError?.code || writeError?.message}`,
+  );
+  assert.ok(scratchId, "the concurrent write really landed");
+  assert.equal(run.code, 0, `the publish completed after the upload was released: ${run.stderr}`);
+
+  // …and the publish really did finish: the figure was put, the body carries it, the study is linked.
+  assert.match(uploading.key, /^figures\/p\d+-[0-9a-f]{16}\.png$/);
+  const posts = row(home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "exactly one draft post was created");
+  assert.ok(
+    posts[0].content.includes(`/blog/figures/${uploading.key.slice("figures/".length)}`),
+    `the body carries the uploaded figure: ${posts[0].content}`,
+  );
+  assert.equal(
+    Number(row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id),
+    posts[0].id,
+    "the study names the new post",
+  );
+});
+
+test("(o) an upload that never finishes fails the run within its timeout, and the draft it inserted is deleted", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+
+  const started = Date.now();
+  const runPromise = runCli(["--study", String(STUDY), "--apply"], {
+    home,
+    deps: {
+      // An upload that never answers: the sink is stuck, exactly like an object store that stopped talking.
+      putFigure: () => new Promise(() => {}),
+      // The seam that keeps this test fast: production's own bound is 10 s.
+      uploadTimeoutMs: 60,
+    },
+  });
+  // The run must give up BY ITSELF: a publish that waits on a stuck upload forever is the bug this pins, so
+  // the test never awaits it unbounded (a hang here would be a 10-minute suite timeout, not a red).
+  const run = await Promise.race([
+    runPromise,
+    new Promise((resolve) => { setTimeout(() => resolve(null), 5000); }),
+  ]);
+  const elapsed = Date.now() - started;
+
+  assert.ok(run, `the publish gave up on the stuck upload (${elapsed} ms) instead of hanging`);
+  assert.equal(run.code, 1, "the publish is refused");
+  assert.match(run.stderr, /could not be stored/, `the refusal says the figure was not stored: ${run.stderr}`);
+  assert.ok(elapsed < 5000, `the run gave up on its own (${elapsed} ms), rather than hanging`);
+  assert.equal(/created draft post/.test(run.stdout), false, "no post was announced");
+
+  assert.equal(
+    row(home, "SELECT COUNT(*) AS n FROM blog_posts")[0].n,
+    0,
+    "the empty draft it had inserted was deleted: no blog_posts row is left behind",
+  );
+  assert.equal(
+    row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id,
+    null,
+    "and the study is still unlinked",
+  );
+});
+
+test("(p) the link losing the race refuses the run, deletes its own draft, and leaves the other post alone", async () => {
+  const { home } = await makeWorld({ withPost: false });
+  addDashboardSettings(home);
+
+  // Another writer links a post to this study BETWEEN the insert (step 2) and the link (step 4): the window
+  // `UPDATE … WHERE blog_post_id IS NULL` exists to close. `beforeLink` is the test seam that lands there.
+  let rival = null;
+  const run = await runCli(["--study", String(STUDY), "--apply"], {
+    home,
+    deps: {
+      beforeLink: async () => {
+        const raw = new Database(join(home, "data", "crow.db"));
+        try {
+          rival = Number(raw.prepare(
+            `INSERT INTO blog_posts (slug, title, content, excerpt, status, visibility)
+             VALUES ('linked-mid-run', 'chapter x test', 'Linked mid-run.', 'other', 'draft', 'public')`,
+          ).run().lastInsertRowid);
+          raw.prepare("UPDATE data_case_studies SET blog_post_id = ? WHERE id = ?").run(rival, STUDY);
+        } finally {
+          raw.close();
+        }
+      },
+    },
+  });
+
+  assert.equal(run.code, 1, "the run refuses");
+  assert.match(
+    run.stderr,
+    new RegExp(`study ${STUDY} was linked to a blog post while this run was preparing`),
+    `the refusal says what happened: ${run.stderr}`,
+  );
+  assert.equal(/created draft post/.test(run.stdout), false, "no new post was announced");
+
+  const posts = row(home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "the run's own draft was deleted: only the other writer's post is left");
+  assert.equal(posts[0].id, rival, "and it is the other writer's post");
+  assert.equal(posts[0].content, "Linked mid-run.", "which the run did not write into");
+  assert.equal(posts[0].status, "draft", "and it was not published either");
+  assert.equal(
+    Number(row(home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id),
+    rival,
+    "the study still names the post the other writer linked",
+  );
+  assert.equal(run.puts.length, 1, "its figure was already put (an orphan object, which is acceptable)");
 });

@@ -17,7 +17,7 @@ import { parseChordPro, transposeAst, renderChordProHtml, extractChords, isChord
 import { getChordDiagram } from "./chord-diagrams.js";
 import { actorFromEnv } from "../research/actor.js";
 import { guardBlogServer } from "./bot-owner-only.js";
-import { editBlogPost, uniqueSlug } from "./post-edit.js";
+import { editBlogPost, uniqueSlug, createBlogPost } from "./post-edit.js";
 
 export function createBlogServer(dbPath, options = {}) {
   const server = new McpServer(
@@ -57,32 +57,17 @@ export function createBlogServer(dbPath, options = {}) {
       visibility: z.enum(["private", "public", "peers"]).optional().describe("Post visibility (default: private)"),
     },
     async ({ title, content, slug, excerpt, author, tags, cover_image_key, visibility }) => {
-      const baseSlug = slug || generateSlug(title);
-      const finalSlug = await uniqueSlug(db, baseSlug);
-      const finalExcerpt = excerpt || generateExcerpt(content);
-
-      // Author fallback: explicit param > blog_author setting > null
-      let finalAuthor = author || null;
-      if (!finalAuthor) {
-        const authorSetting = await db.execute({
-          sql: "SELECT value FROM dashboard_settings WHERE key = 'blog_author'",
-          args: [],
-        });
-        if (authorSetting.rows.length > 0 && authorSetting.rows[0].value) {
-          finalAuthor = authorSetting.rows[0].value;
-        }
-      }
-
-      const result = await db.execute({
-        sql: `INSERT INTO blog_posts (slug, title, content, excerpt, author, tags, cover_image_key, visibility)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        args: [finalSlug, title, content, finalExcerpt, finalAuthor, tags || null, cover_image_key || null, visibility || "private"],
+      // The INSERT itself is `servers/blog/post-edit.js`, shared with the owner CLI that republishes a
+      // converted case study: the same columns, the same slug uniquifier, the same defaults, and no
+      // `status` (the column default makes the row a draft). This tool's behaviour is unchanged.
+      const created = await createBlogPost(db, {
+        title, content, slug, excerpt, author, tags, cover_image_key, visibility,
       });
 
       return {
         content: [{
           type: "text",
-          text: `Created draft: "${title}"\nID: ${result.lastInsertRowid}\nSlug: ${finalSlug}\nVisibility: ${visibility || "private"}\n\nUse crow_publish_post to make it live.`,
+          text: `Created draft: "${title}"\nID: ${created.id}\nSlug: ${created.slug}\nVisibility: ${created.visibility}\n\nUse crow_publish_post to make it live.`,
         }],
       };
     }

@@ -51,17 +51,57 @@
  * kept BYTE FOR BYTE: the URL a reader already has must not move. A target that is already `published` is
  * refused ("post <id> is published; unpublish it first") — and the guard is part of the UPDATE's own WHERE
  * clause (`servers/blog/post-edit.js`), so a post published between this run's check and its write is not
- * changed either. A study with no post is refused ("study <id> has no blog post; not created"): creating one
- * is the owner's decision and nothing here makes it.
+ * changed either.
  *
- * THE FIGURES ARE WRITTEN BEFORE THE POST. Both are content-addressed (a figure's name is its own PNG's
- * sha256 prefix), so a run whose post write is then refused — the body is over the blog's limit, the target
- * went live mid-run — leaves harmless unreferenced objects, never a post pointing at a figure that is not
- * there.
+ * A STUDY WITH NO POST GETS A NEW DRAFT ONE (owner decision Q4 = A). It used to be refused; it is now the
+ * one creation this CLI performs, and only under `--apply`: a `blog_posts` row titled with the study's own
+ * title, `public` like the case-study posts around it, whose body is the rendered dashboards and whose
+ * `status` is whatever the column default makes it — a DRAFT, never a published row (the CLI writes no
+ * status at all). Its slug is `uniqueSlug(db, generateSlug(title))`, the blog's own rule, so a study titled
+ * "Chapter X" becomes `chapter-x`, or `chapter-x-2` when that slug is taken. The post id does not exist
+ * until the row does, and a figure is named after the post (`p<postId>-…`), so a create runs in FOUR SHORT
+ * STEPS — two of them transactions — and NONE of them holds crow.db's WRITE LOCK across a render or an upload
+ * (reviewer F1). This Crow
+ * shares crow.db with the gateway, whose writes wait behind a writer (busy_timeout 30 s), so one 30-40 chart
+ * study drawn under `BEGIN IMMEDIATE` could stall — and then fail with SQLITE_BUSY — bot jobs, report runs,
+ * sync and sessions, none of which it has anything to do with:
+ *
+ *   1. RENDER, NO TRANSACTION OPEN: every recipe runs and every PNG is drawn into a buffer, kept with its
+ *      hash. The figure's name needs the post id, so the pictures are NOT named or uploaded yet.
+ *   2. THE ROW, AND ONLY THE ROW: `BEGIN IMMEDIATE`; INSERT the draft through the blog's own `createBlogPost`
+ *      with an EMPTY body; COMMIT. Nothing slow happens between those statements.
+ *   3. THE FIGURES, NO TRANSACTION OPEN: each buffer is uploaded at `figures/p<newId>-<hash16>.png` — the
+ *      name is only known now that the row has an id — and every upload is BOUNDED (10 s,
+ *      `UPLOAD_TIMEOUT_MS`; `uploadObject`/minio's `putObject` take no AbortSignal, so the bound is a race
+ *      the timeout wins, and a timeout is a failure). The body is completed from the buffers then too, which
+ *      is string work, not rendering.
+ *   4. THE BODY AND THE LINK, ONE MORE SHORT TRANSACTION: `BEGIN IMMEDIATE`; the body through the blog's own
+ *      edit path (`editBlogPost` with `refusePublished`); `UPDATE data_case_studies SET blog_post_id = ?
+ *      WHERE id = ? AND blog_post_id IS NULL`; COMMIT. If that UPDATE changes no row — a post was linked to
+ *      this study while the run was preparing — it is ROLLED BACK and the run refuses, so a study never
+ *      ends up named by two posts.
+ *
+ * ANY FAILURE AFTER STEP 2 TAKES THE DRAFT BACK OUT: an upload that fails or times out, a body over the
+ * blog's limit, the link losing its race, an exception — the run DELETEs the row it just inserted
+ * (`WHERE id = ? AND status <> 'published'`: it has no body and no study, so nothing could ever show it) and
+ * refuses. A figure already PUT is left behind, unreferenced, which is harmless — and since both are
+ * content-addressed (a figure's name is its own PNG's sha256 prefix) a later run that draws the same picture
+ * writes the same object. What the CLI cannot undo is a CRASH (a kill, a power cut) between step 2 and that
+ * cleanup: it can leave ONE EMPTY, UNLINKED draft post behind. Nothing ever shows it, and a re-run does not
+ * reuse it — the study is still unlinked, so the re-run creates a new draft — so that leftover is for the
+ * owner to delete by hand. `--dry-run` creates nothing: it prints the title and the slug it would use (both
+ * read-only — the slug is the one `uniqueSlug` answers now, and a figure's digits are the next id the table
+ * would hand out, for display only).
+ *
+ * THE FIGURES ARE DRAWN BEFORE THE POST ROW AND UPLOADED AFTER IT. A post never points at a figure that was
+ * not put: the body (which names the figures) is only written in step 4, after every upload in step 3 has
+ * answered. The rewrite path (a study that already has a post) has no transaction around its uploads at all —
+ * it only writes the body afterwards — and its uploads carry the same bound.
  *
  * --dry-run RENDERS AND WRITES NOTHING: it runs the recipes, draws every figure, builds the body, and prints
- * the target post and slug, the body's size and the figure count. No figure is uploaded and no row is
- * touched, so an operator can read exactly what would land.
+ * the target post and slug (for a study with no post: the title and slug of the draft it would create), the
+ * body's size and the figure count. No figure is uploaded and no row is touched, so an operator can read
+ * exactly what would land.
  *
  * NOT AWAITED AT THE BOTTOM (`main().then(...)`, see the CLI guard): this module imports
  * `apply-case-studies.mjs`, which imports `convert-case-studies.mjs`, which imports the approvals module —
@@ -72,8 +112,10 @@ import { pathToFileURL } from "node:url";
 
 import { createDbClient } from "../../servers/db.js";
 import { runRecipe } from "../../servers/gateway/reports/blocks/run-recipe.js";
-import { BODY_MAX_INPUT, bodySizeRefusal, renderDashboardBody } from "../../servers/blog/dashboard-publish.js";
-import { editBlogPost } from "../../servers/blog/post-edit.js";
+import { BODY_MAX_INPUT, bodySizeRefusal, nameFigures, renderDashboardBody }
+  from "../../servers/blog/dashboard-publish.js";
+import { generateSlug } from "../../servers/blog/renderer.js";
+import { createBlogPost, editBlogPost, uniqueSlug } from "../../servers/blog/post-edit.js";
 import { conversionLedgerPathOf, liveTargetOf, parseLedgerKey, readConversionLedger }
   from "./apply-case-studies.mjs";
 
@@ -82,9 +124,10 @@ export const USAGE = `Usage: node scripts/data-dashboard/publish-dashboard-post.
 
   --study <id>   the case study whose dashboards the conversion ledger records (required)
   --dry-run      run the recipes, render the figures and print what would be written; writes NOTHING
-  --apply        write the figures and replace the study's post body (a DRAFT; never publishes)
+  --apply        write the figures and the study's post body (a DRAFT; never publishes)
 
-The post is the study's EXISTING one (data_case_studies.blog_post_id), and its slug is kept as it is.`;
+The post is the study's EXISTING one (data_case_studies.blog_post_id) and its slug is kept as it is. A study
+with NO post gets a new draft post instead, titled with the study's title and linked to it.`;
 
 /**
  * The block types a publish may run — an ALLOW-LIST (see this module's header).
@@ -234,10 +277,122 @@ function epochOf(now) {
 }
 
 /**
+ * The id the NEXT `blog_posts` row would get — FOR DISPLAY ONLY.
+ *
+ * A figure's name carries the post's id (`p<postId>-…`), so a dry run that creates nothing has no id to
+ * name its figures with. This is the number the table would hand out now; the CLI prints it and writes
+ * nothing, and an `--apply` never uses it (a real run takes the id the INSERT returned).
+ *
+ * @param {{execute: Function}} db
+ * @returns {Promise<number>}
+ */
+async function nextPostIdForDisplay(db) {
+  const row = await readOne(db, "SELECT COALESCE(MAX(id), 0) + 1 AS id FROM blog_posts");
+  const id = Number(row?.id);
+  return Number.isSafeInteger(id) && id > 0 ? id : 1;
+}
+
+/**
+ * How long ONE figure upload may take before it counts as a failure: 10 s.
+ *
+ * The storage client (`uploadObject`, over minio's `putObject`) takes no AbortSignal, so the bound is a RACE
+ * — the upload against this timer — and the timer winning is a failure. The abandoned upload may still finish
+ * in the object store on its own, which is harmless: a figure's name is its own PNG's sha256 prefix, so a
+ * later run writes the same object.
+ */
+export const UPLOAD_TIMEOUT_MS = 10_000;
+
+/**
+ * One figure upload, bounded by `timeoutMs`. A throw — the timeout included — is the caller's failure.
+ *
+ * @param {Function} putFigure the sink `(key, buffer) => Promise`
+ * @param {string} key the object key (`figures/p<postId>-<hash>.png`)
+ * @param {Buffer} buffer the PNG
+ * @param {number} timeoutMs
+ * @returns {Promise<void>}
+ */
+async function putFigureWithin(putFigure, key, buffer, timeoutMs) {
+  let timer = null;
+  const overdue = new Promise((_, reject) => {
+    // NOT unref'd: while a stuck upload waits, this deadline is the only thing that ends the run.
+    timer = setTimeout(
+      () => reject(new Error(`the upload did not finish within ${timeoutMs} ms`)),
+      timeoutMs,
+    );
+  });
+  try {
+    await Promise.race([Promise.resolve().then(() => putFigure(key, buffer)), overdue]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * Every planned dashboard rendered into ONE post body, in part order.
+ *
+ * `postId` names the figures (`p<postId>-<hash>.png`), so the caller must know it before this runs — an
+ * existing post's id, or the id the INSERT returned (in which case the caller asks for `deferFigures`). A part
+ * that cannot be rendered refuses the WHOLE body by block id (a chart is never drawn wrong), and then the
+ * caller writes nothing.
+ *
+ * @param {{runs: {unit: object, where: string, report: object, run: object}[], postId: number|null,
+ *   renderers: {renderChart: Function, svgToPng?: Function}, putFigure: Function, deferFigures?: boolean,
+ *   line: (text: string) => void}} input `deferFigures` DRAWS every picture and keeps it as a buffer, with
+ *   the body carrying a placeholder where its `<figure>` goes, so a create can render (and fail) before its
+ *   post row exists — nothing is uploaded and no id is needed yet
+ * @returns {Promise<{ok: true, body: string, figureCount: number, parts?: {markdown: string,
+ *   figures: object[]}[]} | {ok: false, message: string}>} with `deferFigures`, `parts`
+ *   holds one `{markdown, figures}` per dashboard: the placeholders are numbered per render, so each
+ *   dashboard is named against its own markdown (`nameFigures`), never one joined body
+ */
+async function renderPlannedRuns({
+  runs, postId, renderers, putFigure, line, deferFigures = false,
+}) {
+  const bodies = [];
+  const parts = [];
+  let figureCount = 0;
+  for (const { unit, where, report, run } of runs) {
+    const rendered = await renderDashboardBody({
+      sections: run.sections,
+      postId,
+      renderChart: renderers.renderChart,
+      svgToPng: renderers.svgToPng,
+      putFigure,
+      deferFigures,
+    });
+    if (!rendered.ok) {
+      return {
+        ok: false,
+        message: `dashboard ${report.id} (${where}): block ${rendered.blockId || "(no id)"} cannot be`
+          + ` published: ${rendered.reason}.`,
+      };
+    }
+    for (const warning of run.warnings) {
+      line(`Note: ${warning.source ?? warning.code ?? "a block"} reported ${warning.message ?? warning.code}`);
+    }
+    line(`Part ${unit.part ?? 1}: dashboard ${report.id} (revision ${report.recipe_rev}),`
+      + ` ${rendered.figures.length} figure(s)`);
+    figureCount += rendered.figures.length;
+    if (rendered.markdown.trim()) {
+      bodies.push(rendered.markdown);
+      parts.push({ markdown: rendered.markdown, figures: rendered.figures });
+    }
+  }
+  if (deferFigures) return { ok: true, parts, figureCount };
+  return { ok: true, body: bodies.join("\n\n"), figureCount };
+}
+
+/**
  * The publish itself.
  *
  * @param {{studyId: number, apply?: boolean, home?: string, out?: Function, err?: Function,
- *   deps?: {renderChart?: Function, svgToPng?: Function, putFigure?: Function}, now?: Function}} input
+ *   deps?: {renderChart?: Function, svgToPng?: Function, putFigure?: Function, afterStudyRead?: Function,
+ *     beforeLink?: Function, uploadTimeoutMs?: number}, now?: Function}} input three `deps` members are TEST
+ *   SEAMS. `afterStudyRead` runs once, after the study row is read and before anything is written, so a test
+ *   can simulate a post being linked to the study concurrently. `beforeLink` runs after the figures have been
+ *   put and before the body/link transaction, the window `… blog_post_id IS NULL` exists to close.
+ *   `uploadTimeoutMs` is the bound one upload gets (production: `UPLOAD_TIMEOUT_MS`), so a test can make a
+ *   stuck upload fail fast. Production passes no `deps` at all.
  * @returns {Promise<{exitCode: number, body?: string, figures?: object[], post?: object,
  *   ledgerPath?: string}>}
  */
@@ -294,34 +449,56 @@ export async function publishDashboardPost({
     return refusal(`could not open ${target.path} (${failure?.code || failure?.message || "open_failed"}).`);
   }
   try {
-    // 3. THE STUDY AND ITS EXISTING POST.
+    // 3. THE STUDY, AND THE POST IT ALREADY HAS (if any).
     const study = await readOne(db, "SELECT id, title, blog_post_id FROM data_case_studies WHERE id = ?", [studyId]);
     if (!study) {
       return refusal(`study ${studyId} is not in data_case_studies, so there is no post to publish to.`);
     }
-    if (study.blog_post_id == null || Number(study.blog_post_id) === 0) {
-      return refusal(`study ${studyId} has no blog post; not created (creating one is the owner's decision)`);
-    }
-    const postId = Number(study.blog_post_id);
-    const post = await readOne(db, "SELECT id, slug, title, status FROM blog_posts WHERE id = ?", [postId]);
-    if (!post) {
-      return refusal(`study ${studyId} names blog post ${postId}, but that post no longer exists.`);
-    }
-    if (String(post.status) === "published") {
-      return refusal(`post ${post.id} is published; unpublish it first`);
+    const studyTitle = typeof study.title === "string" ? study.title : "";
+    // A study with no post gets a NEW DRAFT post (owner decision Q4 = A): see this module's header.
+    const createMode = study.blog_post_id == null || Number(study.blog_post_id) === 0;
+
+    // A TEST SEAM: the study row has been read and nothing has been written yet, so a test can simulate
+    // another writer linking a post in exactly the window this run's own
+    // `UPDATE … WHERE blog_post_id IS NULL` exists to close.
+    if (typeof deps.afterStudyRead === "function") await deps.afterStudyRead();
+
+    let post = null;
+    if (createMode) {
+      if (!studyTitle.trim()) {
+        return refusal(`study ${studyId} has no title, so a new draft post would have none either.`);
+      }
+    } else {
+      const postId = Number(study.blog_post_id);
+      post = await readOne(db, "SELECT id, slug, title, status FROM blog_posts WHERE id = ?", [postId]);
+      if (!post) {
+        return refusal(`study ${studyId} names blog post ${postId}, but that post no longer exists.`);
+      }
+      if (String(post.status) === "published") {
+        return refusal(`post ${post.id} is published; unpublish it first`);
+      }
     }
 
-    // 4. THE FIGURE SINK: on a dry run it only counts, so nothing is stored and no settings are read.
+    // 4. THE FIGURE SINK: on a dry run it only counts, so nothing is stored and no settings are read. Every
+    // real upload is BOUNDED (see `putFigureWithin`): an object store that stops talking must not strand a
+    // publish, and in the create path it must not strand it with a half-written post either.
+    const uploadTimeoutMs = Number.isFinite(deps.uploadTimeoutMs) && deps.uploadTimeoutMs > 0
+      ? deps.uploadTimeoutMs
+      : UPLOAD_TIMEOUT_MS;
     const dryFigures = [];
     let putFigure;
     if (apply) {
-      putFigure = typeof deps.putFigure === "function" ? deps.putFigure : await realFigureSink(db);
+      const sink = typeof deps.putFigure === "function" ? deps.putFigure : await realFigureSink(db);
+      putFigure = (key, buffer) => putFigureWithin(sink, key, buffer, uploadTimeoutMs);
     } else {
       putFigure = async (key) => {
         dryFigures.push({ name: key.replace(/^figures\//, "") });
       };
     }
     const renderers = await resolvedRenderers(deps);
+    // THE TEST SEAM for the link race: it runs after the figures are put and before the body/link
+    // transaction, which is the window `… blog_post_id IS NULL` exists to close.
+    const beforeLink = typeof deps.beforeLink === "function" ? deps.beforeLink : async () => {};
 
     // 4b. THE FIGURES' FONT, ASKED BEFORE ANY RECIPE RUNS OR ANY FIGURE IS WRITTEN. The blog renderer draws
     // its text with a family it resolved from the box's OWN installed fonts (`figureFontFamily`), and
@@ -336,8 +513,22 @@ export async function publishDashboardPost({
       }
     }
 
-    line(`Study ${studyId} "${study.title ?? ""}"`);
-    line(`Post: ${post.id} (slug ${post.slug}, status ${post.status})`);
+    // The slug a NEW post would take: the blog's own rule (`uniqueSlug` of `generateSlug(title)`), read
+    // without writing anything. A dry run prints it; an `--apply` lets the INSERT pick it and prints what
+    // the INSERT returned.
+    const newPostSlug = createMode ? await uniqueSlug(db, generateSlug(studyTitle)) : null;
+    if (createMode && !newPostSlug) {
+      return refusal(`study ${studyId}'s title "${studyTitle}" makes an empty slug, so a new post would have no`
+        + " URL to be published at.");
+    }
+
+    line(`Study ${studyId} "${studyTitle}"`);
+    if (post) {
+      line(`Post: ${post.id} (slug ${post.slug}, status ${post.status})`);
+    } else {
+      line("Post: none yet (data_case_studies.blog_post_id is NULL)");
+      if (!apply) line(`would create a new draft post "${studyTitle}" (slug ${newPostSlug})`);
+    }
 
     // 5a. EVERY DASHBOARD'S RECIPE, READ AND CHECKED BEFORE ANY ONE RUNS (the allow-list in this module's
     // header). A study whose Part 2 carries a custom step therefore uploads no figure and touches no row:
@@ -371,9 +562,10 @@ export async function publishDashboardPost({
       planned.push({ unit, where, report, recipe });
     }
 
-    // 5b. EACH DASHBOARD, IN PART ORDER, RUN FRESH FROM ITS LATEST SAVED RECIPE.
-    const bodies = [];
-    let figureCount = 0;
+    // 5b. EACH DASHBOARD, IN PART ORDER, RUN FRESH FROM ITS LATEST SAVED RECIPE. A preview run writes no run
+    // row, no revision and no mail, so this happens BEFORE a create's transaction opens: nothing is written
+    // and no lock is held while a recipe runs.
+    const runs = [];
     for (const { unit, where, report, recipe } of planned) {
       let run;
       try {
@@ -390,41 +582,157 @@ export async function publishDashboardPost({
         return refusal(`dashboard ${report.id} (${where}): block ${first.source} could not run`
           + ` (${first.message}), so the post would be incomplete.`);
       }
-      const rendered = await renderDashboardBody({
-        sections: run.sections,
-        postId: post.id,
-        renderChart: renderers.renderChart,
-        svgToPng: renderers.svgToPng,
-        putFigure,
-      });
-      if (!rendered.ok) {
-        return refusal(`dashboard ${report.id} (${where}): block ${rendered.blockId || "(no id)"} cannot be`
-          + ` published: ${rendered.reason}.`);
-      }
-      for (const warning of run.warnings) {
-        line(`Note: ${warning.source ?? warning.code ?? "a block"} reported ${warning.message ?? warning.code}`);
-      }
-      line(`Part ${unit.part ?? 1}: dashboard ${report.id} (revision ${report.recipe_rev}),`
-        + ` ${rendered.figures.length} figure(s)`);
-      figureCount += rendered.figures.length;
-      if (rendered.markdown.trim()) bodies.push(rendered.markdown);
+      runs.push({ unit, where, report, run });
     }
 
-    const body = bodies.join("\n\n");
+    // 6. A DRY RUN: one render pass, no write at all. A new post's figures are named with the id the table
+    // would hand out next — display only; nothing is inserted and the digits are never written down.
+    if (!apply) {
+      const figurePostId = post ? post.id : await nextPostIdForDisplay(db);
+      const rendered = await renderPlannedRuns({ runs, postId: figurePostId, renderers, putFigure, line });
+      if (!rendered.ok) return refusal(rendered.message);
+      const tooLarge = bodySizeRefusal(rendered.body);
+      if (tooLarge) return refusal(`${tooLarge}.`);
+      line(`Body: ${rendered.body.length} characters of ${BODY_MAX_INPUT}; figures: ${rendered.figureCount};`
+        + ` dashboards: ${units.length}`);
+      for (const figure of dryFigures) line(`Figure figures/${figure.name}`);
+      line("Nothing was written: no figure was uploaded and no post was written or changed.");
+      return {
+        exitCode: 0,
+        body: rendered.body,
+        figures: dryFigures,
+        post: post ?? { id: null, slug: newPostSlug, title: studyTitle, status: "draft" },
+        ledgerPath,
+      };
+    }
 
-    // 6. THE BLOG'S OWN BODY LIMIT, named in the refusal.
+    // 7. A STUDY WITH NO POST: CREATE ONE, AND LINK IT (owner decision Q4 = A), IN SHORT STEPS THAT NEVER
+    // HOLD crow.db'S WRITE LOCK ACROSS RENDERING OR UPLOADS (see this module's header).
+    //   7a. render every PNG to a buffer, with no transaction open;
+    //   7b. one short transaction: INSERT the draft with an EMPTY body;
+    //   7c. with no transaction open: name the figures after the new id, complete the body, PUT each figure
+    //       (each upload bounded) — and, on any failure, DELETE the draft and refuse;
+    //   7d. one short transaction: the body through the blog's own edit path, then the link with
+    //       `… AND blog_post_id IS NULL`. A link that matches no row means a post was linked meanwhile, so
+    //       the transaction is rolled back, the draft is discarded and the run refuses.
+    if (createMode) {
+      // 7a. THE PICTURES ARE DRAWN FIRST. Nothing is named or uploaded yet: a figure's name carries the post
+      // id, and there is no post row yet.
+      const drawn = await renderPlannedRuns({
+        runs, postId: null, renderers, putFigure, line, deferFigures: true,
+      });
+      if (!drawn.ok) return refusal(drawn.message);
+
+      // 7b. THE ROW, AND ONLY THE ROW: one INSERT inside one short immediate transaction.
+      let created;
+      try {
+        await db.execute("BEGIN IMMEDIATE");
+        created = await createBlogPost(db, { title: studyTitle, content: "", visibility: "public" });
+        await db.execute("COMMIT");
+      } catch (failure) {
+        try { await db.execute("ROLLBACK"); } catch { /* there is no transaction to end */ }
+        return refusal(`crow.db could not take the new draft post (${failure?.message || failure}), so none was`
+          + " created.");
+      }
+
+      // ANY failure from here on takes the draft back out: it has no body and no study, so no page could ever
+      // show it. A figure already put stays, unreferenced, which is harmless (its name is its own hash).
+      const giveUp = async (message) => {
+        problem(message);
+        let left = false;
+        try {
+          const gone = await db.execute({
+            sql: "DELETE FROM blog_posts WHERE id = ? AND status <> 'published'",
+            args: [created.id],
+          });
+          left = Number(gone.rowsAffected ?? 0) === 0;
+        } catch {
+          left = true;
+        }
+        problem(left
+          ? `Draft post ${created.id} was left behind (empty, and no study names it): delete it by hand.`
+          : "The draft post it had inserted was removed; any figure already put is left behind, unused.");
+        return { exitCode: 1 };
+      };
+
+      // 7c. THE FIGURES, NAMED NOW THAT THE ID EXISTS, AND PUT WITH NO TRANSACTION OPEN.
+      const namedBodies = [];
+      const figures = [];
+      for (const part of drawn.parts) {
+        const named = nameFigures(part, created.id);
+        if (!named.ok) {
+          return giveUp(`post ${created.id}: block ${named.blockId || "(no id)"} cannot be published:`
+            + ` ${named.reason}.`);
+        }
+        namedBodies.push(named.markdown);
+        figures.push(...named.figures);
+      }
+      const body = namedBodies.filter((part) => part.trim()).join("\n\n");
+      const tooLarge = bodySizeRefusal(body);
+      if (tooLarge) return giveUp(`post ${created.id} was not given its body: ${tooLarge}.`);
+      for (const figure of figures) {
+        try {
+          await putFigure(figure.key, figure.png);
+        } catch (failure) {
+          return giveUp(`post ${created.id} was not given its body: figure ${figure.name} could not be stored`
+            + ` (${failure?.message || failure}).`);
+        }
+      }
+
+      // THE LINK RACE's own seam (tests only): after the figures are put, before the body/link transaction.
+      await beforeLink();
+
+      // 7d. THE BODY AND THE LINK, one short immediate transaction.
+      let refused = null;
+      try {
+        await db.execute("BEGIN IMMEDIATE");
+      } catch (failure) {
+        return giveUp(`crow.db's write lock could not be taken again (${failure?.message || failure}), so the`
+          + " new draft post was not completed.");
+      }
+      try {
+        // The body through the blog's own edit path: same excerpt rule, same `updated_at` stamp.
+        const written = await editBlogPost(db, { id: created.id, content: body }, { refusePublished: true });
+        if (!written.ok) {
+          refused = `post ${created.id} was not given its body (${written.reason}).`;
+        } else {
+          // THE LINK, as a compare-and-swap: only a study that still has NO post is linked.
+          const link = await db.execute({
+            sql: "UPDATE data_case_studies SET blog_post_id = ? WHERE id = ? AND blog_post_id IS NULL",
+            args: [created.id, studyId],
+          });
+          if (Number(link.rowsAffected ?? 0) === 0) {
+            refused = `study ${studyId} was linked to a blog post while this run was preparing, so the new`
+              + " draft post was discarded (the post it already names was left alone).";
+          }
+        }
+        if (refused) await db.execute("ROLLBACK");
+        else await db.execute("COMMIT");
+      } catch (failure) {
+        try { await db.execute("ROLLBACK"); } catch { /* the transaction is already gone */ }
+        return giveUp(`the body and the link could not be written (${failure?.message || failure}).`);
+      }
+      if (refused) return giveUp(refused);
+
+      line(`Body: ${body.length} characters of ${BODY_MAX_INPUT}; figures: ${figures.length};`
+        + ` dashboards: ${units.length}`);
+      line(`study ${studyId}: created draft post ${created.id} (slug ${created.slug})`);
+      line("It is a DRAFT: publish it with crow_publish_post when you are ready.");
+      const after = await readOne(db, "SELECT id, slug, status FROM blog_posts WHERE id = ?", [created.id]);
+      return { exitCode: 0, body, figures: [], post: after ?? created, ledgerPath };
+    }
+
+    // 8. THE STUDY'S EXISTING POST: the body only, through the blog's own edit path, behind the published
+    // guard. Its figures are named `p<post.id>-…` and PUT as each one is drawn — there is NO transaction
+    // around an upload here, only the body write below — and `putFigure` carries the same per-upload bound
+    // the create path's step 7c uses.
+    const rendered = await renderPlannedRuns({ runs, postId: post.id, renderers, putFigure, line });
+    if (!rendered.ok) return refusal(rendered.message);
+    const body = rendered.body;
     const tooLarge = bodySizeRefusal(body);
     if (tooLarge) return refusal(`${tooLarge}.`);
-
-    line(`Body: ${body.length} characters of ${BODY_MAX_INPUT}; figures: ${figureCount};`
+    line(`Body: ${body.length} characters of ${BODY_MAX_INPUT}; figures: ${rendered.figureCount};`
       + ` dashboards: ${units.length}`);
-    if (!apply) {
-      for (const figure of dryFigures) line(`Figure figures/${figure.name}`);
-      line("Nothing was written: no figure was uploaded and the post was not changed.");
-      return { exitCode: 0, body, figures: dryFigures, post, ledgerPath };
-    }
-
-    // 7. THE WRITE, through the blog's own edit path: the body only, behind the published guard.
     const written = await editBlogPost(db, { id: post.id, content: body }, { refusePublished: true });
     if (!written.ok) {
       if (written.reason === "published") return refusal(`post ${post.id} is published; unpublish it first`);
@@ -435,7 +743,7 @@ export async function publishDashboardPost({
     const after = await readOne(db, "SELECT id, slug, status FROM blog_posts WHERE id = ?", [post.id]);
     const shown = after || post;
     line(`Updated post ${shown.id} (slug ${shown.slug}, status ${shown.status}):`
-      + ` ${body.length} characters, ${figureCount} figure(s).`);
+      + ` ${body.length} characters, ${rendered.figureCount} figure(s).`);
     line("It is a DRAFT: publish it with crow_publish_post when you are ready.");
     return { exitCode: 0, body, figures: [], post: shown, ledgerPath };
   } finally {

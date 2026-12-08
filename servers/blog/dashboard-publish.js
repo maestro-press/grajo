@@ -40,6 +40,15 @@
  * `p` prefix: without it a republished figure would sit in the section name space, and a private section
  * whose id happened to match a public post's would be served by that post's body (`11-<hash>.png` named by
  * post 11) — a confused-id grant on a public route.
+ *
+ * TWO PHASES, BECAUSE THE NAME NEEDS THE POST ID: a figure's name carries the post's id, and a publish that
+ * is CREATING the post does not have one until the row exists — yet drawing the figures is the slow part
+ * and must not happen inside a database transaction (the gateway shares crow.db, and its writes wait behind
+ * any writer). So `renderDashboardBody` can be asked to `deferFigures`: every picture is drawn and kept as
+ * a buffer, the body carries a placeholder where its `<figure>` goes, and `nameFigures` — cheap string work
+ * — puts the real names and elements in once the id is known. The caller uploads the buffers itself, with
+ * no transaction open. A caller that already knows the id (a rewrite of an existing post) passes `postId`
+ * and a `putFigure` and gets the finished body as before.
  */
 import { createHash } from "node:crypto";
 
@@ -572,6 +581,64 @@ export function figureHtml(kind, name, title) {
     + ` width="${FIGURE_WIDTH}" height="${FIGURE_HEIGHT}"></figure>`;
 }
 
+/**
+ * The token one DEFERRED figure leaves where its `<figure>` will go (see `renderDashboardBody`'s
+ * `deferFigures`). It carries a NUL, the one character a stored section cannot carry, and `nameFigures`
+ * replaces every token with the figure's real element once the post id exists.
+ */
+const FIGURE_TOKEN_PREFIX = "\u0000crow-figure:";
+
+/** The token for figure `index` of one deferred render. */
+function figureToken(index) {
+  return `${FIGURE_TOKEN_PREFIX}${index}\u0000`;
+}
+
+/**
+ * Give a DEFERRED render its figures' real names, now that the post id exists.
+ *
+ * This is the cheap half of `renderDashboardBody`: the PNGs are already drawn (the expensive part, and the
+ * part that must never run inside a database transaction), so all this does is name each one
+ * `p<postId>-<sha256(png) first 16 hex>.png`, check the name is the shape the blog serves, and put its
+ * `<figure>` where the render left the token. It touches no storage and no database.
+ *
+ * @param {{markdown: string, figures: {blockId: string, png: Buffer, kind: string, title: string}[]}} drawn
+ * @param {number} postId
+ * @returns {{ok: true, markdown: string, figures: {blockId: string, name: string, key: string,
+ *   kind: string, bytes: number, png: Buffer}[]} | {ok: false, blockId: string, reason: string}}
+ */
+export function nameFigures({ markdown, figures } = {}, postId) {
+  if (!Number.isSafeInteger(postId) || postId <= 0) {
+    return bodyRefusal("", "the post id is not a positive whole number, so the figures could not be named");
+  }
+  let body = typeof markdown === "string" ? markdown : "";
+  const named = [];
+  const drawn = Array.isArray(figures) ? figures : [];
+  for (const [index, figure] of drawn.entries()) {
+    const png = figure?.png;
+    if (!Buffer.isBuffer(png) || png.length === 0) {
+      return bodyRefusal(figure?.blockId, "the renderer answered no picture");
+    }
+    const name = figureNameOf(postId, png);
+    if (!FIGURE_NAME.test(name)) {
+      return bodyRefusal(figure.blockId, `the figure's name ${name} is not the shape the blog serves`);
+    }
+    const token = figureToken(index);
+    if (!body.includes(token)) {
+      return bodyRefusal(figure.blockId, "the figure was drawn but the body carries nowhere to show it");
+    }
+    body = body.split(token).join(figureHtml(figure.kind, name, figure.title));
+    named.push({
+      blockId: figure.blockId,
+      name,
+      key: `figures/${name}`,
+      kind: figure.kind,
+      bytes: png.length,
+      png,
+    });
+  }
+  return { ok: true, markdown: body, figures: named };
+}
+
 /** A refusal from the body builder: the block it is about, and why it cannot be published. */
 function bodyRefusal(blockId, reason) {
   return { ok: false, blockId: typeof blockId === "string" ? blockId : "", reason };
@@ -614,9 +681,15 @@ function imageReferenceOf(markdown, path) {
 }
 
 /** The figure one stored picture becomes, or a refusal naming why it cannot be drawn. */
-async function figureOf({ blockId, png, postId, kind, title, putFigure, figures }) {
+async function figureOf({ blockId, png, postId, kind, title, putFigure, figures, deferFigures }) {
   if (!Buffer.isBuffer(png) || png.length === 0) {
     return bodyRefusal(blockId, "the renderer answered no picture");
+  }
+  // DEFERRED: name it later. The name needs the post id, and in the create path that id does not exist
+  // until the draft row does — so the picture is kept as a buffer and the body carries a token for it.
+  if (deferFigures) {
+    figures.push({ blockId, png, kind, title });
+    return { ok: true, html: figureToken(figures.length - 1) };
   }
   const name = figureNameOf(postId, png);
   if (!FIGURE_NAME.test(name)) {
@@ -633,7 +706,9 @@ async function figureOf({ blockId, png, postId, kind, title, putFigure, figures 
 }
 
 /** Every image the section's own assets back, as figures; the rest of its markdown is kept as it is. */
-async function sectionImagesToFigures({ section, assets, postId, svgToPng, putFigure, figures }) {
+async function sectionImagesToFigures({
+  section, assets, postId, svgToPng, putFigure, figures, deferFigures,
+}) {
   const blockId = typeof section?.blockId === "string" ? section.blockId : "";
   let markdown = typeof section?.markdown === "string" ? section.markdown : "";
   for (const asset of assets) {
@@ -661,7 +736,7 @@ async function sectionImagesToFigures({ section, assets, postId, svgToPng, putFi
       continue;
     }
     const figure = await figureOf({
-      blockId, png, postId, kind: "map", title: reference.alt, putFigure, figures,
+      blockId, png, postId, kind: "map", title: reference.alt, putFigure, figures, deferFigures,
     });
     if (!figure.ok) return figure;
     markdown = markdown.slice(0, reference.start) + figure.html + markdown.slice(reference.end);
@@ -685,25 +760,37 @@ async function sectionImagesToFigures({ section, assets, postId, svgToPng, putFi
  * other section's markdown is kept exactly as the run wrote it. A chart outside the supported subset refuses
  * the WHOLE body, naming the block, so a caller writes nothing at all.
  *
- * @param {{sections: object[], postId: number, renderChart: Function, svgToPng?: Function,
- *   putFigure: Function}} input `renderChart` draws a chart (the blog's figure-renderer), `svgToPng` turns a
- *   map's SVG into a PNG (servers/gateway/reports/render/svg-png.js), `putFigure(key, buffer)` stores one
- *   figure at `figures/<name>` in the blog's figures bucket
- * @returns {Promise<{ok: true, markdown: string, figures: object[]} | {ok: false, blockId: string,
- *   reason: string}>}
+ * @param {{sections: object[], postId?: number, renderChart: Function, svgToPng?: Function,
+ *   putFigure?: Function, deferFigures?: boolean}} input `renderChart` draws a chart (the blog's
+ *   figure-renderer), `svgToPng` turns a map's SVG into a PNG (servers/gateway/reports/render/svg-png.js),
+ *   `putFigure(key, buffer)` stores one figure at `figures/<name>` in the blog's figures bucket. With
+ *   `deferFigures` nothing is stored and `postId` is not needed yet: every picture is drawn and kept as a
+ *   buffer, the body carries a token where its `<figure>` goes, and the caller finishes with `nameFigures`
+ *   once it knows the post id. That is what lets the create path render with NO database transaction open.
+ * @returns {Promise<{ok: true, markdown: string, figures: object[], deferred?: boolean} |
+ *   {ok: false, blockId: string, reason: string}>}
  */
-export async function renderDashboardBody({ sections, postId, renderChart, svgToPng, putFigure } = {}) {
-  if (!Number.isSafeInteger(postId) || postId <= 0) {
+export async function renderDashboardBody({
+  sections, postId, renderChart, svgToPng, putFigure, deferFigures = false,
+} = {}) {
+  if (!deferFigures && (!Number.isSafeInteger(postId) || postId <= 0)) {
     return bodyRefusal("", "the post id is not a positive whole number, so the figures could not be named");
   }
   if (typeof renderChart !== "function") throw new TypeError("renderDashboardBody needs a renderChart function");
-  if (typeof putFigure !== "function") throw new TypeError("renderDashboardBody needs a putFigure function");
+  if (!deferFigures && typeof putFigure !== "function") {
+    throw new TypeError("renderDashboardBody needs a putFigure function");
+  }
 
   const parts = [];
   const figures = [];
   for (const section of Array.isArray(sections) ? sections : []) {
     const blockId = typeof section?.blockId === "string" ? section.blockId : "";
     const markdown = typeof section?.markdown === "string" ? section.markdown : "";
+    // A section whose own text carries the deferred-figure token would take the wrong figure's place: a
+    // stored section can carry no NUL, so this is a body that is not one this module wrote.
+    if (deferFigures && markdown.includes(FIGURE_TOKEN_PREFIX)) {
+      return bodyRefusal(blockId, "the section's text carries the publisher's own figure placeholder");
+    }
 
     if (section?.type === "chart") {
       const fence = vegaFenceOf(markdown);
@@ -722,7 +809,7 @@ export async function renderDashboardBody({ sections, postId, renderChart, svgTo
       const title = mapped.title || mapped.config.yCol || mapped.config.xCol || mapped.config.x_field
         || blockId;
       const figure = await figureOf({
-        blockId, png, postId, kind: "chart", title, putFigure, figures,
+        blockId, png, postId, kind: "chart", title, putFigure, figures, deferFigures,
       });
       if (!figure.ok) return figure;
       parts.push(figure.html);
@@ -732,7 +819,7 @@ export async function renderDashboardBody({ sections, postId, renderChart, svgTo
     const assets = Array.isArray(section?.assets) ? section.assets : [];
     if (assets.length) {
       const converted = await sectionImagesToFigures({
-        section, assets, postId, svgToPng, putFigure, figures,
+        section, assets, postId, svgToPng, putFigure, figures, deferFigures,
       });
       if (!converted.ok) return converted;
       if (converted.markdown.trim()) parts.push(converted.markdown);
@@ -742,7 +829,7 @@ export async function renderDashboardBody({ sections, postId, renderChart, svgTo
     if (markdown.trim()) parts.push(markdown);
   }
 
-  return { ok: true, markdown: parts.join("\n\n"), figures };
+  return { ok: true, markdown: parts.join("\n\n"), figures, deferred: deferFigures };
 }
 
 /**

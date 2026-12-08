@@ -16,8 +16,15 @@
  *
  * The slug is only ever written when the caller passes one: a caller that replaces a body keeps the post's
  * slug byte for byte, which is what a published (or soon to be published) URL depends on.
+ *
+ * THE CREATE PATH LIVES HERE TOO: `createBlogPost` is exactly the INSERT `crow_create_post` runs (the same
+ * slug uniquifier, the same columns, the same defaults — `visibility` falls back to `private`, `author` to the
+ * `blog_author` setting, the excerpt is generated from the body), lifted out so the owner CLI that republishes
+ * a converted case study can create the draft a study with no post now gets. It writes NO `status`: the column
+ * default makes the new row a draft, which is the blog's own rule for a new post and not something a caller
+ * can ask for. The tool's behaviour is unchanged — it calls this and prints the same four lines.
  */
-import { generateExcerpt } from "./renderer.js";
+import { generateExcerpt, generateSlug } from "./renderer.js";
 
 /**
  * The slug a post may take: the requested one, else the first free `-2`, `-3`, … suffix.
@@ -40,6 +47,58 @@ export async function uniqueSlug(db, slug, excludeId) {
     if (existing.rows.length === 0) return candidate;
     candidate = `${slug}-${suffix++}`;
   }
+}
+
+/**
+ * Create one post: the INSERT `crow_create_post` runs.
+ *
+ * The slug is the requested one (else `generateSlug(title)`) made unique by the same `uniqueSlug` the edit
+ * path uses; the excerpt is the caller's or generated from the body; the author is the caller's, else the
+ * `blog_author` setting, else none; the visibility is the caller's or `private`. Nothing else is written, so
+ * the row is whatever the table's own defaults make it — a `draft`.
+ *
+ * @param {{execute: Function}} db
+ * @param {{title: string, content: string, slug?: string, excerpt?: string, author?: string,
+ *   tags?: string, cover_image_key?: string, visibility?: string}} input
+ * @returns {Promise<{id: number, slug: string, title: string, excerpt: string, author: string|null,
+ *   visibility: string}>} the row as it was written
+ */
+export async function createBlogPost(db, input = {}) {
+  const { title, content } = input;
+  const baseSlug = input.slug || generateSlug(title);
+  const finalSlug = await uniqueSlug(db, baseSlug);
+  const finalExcerpt = input.excerpt || generateExcerpt(content);
+
+  // Author fallback: explicit param > blog_author setting > null
+  let finalAuthor = input.author || null;
+  if (!finalAuthor) {
+    const authorSetting = await db.execute({
+      sql: "SELECT value FROM dashboard_settings WHERE key = 'blog_author'",
+      args: [],
+    });
+    if (authorSetting.rows.length > 0 && authorSetting.rows[0].value) {
+      finalAuthor = authorSetting.rows[0].value;
+    }
+  }
+
+  const visibility = input.visibility || "private";
+  const result = await db.execute({
+    sql: `INSERT INTO blog_posts (slug, title, content, excerpt, author, tags, cover_image_key, visibility)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    args: [
+      finalSlug, title, content, finalExcerpt, finalAuthor, input.tags || null,
+      input.cover_image_key || null, visibility,
+    ],
+  });
+
+  return {
+    id: Number(result.lastInsertRowid),
+    slug: finalSlug,
+    title,
+    excerpt: finalExcerpt,
+    author: finalAuthor,
+    visibility,
+  };
 }
 
 /** Every field the edit path knows, in the order the tool's own answer lists them. */
