@@ -801,6 +801,29 @@ export async function mountMcpServers(app, deps) {
   } catch (err) {
     console.warn(`[gateway] artifacts mount skipped: ${err.message}`);
   }
+  // Box files (phase 1): the owner's read-only Box tools at /box-files/mcp (box_list, box_search,
+  // box_download). /box-files IS AN OWNER MOUNT: its one credential is the owner's own UNSCOPED local
+  // token on a socket that did not come through the egress relay (no OAuth bearer, no peer instance,
+  // no path-scoped door token — servers/gateway/box-files/mcp.js boxFilesMountAuth). So it is mounted
+  // the ordinary way, with that guard installed just before a plain mountMcpServer line, which is
+  // what lets the bot writer's owner-mount audit DERIVE it from this file (scripts/pi-bots/mcp_writer.mjs
+  // OWNER_MOUNT_PATH, pinned by tests/mcp-writer-owner-mounts.test.js) and refuse a bot url block
+  // here. Do not hide it behind an installer. The keep-alive starts with it: a daily, unref'd check
+  // on the credential file's `refreshed_at` (renewed at once right after boot when Box last issued a
+  // pair more than a week ago — Box expires an unused refresh token after 60 days), plus the quiet
+  // weekly refresh. client.js's starter never throws. A failure never blocks boot: the paths then
+  // answer 404, which is a refusal too.
+  try {
+    const { boxFilesMountAuth, createBoxFilesServer } = await import("../box-files/mcp.js");
+    const { startBoxFilesKeepAlive } = await import("../box-files/client.js");
+    app.use("/box-files", boxFilesMountAuth());
+    mountMcpServer(app, "/box-files", () => createBoxFilesServer(), sessionManager, authMiddleware, peerExposureGate);
+    if (!noAuth) startBoxFilesKeepAlive();
+    console.log("[gateway] box files MCP mounted at /box-files/mcp");
+  } catch (err) {
+    console.warn(`[gateway] box files mount skipped: ${err.message}`);
+  }
+
   mountMcpServer(app, "/memory", () => createMemoryServer(undefined, { instructions, syncManager }), sessionManager, authMiddleware, peerExposureGate);
   // Who is calling the project tools: an authenticated mount is the owner; a --no-auth mount
   // (routes/mcp.js serves it unauthenticated) is unknown. Peer-instance calls are downgraded per call.

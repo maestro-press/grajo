@@ -6772,6 +6772,33 @@ export const translations = {
   "settings.homeLocation.errorNeedCityOrPostal": { en: "Enter at least a city or a ZIP code.", es: "Escribe al menos una ciudad o un código postal." },
   "settings.homeLocation.errorControlChars": { en: "Some of that text can't be saved. Remove any unusual characters and try again.", es: "Parte de ese texto no se puede guardar. Quita los caracteres poco comunes e inténtalo de nuevo." },
   "settings.homeLocation.errorTooLong": { en: "That is too long to save.", es: "Es demasiado largo para guardarlo." },
+  // Box files (phase 1), the OPERATOR-APPROVED copy for the Dashboard → Services → Box setup page
+  // (servers/gateway/routes/box-files.js), verbatim. The page reads every sentence from here; it
+  // keeps no table of its own. `boxFiles.title` is the brand name, identical in both languages (one
+  // of the reviewed exceptions in tests/i18n-global-parity.test.js). `connected` and `wrongAddress`
+  // carry the account name and the address the page must be opened at.
+  "boxFiles.title": { en: "Box", es: "Box" }, // a brand name
+  "boxFiles.intro": { en: "Connect your Box account so Crow can find, read and save files in it.", es: "Conecta tu cuenta de Box para que Crow pueda buscar, leer y guardar archivos en ella." },
+  "boxFiles.step1": { en: "Create a Box app with User Authentication (OAuth 2.0).", es: "Crea una app de Box con autenticación de usuario (OAuth 2.0)." },
+  "boxFiles.step2": { en: "Paste its client ID and client secret.", es: "Pega su ID de cliente y su secreto de cliente." },
+  "boxFiles.step3": { en: "Add this redirect URI to the app:", es: "Agrega esta URI de redirección a la app:" },
+  "boxFiles.connect": { en: "Connect Box", es: "Conectar Box" },
+  "boxFiles.connected": { en: "Connected as {name}.", es: "Conectado como {name}." },
+  "boxFiles.disconnect": { en: "Disconnect", es: "Desconectar" },
+  "boxFiles.noAddress": { en: "Set this machine's dashboard address first. Crow needs an https address for this dashboard to connect Box.", es: "Primero configura la dirección del panel de esta máquina. Crow necesita una dirección https para este panel para conectar Box." },
+  "boxFiles.refused": { en: "Box did not allow the connection. Check the client ID, the secret and the redirect URI, then try again.", es: "Box no permitió la conexión. Revisa el ID de cliente, el secreto y la URI de redirección, y vuelve a intentarlo." },
+  "boxFiles.expired": { en: "The sign-in took too long. Press Connect Box again.", es: "El inicio de sesión tardó demasiado. Pulsa Conectar Box otra vez." },
+  "boxFiles.wrongAddress": { en: "Open this page at {address} to connect Box.", es: "Abre esta página en {address} para conectar Box." },
+  "boxFiles.saved": { en: "The client ID and secret are saved.", es: "El ID de cliente y el secreto están guardados." },
+  "boxFiles.credentials": { en: "Save the client ID and secret first.", es: "Guarda primero el ID de cliente y el secreto." },
+  "boxFiles.revokeOk": { en: "Disconnected. Box was told.", es: "Desconectado. Se avisó a Box." },
+  "boxFiles.revokeFailed": { en: "Disconnected. Crow could not reach Box to revoke the access.", es: "Desconectado. Crow no pudo contactar a Box para revocar el acceso." },
+  "boxFiles.notDisconnected": { en: "Not disconnected. Crow could not remove the saved Box access. Try again.", es: "No se desconectó. Crow no pudo borrar el acceso guardado de Box. Vuelve a intentarlo." },
+  // The credentials form's own labels and its submit button (approved UI strings C): the button says
+  // "Save"/"Guardar" and never repeats the step 2 sentence.
+  "boxFiles.clientIdLabel": { en: "Client ID", es: "ID de cliente" },
+  "boxFiles.clientSecretLabel": { en: "Client secret", es: "Secreto de cliente" },
+  "boxFiles.save": { en: "Save", es: "Guardar" },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];

@@ -526,7 +526,7 @@ export function draftingTurnMcpConfig(block, opts = {}) {
 // treats a valid local MCP token as the owner, and a url block gets no actor env, so a bot handed
 // one of these would act as the owner. Each mount (mountMcpServer) answers on <prefix>/mcp,
 // <prefix>/sse and <prefix>/messages; the prefixes are /router, /projects, /research, /memory,
-// /sharing, /storage, /blog-mcp, /tools and /tools-<name> (servers/gateway/boot/mcp-mounts.js
+// /sharing, /storage, /blog-mcp, /box-files, /tools and /tools-<name> (servers/gateway/boot/mcp-mounts.js
 // for the first group, boot/feature-mounts.js for /storage and /blog-mcp). These paths exist
 // only on Crow gateways (any host, any scheme: loopback, LAN, a Serve HTTPS front); legitimate peer
 // access goes through stdio crow-remote-proxy blocks. Board/secrets/phone/artifacts mounts carry
@@ -535,11 +535,15 @@ export function draftingTurnMcpConfig(block, opts = {}) {
 // a bot that selects the sharing door gets its catalog block, never the owner's /sharing. /memory and /storage too: a
 // bot reaching them with the gateway token would run as an unknown caller (e.g. able to change the
 // operator's writing rules, or read every project's files). /sharing reaches the operator's
-// contacts the same way. The gateway's root /mcp is matched only on a
+// contacts the same way. /box-files reads the account the owner connected at Box, behind its own
+// guard (servers/gateway/box-files/mcp.js boxFilesMountAuth: the owner's UNSCOPED local token, never
+// a scoped door token, never a relayed socket) — that guard is the credential, so the mount is an
+// owner mount all the same and boot installs it as a plain mountMcpServer line so this audit sees it.
+// The gateway's root /mcp is matched only on a
 // loopback host (isOwnerProjectUrl): `/mcp` is the ordinary path of third-party remote MCP servers.
 // The gateway reached by a tailnet or LAN name at its root is a known limit until bot containment
 // keeps the gateway token from bots.
-const OWNER_MOUNT_PATH = /^\/(router|projects|research|memory|sharing|storage|blog-mcp|tools(-[a-z0-9-]+)?)\/(mcp|sse|messages)$/;
+const OWNER_MOUNT_PATH = /^\/(router|projects|research|memory|sharing|storage|blog-mcp|box-files|tools(-[a-z0-9-]+)?)\/(mcp|sse|messages)$/;
 
 /** True if a url block reaches a Crow gateway's owner-capable mounts. */
 export function isOwnerProjectUrl(rawUrl) {

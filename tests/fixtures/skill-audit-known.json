@@ -26,6 +26,11 @@
       "reason": "no skill; companion waits for lane C's open PRs"
     },
     {
+      "source": "file:servers/gateway/box-files/mcp.js",
+      "kind": "gap",
+      "reason": "no skill names the Box tools yet: the Box skill lands with the docs in phase 4"
+    },
+    {
       "source": "kiosk:tools",
       "kind": "taught_in_prompt",
       "reason": "the display turn's own prompt teaches these tools (bundles/kiosk/server/prompt.js displayPromptSuffix); a skill would add tokens to a small voice model's every turn"

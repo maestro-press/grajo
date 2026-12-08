@@ -131,3 +131,16 @@ test("the writer's own mounting of a disallowed url block still disables it", as
     assert.ok(!servers.includes(name), name);
   }
 });
+
+// /box-files is an OWNER mount. Its only credential is the owner's own UNSCOPED local token
+// (servers/gateway/box-files/mcp.js boxFilesMountAuth), so a bot handed a url block here would read
+// the account the owner connected with owner authority. The hidden boundary is gone: boot mounts it
+// as a plain mountMcpServer line with its guard just before it (derived above), and the writer must
+// refuse a bot url block whatever host the gateway is reached on.
+test("box-files is an owner mount, on loopback and on a tailnet name", () => {
+  assert.equal(isOwnerProjectUrl("http://127.0.0.1:3001/box-files/mcp"), true, "loopback mcp");
+  for (const suffix of SUFFIXES) {
+    assert.equal(isOwnerProjectUrl(`http://127.0.0.1:3001/box-files/${suffix}`), true, `loopback ${suffix}`);
+    assert.equal(isOwnerProjectUrl(`https://crow.example.ts.net/box-files/${suffix}`), true, `tailnet ${suffix}`);
+  }
+});

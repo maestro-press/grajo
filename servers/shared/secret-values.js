@@ -418,6 +418,52 @@ export function recordServiceSecretValues(values, env = process.env) {
   cache = null;
 }
 
+/** The owner a display value belongs to when a caller names none. */
+export const DEFAULT_DISPLAY_OWNER = "display";
+
+function displayOwnerKey(owner) {
+  const key = typeof owner === "string" ? owner.trim() : "";
+  return key === "" ? DEFAULT_DISPLAY_OWNER : key;
+}
+
+/**
+ * Record values in THIS process's DISPLAY mask ONLY: no file, no hash, nothing on disk. For a value
+ * that is REPLACED rather than added to (Box rotates its access and refresh token at every refresh):
+ * `replace` names the values whose turn is over, and they are dropped from this owner's set first,
+ * so a rotation never accumulates a hash per rotation in the instance's service list and a value the
+ * service has already retired is no longer held. The on-disk lists are for values that stay.
+ *
+ * OWNED, and priming cannot touch it: every secret submit and services save re-collects the
+ * keychain and calls `primeSecretValues`, which REPLACES the keychain-derived set in full. A
+ * component's own values (the Box pair, the Box client secret) therefore live in a per-OWNER set
+ * that priming never writes to, and `getSecretValues` merges every owner's set in. `replace` only
+ * ever drops values from the owner doing the replacing: one component's rotation can never unmask
+ * another's value.
+ *
+ * @param {string[]|string} values the values to hold now
+ * @param {{owner?: string, replace?: string[]|string}} [opts] the owner's set, and the values of
+ *   that same set to let go first
+ */
+export function recordDisplaySecretValues(values, { owner, replace = [] } = {}) {
+  const key = displayOwnerKey(owner);
+  const list = [].concat(values || []);
+  const drop = new Set(normalizeValues([].concat(replace || [])));
+  const held = displayValues.get(key) || [];
+  const kept = drop.size ? held.filter((v) => !drop.has(v)) : held;
+  const next = normalizeValues([...kept, ...list]);
+  if (next.length) displayValues.set(key, next);
+  else displayValues.delete(key);
+  displayGeneration += 1;
+  cache = null;
+}
+
+/** Every owner's display values, in one list (what the display mask holds besides the keychain's). */
+function displayValuesAll() {
+  const out = [];
+  for (const list of displayValues.values()) out.push(...list);
+  return out;
+}
+
 const SECRET_PARTS = new Set(["PASS", "PASSWORD", "PASSWD", "PW", "PWD", "SECRET", "SECRETS", "TOKEN", "APIKEY", "KEY",
   "CREDENTIAL", "CREDENTIALS", "DSN"]);
 const NOT_SECRET_NAMES = new Set(["PWD", "OLDPWD"]);
@@ -580,10 +626,13 @@ export function readSecretValuesFile(path, { raw = false } = {}) {
   }
 }
 
-let cache = null;   // { values, key, env, mem }
+let cache = null;   // { values, key, env, mem, display }
 let memValues = [];      // the last DISPLAY set collected in THIS process (secret-values-collect.js)
 let memCardValues = [];  // the last CARD set collected in THIS process
 let memServiceCardValues = [];  // the last operator-recorded service values (gateway approval cards only)
+/** Display values by OWNER: a component's own values, which `primeSecretValues` never touches. */
+const displayValues = new Map();   // owner -> string[]
+let displayGeneration = 0;         // bumped on every change, so the cache can never serve a stale set
 
 function primeSecretValuesCache() { cache = null; }
 
@@ -591,6 +640,10 @@ function primeSecretValuesCache() { cache = null; }
  * Hold the instance's values in this process's memory. The bot engine does
  * this at every spawn, file or no file: where the file is not written (no
  * bubblewrap) this is how the process's own mask still gets them.
+ *
+ * The keychain-derived sets are REPLACED in full (a value the operator retired is
+ * no longer masked). The per-owner DISPLAY sets (`recordDisplaySecretValues`)
+ * are not touched: a component's own values survive a re-prime.
  */
 export function primeSecretValues(values, cardValues = [], serviceCardValues = []) {
   memValues = normalizeValues(values);
@@ -632,16 +685,24 @@ function fileKey(path) {
 /**
  * The values maskSecrets() hides on DISPLAY paths: the display file (written
  * by the bot engine at every pi spawn, read only while the secrets dir is the
- * anchored one), the display set collected in this process, and this
- * process's own secret-named env values. One lstat per call: the list is
+ * anchored one), the display set collected in this process, every value a
+ * component recorded under its OWN owner (`recordDisplaySecretValues`), and
+ * this process's own secret-named env values. One lstat per call: the list is
  * re-read the moment any process replaces the file. Never opens a database;
  * never throws (an unreadable file means patterns only).
  */
 export function getSecretValues({ env = process.env } = {}) {
   const path = anchoredPath(env, SECRET_VALUES_DISPLAY_FILENAME);
   const key = path ? fileKey(path) : "untrusted";
-  if (cache && cache.key === key && cache.env === env && cache.mem === memValues) return cache.values;
+  if (cache && cache.key === key && cache.env === env && cache.mem === memValues
+    && cache.display === displayGeneration) return cache.values;
   const f = key === "none" || key === "untrusted" ? null : readSecretValuesFile(path);
-  cache = { values: normalizeValues([...(f ? f.values : []), ...memValues, ...secretValuesFromEnv(env)]), key, env, mem: memValues };
+  cache = {
+    values: normalizeValues([...(f ? f.values : []), ...memValues, ...displayValuesAll(), ...secretValuesFromEnv(env)]),
+    key,
+    env,
+    mem: memValues,
+    display: displayGeneration,
+  };
   return cache.values;
 }

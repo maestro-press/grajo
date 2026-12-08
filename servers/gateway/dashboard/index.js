@@ -138,6 +138,7 @@ import voiceHandoffsRouter from "../routes/voice-handoffs.js";
 import remindersRouter from "../routes/reminders.js";
 import stagedPageRouter from "../routes/staged-page.js";
 import mailApiRouter from "../routes/mail-api.js";
+import boxFilesRouter from "../routes/box-files.js";
 import { forgetTokenProviderForAccount, tokenProviderForAccount } from "../boot/mail-boot.js";
 import messagesDraftsRouter from "../routes/messages-drafts-api.js";
 import sharingBotAclRouter from "../routes/sharing-bot-acl-api.js";
@@ -1062,6 +1063,11 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
     tokenProviderFor: (accountId) => tokenProviderForAccount(accountId),
     forgetTokenProvider: (accountId) => forgetTokenProviderForAccount(accountId),
   }));
+
+  // Box files (phase 1): the Services → Box setup page and its four writes. The same slot and rails
+  // as the mail API above (session + CSRF, Funnel refused upstream and again inside the router),
+  // owner-only on its own prefix, no-store on every answer — see routes/box-files.js's header.
+  router.use(boxFilesRouter(dashboardAuth));
 
   // Crow Messages' draft API (bot-door plan, PR A): the owner's own surface for a draft of a message
   // to a conversation — read, autosave (compare-and-set on the version), send and discard. The same
