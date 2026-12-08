@@ -61,3 +61,21 @@ test("bundle-tests installs the bundle's own locked deps and runs its tests", ()
   assert.doesNotMatch(job, /^    name:/m, "unnamed, like every job in test.yml");
   assert.doesNotMatch(job, /continue-on-error/, "a red bundle suite shows red");
 });
+
+// The recover-db liveness gate test (tests/recover-crow-db.test.js) skips its
+// open-handle case when the machine has neither lsof nor fuser, and the CI
+// images ship neither — so the suite job installs lsof and fails the step if it
+// is still missing, instead of letting that test skip unnoticed in CI.
+test("the suite job installs lsof and verifies it, so the recover-db liveness gate test runs", () => {
+  const job = jobBlock("suite");
+  assert.match(job, /\bnpm test\b/, "the suite job runs the full suite");
+  const install = job.split("\n").filter((l) => /apt-get install/.test(l) && /\blsof\b/.test(l));
+  assert.ok(install.length > 0, "no apt-get install line in the suite job installs lsof");
+  const line = install[0];
+  // The retry pattern: try the install first, only re-run apt-get update on failure.
+  assert.ok(line.indexOf("apt-get install") < line.indexOf("apt-get update"), "apt-get update must come after the first install attempt, not before it");
+  const check = job.split("\n").filter((l) => /command -v lsof\b/.test(l));
+  assert.equal(check.length, 1, "expected exactly one `command -v lsof` check in the suite job");
+  assert.match(check[0], /exit 1/, "the lsof check must fail the step when lsof is not installed");
+  assert.ok(job.indexOf(check[0]) > job.indexOf(line), "the `command -v lsof` check runs after the install");
+});
