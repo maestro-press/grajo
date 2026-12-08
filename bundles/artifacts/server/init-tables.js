@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 // pattern: CREATE IF NOT EXISTS, called by the core mount and by the panel
 // routes; a bundle-owned table needs no SCHEMA_GENERATION bump.
 // artifact_shares and artifact_public_links arrive with step 6 (sharing).
+// artifact_publications (#37) records where an artifact is published.
 export async function initArtifactsTables(db) {
   await db.executeMultiple(`
     CREATE TABLE IF NOT EXISTS artifacts (
@@ -130,6 +131,19 @@ export async function initArtifactsTables(db) {
       ts TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_artifact_audit_art ON artifact_audit(artifact_id, ts);
+    -- #37: where an artifact is published. One row per destination; the version shown is
+    -- artifacts.published_version (pinned) or, for published_mode 'latest', the newest clean
+    -- version up to the current one (no version above it, never a flagged or untrusted-uncleared
+    -- one: store.js newestApprovedVersion). No rows left means not published.
+    CREATE TABLE IF NOT EXISTS artifact_publications (
+      artifact_id TEXT NOT NULL,
+      target TEXT NOT NULL CHECK (target IN ('app','blog')),
+      name TEXT CHECK (name IS NULL OR length(name) <= 60),
+      icon TEXT CHECK (icon IS NULL OR length(icon) <= 40),
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+      PRIMARY KEY (artifact_id, target)
+    );
     -- R3-M3: this DB's artifact-store identity (matched against the blob
     -- store's marker before any reclaim deletes anything).
     CREATE TABLE IF NOT EXISTS artifact_store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -239,6 +253,8 @@ export const ADDED_COLUMNS = [
   ["artifacts", "title_tainted", "INTEGER NOT NULL DEFAULT 1"],
   ["artifact_comments", "edited_at", "TEXT"],
   ["artifact_rounds", "target_thread", "TEXT"],
+  // #37: pinned | latest, set by a publish; NULL while nothing is published.
+  ["artifacts", "published_mode", "TEXT"],
 ];
 
 export async function addColumnIfMissing(db, table, col, decl) {

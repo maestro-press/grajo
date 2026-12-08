@@ -186,6 +186,7 @@ export const TOOL_CLASSES = Object.freeze({
   artifact_comments: "reads-untrusted", artifact_reply: "writes", artifact_resolve: "writes", artifact_round_done: "writes",
   artifact_attach: "writes", artifact_find: "reads-owner-metadata",
   artifact_upload_begin: "writes", artifact_upload_commit: "writes",
+  artifact_publish: "writes",
 });
 // CONTRACT: error text reaches the wire UNGATED, so every message thrown at a
 // caller must be a static string — never interpolate a title, change note,
@@ -733,6 +734,19 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
       if (!scope && actor.kind === "bot" && !(await sessionIsClean(db, actor.id, actor.thread))) throw Object.assign(new Error("this session read outside text; only the owner can resolve threads now"), { code: "forbidden" });
       await comments.setThreadStatus(db, { threadId: a.thread_id, status: "resolved", artifactId: a.artifact_id });
       return { resolved: a.thread_id };
+    });
+
+  // #37: publish to a destination, or take it off one. The owner's full local token only: a bot
+  // (signed or not), a scoped token, a peer or an OAuth client never publishes. The store refuses
+  // anyone but the owner as well, so a later dashboard route keeps the same rule.
+  tool("artifact_publish", "Owner only. Publish an approved version of an artifact as an app on the launcher, or take it off (unpublish: true). version: a number, or \"latest\" to follow the newest clean version up to the current one; omitted, the default mode applies.",
+    { artifact_id: z.string(), target: z.enum(["app", "blog"]), version: z.union([z.number().int().positive(), z.literal("latest")]).optional(),
+      name: z.string().max(60).optional(), icon: z.string().max(40).optional(), unpublish: z.boolean().optional() },
+    async (a, actor, scope) => {
+      scopedOut(scope);
+      if (!isOwner(actor)) throw Object.assign(new Error("only the owner publishes an artifact"), { code: "forbidden" });
+      if (a.unpublish) return store.unpublishArtifact(db, { artifactId: a.artifact_id, target: a.target, actor });
+      return { publication: await store.publishArtifact(db, { artifactId: a.artifact_id, target: a.target, version: a.version, name: a.name, icon: a.icon, actor }) };
     });
 
   tool("artifact_round_done", "Finish a feedback round or question with a short summary.", { artifact_id: z.string(), round_id: z.number().int(), summary: z.string() },

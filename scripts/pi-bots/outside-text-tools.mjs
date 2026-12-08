@@ -17,6 +17,10 @@
  *   send_user_file       returns a delivery status
  *   mcp__artifacts__*    every bot-facing read passes the Artifacts taint gate:
  *                        non-owner text comes back "[withheld]"
+ *
+ * mcp__artifacts__artifact_publish is NOT here: publishing is the owner's alone (the store and
+ * the mount both refuse anyone else), so a bot's call can never succeed. Listing it as clean
+ * would only hide the attempt from the taint rule.
  */
 export const CLEAN_TOOLS = Object.freeze(["write", "edit", "ask_user", "send_user_file"]);
 

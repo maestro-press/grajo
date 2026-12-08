@@ -293,8 +293,8 @@ export async function reconcileBlobs(db, blobs, { tmpMaxAgeMs = 5 * 60 * 1000, n
 async function assertQuota(db, blobs, extra) {
   const used = await instanceUsage(db, blobs);
   if (used + extra <= LIMITS.instanceBytes) return;
-  const { rows } = await db.execute({ sql: "SELECT id, title, published_version FROM artifacts WHERE deleted_at IS NULL AND published_version IS NOT NULL", args: [] });
-  throw err("quota_full", `artifact storage is full (${used} of ${LIMITS.instanceBytes} bytes)`, { holders: rows.map((r) => ({ id: r.id, title: r.title, published_version: r.published_version })) });
+  const { rows } = await db.execute({ sql: "SELECT id, title, published_version, published_mode FROM artifacts WHERE deleted_at IS NULL AND (published_version IS NOT NULL OR published_mode IS NOT NULL)", args: [] });
+  throw err("quota_full", `artifact storage is full (${used} of ${LIMITS.instanceBytes} bytes)`, { holders: rows.map((r) => ({ id: r.id, title: r.title, published_version: r.published_version, published_mode: r.published_mode ?? null })) });
 }
 
 export async function createArtifact(db, blobs, { title, type, source, actor, changeNote = null, origin = {}, untrusted = false }, deps = {}) {
@@ -581,7 +581,9 @@ export async function releaseHolds(db, { holder }) {
   return Number(r.rowsAffected) || 0;
 }
 
-/** §4.3 pruning: keep the last N versions; never current, published, proposed
+/** §4.3 pruning: keep the last N versions; never current, published (pinned, or the clean
+ *  version a follow-latest publish shows — decided by newestApprovedVersion(), the ONE rule,
+ *  so this can never delete the version getPublication() reports), proposed
  *  (the owner has not decided), flagged, the base of an active round, or one
  *  someone still holds (a version that was sent, or that a link points at).
  *
@@ -593,16 +595,21 @@ export async function releaseHolds(db, { holder }) {
  *  point of a hold: a link in a mail is a promise, and the promise outranks the
  *  history cap. Releasing a hold restores the normal count on the next prune. */
 export async function prune(db, artifactId) {
+  // The version a follow-latest publication shows, from the ONE rule (newestApprovedVersion):
+  // these exact bytes are spared, so pruning can never delete what the published page renders.
+  // A null answer spares nothing here (-1 matches no version).
+  const shown = await newestApprovedVersion(db, artifactId);
   const { rows } = await db.execute({
     sql: `SELECT v.n FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id
           WHERE v.artifact_id=? AND v.state='past' AND v.flagged_reason IS NULL
             AND (a.published_version IS NULL OR a.published_version<>v.n)
+            AND NOT (a.published_mode='latest' AND v.n=?)
             AND v.n NOT IN (SELECT base_version FROM artifact_rounds WHERE artifact_id=? AND status IN ('queued','pending','delivering','working'))
             AND NOT EXISTS (SELECT 1 FROM artifact_version_holds h
                              WHERE h.artifact_id=v.artifact_id AND h.n=v.n
                                AND (h.until IS NULL OR h.until > datetime('now')))
           ORDER BY v.n DESC`,
-    args: [artifactId, artifactId],
+    args: [artifactId, shown == null ? -1 : shown, artifactId],
   });
   const total = Number((await db.execute({ sql: "SELECT COUNT(*) AS c FROM artifact_versions WHERE artifact_id=?", args: [artifactId] })).rows[0].c);
   const excess = total - LIMITS.versionsKept;
@@ -660,4 +667,111 @@ export function contentResolver(db, blobs) {
 export async function flagVersion(db, { artifactId, n, reason, actor }) {
   await db.execute({ sql: "UPDATE artifact_versions SET flagged_reason=? WHERE artifact_id=? AND n=? AND flagged_reason IS NULL", args: [String(reason).slice(0, 64), artifactId, Number(n)] });
   await audit(db, { artifactId, actor, action: "tripwire", target: `v${n}`, detail: { reason } });
+}
+
+// ── Publishing (#37) ─────────────────────────────────────────────────────
+// One publish state per artifact: the version shown and how it is chosen, plus one
+// artifact_publications row per destination (app, blog). Only the owner publishes, only an
+// artifact made here (never one received from a contact), and only a CLEAN version — not
+// proposed, not untrusted without the owner's clearance, not flagged by the §5.1 tripwire —
+// and, under follow-latest, never one numbered above the artifact's current version.
+
+/** The mode a publish uses when the caller names no version. Q1 (Kevin) may flip it to "latest". */
+export const PUBLISH_DEFAULT_MODE = "pinned";
+export const PUBLISH_TARGETS = Object.freeze(["app", "blog"]);
+/** Targets a publish may name today; "blog" waits for its post and public view (#37 step 4). */
+export const PUBLISH_TARGETS_OPEN = Object.freeze(["app"]);
+const ICON_KEY = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/** Clean enough to publish: not proposed (the owner has decided), not untrusted (or the owner
+ *  cleared the trust explicitly) and not flagged by the §5.1 tripwire. These are the same three
+ *  conditions newestApprovedVersion()'s SQL states, so a pinned publish and follow-latest agree. */
+function approvedAndDecided(v) {
+  return !!v && v.state !== "proposed" && !isTainted(v) && !v.flagged_reason;
+}
+
+/** THE one rule for the version a follow-latest publication shows: the newest version of an
+ *  artifact that is clean (not proposed, not untrusted without the owner's clearance, not
+ *  flagged) and NOT numbered above the artifact's current_version — accepting an older proposed
+ *  version moves current_version back (decideProposed), so a number the owner has moved away
+ *  from is never shown. getPublication(), publishArtifact()'s latest branch and prune() all
+ *  decide with this, so the history cap can never delete the version a publication shows.
+ *  Returns the version n, or null when no version is eligible. */
+export async function newestApprovedVersion(db, artifactId) {
+  const { rows } = await db.execute({
+    sql: `SELECT MAX(v.n) AS n FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id
+          WHERE v.artifact_id=? AND v.n<=COALESCE(a.current_version, v.n)
+            AND v.state<>'proposed' AND v.flagged_reason IS NULL
+            AND (v.untrusted_input=0 OR (v.trust_cleared_at IS NOT NULL AND v.trust_cleared_at<>''))`,
+    args: [artifactId],
+  });
+  return rows[0]?.n == null ? null : Number(rows[0].n);
+}
+
+/** { mode, version, targets:[{target,name,icon}] } or null when the artifact is not published.
+ *  `version` is the version a viewer of the published artifact sees now. */
+export async function getPublication(db, artifactId) {
+  const art = (await db.execute({ sql: "SELECT published_version, published_mode FROM artifacts WHERE id=? AND deleted_at IS NULL", args: [artifactId] })).rows[0];
+  if (!art) return null;
+  const targets = (await db.execute({ sql: "SELECT target, name, icon FROM artifact_publications WHERE artifact_id=? ORDER BY target", args: [artifactId] })).rows
+    .map((r) => ({ target: r.target, name: r.name ?? null, icon: r.icon ?? null }));
+  if (!targets.length) return null;
+  const mode = art.published_mode === "latest" ? "latest" : "pinned";
+  const version = mode === "latest" ? await newestApprovedVersion(db, artifactId) : (art.published_version == null ? null : Number(art.published_version));
+  return { mode, version, targets };
+}
+
+/**
+ * Publish an artifact to one destination (#37). `version` is a version number (pinned), the
+ * string "latest" (follow the newest clean version up to the current one, newestApprovedVersion),
+ * or omitted (PUBLISH_DEFAULT_MODE, on the current version when pinned). The mode and version are
+ * the artifact's, shared by its destinations: publishing again sets them for every destination.
+ * Audited.
+ */
+export async function publishArtifact(db, { artifactId, target, version, name, icon, actor }) {
+  if (!isOwner(actor)) throw err("forbidden", "only the owner publishes an artifact");
+  if (!PUBLISH_TARGETS.includes(target)) throw err("invalid", "target must be app or blog");
+  if (!PUBLISH_TARGETS_OPEN.includes(target)) throw err("not_available", "publishing to this target is not available yet");
+  const art = await requireAccess(db, actor, artifactId);
+  if (Number(art.received) !== 0) throw err("forbidden", "only an artifact made here can be published");
+  if (name != null && (typeof name !== "string" || !name.trim() || name.trim().length > 60)) throw err("invalid", "name must be 1 to 60 characters");
+  if (icon != null && (typeof icon !== "string" || !ICON_KEY.test(icon))) throw err("invalid", "icon must be an icon key");
+  const mode = version === "latest" ? "latest" : version == null ? PUBLISH_DEFAULT_MODE : "pinned";
+  let n;
+  if (mode === "latest") {
+    n = await newestApprovedVersion(db, art.id);
+    if (n == null) throw err("not_approved", "no approved version to publish yet");
+  } else {
+    n = version == null || version === "latest" ? Number(art.current_version) : Number(version);
+    if (!Number.isInteger(n) || n < 1) throw err("invalid", "version must be a version number or latest");
+    const v = await getVersion(db, art.id, n);
+    if (!v) throw err("not_found", "no such version");
+    if (v.state === "proposed") throw err("not_approved", "a proposed version cannot be published; choose it first");
+    if (!approvedAndDecided(v)) throw err("not_approved", "approve this version before publishing it");
+  }
+  // An app needs a name; the title serves when it is clean.
+  const label = name != null ? name.trim() : (target === "app" && Number(art.title_tainted) === 0 ? String(art.title).slice(0, 60) : null);
+  if (target === "app" && !label) throw err("invalid", "an app needs a name");
+  // Pinned stores its version. Follow-latest stores none: the version shown is computed each time
+  // (newestApprovedVersion, the one rule), and prune() spares exactly that one.
+  await db.execute({ sql: "UPDATE artifacts SET published_version=?, published_mode=?, updated_at=datetime('now') WHERE id=?", args: [mode === "pinned" ? n : null, mode, art.id] });
+  await db.execute({
+    sql: `INSERT INTO artifact_publications (artifact_id, target, name, icon) VALUES (?,?,?,?)
+          ON CONFLICT(artifact_id, target) DO UPDATE SET name=excluded.name, icon=excluded.icon, updated_at=datetime('now')`,
+    args: [art.id, target, label, icon ?? null],
+  });
+  await audit(db, { artifactId: art.id, actor, action: "publish", target, detail: { mode, version: n } });
+  return getPublication(db, art.id);
+}
+
+/** Take an artifact off one destination. With no destination left, nothing is published. Audited. */
+export async function unpublishArtifact(db, { artifactId, target, actor }) {
+  if (!isOwner(actor)) throw err("forbidden", "only the owner unpublishes an artifact");
+  if (!PUBLISH_TARGETS.includes(target)) throw err("invalid", "target must be app or blog");
+  const art = await requireAccess(db, actor, artifactId);
+  const r = await db.execute({ sql: "DELETE FROM artifact_publications WHERE artifact_id=? AND target=?", args: [art.id, target] });
+  const left = Number((await db.execute({ sql: "SELECT COUNT(*) AS c FROM artifact_publications WHERE artifact_id=?", args: [art.id] })).rows[0].c);
+  if (!left) await db.execute({ sql: "UPDATE artifacts SET published_version=NULL, published_mode=NULL, updated_at=datetime('now') WHERE id=?", args: [art.id] });
+  if (Number(r.rowsAffected) > 0) await audit(db, { artifactId: art.id, actor, action: "unpublish", target });
+  return { unpublished: Number(r.rowsAffected) > 0, publication: await getPublication(db, art.id) };
 }

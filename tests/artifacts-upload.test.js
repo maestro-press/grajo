@@ -741,7 +741,7 @@ test("parity: both upload tools are registered writes, and the D22 clean MCP lis
     assert.deepEqual(tools.map((t) => t.name).sort(), Object.keys(TOOL_CLASSES).sort(), "every registered tool is classified");
   } finally { await op.close(); }
   const { CLEAN_MCP_TOOLS } = await import("../scripts/pi-bots/outside-text-tools.mjs");
-  assert.deepEqual([...CLEAN_MCP_TOOLS].sort(), Object.keys(TOOL_CLASSES).map((n) => "mcp__artifacts__" + n).sort());
+  assert.deepEqual([...CLEAN_MCP_TOOLS].sort(), Object.keys(TOOL_CLASSES).filter((n) => n !== "artifact_publish").map((n) => "mcp__artifacts__" + n).sort());
 });
 
 test("the companion migration gives a def that grants artifact_update both upload tools (same cap guard)", async () => {

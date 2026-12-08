@@ -347,7 +347,7 @@ test("R3-H1: the reviewer's chain — a D22-tainted session's reply is untrusted
 
 test("R3-L1 parity: the D22 clean MCP list equals the artifacts server's TOOL_CLASSES", async () => {
   const { CLEAN_MCP_TOOLS } = await import("../scripts/pi-bots/outside-text-tools.mjs");
-  assert.deepEqual([...CLEAN_MCP_TOOLS].sort(), Object.keys(TOOL_CLASSES).map((n) => "mcp__artifacts__" + n).sort());
+  assert.deepEqual([...CLEAN_MCP_TOOLS].sort(), Object.keys(TOOL_CLASSES).filter((n) => n !== "artifact_publish").map((n) => "mcp__artifacts__" + n).sort());
 });
 
 // ---------------------------------------------------------------------------
