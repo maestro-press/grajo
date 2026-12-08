@@ -35,6 +35,14 @@ const BODY_HELP = {
   steps: "steps: ingredients one per line, then a line with three dashes, then the steps one per line.",
   timer: "timer: how long, like 12 minutes.",
 };
+// One example per kind: crow_show's example uses a kind this display offers, so the description never
+// contradicts the enum (a display with no content window has no "list"; the small voice model copies examples).
+const SHOW_EXAMPLE = {
+  list: 'kind "list", title "Chores", body "sweep\\nmop\\ndust"',
+  text: 'kind "text", title "Welcome", body "Dinner at six."',
+  steps: 'kind "steps", title "Pancakes", body "flour\\neggs\\n---\\nmix\\ncook"',
+  timer: 'kind "timer", title "Pasta", body "12 minutes"',
+};
 
 /** windows: K1 window kinds this display draws; sources: play sources that exist; items: [{ id, title }]; verbs: crow_wm verbs that can act. */
 export function buildToolDefinitions({ windows = [], sources = [], items = [], verbs = [] } = {}) {
@@ -59,7 +67,7 @@ export function buildToolDefinitions({ windows = [], sources = [], items = [], v
   const kinds = showKinds(windows);
   if (kinds.length) defs.push({
     name: "crow_show",
-    description: "Put a card on the screen, only when someone asks to see, time or follow something. Example: kind \"list\", title \"Chores\", body \"sweep\\nmop\\ndust\".",
+    description: `Put a card on the screen, only when someone asks to see, time or follow something. Example: ${SHOW_EXAMPLE[kinds.includes("list") ? "list" : kinds[0]]}.`,
     inputSchema: { type: "object", properties: {
       kind: { type: "string", enum: kinds },
       title: { type: "string", minLength: 1, maxLength: 80, description: "A short title of its own for this card. For a timer, its name." },

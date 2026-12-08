@@ -2,7 +2,7 @@
  * Backlog #58, step 1: the skill audit as code. It reads every skill file (skills/*.md and
  * bundles/<id>/skills/*.md) and every tool Crow publishes, and reports:
  *   - toolNameGaps: a tool name in a skill (frontmatter `tools:`, or a backticked name in the body
- *     that looks like a tool) that no tool has;
+ *     that looks like a tool and is no tool's argument name) that no tool has;
  *   - serverNameGaps: a bare server name in `tools:` that is no bundle or core server;
  *   - uncoveredSources: a tool source none of whose tools any skill names;
  *   - duplicateSkillNames: a skill file name that exists more than once (the resolver loads one).
@@ -56,6 +56,8 @@ function sourceScanTools(root, known) {
 export async function auditSkills(root) {
   const { entries, failures } = await collectPublishedToolSchemas();
   const tools = entries.filter((e) => !e.source.startsWith("republish:")).map((e) => ({ source: e.source, tool: e.tool }));
+  // A backticked argument name (`board_id`, `crow_id`) is not a tool name, even when it looks like one.
+  const argNames = new Set(entries.flatMap((e) => Object.keys(e.inputSchema?.properties || {})));
   tools.push(...sourceScanTools(root, new Set(tools.map((t) => t.tool))));
   const names = new Set(tools.map((t) => t.tool));
   const prefixes = new Set([...names].filter((n) => n.includes("_")).map((n) => n.split("_")[0] + "_"));
@@ -77,7 +79,7 @@ export async function auditSkills(root) {
       else if (!servers.has(e)) serverNameGaps.push({ file, name: e });
     }
     for (const n of named) {
-      if (![...prefixes].some((p) => n.startsWith(p))) continue;
+      if (![...prefixes].some((p) => n.startsWith(p)) || (argNames.has(n) && !names.has(n))) continue;
       mentioned.add(n);
       if (!names.has(n)) toolNameGaps.push({ file, name: n, where: "body" });
     }

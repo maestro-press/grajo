@@ -201,7 +201,8 @@
     "dffad0589668d1f6670df3c0ef7b6ab55a53a90d2da8bbc500a675e26a8b4292",
     "0bd57033e0e0e17f94f38c7a60fe547b9500034fd6fd402499b2145c00101682",
     "d7c402d1fe86542dc536cc4822de52a7d3c10bb7dc5d4f3d7291f8084643a868",
-    "ca788eb495a2b7b5942a505538b0a786df92e5e5e4ade7bcd33653639a14c78b"
+    "ca788eb495a2b7b5942a505538b0a786df92e5e5e4ade7bcd33653639a14c78b",
+    "e5b3181aaa6c5ecc58a4a2730645de0bfed32c2d91d2b00a7383546bbec793fe"
   ],
   "miniflux/skills/miniflux.md": [
     "1fce17d7cd70ca48e0fa93e6f708a07d672162dc913bd8b0ba1b8de089884944"
@@ -253,6 +254,12 @@
   ],
   "podcast/skills/podcast.md": [
     "1c7240265ae7bf5a303eae721f3f7c13dc6c0cdefb1b1d723783498da16e91c0"
+  ],
+  "ramble/skills/ramble.md": [
+    "91fc1d2075cfaa5783f59fa25cfdb8035132d0f1ccfde1ec1fa1ce9ec19d3f0c"
+  ],
+  "reader/skills/reader.md": [
+    "595b978dcba93954547e3f1be26a954377e33692b3d491f8e6f7d90e1f44f335"
   ],
   "romm/skills/romm.md": [
     "da17f21ec4c2b2468339eca1a52affe5d5efb762f7761257bd852fcc2bfcf8ce"

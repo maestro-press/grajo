@@ -1,7 +1,8 @@
 {
   "id": "ramble",
   "name": "Ramble",
-  "version": "0.27.2",
+  "version": "0.27.3",
+  "skills": ["skills/ramble.md"],
   "type": "mcp-server",
   "author": "Crow",
   "category": "social",

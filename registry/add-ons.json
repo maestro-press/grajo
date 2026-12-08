@@ -3268,7 +3268,7 @@
     {
       "id": "kiosk",
       "name": "Kiosk display",
-      "version": "0.7.3",
+      "version": "0.7.4",
       "type": "mcp-server",
       "author": "Crow",
       "category": "hardware",
@@ -4751,7 +4751,7 @@
     {
       "id": "meta-glasses",
       "name": "Meta Glasses",
-      "version": "0.3.11",
+      "version": "0.3.12",
       "description": "Pair Meta Ray-Ban (Gen 2) smart glasses with your Crow BYOAI. The Crow Android app uses Meta's official Wearables Device Access Toolkit to give the glasses a voice turn powered by your configured STT + AI + TTS profiles.",
       "type": "mcp-server",
       "author": "Crow",
@@ -6410,7 +6410,10 @@
     {
       "id": "ramble",
       "name": "Ramble",
-      "version": "0.27.2",
+      "version": "0.27.3",
+      "skills": [
+        "skills/ramble.md"
+      ],
       "type": "mcp-server",
       "author": "Crow",
       "category": "social",
@@ -6452,7 +6455,10 @@
     {
       "id": "reader",
       "name": "Reader",
-      "version": "0.1.5",
+      "version": "0.1.6",
+      "skills": [
+        "skills/reader.md"
+      ],
       "description": "E-reader for project material — import PDFs, web pages, and files; read in a clean paragraph view; originals kept as archival copies. TTS, annotations, and memory promotion arrive in later milestones.",
       "type": "mcp-server",
       "author": "Crow",

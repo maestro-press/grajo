@@ -50,7 +50,7 @@ test("no skill file name exists twice, or the pair is listed", () => {
 });
 
 test("each fixture entry carries a kind and a reason", () => {
-  for (const [list, kinds] of [["tool_names", ["not_a_tool"]], ["uncovered_sources", ["gap"]], ["duplicate_names", ["gap"]]]) {
+  for (const [list, kinds] of [["tool_names", ["not_a_tool"]], ["uncovered_sources", ["gap", "taught_in_prompt"]], ["duplicate_names", ["gap"]]]) {
     for (const k of KNOWN[list]) {
       assert.ok(kinds.includes(k.kind), `${list}: ${JSON.stringify(k)}`);
       assert.ok(typeof k.reason === "string" && k.reason.trim(), `${list}: ${JSON.stringify(k)}`);

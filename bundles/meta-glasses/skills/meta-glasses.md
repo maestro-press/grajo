@@ -1,3 +1,20 @@
+---
+name: meta-glasses
+description: Meta Ray-Ban glasses — short spoken answers on a glasses turn, the photo library, and dictated note sessions
+triggers:
+  - glasses
+  - meta glasses
+  - ray-ban
+  - take a note
+tools:
+  - crow_glasses_search_photos
+  - crow_glasses_start_note_session
+  - crow_glasses_add_to_note
+  - crow_glasses_undo_last_append
+  - crow_glasses_end_note_session
+  - crow_glasses_confirm_action_items
+---
+
 # Meta Glasses Skill
 
 The Meta Glasses bundle connects Meta Ray-Ban (Gen 2) glasses, through the Crow
@@ -34,6 +51,9 @@ Only offer this bundle when the request is about the user's *physical* glasses.
   `'none'` or 1-based item numbers. Three malformed calls fail closed.
 
 Action-item notifications stay on the instance that ran the summary.
+
+When a tool refuses (no active session for the device, a session with no note behind it), say so and
+offer the next step: start a session, or end this one without a summary. Do not try another device id.
 
 ## Constraints
 

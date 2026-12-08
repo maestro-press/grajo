@@ -103,3 +103,15 @@ test("prompt suffix names only what the display's tools can do: with show and wm
   assert.match(displayPromptSuffix(small, ["crow_play", "crow_open", "crow_show", "crow_wm"]), /asks to see, time, follow, open or play something;/);
   assert.match(displayPromptSuffix(small, ["crow_play", "crow_show", "crow_wm"]), /asks to see, time, follow or play something;/);
 });
+
+test("crow_show's example uses a kind this display offers, so it never contradicts the enum", () => {
+  for (const windows of [["content", "recipe", "timer"], ["recipe", "timer"], ["timer"], ["content"], ["recipe"]]) {
+    const show = buildToolDefinitions({ windows }).find((d) => d.name === "crow_show");
+    const kinds = show.inputSchema.properties.kind.enum;
+    const used = show.description.match(/Example: kind "([a-z]+)"/)[1];
+    assert.ok(kinds.includes(used), `${windows}: example kind ${used} not in ${kinds}`);
+  }
+  // a display with every window keeps the same text as before, so its cached prompt is unchanged
+  const full = buildToolDefinitions({ windows: ["content", "recipe", "timer"] }).find((d) => d.name === "crow_show");
+  assert.equal(full.description, 'Put a card on the screen, only when someone asks to see, time or follow something. Example: kind "list", title "Chores", body "sweep\\nmop\\ndust".');
+});

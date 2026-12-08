@@ -11,7 +11,7 @@ test("the reader's live path uses the shared guarded request and the manifest is
   const src = readFileSync(new URL("../bundles/reader/server/import.js", import.meta.url), "utf8");
   assert.match(src, /guardedRequest\(/);
   const manifest = JSON.parse(readFileSync(new URL("../bundles/reader/manifest.json", import.meta.url), "utf8"));
-  assert.equal(manifest.version, "0.1.5");
+  assert.equal(manifest.version, "0.1.6");   // 0.1.5 was the guarded-request bump; 0.1.6 adds the reader skill (#58)
 });
 
 test("a loopback URL with no fetchImpl is refused before any connect", async () => {
