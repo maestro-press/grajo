@@ -761,17 +761,22 @@ async function sectionImagesToFigures({
  * the WHOLE body, naming the block, so a caller writes nothing at all.
  *
  * @param {{sections: object[], postId?: number, renderChart: Function, svgToPng?: Function,
- *   putFigure?: Function, deferFigures?: boolean}} input `renderChart` draws a chart (the blog's
- *   figure-renderer), `svgToPng` turns a map's SVG into a PNG (servers/gateway/reports/render/svg-png.js),
- *   `putFigure(key, buffer)` stores one figure at `figures/<name>` in the blog's figures bucket. With
- *   `deferFigures` nothing is stored and `postId` is not needed yet: every picture is drawn and kept as a
- *   buffer, the body carries a token where its `<figure>` goes, and the caller finishes with `nameFigures`
- *   once it knows the post id. That is what lets the create path render with NO database transaction open.
+ *   putFigure?: Function, deferFigures?: boolean, onFigure?: Function}} input `renderChart` draws a chart
+ *   (the blog's figure-renderer), `svgToPng` turns a map's SVG into a PNG
+ *   (servers/gateway/reports/render/svg-png.js), `putFigure(key, buffer)` stores one figure at
+ *   `figures/<name>` in the blog's figures bucket. With `deferFigures` nothing is stored and `postId` is not
+ *   needed yet: every picture is drawn and kept as a buffer, the body carries a token where its `<figure>`
+ *   goes, and the caller finishes with `nameFigures` once it knows the post id. That is what lets the create
+ *   path render with NO database transaction open. `onFigure({figure, blockId, title, config, rows})` is
+ *   told about each CHART figure the moment it is drawn, in BOTH modes — `figure` is its 1-based number among
+ *   the figures this render drew, so it lines up with the `figures` list the render answers (in
+ *   `deferFigures` mode the entry it numbers is the deferred one, still a buffer). A callback that throws is
+ *   harmless: a note about a figure must never refuse a body.
  * @returns {Promise<{ok: true, markdown: string, figures: object[], deferred?: boolean} |
  *   {ok: false, blockId: string, reason: string}>}
  */
 export async function renderDashboardBody({
-  sections, postId, renderChart, svgToPng, putFigure, deferFigures = false,
+  sections, postId, renderChart, svgToPng, putFigure, deferFigures = false, onFigure,
 } = {}) {
   if (!deferFigures && (!Number.isSafeInteger(postId) || postId <= 0)) {
     return bodyRefusal("", "the post id is not a positive whole number, so the figures could not be named");
@@ -813,6 +818,14 @@ export async function renderDashboardBody({
       });
       if (!figure.ok) return figure;
       parts.push(figure.html);
+      if (typeof onFigure === "function") {
+        // `figure` is this figure's 1-based number among the ones already drawn (a deferred chart's entry is
+        // in that list too). A throwing callback is swallowed on purpose: this is a note about a picture,
+        // never a reason to refuse a body.
+        try {
+          onFigure({ figure: figures.length, blockId, title, config: mapped.config, rows });
+        } catch { /* a note about a figure never refuses the body */ }
+      }
       continue;
     }
 

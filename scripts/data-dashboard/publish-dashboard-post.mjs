@@ -103,6 +103,13 @@
  * body's size and the figure count. No figure is uploaded and no row is touched, so an operator can read
  * exactly what would land.
  *
+ * A CHART WITH MORE SERIES THAN THE RENDERER HAS STYLES IS REPORTED, NEVER REFUSED: for every figure the
+ * BLOG's own renderer draws (never an injected one), the publish asks `seriesStyleWarning` and prints
+ * `warning: figure <n> (<chart title or block id>): <text>` on stdout. The chart is drawn anyway — its extra
+ * series differ by colour only — and the run still exits 0 (a dry run says exactly what an apply would).
+ * Each chart is reported exactly ONCE per run, including on the create path, which renders every figure once
+ * (step 7a) and only NAMES them once the post id exists.
+ *
  * NOT AWAITED AT THE BOTTOM (`main().then(...)`, see the CLI guard): this module imports
  * `apply-case-studies.mjs`, which imports `convert-case-studies.mjs`, which imports the approvals module —
  * with `await main()` under the guard the module graph can wait on itself and Node exits 13 having done
@@ -337,21 +344,28 @@ async function putFigureWithin(putFigure, key, buffer, timeoutMs) {
  *
  * @param {{runs: {unit: object, where: string, report: object, run: object}[], postId: number|null,
  *   renderers: {renderChart: Function, svgToPng?: Function}, putFigure: Function, deferFigures?: boolean,
- *   line: (text: string) => void}} input `deferFigures` DRAWS every picture and keeps it as a buffer, with
- *   the body carrying a placeholder where its `<figure>` goes, so a create can render (and fail) before its
- *   post row exists — nothing is uploaded and no id is needed yet
+ *   line: (text: string) => void, onFigure?: Function}} input `deferFigures` DRAWS every picture and keeps it
+ *   as a buffer, with the body carrying a placeholder where its `<figure>` goes, so a create can render (and
+ *   fail) before its post row exists — nothing is uploaded and no id is needed yet. `onFigure` is told about
+ *   each chart figure with its number among the figures of the WHOLE post (earlier parts' figures counted
+ *   in), so the note a caller prints lines up with the figure list a dry run prints at the end
  * @returns {Promise<{ok: true, body: string, figureCount: number, parts?: {markdown: string,
  *   figures: object[]}[]} | {ok: false, message: string}>} with `deferFigures`, `parts`
  *   holds one `{markdown, figures}` per dashboard: the placeholders are numbered per render, so each
  *   dashboard is named against its own markdown (`nameFigures`), never one joined body
  */
 async function renderPlannedRuns({
-  runs, postId, renderers, putFigure, line, deferFigures = false,
+  runs, postId, renderers, putFigure, line, deferFigures = false, onFigure,
 }) {
   const bodies = [];
   const parts = [];
   let figureCount = 0;
   for (const { unit, where, report, run } of runs) {
+    // The figure's number within the POST, not within this one dashboard: `figureCount` holds the figures of
+    // the earlier parts, and the render reports each chart by its own 1-based index among the figures it drew.
+    const noteFigure = typeof onFigure === "function"
+      ? (drawn) => onFigure({ ...drawn, figure: (figureCount + drawn.figure) })
+      : undefined;
     const rendered = await renderDashboardBody({
       sections: run.sections,
       postId,
@@ -359,6 +373,7 @@ async function renderPlannedRuns({
       svgToPng: renderers.svgToPng,
       putFigure,
       deferFigures,
+      onFigure: noteFigure,
     });
     if (!rendered.ok) {
       return {
@@ -496,6 +511,27 @@ export async function publishDashboardPost({
       };
     }
     const renderers = await resolvedRenderers(deps);
+
+    // 4a. A CHART WITH MORE SERIES THAN STYLES IS A WARNING, NOT A REFUSAL. The blog renderer tells each
+    // series apart with a dash, a point shape and a fill pattern, and its lists hold SERIES_STYLE_LIMIT
+    // entries: past that the styles repeat, so those series differ by colour only. A publish says so, once
+    // per figure, and publishes anyway (only the blog's OWN renderer is asked: another renderer's config is
+    // not its shape). `figure.figure` is the chart's 1-based number within the post (renderPlannedRuns counts
+    // the earlier parts in), so it lines up with the figure list a dry run prints at the end.
+    const noteSeriesStyles = (figure) => {
+      if (!renderers.blogRenderer) return;
+      let text = null;
+      try {
+        const drawn = renderers.blogRenderer.buildChartJsConfig(figure.config, figure.rows);
+        text = renderers.blogRenderer.seriesStyleWarning(drawn);
+      } catch {
+        text = null; // a chart the renderer cannot map is refused later, by the body builder, not here
+      }
+      if (!text) return;
+      const named = figure.title || figure.blockId || "(no id)";
+      line(`warning: figure ${figure.figure} (${named}): ${text}`);
+    };
+
     // THE TEST SEAM for the link race: it runs after the figures are put and before the body/link
     // transaction, which is the window `… blog_post_id IS NULL` exists to close.
     const beforeLink = typeof deps.beforeLink === "function" ? deps.beforeLink : async () => {};
@@ -589,7 +625,9 @@ export async function publishDashboardPost({
     // would hand out next — display only; nothing is inserted and the digits are never written down.
     if (!apply) {
       const figurePostId = post ? post.id : await nextPostIdForDisplay(db);
-      const rendered = await renderPlannedRuns({ runs, postId: figurePostId, renderers, putFigure, line });
+      const rendered = await renderPlannedRuns({
+        runs, postId: figurePostId, renderers, putFigure, line, onFigure: noteSeriesStyles,
+      });
       if (!rendered.ok) return refusal(rendered.message);
       const tooLarge = bodySizeRefusal(rendered.body);
       if (tooLarge) return refusal(`${tooLarge}.`);
@@ -619,7 +657,7 @@ export async function publishDashboardPost({
       // 7a. THE PICTURES ARE DRAWN FIRST. Nothing is named or uploaded yet: a figure's name carries the post
       // id, and there is no post row yet.
       const drawn = await renderPlannedRuns({
-        runs, postId: null, renderers, putFigure, line, deferFigures: true,
+        runs, postId: null, renderers, putFigure, line, deferFigures: true, onFigure: noteSeriesStyles,
       });
       if (!drawn.ok) return refusal(drawn.message);
 
@@ -739,7 +777,9 @@ export async function publishDashboardPost({
     // guard. Its figures are named `p<post.id>-…` and PUT as each one is drawn — there is NO transaction
     // around an upload here, only the body write below — and `putFigure` carries the same per-upload bound
     // the create path's step 7c uses.
-    const rendered = await renderPlannedRuns({ runs, postId: post.id, renderers, putFigure, line });
+    const rendered = await renderPlannedRuns({
+      runs, postId: post.id, renderers, putFigure, line, onFigure: noteSeriesStyles,
+    });
     if (!rendered.ok) return refusal(rendered.message);
     const body = rendered.body;
     const tooLarge = bodySizeRefusal(body);

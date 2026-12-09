@@ -1647,3 +1647,141 @@ test("(q) a beforeLink seam that THROWS refuses the run and deletes the draft it
   );
   assert.equal(run.puts.length, 1, "its figure was already put (an orphan object, which is acceptable)");
 });
+
+/* ================================================================================================
+ * T8f: A CHART WITH MORE SERIES THAN THE RENDERER HAS STYLES IS WARNED ABOUT, NEVER REFUSED.
+ *
+ * The blog renderer tells series apart with a dash, a point shape and a bar fill pattern, and its lists
+ * hold SERIES_STYLE_LIMIT entries: past that the styles repeat and the extra series differ by colour only.
+ * A publish of a chart with more series than that prints, on stdout and for the BLOG's own renderer only,
+ * `warning: figure <n> (<chart title or block id>): <text>` — and publishes anyway (exit 0).
+ * ============================================================================================== */
+
+/** The nine group values of the warned chart: one dataset each. */
+const NINE_GROUPS = ["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9"];
+
+/** A grouped bar over those nine groups: more series than the renderer has styles. */
+const NINE_SERIES_SPEC = {
+  title: "Nine groups",
+  encoding: {
+    color: { field: "group_name", type: "nominal" },
+    x: { field: "district", sort: null, type: "nominal" },
+    xOffset: { field: "group_name", type: "nominal" },
+    y: { field: "value", type: "quantitative" },
+  },
+  mark: { type: "bar" },
+};
+
+/** A recipe whose one chart block draws the nine-series bar from the dataset's own table. */
+function nineSeriesRecipe() {
+  return {
+    blocks: [
+      {
+        id: "d1",
+        type: "dataset",
+        settings: {
+          database: DATASET,
+          sql: "SELECT district, group_name, value FROM many_series ORDER BY district, group_name",
+        },
+      },
+      { id: "c9", type: "chart", settings: { spec: NINE_SERIES_SPEC } },
+    ],
+  };
+}
+
+/** The rows the nine-series chart reads, in the fake home's own dataset file. */
+async function addNineSeriesTable(home) {
+  const data = new Database(join(home, "data", "projects", String(PROJECT), "databases", DATASET));
+  try {
+    data.exec("CREATE TABLE many_series (district TEXT, group_name TEXT, value REAL)");
+    const insert = data.prepare("INSERT INTO many_series VALUES (?, ?, ?)");
+    for (const [district, base] of [["Alpha", 3], ["Beta", 6], ["Gamma", 2]]) {
+      NINE_GROUPS.forEach((group, index) => insert.run(district, group, base + index));
+    }
+  } finally {
+    data.close();
+  }
+}
+
+test("(t8f) a dry run of a nine-series chart prints the style warning and still exits 0", async () => {
+  const world = await makeWorld({ parts: [nineSeriesRecipe()] });
+  await addNineSeriesTable(world.home);
+  const before = dumpDb(world.home);
+  const { SERIES_STYLE_LIMIT } = await import("../servers/blog/figure-renderer.js");
+  assert.equal(SERIES_STYLE_LIMIT, 8, "the renderer tells eight series apart");
+
+  const run = await runCli(["--study", String(STUDY), "--dry-run"], { home: world.home });
+  assert.equal(run.code, 0, `a warning never refuses the publish: ${run.stderr}`);
+  assert.equal(run.stderr, "", "the warning is a note on stdout, not an error");
+
+  const warnings = run.stdout.split("\n").filter((text) => text.startsWith("warning: figure"));
+  assert.equal(warnings.length, 1, `exactly one warning line (${warnings.join(" | ")})`);
+  assert.match(
+    warnings[0],
+    /^warning: figure 1 \(Nine groups\): this chart has 9 series; series 9 and later repeat an earlier style, so they differ by colour only/,
+    warnings[0],
+  );
+  assert.ok(
+    warnings[0].includes(`series ${SERIES_STYLE_LIMIT + 1} and later`),
+    "and it names the first series whose style repeats",
+  );
+  assert.match(run.stdout, /figures?: 1/, "the warned chart was still drawn and counted");
+  assert.equal(run.puts.length, 0, "a dry run uploads nothing");
+  assert.equal(dumpDb(world.home), before, "and writes nothing at all");
+
+  // An INJECTED renderer is not the blog's own, so nothing is asked of it and nothing is printed.
+  const injected = await runCli(["--study", String(STUDY), "--dry-run"], {
+    home: world.home,
+    deps: { renderChart: async () => Buffer.from("\x89PNG\r\n\x1a\n", "latin1") },
+  });
+  assert.equal(injected.code, 0, injected.stderr);
+  assert.equal(
+    /^warning: figure/m.test(injected.stdout),
+    false,
+    `no warning for a renderer the blog does not own: ${injected.stdout}`,
+  );
+});
+
+test("(t8f-b) a chart with no more series than styles prints no warning at all", async () => {
+  const { home } = await makeWorld();
+  const run = await runCli(["--study", String(STUDY), "--dry-run"], { home });
+  assert.equal(run.code, 0, run.stderr);
+  assert.equal(/^warning: figure/m.test(run.stdout), false, run.stdout);
+  assert.match(run.stdout, /figures?: 1/, "the single-series figure was drawn");
+});
+
+test("(t8f-c) an --apply create of a nine-series chart warns exactly once and still creates the draft", async () => {
+  // The create path DRAWS every figure once (step 7a, `deferFigures`) and only NAMES them once the post id
+  // exists: the warning must not be printed a second time by the naming step, and it must not help itself to
+  // a figure it has not drawn.
+  const world = await makeWorld({ withPost: false, parts: [nineSeriesRecipe()] });
+  await addNineSeriesTable(world.home);
+  addDashboardSettings(world.home);
+
+  const run = await runCli(["--study", String(STUDY), "--apply"], { home: world.home });
+  assert.equal(run.code, 0, `a warning never refuses the create: ${run.stderr}`);
+  assert.equal(run.stderr, "", "the warning is a note on stdout, not an error");
+
+  const warnings = run.stdout.split("\n").filter((text) => text.startsWith("warning: figure"));
+  assert.equal(
+    warnings.length,
+    1,
+    `the chart was drawn once, so exactly one warning (${warnings.join(" | ")})`,
+  );
+  assert.match(
+    warnings[0],
+    /^warning: figure 1 \(Nine groups\): this chart has 9 series;/,
+    warnings[0],
+  );
+
+  const posts = row(world.home, "SELECT * FROM blog_posts ORDER BY id");
+  assert.equal(posts.length, 1, "the draft post was still created");
+  assert.equal(posts[0].status, "draft", "and it is a DRAFT, never published");
+  assert.match(posts[0].content, /<figure class="crow-chart">/, "the warned chart was drawn into the body");
+  assert.equal(run.puts.length, 1, "its one figure was uploaded");
+  assert.equal(
+    Number(row(world.home, "SELECT blog_post_id FROM data_case_studies WHERE id = ?", [STUDY])[0].blog_post_id),
+    posts[0].id,
+    "and the study names the new post",
+  );
+});

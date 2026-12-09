@@ -28,6 +28,7 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
 import Chart from "chart.js/auto";
+import { drawPoint } from "chart.js/helpers";
 import { createCanvas, GlobalFonts } from "@napi-rs/canvas";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -161,13 +162,15 @@ try {
 // (legend included):
 //
 //   - a LINE series: a dash pattern (`SERIES_DASHES`) and a point shape (`SERIES_SHAPES`), with a point
-//     big enough to see; the series is ALSO labelled at its last point (LINE_END_LABEL_PLUGIN).
-//   - a POINT/scatter series: the point shape.
+//     big enough to see; the series is ALSO labelled at its last point (LINE_END_LABEL_PLUGIN), and its
+//     legend item draws a short LINE SAMPLE in that dash, with the shape on it (SERIES_LEGEND_PLUGIN).
+//   - a POINT/scatter series: the point shape, in the legend too — alone, at the chart's point radius.
 //   - a BAR series: a fill PATTERN (`SERIES_PATTERNS`) over its colour, plus a solid 1.5px edge.
 //
 // Colour stays as a redundant cue. A SINGLE-series chart is untouched: there is nothing to tell apart, and
-// its chart.js config must stay exactly what it was. Beyond six series the styles wrap (`%`), so a 7th
-// series reads like the 1st; the end labels (lines) and the legend carry it from there.
+// its chart.js config must stay exactly what it was. The three lists hold eight clearly distinct styles,
+// and the index wraps (`%`) past that: a 9th series reads like the 1st and differs by colour only, which is
+// what `seriesStyleWarning` says out loud (the end labels and the legend carry it from there).
 
 /** The line dash patterns, by series index. Index 0 is the solid line. */
 export const SERIES_DASHES = Object.freeze([
@@ -177,10 +180,20 @@ export const SERIES_DASHES = Object.freeze([
   Object.freeze([12, 4, 2, 4]),
   Object.freeze([4, 4]),
   Object.freeze([1, 4]),
+  // Added after the first six (which keep their look): a long dash with a dot, then tight short dashes.
+  Object.freeze([10, 3, 2, 3]),
+  Object.freeze([6, 2]),
 ]);
 
-/** The point shapes, by series index (chart.js `pointStyle` names). */
-export const SERIES_SHAPES = Object.freeze(["circle", "triangle", "rect", "rectRot", "star", "crossRot"]);
+/**
+ * The point shapes, by series index (chart.js `pointStyle` names). The first six are the original list; the
+ * two added ones are the remaining chart.js styles that still read clearly at radius 5: `cross` is the +
+ * that `crossRot` turns into an ×, and `rectRounded` is a smaller squircle (the test draws all eight at
+ * radius 5 and checks that no two paint the same pixels).
+ */
+export const SERIES_SHAPES = Object.freeze([
+  "circle", "triangle", "rect", "rectRot", "star", "crossRot", "cross", "rectRounded",
+]);
 
 /** The bar fill patterns, by series index. Index 0 is the solid fill. */
 export const SERIES_PATTERNS = Object.freeze([
@@ -190,7 +203,41 @@ export const SERIES_PATTERNS = Object.freeze([
   "cross-hatch",
   "horizontal",
   "vertical",
+  // Added after the first six: the diagonal the other way, and a checkerboard.
+  "reverse-diagonal",
+  "checker",
 ]);
+
+/**
+ * How many series can be told apart by the non-colour cues: the shortest of the three style lists (the index
+ * names one entry in EACH list). Past it the styles repeat, so the extra series differ by colour only —
+ * `seriesStyleWarning` is the sentence that says so.
+ */
+export const SERIES_STYLE_LIMIT = Math.min(
+  SERIES_DASHES.length,
+  SERIES_SHAPES.length,
+  SERIES_PATTERNS.length,
+);
+
+/**
+ * The warning a chart with more series than `SERIES_STYLE_LIMIT` carries, or null when every series has a
+ * style of its own. It is a WARNING: the renderer draws the chart anyway (an extra series differing only by
+ * colour is a lesser evil than no figure at all), and a caller that prints it never refuses a publish.
+ *
+ * @param {{type?: string, data?: {datasets?: object[]}}|null} config a chart.js config, as
+ *   `buildChartJsConfig` returns it
+ * @returns {string|null} one line of English, or null
+ */
+export function seriesStyleWarning(config) {
+  const datasets = config?.data?.datasets;
+  if (!Array.isArray(datasets)) return null;
+  const count = datasets.length;
+  if (count <= SERIES_STYLE_LIMIT) return null;
+  const repeated = SERIES_STYLE_LIMIT + 1;
+  const lineTail = config?.type === "line" ? " (each line's end label still names it)" : "";
+  return `this chart has ${count} series; series ${repeated} and later repeat an earlier style,`
+    + ` so they differ by colour only${lineTail}`;
+}
 
 /** A line series' end label is capped at this many characters (then "…"). */
 export const LINE_END_LABEL_MAX_CHARS = 28;
@@ -203,13 +250,13 @@ export const LINE_END_LABEL_PLUGIN_ID = "blog_figure_line_end_labels";
 
 /**
  * The style index a series uses: its 0-based dataset index, wrapped past the end of the style lists (so
- * the 7th series is drawn like the 1st).
+ * the 9th series is drawn like the 1st).
  *
  * @param {number} index the dataset's index
  * @returns {number} an index into SERIES_DASHES / SERIES_SHAPES / SERIES_PATTERNS
  */
 export function seriesStyleIndex(index) {
-  const count = SERIES_SHAPES.length;
+  const count = SERIES_STYLE_LIMIT;
   const n = Number(index);
   if (!Number.isFinite(n) || n < 0) return 0;
   return Math.trunc(n) % count;
@@ -352,6 +399,19 @@ function paintPatternTile(kind, colour) {
       break;
     case "vertical":
       lines(false);
+      break;
+    case "reverse-diagonal":
+      // The other way up: the ink runs from bottom-left to top-right.
+      ctx.beginPath();
+      ctx.moveTo(-2, -2); ctx.lineTo(size + 2, size + 2);
+      ctx.moveTo(-2, size - 2); ctx.lineTo(2, size + 2);
+      ctx.moveTo(size - 2, -2); ctx.lineTo(size + 2, 2);
+      ctx.stroke();
+      break;
+    case "checker":
+      // A checkerboard: two of the tile's four quadrants in the series' ink.
+      ctx.fillRect(0, 0, size / 2, size / 2);
+      ctx.fillRect(size / 2, size / 2, size / 2, size / 2);
       break;
     default:
       return null;
@@ -515,7 +575,7 @@ export const LINE_END_LABEL_PLUGIN = Object.freeze({
 /**
  * The legend items for a multi-series line/point chart: the SAME shape (and the same dash) each series is
  * drawn with, so the legend is a second place to read the cue. `datasetIndex` is what chart.js's own
- * legend click toggles.
+ * legend click toggles (and it is kept on every item, so the click still hides that series).
  */
 function seriesLegendGenerateLabels(chart) {
   return (chart.data?.datasets ?? []).map((dataset, index) => {
@@ -524,7 +584,7 @@ function seriesLegendGenerateLabels(chart) {
       text: String(dataset?.label ?? ""),
       fillStyle: colour,
       strokeStyle: colour,
-      lineWidth: 2,
+      lineWidth: LEGEND_SAMPLE_LINE_WIDTH,
       lineDash: Array.isArray(dataset?.borderDash) ? [...dataset.borderDash] : [],
       lineDashOffset: 0,
       pointStyle: dataset?.pointStyle,
@@ -534,6 +594,111 @@ function seriesLegendGenerateLabels(chart) {
       textAlign: "left",
     };
   });
+}
+
+// ── The line legend's own swatch ────────────────────────────────────
+//
+// THE BUG THIS BLOCK EXISTS FOR (review of #340): the legend for a LINE chart showed only the point
+// shape, never the dash, and chart.js's `pointStyleWidth` drew that shape as a STRETCHED ellipse (its
+// x-radius came from the 18px width, its y-radius from the font size), which smeared `rect`, `star` and
+// `crossRot` into unreadable blobs. A line series' legend item now draws what the chart draws: a short LINE
+// SAMPLE in the series' own dash and colour, with its point shape centred on it at the chart's point radius.
+//
+// WHO DRAWS WHAT: chart.js's legend still lays the items out, draws the text and owns the click; the labels'
+// `pointStyleWidth` reserves the sample's width and `boxHeight: 0` keeps chart.js from drawing a swatch of
+// its own (it skips a zero-radius glyph), so SERIES_LEGEND_PLUGIN draws the whole sample on top. A POINT
+// chart needs no plugin at all: its legend item is chart.js's own point glyph, at the chart's point radius.
+
+/** How wide (px) a line series' legend sample is — a short line, not the whole box. */
+export const LINE_LEGEND_SAMPLE_WIDTH = 28;
+
+/** The stroke width of the sample's line (and of the point's outline). */
+const LEGEND_SAMPLE_LINE_WIDTH = 2;
+
+/** The id of the plugin that draws the line legend's samples (see drawLineLegendSamples). */
+export const SERIES_LEGEND_PLUGIN_ID = "blog_figure_series_legend";
+
+/** The point radius a line series is drawn with (and its legend shape, so the two match). */
+const LINE_POINT_RADIUS = 4;
+
+/** The point radius a point/scatter series is drawn with. */
+const POINT_RADIUS = 5;
+
+/**
+ * Draw every line series' legend sample: the line (that series' dash, in its colour) and, centred on it, that
+ * series' point shape at the same radius the chart draws its points with (never stretched).
+ *
+ * Called by chart.js as the SERIES_LEGEND_PLUGIN's `afterDraw`, so it runs ON TOP of the legend chart.js has
+ * already laid out and written; the hit boxes it reads are the same ones chart.js's click uses.
+ */
+function drawLineLegendSamples(chart) {
+  const legend = chart?.legend;
+  const items = legend?.legendItems;
+  const boxes = legend?.legendHitBoxes;
+  const ctx = chart?.ctx;
+  if (!ctx || !Array.isArray(items) || !Array.isArray(boxes) || items.length === 0) return;
+  const datasets = chart?.data?.datasets ?? [];
+  items.forEach((item, at) => {
+    const box = boxes[at];
+    if (!box) return;
+    const index = Number.isInteger(item?.datasetIndex) ? item.datasetIndex : at;
+    const dataset = datasets[index];
+    if (!dataset) return;
+    const colour = seriesSolidColor(dataset);
+    const radius = Math.max(Number(dataset.pointRadius) || 0, LINE_POINT_RADIUS);
+    const left = box.left;
+    const centreY = box.top + box.height / 2;
+    ctx.save();
+    ctx.strokeStyle = colour;
+    ctx.fillStyle = colour;
+    ctx.lineWidth = LEGEND_SAMPLE_LINE_WIDTH;
+    ctx.lineCap = "butt";
+    ctx.lineDashOffset = 0;
+    ctx.setLineDash(Array.isArray(dataset.borderDash) ? [...dataset.borderDash] : []);
+    ctx.beginPath();
+    ctx.moveTo(left, centreY);
+    ctx.lineTo(left + LINE_LEGEND_SAMPLE_WIDTH, centreY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    drawPoint(ctx, {
+      pointStyle: dataset.pointStyle ?? SERIES_SHAPES[0],
+      rotation: 0,
+      radius,
+      borderWidth: LEGEND_SAMPLE_LINE_WIDTH / 2,
+    }, left + LINE_LEGEND_SAMPLE_WIDTH / 2, centreY);
+    ctx.restore();
+  });
+}
+
+/** The per-render plugin that draws each line series' legend sample (see drawLineLegendSamples). */
+export const SERIES_LEGEND_PLUGIN = Object.freeze({
+  id: SERIES_LEGEND_PLUGIN_ID,
+  afterDraw: (chart) => drawLineLegendSamples(chart),
+});
+
+/**
+ * Give a chart.js options object the RIGHT padding the line-end labels need, KEEPING whatever layout it
+ * already carries: an existing `layout` and each of its keys survive, a numeric `padding` is expanded to its
+ * four sides, and only `right` is raised (never lowered). Nothing happens when no padding is needed.
+ *
+ * @param {object} options a chart.js options object (its `layout` is replaced, nothing else)
+ * @param {number} padding the px the end labels need on the right
+ * @returns {object} the same options object
+ */
+export function mergeLayoutPadding(options, padding) {
+  const target = options && typeof options === "object" ? options : {};
+  const wanted = Number(padding);
+  if (!Number.isFinite(wanted) || wanted <= 0) return target;
+  const layout = target.layout && typeof target.layout === "object" && !Array.isArray(target.layout)
+    ? target.layout
+    : {};
+  const existing = layout.padding;
+  const sides = typeof existing === "number"
+    ? { top: existing, right: existing, bottom: existing, left: existing }
+    : (existing && typeof existing === "object" && !Array.isArray(existing) ? { ...existing } : {});
+  sides.right = Math.max(Number(sides.right) || 0, wanted);
+  target.layout = { ...layout, padding: sides };
+  return target;
 }
 
 /**
@@ -570,20 +735,41 @@ function applySeriesMarks(config, { patterns = true, endLabels = true } = {}) {
     const styleIndex = seriesStyleIndex(index);
     dataset.pointStyle = SERIES_SHAPES[styleIndex];
     if (line) dataset.borderDash = [...SERIES_DASHES[styleIndex]];
-    dataset.pointRadius = Math.max(Number(dataset.pointRadius) || 0, line ? 4 : 5);
+    dataset.pointRadius = Math.max(Number(dataset.pointRadius) || 0, line ? LINE_POINT_RADIUS : POINT_RADIUS);
   });
 
   const legendLabels = config.options?.plugins?.legend?.labels;
   if (legendLabels) {
     legendLabels.usePointStyle = true;
-    legendLabels.pointStyleWidth = 18;
     legendLabels.generateLabels = seriesLegendGenerateLabels;
+    if (line) {
+      // A SHORT LINE SAMPLE, at the width the plugin draws it; chart.js reserves that width and draws no
+      // glyph of its own (a zero box height means a zero-radius point), so there is nothing to smear.
+      legendLabels.pointStyleWidth = LINE_LEGEND_SAMPLE_WIDTH;
+      legendLabels.boxHeight = 0;
+    } else {
+      // A POINT chart's legend is the shape ALONE, drawn by chart.js at the chart's own point radius:
+      // `radius = boxHeight * √2 / 2`, so the box is sized from the radius — never `pointStyleWidth`, which
+      // is what stretched it into an ellipse.
+      const radius = datasets.reduce(
+        (widest, dataset) => Math.max(widest, Number(dataset.pointRadius) || 0),
+        POINT_RADIUS,
+      );
+      legendLabels.boxWidth = radius * 2;
+      legendLabels.boxHeight = radius * Math.SQRT2;
+    }
   }
 
-  if (line && endLabels) {
-    const padding = lineEndLabelPadding(datasets);
-    if (padding > 0) config.options.layout = { padding: { right: padding } };
-    config.plugins = [LINE_END_LABEL_PLUGIN];
+  if (line) {
+    if (endLabels) {
+      const padding = lineEndLabelPadding(datasets);
+      // MERGED into whatever layout the options already carry, so an existing key is never dropped.
+      mergeLayoutPadding(config.options, padding);
+    }
+    // The legend plugin is on for every multi-series line, labels or not: it IS the legend's swatch.
+    config.plugins = endLabels
+      ? [LINE_END_LABEL_PLUGIN, SERIES_LEGEND_PLUGIN]
+      : [SERIES_LEGEND_PLUGIN];
   }
   return config;
 }
@@ -620,7 +806,9 @@ const PY_BIN = (() => {
 // v4-figure-font-2026-12-07: figures now draw text with an installed family (see the font block above).
 // v5-series-marks-2026-12-08: a chart with 2+ series carries a non-colour cue per series (dash + point
 // shape + end label for lines, a fill pattern for bars), so its PNG changes and its key must too.
-const RENDERER_VERSION = "v5-series-marks-2026-12-08";
+// v6-series-legend-2026-12-09: a LINE series' legend item now draws a 28px sample in that series' dash with
+// its point shape on it (and a POINT chart's legend shape is no longer stretched), which changes the PNG.
+const RENDERER_VERSION = "v6-series-legend-2026-12-09";
 
 export function cacheKey({ sectionId, config, sql, dataDigestInput }) {
   const h = createHash("sha256");
