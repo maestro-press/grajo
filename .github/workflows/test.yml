@@ -60,7 +60,16 @@ jobs:
       - name: Enable the pi sandbox (bubblewrap + unprivileged userns)
         continue-on-error: true
         run: |
-          sudo apt-get install -y -qq bubblewrap || { sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap; }
+          # A future runner image may bake bubblewrap in (the headless-Chrome step
+          # below uses the same "already there?" idea): when it is already
+          # installed, skip apt so the job never depends on the Ubuntu mirror for
+          # it (2026-12-09: the security mirror was mid-sync twice and the suite
+          # died before a test ran).
+          if dpkg -s bubblewrap >/dev/null 2>&1; then
+            echo "bubblewrap is already installed in this runner image: skipping apt-get"
+          else
+            sudo apt-get install -y -qq bubblewrap || { sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap; }
+          fi
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
@@ -118,10 +127,60 @@ jobs:
       # real Crow install drive the same Chromium. A cached browser is skipped by
       # playwright itself; --with-deps still installs/refreshes the system libs.
       - name: Headless Chrome for the live layout tests
+        # 12 min still fits the retry below: the apt config sets 30 s timeouts and
+        # 3 retries, so a mirror refusal is bounded well under the cap. Raise to
+        # 15 only if a real run gets cut off after the retry started.
         timeout-minutes: 12
         run: |
           node -e 'const p=require("./bundles/browser/node_modules/playwright-core/package.json");const b=require("./bundles/browser/node_modules/playwright-core/browsers.json").browsers.filter((x)=>/^chromium/.test(x.name));console.log("bundle playwright "+p.version+": "+b.map((x)=>x.name+" "+x.browserVersion+" (revision "+x.revision+")").join(", "));'
-          bundles/browser/node_modules/.bin/playwright install --with-deps chromium chromium-headless-shell
+          # Two ways in:
+          #  1. The runner image baked Chromium's system libraries and recorded
+          #     the playwright-core version it baked them FOR in
+          #     /etc/crow-ci/chromium-deps (written by the runner image build,
+          #     never by this repo). A trimmed match with the bundle's locked
+          #     version means --with-deps is unnecessary: install the browser
+          #     alone and never touch the Ubuntu mirror. The marker is a CLAIM,
+          #     so it is then proven: ONE launch of the bundle's own Chromium
+          #     through the bundle's locked playwright-core. A baked set that is
+          #     incomplete (a library it only installs alongside a newer browser,
+          #     or one the image build never actually verified) would otherwise
+          #     surface only as the live layout tests self-skipping, i.e. silently
+          #     lost coverage on a green run. A failed launch therefore prints a
+          #     warning and FALLS THROUGH to branch 2, so a stale image costs
+          #     time, never coverage.
+          #  2. No marker, a marker for another version (every GitHub-hosted
+          #     runner today), or a marker whose libraries failed the launch
+          #     check: --with-deps exactly as before, plus ONE retry.
+          #     Twice on 2026-12-09 the mirror was mid-sync and refused before any
+          #     test ran — a Packages.gz size mismatch, then a 404 on libcups2t64
+          #     during --with-deps — so a refusal is retried after a pause and an
+          #     apt list refresh, never masked: a second failure fails the step.
+          PW_VERSION="$(node -p 'require("./bundles/browser/node_modules/playwright-core/package.json").version')"
+          BAKED=""
+          WITH_DEPS=1
+          # -r, and a tolerant read: a marker we cannot use is simply "no marker".
+          if [ -r /etc/crow-ci/chromium-deps ]; then BAKED="$(tr -d '[:space:]' < /etc/crow-ci/chromium-deps 2>/dev/null || true)"; fi
+          if [ -n "$BAKED" ] && [ "$BAKED" = "$PW_VERSION" ]; then
+            echo "using this runner image's baked Chromium system libraries (/etc/crow-ci/chromium-deps names playwright-core $PW_VERSION): installing the browser without --with-deps"
+            bundles/browser/node_modules/.bin/playwright install chromium chromium-headless-shell
+            # The launch check: the bundle's own locked client, headless, then a
+            # clean close. 60 s overall (a Chromium that cannot start fails in
+            # seconds; the timeout only bounds a hung launch).
+            if timeout 60 node -e 'const { chromium } = require("./bundles/browser/node_modules/playwright-core"); (async () => { const browser = await chromium.launch({ headless: true }); await browser.close(); })().catch((err) => { console.error(err); process.exit(1); });'; then
+              echo "baked Chromium launch check passed: this image's baked system libraries launch the bundle's Chromium"
+              WITH_DEPS=0
+            else
+              echo "::warning::the image's baked Chromium system libraries (/etc/crow-ci/chromium-deps) do not launch this Chromium: the live layout tests would self-skip instead of running, so falling back to --with-deps"
+            fi
+          fi
+          if [ "$WITH_DEPS" = "1" ]; then
+            bundles/browser/node_modules/.bin/playwright install --with-deps chromium chromium-headless-shell || {
+              echo "::warning::playwright install --with-deps failed, most likely the Ubuntu mirror refusing or mid-sync (2026-12-09: a Packages.gz size mismatch, then a 404 on libcups2t64); refreshing the apt lists and retrying once"
+              sleep 60
+              sudo apt-get update -qq
+              bundles/browser/node_modules/.bin/playwright install --with-deps chromium chromium-headless-shell
+            }
+          fi
       # The job image sets CROW_TEST_FULL_CHROME=/opt/google/chrome/chrome (a
       # Google Chrome stable kept in the image for other uses), and
       # findHeadfulChrome() in tests/browser-close-leak-live.test.js returns that
@@ -171,7 +230,17 @@ jobs:
         # The playwright step above already refreshed the apt lists in this job,
         # so try the install first and only re-run apt-get update if it fails.
         run: |
-          sudo apt-get install -y -qq ffmpeg libasound2t64 lsof || sudo apt-get install -y -qq ffmpeg libasound2 lsof || { sudo apt-get update -qq && { sudo apt-get install -y -qq ffmpeg libasound2t64 lsof || sudo apt-get install -y -qq ffmpeg libasound2 lsof; }; }
+          # A runner image may already carry all three (the headless-Chrome step
+          # uses the same idea): skip apt entirely then, so this step cannot fail
+          # on a mid-sync Ubuntu mirror the way it did on 2026-12-09. lsof is
+          # probed with `type -P` here so the step keeps exactly one lsof presence
+          # check after the install (tests/bundle-tests-workflow.test.js expects a
+          # single one, and it must still fail the step).
+          if command -v ffmpeg >/dev/null 2>&1 && type -P lsof >/dev/null 2>&1 && { dpkg -s libasound2t64 >/dev/null 2>&1 || dpkg -s libasound2 >/dev/null 2>&1; }; then
+            echo "ffmpeg, libasound and lsof are already installed in this runner image: skipping apt-get"
+          else
+            sudo apt-get install -y -qq ffmpeg libasound2t64 lsof || sudo apt-get install -y -qq ffmpeg libasound2 lsof || { sudo apt-get update -qq && { sudo apt-get install -y -qq ffmpeg libasound2t64 lsof || sudo apt-get install -y -qq ffmpeg libasound2 lsof; }; }
+          fi
           command -v lsof >/dev/null || { echo "::error::lsof is not installed: the recover-db liveness gate test would skip instead of running"; exit 1; }
           npm ci --prefix bundles/sunvox-studio --omit=optional --ignore-scripts --no-audit --no-fund
           npm ci --prefix bundles/studio --omit=optional --ignore-scripts --no-audit --no-fund
