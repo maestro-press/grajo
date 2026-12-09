@@ -35,6 +35,7 @@ import {
   CONTEXT_CREATE_REFUSED, isBotContextKey, isBotOwnContextKey, planContextCreateKey,
 } from "../shared/sync-door-policy.js";
 import { isVoiceBotId } from "../shared/voice-bot.js";
+import { carriesHomeCopy, HOME_LOCATION_REFUSAL } from "../shared/home-guard.js";
 import { scheduleKind, reminderText, zoneFor, cronNext, cadenceMinutes, SCHEDULE_OWNERS, ONCE, REMINDER_PREFIX } from "../shared/schedule-core.js";
 import { parseWhen } from "../shared/schedule-words.js";
 import { instanceZone, instanceLang, hasTzColumn, deleteSchedule, requestRun, runSummaries } from "../shared/schedule-store.js";
@@ -148,6 +149,12 @@ export function createMemoryServer(dbPath, options = {}) {
       // The session-summary source is reserved for the summary job.
       if (isSummaryMemorySource(source)) {
         return { content: [{ type: "text", text: "Refused: the source prefix \"session-summary:\" is reserved for session summaries. Use another source." }], isError: true };
+      }
+      // The owner's home location is never written by a tool (design 23e §6): an args object that
+      // carries the saved street — in any field, at any depth — is refused outright rather than
+      // stored (a memory is a synced row, so it would leave this box).
+      if (carriesHomeCopy({ content, context, tags, source, category })) {
+        return { content: [{ type: "text", text: HOME_LOCATION_REFUSAL }], isError: true };
       }
       // A bot writes into the project it named (one it holds a write share of) or, with none named,
       // into its home project; a bot with no home project must name one.
@@ -666,6 +673,11 @@ export function createMemoryServer(dbPath, options = {}) {
       context: z.string().max(50000).optional().describe("Updated context"),
     },
     async ({ id, content, category, tags, importance, context }, extra) => {
+      // An edit that would write the owner's home location into a memory is refused like a new one
+      // (design 23e §6) — before the row is even read.
+      if (carriesHomeCopy({ content, context, tags, category })) {
+        return { content: [{ type: "text", text: HOME_LOCATION_REFUSAL }], isError: true };
+      }
       const { rows } = await db.execute({ sql: "SELECT * FROM memories WHERE id = ?", args: [id] });
       if (rows.length === 0) return notFoundResult();
       const refusal = await shareGate("crow_update_memory", extra).checkRow(rows[0].project_id);

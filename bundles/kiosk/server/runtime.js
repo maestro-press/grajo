@@ -554,6 +554,9 @@ export function createKioskRuntime(deps) {
       const asked = [], kept = [];
       const r = await deps.voice.runVoiceTurn({
         db, device, sink, signal, transcript: transcript ?? undefined, startedAt, sttEarly,
+        // A display turn is the owner's own speech (design 23e §2 I1, Q5a): only such a turn may carry the
+        // owner's saved home location, and only when the words are about a place.
+        ownerTurn: true,
         // A typed turn has no audio at all (the words were typed): the key is passed only when there is one.
         ...(typed ? { typed: true } : {}),
         ...(audio === undefined ? {} : { audio }),
@@ -1141,6 +1144,8 @@ export function createKioskRuntime(deps) {
         const events = [];
         const sink = { event: (e) => events.push(e), audio: () => {} };
         const r = await withDb((db) => deps.voice.runVoiceTurn({ db, device, sink, transcript, ...turnOptions(device, caps, null, (ev) => sink.event(ev), undefined, vb), noEscalate: true, ...(voiceBotId ? { botId: voiceBotId } : {}),
+          // Fixed check sentences on a display that does not exist are nobody's own words: never the owner's turn.
+          ownerTurn: false,
           // Fixed check sentences on a display that doesn't exist: never in the voice transcripts a person reads.
           noTranscript: true }));
         const row = { transcript, failed: r.failed ?? null, fast_path: r.fastPath === true, route: r.route ?? null, tools_offered: r.timings?.tools_offered ?? null, tools: r.timings?.tools || [], tool_choice: r.timings?.tool_choice ?? null,

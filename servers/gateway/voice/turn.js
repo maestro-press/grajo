@@ -14,6 +14,9 @@ import {
   isProxyCall, executedProxyArgs, proxyArgsConflict, reliesOnFlatFallback, canonicalArgsHash,
 } from "./turn-helpers.js";
 import { zoneContext, PAST_DAY_RULE } from "../../shared/relative-dates.js";
+import { resolveCrowHome } from "../../shared/crow-home.js";
+import { homeContext, readHomeLocation } from "../../shared/home-location.js";
+import { redactHomeCopy, carriesHomeCopy, HOME_LOCATION_REFUSAL } from "../../shared/home-guard.js";
 import { withTurnContext, createContextEchoGate, stripContextEcho, stripContextEchoDeep, TURN_CONTEXT_NOTE } from "./context-echo.js";
 import { estimatePromptTokens, requestFits, choosePromptFit, dropOldestExchange } from "./prompt-fit.js";
 import { claimsAction, claimsReminder, claimsBeyondMemory, toolEffect, needsSpokenYes } from "./action-claims.js";
@@ -625,6 +628,12 @@ export function createVoiceTurnRunner(deps) {
    *   operator's own words and NOT a relay — there is no audio and no STT, the leading-"add" STT repair is skipped
    *   (the words were not misheard), timings.typed = true, and which surface the turn came from still decides whether
    *   a yes may confirm a hand-off (on a kiosk nothing in the room may, however the words arrived).
+   * opts.ownerTurn: true marks a turn that is the OWNER's own speech (the kiosk display's turn does; the kiosk's
+   *   internal turn check passes false, and a relay turn is never one). Only such a turn may carry the
+   *   owner's home location: design §2 I1 adds it when `!isRelayTurn(opts) && opts.ownerTurn === true` and the
+   *   transcript is about a place — read fresh per turn, never cached, appended to this turn's context line and its
+   *   echo guard, so the model repeating it is never taken for the owner's words and the saved conversation keeps
+   *   the plain transcript. Absent (or anything but true) is not the owner's turn.
    * opts (beyond the transport): maxToolRounds — tool-calling rounds before a forced, tool-free
    * final answer (default deps.maxToolRounds); firstAudioBudgetMs — wall-clock from the turn start
    * to the first ANSWER audio (the filler does not count), after which the answer is cut and the
@@ -664,7 +673,22 @@ export function createVoiceTurnRunner(deps) {
     const typed = opts.typed === true;
     const answerTurn = relayKindOf(opts) === "answer";   // the transcript is bot text: no tools, nothing saved as the user's
     // The voice conversation never keeps an answer turn: its "user" message would be the bot's own text.
-    const saveConvo = (id, msgs) => { if (!answerTurn) convo.save(id, msgs); };
+    // Every saved copy is REDACTED first (design 23e §6, C1): this is the one place the device's
+    // conversation is written, so the model's (or the transcript's) copy of the owner's street never
+    // reaches it. The spoken reply the room heard is untouched (Q4a).
+    // INTO A COPY: the caller's message objects are never mutated (the store may hold them by
+    // reference). A message whose text needs no redaction keeps its object, so the runner's
+    // `routeNeutral` WeakSet mark survives; only a copy that carried the address is re-created.
+    const saveConvo = (id, msgs) => {
+      if (answerTurn) return;
+      if (!Array.isArray(msgs)) { convo.save(id, msgs); return; }
+      const redacted = msgs.map((m) => {
+        if (!m || typeof m.content !== "string") return m;
+        const content = redactHomeCopy(m.content);
+        return typeof content === "string" && content !== m.content ? { ...m, content } : m;
+      });
+      convo.save(id, redacted);
+    };
     // opts.startedAt: when the turn really began (the kiosk's turn_end), so an early-STT wait counts.
     const t0 = Number.isFinite(opts.startedAt) ? opts.startedAt : now();
     const timings = { surface: VOICE_SURFACES.includes(opts.surface) ? opts.surface : "kiosk" };
@@ -1010,8 +1034,24 @@ export function createVoiceTurnRunner(deps) {
         vaCtx = typeof v === "string" ? { text: v, pending: false } : v && typeof v === "object" ? { text: String(v.text || ""), pending: v.pending === true } : null;
       }
       let ctxLine = [optsCtx, vaCtx?.text].filter(Boolean).join("\n") || optsCtx;
+      // The owner's home location (design §2 I1, Q1a): ONLY the owner's own turn and never a relay turn — a relay
+      // transcript is not the operator's speech, so a bot-written "what's near me?" can never bring the location in.
+      // Read fresh per turn, never cached, and only when the transcript is about a place. It rides on THIS turn's
+      // user message inside the context line, and its own echo-guard entry, so a model repeating it is stripped and
+      // the saved conversation keeps the plain transcript.
+      let homeLine = null;
+      if (!relay && opts.ownerTurn === true) {
+        try {
+          const home = readHomeLocation({ crowHome: deps.crowHome || resolveCrowHome() });
+          if (home.fault) log(`[voice-turn] ${device.id} home location not read (${home.fault})`);
+          homeLine = homeContext(home, transcript);
+        } catch (err) {
+          log(`[voice-turn] ${device.id} home location not read (${err?.code || "error"})`);
+        }
+      }
+      if (homeLine) ctxLine = ctxLine ? `${ctxLine}\n${homeLine}` : homeLine;
       const userMsg = { role: "user", content: withTurnContext(ctxLine, transcript) };
-      const echoGuard = [ctxLine ? TURN_CONTEXT_NOTE : null, ctxLine, mustX?.mustNote];
+      const echoGuard = [ctxLine ? TURN_CONTEXT_NOTE : null, ctxLine, homeLine, mustX?.mustNote];
       const messages = [
         { role: "system", content: withSuffix(system, opts.promptSuffix) },
         ...history,
@@ -1721,6 +1761,20 @@ export function createVoiceTurnRunner(deps) {
             if (gate.neutral) neutralCalls++;
             outcome.set(tc, gate.code);
             local.push({ id: tc.id, name: tc.name, result: gate.message, neutral: gate.neutral });
+            continue;
+          }
+          // Design 23e §3 (C1): a tool call whose args carry the owner's home address is refused
+          // before ANY tool runs — Crow's own and display tools included, which never reach the
+          // executor's own guard. The refusal is a tool error the model reads, never a write. The
+          // ONE exception is the hand-off tool, whose `task` design §6 says is REDACTED before it is
+          // stored (`voice/handoff.js` does that): its task is left out of this scan, every other
+          // field is still checked.
+          const guardedArgs = handoffNames.has(tc.name) && tc.arguments && typeof tc.arguments === "object"
+            ? Object.fromEntries(Object.entries(tc.arguments).filter(([key]) => key !== "task"))
+            : (tc.arguments || {});
+          if (carriesHomeCopy(guardedArgs)) {
+            outcome.set(tc, "error");
+            local.push({ id: tc.id, name: tc.name, result: HOME_LOCATION_REFUSAL });
             continue;
           }
           // Crow's own tool: run in-process, before the remote list. Route-neutral, like a display tool.

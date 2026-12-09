@@ -441,6 +441,23 @@ try {
   console.error("[provider-keys] keyring install failed:", err.message);
 }
 
+// The HOME LOCATION copy guard (design 23e §6, C1): install this store into the bot-loadable seam
+// BEFORE any route runs, so every writer that stores or sends a model's text — the chat rows, the
+// session summary, the voice conversation and hand-off task, the notification builder, the project
+// audit log — redacts the owner's street, and the memory, board and web-search tools refuse an
+// argument that carries it. Those writers are bot-reachable servers and may not import the store
+// (tests/bot-seed-import-guard.test.js), so they ask servers/shared/home-guard.js and this is the
+// one process that fills it in. Missing install ⇒ no redaction, so a failure here is loud.
+try {
+  const { resolveCrowHome } = await import("../shared/crow-home.js");
+  const { installHomeGuardSeam } = await import("../shared/home-location.js");
+  if (!installHomeGuardSeam({ crowHome: () => resolveCrowHome() })) {
+    console.error("[home-location] the copy guard seam was already installed; this boot did not replace it");
+  }
+} catch (err) {
+  console.error("[home-location] the copy guard is NOT installed: stored copies of model text will not be redacted:", err?.code || err?.message);
+}
+
 // The profile keyring for the speech/AI/vision profile readers and settings pages
 // (a key sealed at rest as `sk1:`). Load only, after the mint above.
 try {

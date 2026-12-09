@@ -43,6 +43,7 @@ import { listSharesForBot, resolveBotAccess } from "../shared/project-bot-shares
 import { ensureProvenanceSchema, ensureWithdrawalSchema } from "./ensure-schema.js";
 import { fetchPage as defaultFetchPage, splitFetchedText, storedTextMaybeTruncated, PREVIEW_CHARS, FETCHED_TEXT_MAX, REFETCH_AFTER_DAYS } from "../shared/fetch-page.js";
 import { matchQuote } from "./quote-match.js";
+import { carriesHomeCopy, HOME_LOCATION_REFUSAL } from "../shared/home-guard.js";
 import { braveSearch } from "../shared/brave-search.js";
 import { PROVENANCE_COLUMNS } from "./provenance-schema.js";
 
@@ -858,6 +859,13 @@ export function createProjectServer(dbPath, options = {}) {
       count: z.number().int().min(1).max(10).default(5).describe("Number of results (1-10)"),
     },
     async ({ query, count }, extra) => {
+      // Q3a (design 23e §6): a search query that carries the owner's FULL street address is never
+      // sent to a search provider — the address would leave this box in a URL. City and ZIP alone
+      // are allowed (`carriesHome` looks for the street only). This is the one place a dashboard
+      // chat's web search runs (the gateway builds this server in-process), so one gate covers it.
+      if (carriesHomeCopy({ query })) {
+        return { content: [{ type: "text", text: HOME_LOCATION_REFUSAL }], isError: true };
+      }
       // A search writes nothing and touches no project-scoped row, so the gate allows normal bots;
       // an unverified bot (the engine's marker with no bot identity) is refused everything.
       const pass = await shareGate("crow_web_search", extra).check(null, {});

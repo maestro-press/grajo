@@ -32,6 +32,7 @@ import { createDbClient } from "../../db.js";
 import { isVoiceBotId } from "../../shared/voice-bot.js";
 import { operatorVoiceActor } from "../../shared/project-share-scope.js";
 import { CATEGORY_PROXY_RE, normalizeExternalParams } from "./proxy-args.js";
+import { redactHomeCopy, carriesHomeCopy, HOME_LOCATION_REFUSAL } from "../../shared/home-guard.js";
 import { CronExpressionParser } from "cron-parser";
 import { sanitizeActorName } from "../../../scripts/pi-bots/actor-env.mjs";
 import { BOT_JOBS_DDL, missingBotJobsColumns } from "../../../scripts/pi-bots/bot-jobs-schema.mjs";
@@ -460,6 +461,16 @@ export function createToolExecutor(opts = {}) {
    * Returns { result: string, isError: boolean }.
    */
   async function executeTool(name, args) {
+    // Design 23e §3 (C1): ANY tool call whose args carry the owner's home address is refused BEFORE
+    // it runs — the dashboard chat and the voice turn both dispatch through here (the voice turn also
+    // checks its own in-process tools, which never reach this executor). One refusal, one sentence.
+    // The ONE exception is crow_delegate, whose `goal` design §6 says is REDACTED before it is stored
+    // (`handleDelegate` below does that): the brief is left out of this scan, every other field is
+    // still checked.
+    const guardedArgs = name === "crow_delegate" && args && typeof args === "object" && !Array.isArray(args)
+      ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== "goal"))
+      : args;
+    if (carriesHomeCopy(guardedArgs)) return { result: HOME_LOCATION_REFUSAL, isError: true };
     const ctx = toolWriteContext();
     const run = () => callerContext.run(callerStore, () => executeToolInner(name, args));
     return ctx ? withWriteContext(ctx, run) : run();
@@ -613,7 +624,9 @@ export function createToolExecutor(opts = {}) {
    * provided one) else poll-mode (read back later with crow_job_status).
    */
   async function handleDelegate(args) {
-    const goal = (args && typeof args.goal === "string") ? args.goal.trim() : "";
+    // The brief is STORED (bot_jobs.goal, which the bot and the board read back), so the owner's
+    // street becomes `[home address]` before it is written (design 23e §6, C1).
+    const goal = (args && typeof args.goal === "string") ? String(redactHomeCopy(args.goal.trim())) : "";
     if (!goal) return { result: "Error: crow_delegate requires a non-empty 'goal'", isError: true };
     const botId = (args && args.bot) || boundBotId;
     if (!botId) {

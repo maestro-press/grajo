@@ -8,6 +8,7 @@
 import bus from "./event-bus.js";
 import { ONCE } from "./schedule-core.js";
 import { maskSecrets, maskDeep } from "./secret-mask.js";
+import { redactHomeCopy } from "./home-guard.js";
 import { notifyWidgetsChanged } from "../gateway/widgets/changed.js";
 
 const MAX_NOTIFICATIONS = 500;
@@ -17,8 +18,12 @@ const MAX_NOTIFICATIONS = 500;
  * text that is stored, shown and pushed (web push, ntfy, email), and a bot can
  * write one (crow_create_notification) or quote a command in one. Masked at
  * the row write AND at delivery, so no caller has to remember. Display-only.
+ *
+ * The owner's home location (design 23e §6) is redacted on the same seam: a
+ * notification body is a stored copy AND a push, and both are "sent" as far as
+ * the design is concerned.
  */
-const maskText = (v) => (v == null ? v : maskSecrets(v));
+const maskText = (v) => (v == null ? v : redactHomeCopy(maskSecrets(v)));
 
 /** A fired reminder row's shape, as far as the fan-out is concerned (the same predicate the bell's
  *  list route calls `isFiredReminder`, redeclared here because it is a private detail of both). */

@@ -42,6 +42,7 @@ import { registerResultKind } from "../board/result-requesters.js";
 // Re-exported so every existing import of these from handoff.js keeps working.
 export { botName, surfaceLabel, phoneConfirmPath };
 import { normalizeVoiceSettings } from "../../shared/voice-bot.js";
+import { redactHomeCopy } from "../../shared/home-guard.js";
 import { createNotification } from "../../shared/notifications.js";
 import { createDbClient } from "../../db.js";
 import { tasksDbPath } from "../../../scripts/pi-bots/instance-paths.mjs";
@@ -176,7 +177,11 @@ export async function proposeHandoff(ctx, task, botId) {
 /** What one crow_handoff call does (an object; the tool's execute returns it as JSON). */
 async function runHandoffCall(ctx, args) {
   const a = args && typeof args === "object" ? args : {};
-  const task = cleanTask(a.task);
+  // The model's task text, cleaned then REDACTED (design 23e §6, C1): the row, the card the yes creates
+  // and the phone push all carry this string, so the owner's street becomes `[home address]` here —
+  // before it is stored anywhere. The sentence the room hears may then read it back either way; Q4a
+  // redacts the copies, not the live reply.
+  const task = redactHomeCopy(cleanTask(a.task));
   if (!task) { await retirePending(ctx); return { ok: false, code: "bad_args" }; }
   const ids = new Set(ctx.candidates.map((c) => c.bot_id));
   const bot = typeof a.bot === "string" ? a.bot.trim() : "";

@@ -238,6 +238,10 @@ export function createGlassesTurns(deps) {
       const result = await deps.voice.runVoiceTurn({
         ...shared,
         db, device, transcript, sink: env.sink, signal, startedAt: t0,
+        // The wearer is speaking their own device: the owner's own turn (design 23e §2), the same
+        // rule the kiosk display follows. Only such a turn may carry the saved home location, and
+        // only when the words are about a place; the runner never adds it on a relay turn.
+        ownerTurn: true,
         promptSuffix: L.prompt_suffix,
         turnContext: (t, at = now()) => (mentionsRelativeDay(t) ? `${nowContext(at, deps.timeZone)}\n${relativeDatesContext(at, deps.timeZone)}` : nowContext(at, deps.timeZone)),
         denyTools: [...new Set([...(Array.isArray(shared.denyTools) ? shared.denyTools : []), ...deny])],

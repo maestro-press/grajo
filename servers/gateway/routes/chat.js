@@ -37,10 +37,39 @@ import { listProjectServiceTools, callProjectServiceTool } from "../services/pro
 import { t, fill, SUPPORTED_LANGS } from "../dashboard/shared/i18n.js";
 import { appendDates } from "../../shared/relative-dates.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
+import { homeContext, readHomeLocation } from "../../shared/home-location.js";
+import { redactHomeCopy } from "../../shared/home-guard.js";
 import { createContextEchoGate } from "../voice/context-echo.js";
 
 /** Sliding window: max messages to send to AI */
 const CONTEXT_WINDOW = 20;
+
+/**
+ * A row about to be STORED (design 23e §6, C1, Q4a): the owner's street becomes `[home address]`.
+ * The reply the owner is watching is not touched — the stream already carried it — so this wraps
+ * only the INSERT arguments below. It never throws, and with no saved location it is the identity.
+ */
+const storedCopy = (value) => (value == null ? value : redactHomeCopy(value));
+
+/**
+ * A tool call's arguments as a STORED copy (design 23e §6, C1): every string value is redacted
+ * BEFORE `JSON.stringify` runs. Redacting the stringified form would miss a street that an argument
+ * value splits across a newline (JSON escapes it as `\n`, which is not whitespace to the matcher).
+ * Keys are redacted too: an address can be a key. The live call is not touched.
+ */
+function storedToolArguments(value) {
+  if (typeof value === "string") return redactHomeCopy(value);
+  if (Array.isArray(value)) return value.map(storedToolArguments);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [key, inner] of Object.entries(value)) {
+      const safeKey = redactHomeCopy(key);
+      out[typeof safeKey === "string" ? safeKey : key] = storedToolArguments(inner);
+    }
+    return out;
+  }
+  return value;
+}
 
 /** Active generation controllers: conversationId → AbortController */
 const activeGenerations = new Map();
@@ -65,12 +94,16 @@ const messageRateLimit = fixedWindowLimit({ max: 10, windowMs: 60 * 1000 });
  *      in chat_messages.content for transparency);
  *   2. the current date/time stamp (moved off the static system preamble, see buildPreamble in ai/system-prompt.js);
  *   3. a [Dates] line (servers/shared/relative-dates.js) when the user's own words name a relative day — tested on
- *      the (stripped) words, never the stamp, which names a weekday.
+ *      the (stripped) words, never the stamp, which names a weekday;
+ *   4. `homeLine`, the owner's own home location (servers/shared/home-location.js `homeContext`), when the caller
+ *      built one for THIS turn. The caller decides whose turn it is (only the owner's own is one) and reads the
+ *      store itself, fresh, so this stays a pure rewrite of the model request: `chat_messages` holds the owner's raw
+ *      words without it.
  * Applied to the latest user message in EVERY tool round (not only while it is the last message), with one `now`
  * per request, so the model keeps the date after a tool call and the message's bytes match round to round.
  * Server zone (the zone the stamp has always used). → { messages, datesLine } (datesLine null when none added).
  */
-export function stampLatestUserTurn(recentMessages, { now = new Date(), stripSlash = false } = {}) {
+export function stampLatestUserTurn(recentMessages, { now = new Date(), stripSlash = false, homeLine = null } = {}) {
   const at = now instanceof Date ? now : new Date(now);
   let idx = -1;
   for (let i = recentMessages.length - 1; i >= 0; i--) if (recentMessages[i]?.role === "user") { idx = i; break; }
@@ -79,8 +112,9 @@ export function stampLatestUserTurn(recentMessages, { now = new Date(), stripSla
   const words = stripSlash ? stripSlashCommand(target.content) : target.content;
   const nowLine = `Current date and time: ${at.toLocaleDateString("en-US", { weekday: "long", year: "numeric", month: "long", day: "numeric" })}, ${at.toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", timeZoneName: "short" })}`;
   const { text, line } = appendDates(`${words}\n\n[${nowLine}]`, words, { now: at.getTime(), tz: null });
+  const content = homeLine ? `${text}\n\n${homeLine}` : text;
   const messages = recentMessages.slice();
-  messages[idx] = { ...target, content: text };
+  messages[idx] = { ...target, content };
   return { messages, datesLine: line };
 }
 
@@ -914,6 +948,21 @@ export default function chatRouter(dashboardAuth) {
       const tools = getChatTools();
       if (serviceTools.length) tools.push(...serviceTools);
 
+      // The owner's home location (design §2 I2, Q1a): the owner's OWN turn only — an SSO peer session, a signed
+      // peer request or a request from this machine is never one (the `ownerTurn` decided above). Read fresh per
+      // turn, never cached, and only when the owner's own words are about a place. It goes into the MODEL REQUEST
+      // alone: the `chat_messages` row inserted above keeps the owner's raw words without it.
+      let homeLine = null;
+      if (ownerTurn) {
+        try {
+          const home = readHomeLocation({ crowHome });
+          if (home.fault) console.warn(`[chat] home location not read (${home.fault})`);
+          homeLine = homeContext(home, messageText);
+        } catch (err) {
+          console.warn(`[chat] home location not read (${err?.code || "error"})`);
+        }
+      }
+
       // One `now` for the whole request: the stamped user message is byte-identical in every tool round.
       const turnNow = new Date();
       const stripSlash = !!(smartRoute_result
@@ -960,7 +1009,7 @@ export default function chatRouter(dashboardAuth) {
         }
 
         // Build messages array for AI: the latest user turn is stamped (stampLatestUserTurn above).
-        const stamped = stampLatestUserTurn(recentMessages, { now: turnNow, stripSlash });
+        const stamped = stampLatestUserTurn(recentMessages, { now: turnNow, stripSlash, homeLine });
         const aiMessages = [
           { role: "system", content: systemPrompt },
           ...stamped.messages,
@@ -1031,7 +1080,7 @@ export default function chatRouter(dashboardAuth) {
               await db.execute({
                 sql: `INSERT INTO chat_messages (conversation_id, role, content, input_tokens, output_tokens, model_id)
                       VALUES (?, 'assistant', ?, ?, ?, ?)`,
-                args: [convId, assistantContent, roundInputTokens, roundOutputTokens, effectiveModel || null],
+                args: [convId, storedCopy(assistantContent), roundInputTokens, roundOutputTokens, effectiveModel || null],
               });
             }
             break;
@@ -1048,12 +1097,12 @@ export default function chatRouter(dashboardAuth) {
                   VALUES (?, 'assistant', ?, ?, ?, ?, ?)`,
             args: [
               convId,
-              assistantContent || null,
-              toolCalls.length > 0 ? JSON.stringify(toolCalls.map(tc => ({
+              storedCopy(assistantContent) || null,
+              toolCalls.length > 0 ? storedCopy(JSON.stringify(toolCalls.map(tc => ({
                 id: tc.id,
                 name: tc.name,
-                arguments: tc.arguments,
-              }))) : null,
+                arguments: storedToolArguments(tc.arguments),
+              })))) : null,
               roundInputTokens,
               roundOutputTokens,
               effectiveModel || null,
@@ -1095,11 +1144,12 @@ export default function chatRouter(dashboardAuth) {
             isError: result.isError,
           });
 
-          // Save tool result as a message
+          // Save tool result as a message (the stored copy is redacted; the live result the model
+          // and the reply already saw is not — design Q4a).
           await db.execute({
             sql: `INSERT INTO chat_messages (conversation_id, role, content, tool_call_id, tool_name)
                   VALUES (?, 'tool', ?, ?, ?)`,
-            args: [convId, result.result, result.id, result.name],
+            args: [convId, storedCopy(result.result), result.id, result.name],
           });
         }
 

@@ -75,6 +75,7 @@ import { z } from "zod";
 import { jsonObject } from "../shared/tool-schema-types.js";
 import { createDbClient } from "../db.js";
 import { isVoiceBotId } from "../shared/voice-bot.js";
+import { carriesHomeCopy, HOME_LOCATION_REFUSAL } from "../shared/home-guard.js";
 import { readVerifiedBotDef } from "../shared/bot-def-store.js";
 import { botDefRefusalAlarm } from "../shared/bot-def-mac.js";
 import { activeProjectWhere } from "../shared/shell-items.js";
@@ -117,6 +118,15 @@ function errResult(e) {
   const code = e && e.code ? e.code : "error";
   const msg = (e && e.message) || String(e);
   return { content: [{ type: "text", text: `[${http} ${code}] ${msg}` }], isError: true };
+}
+
+/**
+ * The owner's home location never enters the board (design 23e §6): a card's text is dispatched to
+ * bots, stored and synced, so a create/edit/report whose fields carry the saved street is REFUSED
+ * with the design's one fixed sentence. A no-op when the gateway has installed no home location.
+ */
+function assertNoHomeLocation(fields) {
+  if (carriesHomeCopy(fields)) throw fail(HOME_LOCATION_REFUSAL, "home_location", 400);
 }
 
 /** Register one board_* tool: `fn(args, extra)` returns plain data on success
@@ -805,6 +815,7 @@ export function createBoardMcpServer(options = {}) {
       data: jsonObject().optional().describe("Tracker item fields as an object of JSON values (merged into the item's data)"),
     },
     async (fields, extra) => {
+      assertNoHomeLocation(fields);
       const actor = resolveActor(extra);
       const isTracker = fields.board_id != null || !!fields.slug;
       if (actor.kind === "agent") {
@@ -862,6 +873,7 @@ export function createBoardMcpServer(options = {}) {
       data: jsonObject().optional().describe("Tracker item fields as an object of JSON values (merged into the item's data)"),
     },
     async ({ id, ...fields }, extra) => {
+      assertNoHomeLocation(fields);
       const actor = resolveActor(extra);
       await assertBotMayWriteCard(tdb, cdb, actor, id);
       await assertAgentMayReadCard(tdb, cdb, actor, id);
@@ -946,6 +958,7 @@ export function createBoardMcpServer(options = {}) {
       plan_id: z.number().int().optional(),
     },
     async ({ item_id, outcome, summary_md, plan_id }, extra) => {
+      assertNoHomeLocation({ summary_md });
       const actor = resolveActor(extra);
       await assertBotMayWriteCard(tdb, cdb, actor, item_id);
       return reportResult(tdb, cdb, item_id, { outcome, summaryMd: summary_md, planId: plan_id }, actor);

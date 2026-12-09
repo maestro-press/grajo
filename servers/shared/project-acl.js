@@ -18,6 +18,8 @@
 //   - `query_backend` capability boolean acts as a gate; `query_backend:<id>`
 //     overrides specifically allow/deny a particular backend.
 
+import { redactHomeCopy } from "./home-guard.js";
+
 export class AclError extends Error {
   constructor(message, code) {
     super(message);
@@ -143,8 +145,14 @@ export async function assertLocalCapability(db, projectId, capability) {
 
 // Audit-log helper. Tools call this on successful mutating operations so the
 // project's timeline reflects what happened.
+//
+// `target` and `payload` can quote a model's or a person's text (a source title, a note's first
+// line, an agent's summary), and `project_audit_log` is a stored copy that syncs, so both are
+// redacted of the owner's home location here — the one place every audit row is written (design
+// 23e §6). `redactHomeCopy` never throws, and with no saved location it is the identity.
 export async function appendAudit(db, { project_id, actor_type, actor_id = null, action, target = null, payload = null }) {
   try {
+    const payloadJson = payload == null ? null : (typeof payload === "string" ? payload : JSON.stringify(payload));
     await db.execute({
       sql: `INSERT INTO project_audit_log (project_id, actor_type, actor_id, action, target, payload)
             VALUES (?, ?, ?, ?, ?, ?)`,
@@ -153,8 +161,8 @@ export async function appendAudit(db, { project_id, actor_type, actor_id = null,
         actor_type,
         actor_id,
         action,
-        target,
-        payload == null ? null : (typeof payload === "string" ? payload : JSON.stringify(payload)),
+        target == null ? null : redactHomeCopy(target),
+        payloadJson == null ? null : redactHomeCopy(payloadJson),
       ],
     });
   } catch (err) {

@@ -34,6 +34,11 @@
 import { closeSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { maskSecrets } from "../../shared/secret-mask.js";
+// The owner's home location is redacted from this job's INPUT and OUTPUT (design 23e §6, C1) through
+// the bot-loadable seam, never by importing the host-only store: a pinned guard (the injection suite's
+// "never" test) refuses this module from naming that store, and the seam is the one shape both rules
+// allow — the gateway installs the store into it at boot.
+import { redactHomeCopy } from "../../shared/home-guard.js";
 import { isTaintUnrecorded } from "../session-taint-memory.js";
 // Lane B hole 1 (rev 3b): the save-time taint record is not only crow.db's rows. The host ledger is
 // append-only and outside a bot's reach, so a session summarised from outside content stays tainted
@@ -155,7 +160,7 @@ export function readTranscriptTail(file, { maxBytes = TAIL_BYTES, maxTurns = TAI
     const kept = Array.isArray(m.content)
       ? m.content.filter((b) => b && typeof b.text === "string" && b.type !== "thinking").map((b) => undated(b.text)).filter((t) => !isBriefing(t)).join("\n")
       : text;
-    const clean = maskSecrets(kept).trim();
+    const clean = redactHomeCopy(maskSecrets(kept)).trim();
     if (clean) out.push({ role: m.role, text: clean });
   }
   return out.slice(-maxTurns);
@@ -225,7 +230,7 @@ function readFirstUserMessageFromDisk(file, maxBytes) {
       ? m.content.filter((b) => b && typeof b.text === "string" && b.type !== "thinking").map((b) => stripDates(b.text))
       : [stripDates(messageText(m))];
     const kept = parts.filter((t) => t.trim() && !isBriefing(t)).join(" ");
-    const one = maskSecrets(kept).replace(/\s+/g, " ").trim();
+    const one = redactHomeCopy(maskSecrets(kept)).replace(/\s+/g, " ").trim();
     if (one) return one.slice(0, 200);
   }
   return null;
@@ -492,9 +497,13 @@ export async function summarizeSession(db, session, deps = {}) {
       const code = e && typeof e.reason === "string" && /^[a-z_]{1,32}$/.test(e.reason) ? e.reason : null;
       throw new SummaryError("model_failed", code);
     }
-    // 7. sanitise
-    const { summary, title } = sanitizeOutput(raw);
+    // 7. sanitise — and REDACT before anything is stored (design 23e §6, C1): the summary reaches a
+    // `bot_sessions` row and a synced `memories` row (`memories` is a synced table), so the owner's
+    // street never rides either. The input side is redacted in readTranscriptTail, beside maskSecrets.
+    const { summary: rawSummary, title: rawTitle } = sanitizeOutput(raw);
+    const summary = rawSummary ? String(redactHomeCopy(rawSummary)).trim() : "";
     if (!summary) return skip("empty_output");
+    const title = rawTitle == null ? null : String(redactHomeCopy(rawTitle));
     // 8-10. write
     await writeSummary(db, {
       threadId, rowId: session.rowId, summary, title: wantTitle ? title : null, tainted: !!tainted,
