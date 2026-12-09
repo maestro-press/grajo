@@ -4,7 +4,7 @@
  *
  * A report is the owner's: it reads the owner's sources, mails the owner's recipients and can go live
  * only behind an owner approval (reports/approvals.js, reports/steps.js, reports/source-approvals.js).
- * So this door proposes; it never approves. Thirteen tools, and nothing else:
+ * So this door proposes; it never approves. Fourteen tools, and nothing else:
  *
  *   crow_report_create               a draft report in the bot's own project
  *   crow_report_set_recipe           a draft revision of its recipe (a bot save)
@@ -19,6 +19,7 @@
  *   crow_dashboard_update            the set_recipe path, for a dashboard only (`not_a_dashboard` otherwise)
  *   crow_dashboard_run               the preview path, for a dashboard only
  *   crow_dashboard_list              this bot's own project's dashboards: id, title, a status word
+ *   crow_report_blocks               the field schema of every block type, READ ONLY: what a recipe may say
  *
  * THE FOUR DASHBOARD TOOLS ARE NOT A SECOND DOOR. A dashboard is a report whose `delivery_mode` is
  * `dashboard` (reports/delivery-mode.js): the owner opens it by hand, it is never scheduled and it goes to
@@ -92,6 +93,9 @@ import { listDraftSources } from "./source-approvals.js";
 import { cronNext } from "../../shared/schedule-core.js";
 import { validTimeZone } from "../../shared/relative-dates.js";
 import { readVerifiedBotDef } from "../../shared/bot-def-store.js";
+import {
+  BLOCK_SCHEMA_COPY_FINAL, advancedOnlyBlocks, blockSchema, formBlocks,
+} from "./block-schema.js";
 
 /** The mount prefix and the one path a bot's config names. */
 export const REPORTS_MCP_PREFIX = "/reports";
@@ -144,7 +148,7 @@ const PAUSE_CODES = Object.freeze({
   paused: "paused",
 });
 
-/** The thirteen tools and the whole surface of this mount. */
+/** The fourteen tools and the whole surface of this mount. */
 export const REPORTS_TOOL_NAMES = Object.freeze([
   "crow_report_create",
   "crow_report_set_recipe",
@@ -159,6 +163,7 @@ export const REPORTS_TOOL_NAMES = Object.freeze([
   "crow_dashboard_update",
   "crow_dashboard_run",
   "crow_dashboard_list",
+  "crow_report_blocks",
 ]);
 
 /**
@@ -527,6 +532,19 @@ const CREATE_DASHBOARD = z.object({
 /** A tool that names nothing: the list answers this bot's own project's dashboards, and no argument at all. */
 const NO_ARGUMENTS = z.object({}).strict();
 
+/**
+ * The block schema read's one argument. `type` is left untyped HERE so the handler can answer a value that
+ * is not a name at all (a number, a list, a very long string) with the door's own `bad_input` sentence
+ * rather than a library message, exactly as the other tools answer a shape they refuse.
+ */
+const BLOCKS = z.object({
+  type: z.unknown().optional()
+    .describe("One block type to describe, for example 'table'. Omit it to get every block type"),
+}).strict();
+
+/** How long a block type name may be, so a caller cannot send a document as a name. */
+const BLOCK_TYPE_MAX = 64;
+
 /* ------------------------------------------------------------------------ handlers */
 
 /** `bot:<id>` as the provenance word a proposal row carries. */
@@ -800,6 +818,34 @@ const HANDLERS = {
     // The preview path, whole: the same per-report window (three waiting requests, twenty a day) and the
     // same answer words, so a dashboard cannot be previewed more often than a report can.
     return HANDLERS.crow_report_preview(db, ctx, { reportId: report.id });
+  },
+
+  /* ------------------------------------------------------------------ the block schema */
+
+  /**
+   * The field schema of the report builder (`block-schema.js`), READ ONLY: it opens no row, writes none and
+   * keeps no copy. With a type it answers that type's schema WHOLE, and with none every form block then
+   * every Advanced-only block, in the module's own order — read on EVERY call, never cached here, so a type
+   * the registry gains is answered as soon as the module knows it.
+   *
+   * A schema object is passed through exactly as the module returns it (every key it has today AND any key
+   * it gains), because a tool that picked fields would silently drop a rule the page still applies. An
+   * unknown type is the module's OWN refusal object (`unknown_block`), passed through unchanged as a block
+   * and not raised as an error: the registry decides what a type is, never this door.
+   */
+  async crow_report_blocks(db, ctx, args) {
+    const type = args.type;
+    if (type !== undefined && (typeof type !== "string" || type.length > BLOCK_TYPE_MAX)) {
+      return failed("bad_input");
+    }
+    if (type !== undefined) {
+      return ok({ copyFinal: BLOCK_SCHEMA_COPY_FINAL, block: blockSchema(type) });
+    }
+    return ok({
+      copyFinal: BLOCK_SCHEMA_COPY_FINAL,
+      form: formBlocks().map((name) => blockSchema(name)),
+      advanced: advancedOnlyBlocks().map((name) => blockSchema(name)),
+    });
   },
 
   async crow_dashboard_list(db, ctx) {
@@ -1126,6 +1172,11 @@ export function createReportsMcpServer(options = {}) {
     description: "List this bot's own project's dashboards: for each one its id, its title and whether it is live, paused or a draft. It carries no recipe, no data, no address and no secret.",
     inputSchema: NO_ARGUMENTS,
   }, (args, extra) => handle("crow_dashboard_list", args, extra));
+
+  server.registerTool("crow_report_blocks", {
+    description: "The field schema for building a report recipe. With no argument it returns every block type in builder order, split into form blocks and Advanced-only blocks; with one type it returns that block alone. Each block gives its type, kind, builder group, whether it is Advanced-only, and its fields (name, kind, required, bounds, choices, label and help), plus oneOf where exactly one of a group of fields must be set. copyFinal says whether the labels are the final owner-facing words or still placeholders. Recipes for crow_report_create and crow_report_set_recipe should use only form blocks unless the owner asked for Advanced. A block whose settings carry a key its fields do not name (for example a chart given a raw spec) is treated as Advanced, so it is not offered as a form. This tool reads no report and writes nothing.",
+    inputSchema: BLOCKS,
+  }, (args, extra) => handle("crow_report_blocks", args, extra));
 
   return server;
 }

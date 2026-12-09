@@ -237,14 +237,14 @@ async function count(db, table, where = "", args = []) {
 
 /* ------------------------------------------------------------------ the surface */
 
-test("the door serves the thirteen tools, the four dashboard ones included", async () => {
+test("the door serves the fourteen tools, the four dashboard ones included", async () => {
   const s = await setup();
   const client = await s.connect(s.signingHeaders());
 
   const { tools } = await client.listTools();
   const names = tools.map((tool) => tool.name).sort();
   assert.deepEqual(names, [...door.REPORTS_TOOL_NAMES].sort());
-  assert.equal(door.REPORTS_TOOL_NAMES.length, 13);
+  assert.equal(door.REPORTS_TOOL_NAMES.length, 14);
   for (const name of [
     "crow_dashboard_create", "crow_dashboard_update", "crow_dashboard_run", "crow_dashboard_list",
   ]) {
