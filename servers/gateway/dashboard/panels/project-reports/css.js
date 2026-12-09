@@ -143,6 +143,30 @@ export function projectReportsCss() {
   body.shell .rp-status:empty { display: none; }
   body.shell .rp-new > summary { list-style: none; cursor: pointer; width: fit-content; }
   body.shell .rp-new > summary::-webkit-details-marker { display: none; }
+  /* The builder: one column of block cards, a group heading each, and its controls. A card's fields are
+     closed until Edit (the client opens them), so a phone reads the recipe as a short list first. */
+  body.shell .rp-b-group { gap: 6px; }
+  body.shell .rp-b-group > .rp-label { margin-top: 4px; }
+  body.shell .rp-b-cards { gap: 10px; }
+  body.shell .rp-b-card { align-items: stretch; }
+  body.shell .rp-b-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; min-width: 0; }
+  body.shell .rp-b-fields { display: flex; flex-direction: column; gap: 10px; width: 100%; min-width: 0; }
+  body.shell .rp-b-entries { gap: 6px; }
+  body.shell .rp-b-entry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+  body.shell .rp-b-entry .rp-input { flex: 1 1 10rem; min-width: 0; }
+  body.shell .rp-btn--small { min-height: 36px; padding: 0 10px; font-size: 0.85rem; }
+  body.shell .rp-b-add { min-width: 0; }
+  body.shell .rp-b-add > summary { list-style: none; cursor: pointer; width: fit-content; }
+  body.shell .rp-b-add > summary::-webkit-details-marker { display: none; }
+  body.shell .rp-b-add[open] > summary { margin-bottom: 8px; }
+  body.shell .rp-b-change { gap: 6px; }
+  body.shell .rp-b-change-label { font-weight: 600; overflow-wrap: anywhere; }
+  body.shell .rp-b-change-word { font-size: 0.85rem; color: var(--crow-text-secondary); }
+  body.shell .rp-b-side { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  /* A status is an icon, a word and its place on the page — never colour alone. */
+  body.shell .rp-b-state { display: inline-flex; align-items: center; gap: 6px; }
+  body.shell .rp-b-icon { font-weight: 700; }
+  body.shell .rp-b-advanced { min-width: 0; }
   body.shell .rp-form.rp-new-form { margin-top: 10px; flex-direction: column; align-items: stretch; }
   body.shell .rp-textarea { min-height: 10rem; resize: vertical; font-family: monospace; }
   body.shell .rp-errors { margin: 0; padding-left: 1.2rem; color: var(--crow-error); font-size: 0.85rem; }

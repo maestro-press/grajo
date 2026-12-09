@@ -1,6 +1,13 @@
 import { tJs } from "../shared/i18n.js";
 
 /**
+ * The invisible-character pattern, as RegExp SOURCE: control, formatting, separator and invisible
+ * characters are made visible, a plain space stays a space. The same pattern the report builder's page and
+ * client carry, so a card and a builder print one value the same way.
+ */
+const RCARD_UNSAFE_SOURCE = String.raw`(?![ ])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Zs}\u00ad\u034f\u180e]`;
+
+/**
  * The report card in a Perch chat.
  *
  * Spliced INSIDE perchHubJs()'s IIFE (client.js), the mail-draft-card.js pattern, so it shares that
@@ -119,6 +126,19 @@ export function perchReportCardJs(lang = "en") {
   }
   function rcardText(v){ return v==null?'':String(v); }
   function rcardList(v){ return Array.isArray(v)?v:[]; }
+  /* THE ONE DISPLAY RULE for a value a bot wrote: control, formatting, separator and invisible
+     characters are made visible as a backslash-u code point spelling (the same rule the cron/outbox
+     review modules and the report builder apply). A plain space stays a space; everything printable is
+     untouched. The pattern and the backslash are injected from outside this template literal, so the
+     emitted script carries the exact source every other renderer uses. */
+  var RCARD_UNSAFE=new RegExp(${JSON.stringify(RCARD_UNSAFE_SOURCE)},'gu');
+  var RCARD_SLASH=String.fromCharCode(92);
+  function rcardVisible(v){
+    return rcardText(v).replace(RCARD_UNSAFE,function(ch){
+      var cp=ch.codePointAt(0);
+      return cp<=0xffff?(RCARD_SLASH+'u'+('000'+cp.toString(16)).slice(-4)):(RCARD_SLASH+'u{'+cp.toString(16)+'}');
+    });
+  }
   function rcardBtn(parent,cls,text,fn){
     var b=document.createElement('button');
     b.type='button'; b.className=cls; b.textContent=text; b.onclick=fn;
@@ -135,13 +155,14 @@ export function perchReportCardJs(lang = "en") {
     }
   }
   function rcardRemove(node){ if(node&&node.parentNode) node.parentNode.removeChild(node); }
-  /* One value as the person reads it: a plain value verbatim, anything nested as its JSON. Nothing
-     is shortened: this is the settings a tap puts under the owner's approval. */
+  /* One value as the person reads it: a plain value verbatim, anything nested as its JSON, with invisible
+     characters made visible. Nothing is shortened: this is the settings a tap puts under the owner's
+     approval. */
   function rcardValue(v){
     if(v==null) return '';
-    if(typeof v==='string') return v;
+    if(typeof v==='string') return rcardVisible(v);
     if(typeof v==='number'||typeof v==='boolean') return String(v);
-    try{ return JSON.stringify(v); }catch(e){ return String(v); }
+    try{ return rcardVisible(JSON.stringify(v)); }catch(e){ return rcardVisible(String(v)); }
   }
   /* A settings object, a key: value line each, under its own label. A block that is absent on one
      side of a change prints nothing there: the change word already says it. */
@@ -151,7 +172,7 @@ export function perchReportCardJs(lang = "en") {
     var box=document.createElement('div'); box.className='rcard-settings';
     var keys=Object.keys(settings);
     for(var i=0;i<keys.length;i++){
-      box.appendChild(line('rcard-setting',keys[i]+': '+rcardValue(settings[keys[i]])));
+      box.appendChild(line('rcard-setting',rcardVisible(keys[i])+': '+rcardValue(settings[keys[i]])));
     }
     parent.appendChild(box);
   }
@@ -267,8 +288,8 @@ export function perchReportCardJs(lang = "en") {
       if(label!==null){
         row.appendChild(line('rcard-block',label));
       }else{
-        row.appendChild(line('rcard-block',ch.blockId));
-        row.appendChild(line('rcard-type',ch.type));
+        row.appendChild(line('rcard-block',rcardVisible(ch.blockId)));
+        row.appendChild(line('rcard-type',rcardVisible(ch.type)));
       }
       row.appendChild(line('rcard-change-word',rcardChangeWord(ch.change)));
       rcardSettings(row,RCARD_BEFORE,ch.before);

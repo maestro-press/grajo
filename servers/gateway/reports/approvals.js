@@ -91,7 +91,9 @@
  * `keychain_key_missing`, `preview_missing`, `preview_stale`, `preview_failed`, `no_schedule`,
  * `sender_not_ready`, `model_unresolved`, `go_live_needed`, `bad_seal_field`, `link_unavailable` (an
  * approved recipient has no link kind, so its mail would point nowhere) and `recipient_changed`
- * for a recipient write whose row moved under the decision. A DASHBOARD adds four more, below.
+ * for a recipient write whose row moved under the decision, plus `pending_change_first` (an owner save on a
+ * live report while a change the owner has not seen is waiting at the head). A DASHBOARD adds four more,
+ * below.
  *
  * A PRIVATE MAP LAYER adds three (`reports/private-release.js`): `private_layer_choice` (the owner has not
  * answered yet, carrying `choice` — the layers, the destinations this delivery reaches, the revision, the set
@@ -130,7 +132,8 @@ import { blockRegistry } from "./blocks/index.js";
 import { approvalSeal, newApprovalNonce, verifyApprovalSeal } from "./seal.js";
 import { sealAuthorRevision } from "./revision-author.js";
 import { SENDER_SEAL_KEY, sealSender, senderSealVerifies } from "./sender-seal.js";
-import { getReport, getRevision, recordAudit, saveRecipe, setState, updateReportColumns } from "./store.js";
+import { getReport, getRevision, recordAudit, saveRecipe, setState, stampAuthoredBy, updateReportColumns } from "./store.js";
+import { recipeDiffOf } from "./recipe-diff.js";
 import { linkFor, revokeLinkTokens } from "./links.js";
 import { REPORT_DELIVERY_MODES, isDashboardMode } from "./delivery-mode.js";
 import { loadKeychainKey } from "../keychain/key.js";
@@ -1354,6 +1357,16 @@ function savedAnswer(saved, { restamped = false, needsGoLive = false } = {}) {
 }
 
 /**
+ * The one sentence a save answers about going live: a report that is still LIVE after the write but whose
+ * verified live set could not be re-stamped needs a fresh preview and the owner's go-live. Everything
+ * else saves and is done. Both `ownerSaveRecipe` (after it saves) and the read-only `recipeCheck` (before
+ * anything is written) take their answer from here, so the page's sentence and the save's own answer can
+ * never disagree.
+ */
+function needsGoLiveOn(report, verified) {
+  return verified == null && report != null && report.status === REPORT_LIVE;
+}
+/**
  * The verified live set when a live report's approval is still good after a save, or null. Both hashes
  * and the model-call status. The live revision's hashes are recomputed from its own recipe text, the
  * way the seal computes them, and then compared with the sources hash the save just wrote (which
@@ -1364,6 +1377,17 @@ async function restampableLiveSet(db, deps, report, saved, newRecipe) {
   if (report.status !== REPORT_LIVE) return null;
   const fields = await verifiedLiveSet(db, d, report);
   if (!fields) return null;
+  return restampableFromVerified(db, d, report, fields, saved, newRecipe);
+}
+
+/**
+ * The same answer as `restampableLiveSet`, from a live set the caller has ALREADY verified: the live
+ * revision's two hashes are recomputed from that revision's own text, and compared with the sources hash a
+ * save of `newRecipe` would write and with the model-call status. No schedule read happens here, so a save
+ * that verifies once and then re-stamps never reads the schedule a second time.
+ */
+async function restampableFromVerified(db, d, report, fields, saved, newRecipe) {
+  if (fields == null) return null;
   const liveRevision = await getRevision(db, report.id, Number(report.live_rev));
   if (!liveRevision) return null;
   const liveHashes = recomputedHashes(liveRevision, d.registry);
@@ -1372,6 +1396,208 @@ async function restampableLiveSet(db, deps, report, saved, newRecipe) {
   if (callsModel(newRecipe, report.ai_commentary)
     !== callsModel(recipeOf(liveRevision.recipe_json), report.ai_commentary)) return null;
   return fields;
+}
+
+/**
+ * The sources hash a save of `recipe` will write, computed the way `saveRecipe` computes it (from the
+ * STAMPED recipe: a `text` block gets an `authoredBy` stamp this save decides, and a caller-narrowed
+ * registry may count that block as source-bearing). Null when the recipe cannot be hashed at all, which
+ * is a recipe no save accepts either.
+ */
+async function sourcesHashOfSave(db, report, recipe, registry) {
+  try {
+    return sourcesHash(await stampedSaveOf(db, report, recipe), registry);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The recipe an OWNER save of `recipe` would store: the caller's recipe with the `authoredBy` stamps this
+ * save decides (`store.js` `stampAuthoredBy`, read from the head revision's own recipe). Every hash this
+ * module compares a save against is taken from this text, never from the caller's, so a stamp can never
+ * make two different recipes look alike or the same recipe look different.
+ */
+async function stampedSaveOf(db, report, recipe) {
+  const headRev = Number(report.recipe_rev) || 0;
+  const previousRevision = headRev > 0 ? await getRevision(db, report.id, headRev) : null;
+  const previous = previousRevision == null ? null : recipeOf(previousRevision.recipe_json);
+  return stampAuthoredBy(recipe, previous, "owner");
+}
+
+/**
+ * The verified live set a save of `recipe` can re-stamp `report` with, or null. THE ONE RULE behind "needs
+ * go-live": a report that is not live is never re-stamped (it goes live only through a preview and the
+ * owner's own go-live tap), and a live one only when the save leaves its sources hash and model-call status
+ * alone. Both `ownerSaveRecipe` and the read-only `recipeNeedsGoLive` ask this same function, so the
+ * sentence the page shows before the tap and the save's own answer cannot disagree.
+ *
+ * It is read BEFORE the save: nothing it reads is a column a recipe save writes (the live set, its seal and
+ * the live revision row), so asking before the save answers what asking after it would — and the verified
+ * set it returns is the one `restampLive` seals, so the schedule is never read a second time for the
+ * re-stamp.
+ */
+async function restampableForRecipe(db, d, report, recipe) {
+  return (await saveGatesFor(db, d, report, recipe)).restampable;
+}
+
+/**
+ * Both facts ONE owner save needs about the row it starts from, from ONE verification of the live set (so
+ * the schedule is never read twice for one save):
+ *   - `liveSet`: the verified live-set fields, or null when the report is not live, its seal does not
+ *     verify, or a later read fails. This is what `refuseUnseenChange` protects: a save that puts nothing
+ *     live still may not step over a head nobody read;
+ *   - `restampable`: the live set a save of `recipe` can re-stamp the seal with, or null when this save
+ *     needs a fresh preview and the owner's go-live (`needsGoLive`).
+ *
+ * @param {object} db
+ * @param {object} d the resolved approvals deps
+ * @param {object} report a `reports` row
+ * @param {object} recipe the recipe as the caller would save it (not stamped)
+ * @returns {Promise<{liveSet: object|null, restampable: object|null}>}
+ */
+async function saveGatesFor(db, d, report, recipe) {
+  if (report == null || typeof report !== "object" || report.status !== REPORT_LIVE) {
+    return { liveSet: null, restampable: null };
+  }
+  let liveSet = null;
+  try {
+    liveSet = await verifiedLiveSet(db, d, report);
+  } catch {
+    liveSet = null;
+  }
+  if (liveSet == null) return { liveSet: null, restampable: null };
+  const newSourcesHash = await sourcesHashOfSave(db, report, recipe, d.registry);
+  if (newSourcesHash == null) return { liveSet, restampable: null };
+  try {
+    return {
+      liveSet,
+      restampable: await restampableFromVerified(db, d, report, liveSet, { sourcesHash: newSourcesHash }, recipe),
+    };
+  } catch {
+    // A recipe the hashers cannot read cannot keep a report live either.
+    return { liveSet, restampable: null };
+  }
+}
+
+/**
+ * Does saving `recipe` over `report` need a fresh preview and the owner's go-live, without writing
+ * anything? THE ONE RULE, factored out so the read-only `POST /:id/recipe/check` answers exactly what the
+ * save itself will answer. A report that is not live is never the check's business.
+ *
+ * @param {object} db
+ * @param {object} [deps]
+ * @param {object} report a `reports` row
+ * @param {object} recipe a recipe as a caller would save it (not stamped)
+ * @returns {Promise<boolean>}
+ */
+export async function recipeNeedsGoLive(db, deps, report, recipe) {
+  const d = resolveDeps(deps);
+  if (report == null || typeof report !== "object" || report.status !== REPORT_LIVE) return false;
+  const verified = await restampableForRecipe(db, d, report, recipe);
+  return needsGoLiveOn(report, verified);
+}
+
+/**
+ * NOTHING THE OWNER HAS NOT SEEN GOES LIVE UNDER THE OWNER'S OWN SAVE, AND NO OWNER SAVE STEPS OVER A
+ * HEAD NOBODY READ.
+ *
+ * A bot can write a revision (through the tools, or straight into bot-writable `crow.db`), and an owner
+ * save writes a whole recipe over whatever is at the head — including a `needsGoLive` save, which discards
+ * the bot's revision without ever putting it live and still means the owner saved over content nobody
+ * read. Both are refused on a LIVE report (`pending_change_first`) while `pending_free_change` is set, or
+ * while the HEAD revision is not the revision the verified live seal names, unless the caller hands back
+ * the diff digest the Apply card shows (`acceptChangesHash`), which is computed by the SAME function the
+ * Apply route recomputes (`recipe-diff.js`), so a hash that matches is a diff the owner was shown.
+ *
+ * TWO WAYS A SAVE IS NEVER HELD BACK:
+ *   - it names the recipe the seal already names (a save whose recipe hash is the sealed revision's own,
+ *     with the `authoredBy` stamps a save decides set aside). That is an explicit REVERT: it puts no bot
+ *     content live, so it needs no digest — which is what keeps the owner out of a corner when the diff
+ *     itself cannot be shown (a truncated or unreadable one, where no digest is ever accepted).
+ *   - the report is not live, or its seal no longer verifies: there is no sealed revision to protect, and
+ *     such a report goes live only through a fresh preview and the owner's own go-live tap anyway.
+ *
+ * DECIDED FROM THE SEAL AND THE REVISION ROWS ONLY: never from a revision's `author` column, never from the
+ * head row's hash columns (a bot writes those too). A head whose own text cannot be hashed is a change
+ * nobody can compare, so it takes the same road.
+ *
+ * @param {object} d the resolved approvals deps
+ * @param {object} report the row the save was asked for
+ * @param {object|null} liveSet the verified live set this report's seal names (`saveGatesFor`), or null
+ * @param {object} recipe the recipe this save would write (not stamped)
+ * @returns {Promise<boolean>} true when the owner has seen (and accepted) the change waiting at the head
+ */
+async function refuseUnseenChange(db, d, report, liveSet, recipe, acceptChangesHash) {
+  if (report == null || report.status !== REPORT_LIVE) return false;
+  // Nothing sealed to protect: the report cannot run its sealed revision either, so it needs a go-live.
+  if (liveSet == null) return false;
+  if (await revertsToSealed(db, report, liveSet, recipe)) return true;
+  const headRev = Number(report.recipe_rev) || 0;
+  const headRevision = headRev > 0 ? await getRevision(db, report.id, headRev) : null;
+  const headHashes = headRevision == null ? null : recomputedHashes(headRevision, d.registry);
+  const headDiffers = headHashes == null || headHashes.recipeHash !== text(liveSet.recipeHash);
+  if (Number(report.pending_free_change) !== 1 && !headDiffers) return false;
+  const diff = await recipeDiffOf(db, report, d.registry);
+  // A diff nobody can show (an unreadable revision, or one too large to list whole) is never accepted by
+  // digest: no page saw the list the digest names, so the owner's way out is the revert above.
+  if (diff.unreadable || diff.truncated) throw fail("pending_change_first");
+  if (typeof acceptChangesHash === "string" && acceptChangesHash === diff.changesHash) return true;
+  throw fail("pending_change_first");
+}
+
+/** One recipe's blocks with the save-decided `authoredBy` stamp set aside, for comparing content. */
+function withoutAuthoredBy(recipe) {
+  if (recipe == null || typeof recipe !== "object" || Array.isArray(recipe)) return recipe;
+  const blocks = Array.isArray(recipe.blocks) ? recipe.blocks : null;
+  if (!blocks) return recipe;
+  return {
+    ...recipe,
+    blocks: blocks.map((block) => {
+      if (block == null || typeof block !== "object" || Array.isArray(block)) return block;
+      if (!Object.hasOwn(block, "authoredBy")) return block;
+      const { authoredBy, ...rest } = block;
+      return rest;
+    }),
+  };
+}
+
+/**
+ * Does this save write exactly the recipe the live seal names, so that nothing the seal does not cover
+ * could go live under it? THE EXPLICIT REVERT.
+ *
+ * The comparison is by RECIPE HASH, not by reading the two recipes loosely, and it is made on the STAMPED
+ * text a save writes (`stampedSaveOf`). The `authoredBy` stamp is the one thing a save decides for itself
+ * (`store.js`): reverting a `text` block a bot changed stamps it `owner` where the sealed revision may
+ * carry `bot`, so the same words can hash differently. Those stamps are therefore set aside on BOTH sides
+ * before the second comparison — the words, the settings and the order still have to match exactly.
+ *
+ * @param {object} db
+ * @param {object} report a `reports` row
+ * @param {object} liveSet the verified live-set fields (its `recipeHash` is the sealed revision's own)
+ * @param {object} recipe the recipe this save would write
+ * @returns {Promise<boolean>}
+ */
+async function revertsToSealed(db, report, liveSet, recipe) {
+  const sealedHash = text(liveSet == null ? "" : liveSet.recipeHash);
+  if (!sealedHash) return false;
+  let stamped;
+  try {
+    stamped = await stampedSaveOf(db, report, recipe);
+    if (recipeHash(stamped) === sealedHash) return true;
+  } catch {
+    return false;
+  }
+  const liveRev = Number(report.live_rev);
+  if (!Number.isInteger(liveRev) || liveRev < 1) return false;
+  const liveRevision = await getRevision(db, report.id, liveRev);
+  if (liveRevision == null) return false;
+  try {
+    return canonicalJson(withoutAuthoredBy(stamped))
+      === canonicalJson(withoutAuthoredBy(recipeOf(liveRevision.recipe_json)));
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1425,31 +1651,57 @@ function authorSealForSave(d) {
  * the `author_kind` column alone proves nothing. An instance whose keychain key cannot be read still saves
  * (the revision carries no seal, so it is not owner-chain evidence).
  *
+ * TWO GUARDS AHEAD OF THE WRITE, both of them about the room between a card and a save:
+ *   - `expectedRev`, when the caller gives it (the builder always does), is the head the recipe was built
+ *     from. The store enforces it inside the save: a head that moved is `conflict` and nothing is written,
+ *     so a page never re-saves its own stale text over somebody else's change. A caller that omits it
+ *     behaves exactly as before.
+ *   - a LIVE report refuses `pending_change_first` while a change the owner has not seen is waiting at the
+ *     head (`refuseUnseenChange`), re-stamping or needing a go-live alike, unless this request carries the
+ *     `acceptChangesHash` of the diff the Apply card showed or the recipe IS the sealed one (an explicit
+ *     revert). An accepted change clears `pending_free_change` with the save it was accepted for.
+ *
  * @param {object} db
  * @param {object} deps
- * @param {{reportId: string, recipe: object, actor: {kind: "owner"}}} input
+ * @param {{reportId: string, recipe: object, actor: {kind: "owner"}, expectedRev?: number,
+ *   acceptChangesHash?: string}} input
  * @returns {Promise<{rev: number, hash: string, sourcesHash: string, restamped: boolean,
  *   needsGoLive: boolean, authorSealed: boolean}>}
  */
-export async function ownerSaveRecipe(db, deps, { reportId, recipe, actor } = {}) {
+export async function ownerSaveRecipe(db, deps, {
+  reportId, recipe, actor, expectedRev, acceptChangesHash,
+} = {}) {
   requireOwner(actor);
   const d = resolveDeps(deps);
   const report = await requireReport(db, reportId);
+  // What this save could put live, and whether the owner has seen the head it starts from: both read from
+  // the row and its revision rows, before anything is written, from ONE verification of the live set.
+  const gates = await saveGatesFor(db, d, report, recipe);
+  const verified = gates.restampable;
+  const accepted = await refuseUnseenChange(db, d, report, gates.liveSet, recipe, acceptChangesHash);
   const saved = await saveRecipe(db, {
     reportId: report.id,
     recipe,
     authorKind: "owner",
     registry: d.registry,
+    expectedRev,
     // The revision this save writes is sealed as the owner's own, in the same transaction (see
     // revision-author.js): that seal, not the `author_kind` column, is what makes it owner-chain evidence.
     authorSeal: authorSealForSave(d),
   });
+  // The owner has now seen (and saved over) the change the flag was about: the one-tap Apply it invites is
+  // no longer pending. Best effort, and never before the save itself landed.
+  if (accepted) {
+    try {
+      await updateReportColumns(db, report.id, { pending_free_change: 0 });
+    } catch {
+      // The save landed; a flag left behind only asks the owner to look once more.
+    }
+  }
   const after = await getReport(db, report.id);
   if (!after) throw fail("not_found", "report");
-  const verified = await restampableLiveSet(db, d, after, saved, recipe);
   if (!verified) {
-    const live = after.status === REPORT_LIVE;
-    return savedAnswer(saved, { needsGoLive: live });
+    return savedAnswer(saved, { needsGoLive: needsGoLiveOn(after, verified) });
   }
   await restampLive(db, d, after, saved.rev, verified);
   return savedAnswer(saved, { restamped: true });

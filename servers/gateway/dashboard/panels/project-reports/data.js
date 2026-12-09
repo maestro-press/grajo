@@ -34,6 +34,14 @@
  * Artifacts extension, which may not be installed, and retention may have pruned a version: a row that is
  * gone makes the version "expired" (readable, but no document), and a table that cannot be read at all
  * leaves its state unknown rather than calling a version expired.
+ *
+ * THE BUILDER (owner only) is read here too: the head recipe as stored, the live revision's recipe when the
+ * seal verifies (the pending-change review's "start from the last approved version"), the diff against the
+ * sealed revision with the digest the owner's save gate wants back, and the column names the field inputs
+ * offer. `reports/recipe-diff.js` computes that diff for both this page and the save gate, so the two can
+ * never disagree. A recipe carrying a settings value this page must never render (a key no form describes
+ * whose name says it holds a secret) answers NO builder: the page keeps its read-only recipe list, which
+ * drops exactly those keys.
  */
 import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
 import { getSecretValues } from "../../../../shared/secret-values.js";
@@ -42,7 +50,9 @@ import { cronNext, zoneFor } from "../../../../shared/schedule-core.js";
 import { instanceZone } from "../../../../shared/schedule-store.js";
 import { isLive, listRecipients, DEFAULT_COMMENT_WINDOW_RUNS } from "../../../reports/approvals.js";
 import { buildApprovalsDeps } from "../../../reports/approvals-deps.js";
+import { blockSchema, formBlocks, advancedOnlyBlocks } from "../../../reports/block-schema.js";
 import { buildReportCardView } from "../../../reports/card-view.js";
+import { recipeDiffOf, revisionOf } from "../../../reports/recipe-diff.js";
 import { listRuns } from "../../../reports/run.js";
 import { listSends } from "../../../reports/send-log.js";
 import { listHosts, listStepsForPage } from "../../../reports/steps.js";
@@ -482,6 +492,199 @@ export function recipeBlocks(report) {
   return out;
 }
 
+/* ------------------------------------------------------------------------- the builder */
+
+/** The three groups the builder shows, in run order (`block-schema.js` GROUP_OF_KIND). */
+export const BUILDER_GROUPS = Object.freeze(["data", "shape", "show"]);
+
+/** How many column names the builder suggests (and how long one may be). */
+const DATA_FIELD_MAX = 200;
+const DATA_FIELD_CHARS = 200;
+
+/**
+ * The field schema every form block has, as the client needs it: group, `advancedOnly`, the block-level
+ * `oneOf` when it has one, and the fields in their order. Both languages of a label ride along (the
+ * schema's copy table is language-keyed), and the client picks the page's own. Advanced-only types are
+ * included because a read-only card still shows its settings and its `oneOf`-less fields.
+ */
+function formSchemas() {
+  const out = {};
+  for (const type of [...formBlocks(), ...advancedOnlyBlocks()]) {
+    const schema = blockSchema(type);
+    if (!schema.ok) continue;
+    out[type] = {
+      group: schema.group,
+      advancedOnly: schema.advancedOnly,
+      oneOf: schema.oneOf ? schema.oneOf.map((group) => [...group]) : null,
+      fields: schema.fields.map((field) => ({ ...field })),
+    };
+  }
+  return out;
+}
+
+/** The form block types per group, in the schema's own order: what "Add a block" offers. */
+function builderGroups() {
+  const byGroup = new Map(BUILDER_GROUPS.map((key) => [key, []]));
+  for (const type of formBlocks()) {
+    const schema = blockSchema(type);
+    if (!schema.ok) continue;
+    const list = byGroup.get(schema.group) ?? byGroup.get("data");
+    list.push(type);
+  }
+  return BUILDER_GROUPS.map((key) => ({ key, types: byGroup.get(key) ?? [] }));
+}
+
+/**
+ * The column names the last stored preview of the head revision showed: the header cells of every markdown
+ * table in the document that preview wrote (`artifact_versions.source_json` carries the run's own
+ * `{markdown}` source, so this reads crow.db and never the artifact store's blobs). Suggestions only: a
+ * `data_field` input still accepts a typed name, because a column cannot be known before a run.
+ *
+ * Every read is best effort: an instance without the Artifacts extension's tables, a preview that was
+ * pruned, and a document with no table all answer no suggestion rather than failing the page.
+ */
+async function previewColumnsOf(db, report) {
+  const head = Number(report.recipe_rev);
+  if (!Number.isInteger(head) || head < 1) return [];
+  let markdown = "";
+  try {
+    const { rows } = await db.execute({
+      sql: `SELECT av.source_json AS source_json
+              FROM report_runs r
+              JOIN report_versions rv ON rv.run_id = r.id
+              JOIN artifact_versions av ON av.artifact_id = rv.artifact_id AND av.n = rv.n
+             WHERE r.report_id = ? AND r."trigger" = 'preview' AND r.recipe_rev = ?
+             ORDER BY r.created_at DESC LIMIT 1`,
+      args: [report.id, head],
+    });
+    const source = rows[0] == null ? null : rows[0].source_json;
+    const parsed = typeof source === "string" ? JSON.parse(source) : null;
+    markdown = parsed != null && typeof parsed.markdown === "string" ? parsed.markdown : "";
+  } catch {
+    return [];
+  }
+  const names = [];
+  const lines = markdown.split(/\r?\n/);
+  for (let i = 0; i + 1 < lines.length; i += 1) {
+    const header = tableCellsOf(lines[i]);
+    if (!header.length) continue;
+    if (!/^\s*\|?[\s:-]*-[\s:|-]*$/.test(lines[i + 1])) continue;
+    for (const cell of header) {
+      const name = cell.replace(/\\\|/g, "|").trim();
+      if (!name || name.length > DATA_FIELD_CHARS) continue;
+      // The layered map's own marker fields are never the run's data (`isMapMarkerField`, document.js).
+      if (name.startsWith("_map_")) continue;
+      if (names.includes(name)) continue;
+      names.push(name);
+      if (names.length >= DATA_FIELD_MAX) return names;
+    }
+  }
+  return names;
+}
+
+/** The cells of one markdown table header line (`| a | b |`), or [] when the line is not one. */
+function tableCellsOf(line) {
+  const trimmed = String(line).trim();
+  if (!trimmed.startsWith("|")) return [];
+  const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  if (!inner.includes("|") && inner.trim() === "") return [];
+  return inner.split(/(?<!\\)\|/).map((cell) => cell.trim());
+}
+
+/**
+ * Every column name the recipe itself uses, in recipe order: the fallback suggestion list before the first
+ * preview (a `filter` on `title` says `title` is a column the report has).
+ */
+function recipeFieldNames(recipe) {
+  const out = [];
+  const add = (value) => {
+    if (typeof value !== "string" || !value || value.length > DATA_FIELD_CHARS) return;
+    if (out.includes(value)) return;
+    out.push(value);
+  };
+  for (const block of Array.isArray(recipe?.blocks) ? recipe.blocks : []) {
+    const settings = block != null && typeof block.settings === "object" && !Array.isArray(block.settings)
+      ? block.settings
+      : {};
+    const schema = blockSchema(block?.type);
+    if (!schema.ok) continue;
+    for (const field of schema.fields) {
+      if (field.kind === "data_field") add(settings[field.name]);
+      if (field.kind === "list" && field.items?.kind === "data_field") {
+        for (const entry of Array.isArray(settings[field.name]) ? settings[field.name] : []) add(entry);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Does the recipe carry a settings value the page must never render? A key NO form describes whose own name
+ * says it holds a secret (data.js's SECRET_KEY_RE, the rule the read-only recipe list already applies) is
+ * exactly that: the builder would have to print it to edit it, and the Advanced JSON would carry it
+ * verbatim, so such a report keeps the read-only recipe list instead of the builder. A key the schema DOES
+ * describe is the recipe's own model and is shown (`keyField` names a field to compare, not a secret).
+ */
+function carriesSecretSetting(recipe) {
+  for (const block of Array.isArray(recipe?.blocks) ? recipe.blocks : []) {
+    if (block == null || typeof block !== "object") continue;
+    const settings = block.settings != null && typeof block.settings === "object" && !Array.isArray(block.settings)
+      ? block.settings
+      : {};
+    const schema = blockSchema(block.type);
+    const known = new Set(schema.ok ? schema.fields.map((field) => field.name) : []);
+    for (const key of Object.keys(settings)) {
+      if (!known.has(key) && SECRET_KEY_RE.test(key)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The builder's whole read, owner only. It is a view of the SAME head recipe the save writes and the SAME
+ * diff the owner's save gate decides on (`recipe-diff.js`):
+ *   - `recipe`: the head recipe exactly as stored (the page's model, and the Advanced JSON);
+ *   - `sealedRecipe`: the live revision's recipe when the seal still verifies, which is what the pending
+ *     view's "start from the last approved version" choice edits down to;
+ *   - `pending`: the diff between the head and the sealed revision when the report is live and they differ
+ *     (or a change is flagged), with the digest the save gate wants back as `acceptChangesHash`. It is
+ *     computed WITHOUT the `pending_free_change` flag, because a bot can write a revision straight into
+ *     the database without setting any column;
+ *   - `fields`: the column-name suggestions, from the last stored preview and then the recipe itself.
+ *
+ * NULL when the recipe carries a setting the page must never render (`carriesSecretSetting`): the page
+ * then keeps its read-only recipe list, which already drops those keys.
+ */
+async function builderOf(db, deps, report, { live }) {
+  const rev = Number(report.recipe_rev) || 0;
+  const head = rev > 0 ? await revisionOf(db, report.id, rev) : null;
+  const recipe = head == null ? { blocks: [] } : head.recipe;
+  if (carriesSecretSetting(recipe)) return null;
+  let pending = null;
+  let sealedRecipe = null;
+  if (live) {
+    const diff = await recipeDiffOf(db, report, deps.registry);
+    const flagged = Number(report.pending_free_change) === 1;
+    if (diff.unreadable || diff.changes.length > 0 || flagged) pending = diff;
+    const liveRevision = await revisionOf(db, report.id, report.live_rev);
+    sealedRecipe = liveRevision == null ? null : liveRevision.recipe;
+  }
+  const columns = await previewColumnsOf(db, report);
+  const fields = [...columns];
+  for (const name of recipeFieldNames(recipe)) {
+    if (!fields.includes(name)) fields.push(name);
+  }
+  return {
+    rev,
+    recipe,
+    sealedRecipe,
+    pending,
+    fields,
+    schemas: formSchemas(),
+    groups: builderGroups(),
+  };
+}
+
 /* ------------------------------------------------------------------------- the list */
 
 /**
@@ -655,6 +858,9 @@ export async function loadReportPage(db, { project, reportId, viewer = "member",
     previewFailure,
     // `null` when nothing waits: the page then draws no pending section and no extra go-live.
     pending,
+    // The builder's model, the diff the owner's save gate decides on, and the column suggestions. An
+    // OWNER read only, like everything else on this view that names a recipe.
+    builder: await builderOf(db, deps, report, { live }),
   };
   return { project, owner, report: view };
 }

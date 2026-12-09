@@ -34,6 +34,7 @@ const {
   settingsHashOf, verifySourceApproval, waitingForOkText,
 } = await import("../servers/gateway/reports/source-approvals.js");
 const { blockRegistry } = await import("../servers/gateway/reports/blocks/index.js");
+const { recipeDiffOf } = await import("../servers/gateway/reports/recipe-diff.js");
 const { makeStateAccess } = await import("../servers/gateway/reports/blocks/run-recipe.js");
 const { sourcesHash } = await import("../servers/gateway/reports/recipe-hash.js");
 const { approveHost, approveStep, proposeHost, proposeStep } = await import("../servers/gateway/reports/steps.js");
@@ -109,6 +110,14 @@ function approvalDeps(report, over = {}) {
       : null),
     ...over,
   };
+}
+
+/**
+ * The digest of the diff waiting at the report's head, from the SAME module (and the same registry) the
+ * owner save's gate asks: a save over a head the owner has not seen carries this back as `acceptChangesHash`.
+ */
+async function changesHashOf(db, reportId) {
+  return (await recipeDiffOf(db, await getReport(db, reportId), blockRegistry)).changesHash;
 }
 
 /** The run engine's deps: the approvals seam, a delivery stub and whatever a block needs. */
@@ -617,8 +626,12 @@ test("an owner's preview of a bot-authored head reads only approved content, who
   assert.deepEqual(folders, [], "no mailbox was read for content the owner never put there");
 
   // The owner saves the same head themselves: the id carried these settings in the bot's revision, so
-  // this save starts no owner run of its own, and the block waits.
-  await ownerSaveRecipe(db, deps, { reportId: report.id, recipe: { blocks: [head] }, actor: OWNER });
+  // this save starts no owner run of its own, and the block waits. The head is the bot's, so the save
+  // carries the digest of the diff the owner reviewed (`acceptChangesHash`).
+  await ownerSaveRecipe(db, deps, {
+    reportId: report.id, recipe: { blocks: [head] }, actor: OWNER,
+    acceptChangesHash: await changesHashOf(db, report.id),
+  });
   const secondRun = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });
   const secondFolders = [];
   const second = await runWithExpected(db, runDeps(deps, { mail: mailStub(secondFolders) }), secondRun);
@@ -664,8 +677,10 @@ test("a label a bot introduced stays gated after the owner saves the whole recip
   const botLabel = { id: "mail", type: "mail_alerts", settings: { accountId, label: "Bot label", sinceDays: 7 } };
   await botSaveRecipe(db, deps, { reportId: report.id, recipe: { blocks: [botLabel] } });
   // Rev N+1 is the owner's, saved as a whole recipe with the same block: it is still the bot's content.
+  // The bot wrote the head, so this save carries the diff digest the owner reviewed.
   const saved = await ownerSaveRecipe(db, deps, {
     reportId: report.id, recipe: { blocks: [botLabel] }, actor: OWNER,
+    acceptChangesHash: await changesHashOf(db, report.id),
   });
   assert.equal(saved.restamped, false, "a mail label is a live-set change, not a free one");
   const runId = await queueRun(db, report.id, { trigger: "preview", requestedBy: "owner" });

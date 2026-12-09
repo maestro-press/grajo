@@ -51,13 +51,23 @@
  * takes those row ids, never an address from here. No answer on this router ever carries a
  * `report_recipients` seal or nonce: the recipient view is the approvals module's own, which drops
  * both.
+ *
+ * WHAT A SAVE MEANS, BEFORE IT HAPPENS: `POST /:id/recipe/check` runs the validator and the approvals
+ * module's own `needsGoLive` rule and answers `{valid, errors, needsGoLive}` — READ-ONLY, no revision, no
+ * audit row, no seal, no state write. `PUT /:id/recipe` then answers with the same rule, so the sentence
+ * the page shows before the tap and the save's own answer come from one implementation. The save takes an
+ * optional `expectedRev` (a head that moved is 409 `conflict` with the head it found) and an optional
+ * `acceptChangesHash` (the diff digest the Apply card showed). On a LIVE report every save — re-stamping
+ * or needing a go-live — is 409 `pending_change_first` while a change waits at the head, unless that
+ * digest comes back with it or the recipe IS the sealed one (an explicit revert).
  */
 import { Router, json as jsonParserOf, raw as rawParserOf } from "express";
 import { auditLog, createDbClient } from "../../db.js";
 import { isLocalPasswordSessionOn } from "../dashboard/local-session.js";
 import {
   applyPendingFreeChange, approveGoLive, approveRecipient, isLive, listRecipients, ownerSaveRecipe,
-  pauseReport, proposeRecipient, refuseRecipient, resumeReport, revokeRecipient, updateSettings,
+  pauseReport, proposeRecipient, recipeNeedsGoLive, refuseRecipient, resumeReport, revokeRecipient,
+  updateSettings,
 } from "../reports/approvals.js";
 import { buildApprovalsDeps } from "../reports/approvals-deps.js";
 import { validateRecipe } from "../reports/blocks/index.js";
@@ -81,7 +91,7 @@ import {
   proposeHost, proposeStep, refuseStep, revokeCredential, revokeHost, revokeStep, saveAsset,
   stepDetail, stepDiff,
 } from "../reports/steps.js";
-import { createReport, getReport, listReports, recordAudit } from "../reports/store.js";
+import { createReport, getReport, listReports, MAX_RECIPE_BLOCKS, recordAudit } from "../reports/store.js";
 
 /** The mount point. */
 export const REPORTS_API_PREFIX = "/dashboard/api/reports";
@@ -140,6 +150,10 @@ export const FIXED_TEXT = Object.freeze({
   preview_stale: "The recipe changed since that preview. Preview it again.",
   preview_failed: "That preview did not finish, so this report cannot go live yet.",
   go_live_needed: "Preview and go live again.",
+  // The owner's own save, on a live report, while a change they have not reviewed is waiting at the head
+  // of the recipe. The sentence is the page's own copy key (`reports.builder.pendingChangeFirst`): the
+  // Reports page words this refusal itself, and its wording is the owner-facing copy still to be written.
+  pending_change_first: "reports.builder.pendingChangeFirst",
   conflict: "That report changed while this request was in flight. Try again.",
   recipient_changed: "That report changed while this request was in flight. Try again.",
   step_changed: "That step changed while this request was in flight. Try again.",
@@ -186,6 +200,7 @@ const STATUS_BY_CODE = Object.freeze({
   preview_stale: 409,
   preview_failed: 409,
   go_live_needed: 409,
+  pending_change_first: 409,
   conflict: 409,
   recipient_changed: 409,
   step_changed: 409,
@@ -230,6 +245,15 @@ function recipeProblems(recipe, err) {
     found = validateRecipe(recipe);
   } catch {
     found = [];
+  }
+  // The one check `validateRecipe` does not make (the store's own cap), so the read-only check and the save
+  // agree on a recipe that is valid but too long.
+  try {
+    if (Array.isArray(recipe?.blocks) && recipe.blocks.length > MAX_RECIPE_BLOCKS) {
+      found = [...found, "too_many_blocks"];
+    }
+  } catch {
+    // A value that cannot even be read as a list is the validator's problem, not this one.
   }
   if (!found.length && err && typeof err.detail === "string") found = [err.detail];
   return found
@@ -489,9 +513,9 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
   }));
 
   // GET /:id/card — the whole card for one report, from one read: the report, its sender account, its
-  // schedule and any proposed one, its newest preview, a bot's pending free change with both sides'
-  // settings, the draft sources waiting for an OK, its people, and its proposed steps, hosts and
-  // credential bindings. No seal, no nonce, no token, no secret.
+  // schedule and any proposed one, its newest preview, the diff between its head and the revision its seal
+  // names (both sides' settings), the draft sources waiting for an OK, its people, and its proposed steps,
+  // hosts and credential bindings. No seal, no nonce, no token, no secret.
   router.get(`${REPORTS_API_PREFIX}/:id/card`, route("GET /:id/card", async (db, req, res) => {
     const id = idOf(req, res);
     if (!id) return;
@@ -505,11 +529,24 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
   // PUT /:id/recipe — the owner's save. A live report is re-stamped only when nothing it approved
   // moved (the same sources hash and the same model-call status); otherwise it stays on its sealed
   // revision and the answer says a go-live is needed.
+  //
+  // `expectedRev` (optional) is the head revision the recipe was built from: a head that has moved is 409
+  // `conflict` with the head it found now, and nothing is written. `acceptChangesHash` (optional) is the
+  // diff digest the owner was shown; EVERY owner save on a live report needs it (or the recipe must be the
+  // sealed revision's own, an explicit revert) while a change waits at the head (`pending_change_first`
+  // otherwise) — re-stamping or needing a go-live alike.
   router.put(`${REPORTS_API_PREFIX}/:id/recipe`, route("PUT /:id/recipe", async (db, req, res) => {
     const id = idOf(req, res);
     if (!id) return;
     const body = req.body == null ? {} : req.body;
     if (typeof body !== "object" || Array.isArray(body) || body.recipe == null) {
+      return sendError(res, 400, "bad_input");
+    }
+    if (body.expectedRev !== undefined && !Number.isSafeInteger(body.expectedRev)) {
+      return sendError(res, 400, "bad_input");
+    }
+    if (body.acceptChangesHash !== undefined
+      && (typeof body.acceptChangesHash !== "string" || !CHANGES_HASH_RE.test(body.acceptChangesHash))) {
       return sendError(res, 400, "bad_input");
     }
     let saved;
@@ -518,8 +555,20 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
         reportId: id,
         recipe: body.recipe,
         actor: { kind: "owner" },
+        expectedRev: body.expectedRev,
+        acceptChangesHash: body.acceptChangesHash,
       });
     } catch (err) {
+      if (err && err.code === "conflict") {
+        // The head it found now, so the page can say what it is looking at and reload.
+        logCode("PUT /:id/recipe", err);
+        const head = await getReport(db, id);
+        return res.status(409).json({
+          error: "conflict",
+          message: messageFor("conflict"),
+          rev: head ? (Number(head.recipe_rev) || 0) : 0,
+        });
+      }
       if (!err || err.code !== "bad_recipe") throw err;
       // The refused recipe's problems, as the validator's own paths ("blocks[2].type_unknown"): field
       // names and block positions, never a value from the recipe. The Reports page words them.
@@ -528,6 +577,34 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
       return res.status(400).json({ error: "bad_recipe", message: messageFor("bad_recipe"), errors });
     }
     res.json(saved);
+  }));
+
+  // POST /:id/recipe/check — what a save WOULD mean, without saving anything: the validator's own
+  // problems and the server's own answer to "does this need a fresh preview and the owner's go-live?".
+  // Read-only: no revision row, no audit row, no seal, no state write. The same `recipeNeedsGoLive` the
+  // save itself answers with, so the page's sentence before the tap and the save's answer after it can
+  // never disagree (no client-side hash is involved).
+  router.post(`${REPORTS_API_PREFIX}/:id/recipe/check`, route("POST /:id/recipe/check", async (db, req, res) => {
+    const id = idOf(req, res);
+    if (!id) return;
+    const body = req.body == null ? {} : req.body;
+    if (typeof body !== "object" || Array.isArray(body) || body.recipe == null) {
+      return sendError(res, 400, "bad_input");
+    }
+    const row = await getReport(db, id);
+    if (!row) return sendError(res, 404, "not_found");
+    const errors = recipeProblems(body.recipe, null);
+    const valid = errors.length === 0;
+    let needsGoLive = false;
+    if (valid) {
+      try {
+        needsGoLive = await recipeNeedsGoLive(db, approvalsDeps, row, body.recipe);
+      } catch (err) {
+        if (!err || err.code !== "bad_recipe") throw err;
+        return res.json({ valid: false, errors: recipeProblems(body.recipe, err), needsGoLive: true });
+      }
+    }
+    res.json({ valid, errors, needsGoLive });
   }));
 
   // POST /:id/apply — the ONE tap that applies a bot's free change to a live report, and nothing else

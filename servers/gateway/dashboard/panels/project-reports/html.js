@@ -23,6 +23,7 @@
  */
 import { escapeHtml } from "../../shared/components.js";
 import { fill, t } from "../../shared/i18n.js";
+import { BUILDER_COPY, builderCopy } from "./builder-copy.js";
 import { validTimeZone } from "../../../../shared/relative-dates.js";
 import {
   DAY_OF_MONTH_MAX, SCHEDULE_DAYS, SCHEDULE_EVERY, cronToSchedule, scheduleToCron,
@@ -193,6 +194,23 @@ function newReportForm(project, lang) {
 }
 
 /**
+ * "Build it step by step": a name and one button. It creates an empty draft through the SAME create route
+ * and opens its report page, where the builder is. No recipe is required, so a person who does not write
+ * JSON has a way in; the pasted-recipe form above it is unchanged for the people who prefer it.
+ */
+function newReportBuilderForm(lang) {
+  return `<details class="rp-new rp-build-new" data-rp-build-box>
+      <summary class="rp-btn">${escapeHtml(builderCopy("reports.builder.build", lang))}</summary>
+      <form class="rp-form rp-new-form" method="post" data-rp-build>
+        <label class="rp-field"><span>${escapeHtml(t("projectReports.new.name", lang))}</span>
+          <input class="rp-input" type="text" data-rp-build-name maxlength="200" autocomplete="off" required></label>
+        <p class="rp-status" role="status" aria-live="polite" data-rp-build-status></p>
+        <button type="submit" class="rp-btn">${escapeHtml(builderCopy("reports.builder.build", lang))}</button>
+      </form>
+    </details>`;
+}
+
+/**
  * The list page's body.
  *
  * @param {{project: object, owner: boolean, reports: object[]}} view loadReportsList's answer
@@ -209,6 +227,7 @@ export function projectReportsListHtml(view, lang = "en") {
     <p class="rp-back"><a class="rp-project" href="${escapeHtml(projectHref(project))}">${escapeHtml(fill(t("projectReports.back", lang), { project: project.name }))}</a></p>
     <p class="rp-title" aria-hidden="true">${escapeHtml(t("projectReports.pageTitle", lang))}</p>
     ${owner ? newReportForm(project, lang) : ""}
+    ${owner ? newReportBuilderForm(lang) : ""}
     ${list}
     ${owner ? '<p class="rp-status" role="status" aria-live="polite" data-rp-status></p>' : ""}
   </div>`;
@@ -735,6 +754,310 @@ function recipeSection(report, owner, lang) {
     </section>`;
 }
 
+/* ------------------------------------------------------------------- the builder (P2) */
+
+/** How long one settings value may appear in a card summary. */
+const BUILDER_VALUE_MAX = 120;
+
+/**
+ * Control, formatting, separator and invisible characters, made visible — the ONE display rule for a
+ * value a bot wrote (`servers/shared/sync-outbox-review.js` states it; it is reproduced here, as the
+ * operator modules it lives in drag host-only key code into a page's import graph). A plain space is a
+ * space; everything else outside printable text becomes `\uXXXX`.
+ */
+const UNSAFE_CHARS = new RegExp(
+  "(?![ ])[\\p{Cc}\\p{Cf}\\p{Zl}\\p{Zp}\\p{Zs}\\u00ad\\u034f\\u180e]",
+  "gu",
+);
+
+function visibleChar(ch) {
+  const cp = ch.codePointAt(0);
+  return cp <= 0xffff ? `\\u${cp.toString(16).padStart(4, "0")}` : `\\u{${cp.toString(16)}}`;
+}
+
+/** One stored value as a person reads it: invisible characters made visible, nothing else touched. */
+export function visibleText(value) {
+  return String(value == null ? "" : value).replace(UNSAFE_CHARS, visibleChar);
+}
+
+/** A settings value as short text: a plain value as it is, anything else as its JSON, cut at the cap. */
+function builderValue(value) {
+  let out;
+  try {
+    out = typeof value === "string" ? value : JSON.stringify(value);
+  } catch {
+    out = "";
+  }
+  const flat = visibleText(out).replace(/\s+/g, " ").trim();
+  return flat.length > BUILDER_VALUE_MAX ? `${flat.slice(0, BUILDER_VALUE_MAX)}…` : flat;
+}
+
+/** The label for one block type: its own key when the registry knows it, else the unknown-type word. */
+function builderTypeLabel(type, known, lang) {
+  const key = `reports.builder.type.${type}`;
+  if (!known || !Object.hasOwn(BUILDER_COPY, key)) return builderCopy("reports.builder.type.unknown", lang);
+  return builderCopy(key, lang);
+}
+
+/** The settings of one block as `key: value` lines, for a card's summary and for a diff side. */
+function builderSettingLines(settings) {
+  if (settings == null || typeof settings !== "object" || Array.isArray(settings)) return [];
+  return Object.keys(settings).map((key) => ({ key, value: builderValue(settings[key]) }));
+}
+
+/**
+ * One `key: value` line. THE DISPLAY RULE APPLIES TO THE KEY TOO: a key is a recipe value a bot wrote, so a
+ * bidi override or a control character in it is made visible (`visibleText`) exactly as a value's is.
+ */
+function builderSettingLine(pair) {
+  return `<li><span class="rp-setting-key">${escapeHtml(visibleText(pair.key))}</span>: ${escapeHtml(pair.value)}</li>`;
+}
+
+function builderSettingsList(settings) {
+  const lines = builderSettingLines(settings);
+  if (!lines.length) return "";
+  return `<ul class="rp-settings">${lines.map(builderSettingLine).join("")}</ul>`;
+}
+
+/**
+ * One choice menu, its own choice selected. A stored value outside the choices is not selectable: the
+ * menu shows the first choice, and the field's own error is what tells the owner (the server decides).
+ */
+function builderChoiceInput(name, field, value, lang) {
+  const chosen = field.choices.some((choice) => choice.value === value) ? value : field.choices[0].value;
+  const options = field.choices
+    .map((choice) => `<option value="${escapeHtml(choice.value)}"${choice.value === chosen ? " selected" : ""}>${escapeHtml(choice.label[lang] || choice.label.en || choice.value)}</option>`)
+    .join("");
+  return `<select class="rp-input" data-rp-b-field="${escapeHtml(name)}" data-rp-b-kind="choice">${options}</select>`;
+}
+
+/** One entry input of a list field, by what its entries are. */
+function builderEntryInput(name, items, value, datalistId) {
+  const attrs = `class="rp-input" data-rp-b-entry-input data-rp-b-field="${escapeHtml(name)}"`;
+  const shown = typeof value === "string" ? value : (value == null ? "" : String(value));
+  if (items.kind === "data_field" && datalistId) {
+    return `<input ${attrs} type="text" list="${escapeHtml(datalistId)}" value="${escapeHtml(shown)}" autocomplete="off" spellcheck="false">`;
+  }
+  return `<input ${attrs} type="text" value="${escapeHtml(shown)}" autocomplete="off" spellcheck="false">`;
+}
+
+/**
+ * One field's input, by its kind: a text box, a URL box (typed text, never a link), a whole or any
+ * number, a choice menu, a field-from-the-data box with the preview's column names offered as suggestions
+ * (a typed name is always accepted), or a list of entry rows.
+ *
+ * NOTHING HERE IS A LINK OR A HANDLER: every recipe value rides an escaped attribute, and every control is
+ * wired by `client.js` through a data attribute (the dashboard CSP allows no inline script).
+ */
+function builderFieldInput(field, value, lang, datalistId) {
+  const name = escapeHtml(field.name);
+  const label = escapeHtml(field.label[lang] || field.label.en || field.name);
+  const help = escapeHtml(field.help[lang] || field.help.en || "");
+  const required = field.required ? ' data-rp-b-required="1"' : "";
+  let input;
+  if (field.kind === "choice") {
+    input = builderChoiceInput(field.name, field, value, lang);
+  } else if (field.kind === "number") {
+    const min = field.min !== undefined ? ` min="${escapeHtml(String(field.min))}"` : "";
+    const max = field.max !== undefined ? ` max="${escapeHtml(String(field.max))}"` : "";
+    const step = field.integer ? ' step="1"' : "";
+    const shown = typeof value === "number" && Number.isFinite(value) ? String(value) : "";
+    input = `<input class="rp-input" type="number" inputmode="numeric" data-rp-b-field="${name}" data-rp-b-kind="number"${min}${max}${step}${required} value="${escapeHtml(shown)}">`;
+  } else if (field.kind === "list") {
+    const entries = Array.isArray(value) ? value : [];
+    const rows = entries.map((entry) => `<li class="rp-b-entry" data-rp-b-entry>${builderEntryInput(field.name, field.items, entry, datalistId)}<button type="button" class="rp-btn rp-btn--small" data-rp-b-action="entry-remove" data-rp-b-field="${name}">${escapeHtml(builderCopy("reports.builder.entryRemove", lang))}</button></li>`).join("");
+    input = `<ul class="rp-list rp-b-entries" data-rp-b-list="${name}" data-rp-b-items="${escapeHtml(field.items.kind)}">${rows}</ul>`
+      + `<button type="button" class="rp-btn rp-btn--small" data-rp-b-action="entry-add" data-rp-b-field="${name}">${escapeHtml(builderCopy("reports.builder.entryAdd", lang))}</button>`;
+  } else {
+    const list = field.kind === "data_field" && datalistId ? ` list="${escapeHtml(datalistId)}"` : "";
+    const type = field.kind === "url" ? "url" : "text";
+    const shown = typeof value === "string" ? value : (value == null ? "" : String(value));
+    input = `<input class="rp-input" type="${type}" data-rp-b-field="${name}" data-rp-b-kind="${escapeHtml(field.kind)}"${list}${required} value="${escapeHtml(shown)}" autocomplete="off" spellcheck="false">`;
+  }
+  return `<label class="rp-field"><span>${label}</span>${input}${help ? `<span class="rp-meta">${help}</span>` : ""}</label>`;
+}
+
+/** The datalist of column names a card's `data_field` inputs share, or "". */
+function builderDatalist(index, fields) {
+  const names = Array.isArray(fields) ? fields : [];
+  if (!names.length) return "";
+  const options = names.map((name) => `<option value="${escapeHtml(String(name))}"></option>`).join("");
+  return `<datalist id="rp-b-fields-${escapeHtml(String(index))}">${options}</datalist>`;
+}
+
+/** One card's controls: edit/done, up, down, remove. A move past an end is not rendered. */
+function builderCardControls(index, editable, first, last, lang) {
+  const buttons = [];
+  const attrsOf = (action) => `data-rp-b-action="${action}" data-rp-b-card="${escapeHtml(String(index))}"`;
+  if (editable) {
+    buttons.push(`<button type="button" class="rp-btn rp-btn--small" ${attrsOf("edit")}>${escapeHtml(builderCopy("reports.builder.edit", lang))}</button>`);
+  }
+  if (!first) buttons.push(`<button type="button" class="rp-btn rp-btn--small" ${attrsOf("up")}>${escapeHtml(builderCopy("reports.builder.up", lang))}</button>`);
+  if (!last) buttons.push(`<button type="button" class="rp-btn rp-btn--small" ${attrsOf("down")}>${escapeHtml(builderCopy("reports.builder.down", lang))}</button>`);
+  buttons.push(`<button type="button" class="rp-btn rp-btn--small rp-btn--danger" ${attrsOf("remove")}>${escapeHtml(builderCopy("reports.builder.remove", lang))}</button>`);
+  return buttons.join("");
+}
+
+/**
+ * One block as a card: its type and id, its settings as short text, its controls, and — for a block a form
+ * can edit — its fields, closed until Edit is pressed.
+ *
+ * A block a form may NOT edit (an Advanced-only type, or one whose settings carry a key the schema does not
+ * describe) is a read-only card: its settings are printed whole and the only offer is `Edit in Advanced`,
+ * which opens the JSON under Advanced. A save never rebuilds such a block from inputs, so its settings ride
+ * through untouched.
+ */
+function builderCard(block, index, schema, builder, lang, first, last) {
+  const type = block != null && typeof block.type === "string" ? block.type : "";
+  const id = block != null && typeof block.id === "string" ? block.id : "";
+  const settings = block != null && typeof block.settings === "object" && !Array.isArray(block.settings)
+    ? block.settings
+    : {};
+  const editable = schema != null && schema.advancedOnly === false;
+  const datalistId = builder.fields && builder.fields.length ? `rp-b-fields-${index}` : "";
+  // A form block with no inputs (`ai_commentary`) says what it DOES, when the table carries a line for that
+  // type (`reports.builder.cardText.<type>`); every other input-less card says it has nothing to set.
+  const cardTextKey = `reports.builder.cardText.${type}`;
+  const cardText = Object.hasOwn(BUILDER_COPY, cardTextKey) ? builderCopy(cardTextKey, lang) : "";
+  const fields = editable && Array.isArray(schema.fields) && schema.fields.length
+    ? `<div class="rp-b-fields" data-rp-b-fields hidden>${schema.fields.map((field) => builderFieldInput(field, settings[field.name], lang, datalistId)).join("")}${schema.oneOf ? `<p class="rp-meta">${escapeHtml(builderCopy("reports.builder.oneOf", lang))}</p>` : ""}</div>`
+    : `<p class="rp-meta">${escapeHtml(cardText || builderCopy("reports.builder.noFormFields", lang))}</p>`;
+  const readOnly = editable
+    ? ""
+    : `<button type="button" class="rp-btn rp-btn--small" data-rp-b-action="advanced" data-rp-b-card="${escapeHtml(String(index))}">${escapeHtml(builderCopy("reports.builder.readOnly", lang))}</button>`;
+  const summary = builderSettingsList(settings) || `<p class="rp-meta">${escapeHtml(builderCopy("reports.builder.noSettings", lang))}</p>`;
+  return `<li class="rp-block rp-b-card" data-rp-b-card="${escapeHtml(String(index))}" data-rp-b-type="${escapeHtml(type)}" data-rp-b-id="${escapeHtml(id)}"${editable ? "" : ' data-rp-b-readonly="1"'}>
+      <div class="rp-b-head">
+        <span class="rp-block-type">${escapeHtml(builderTypeLabel(type, schema != null, lang))}</span>
+        <span class="rp-block-id">${escapeHtml(visibleText(id || "?"))}</span>
+      </div>
+      ${summary}
+      <div class="rp-actions">${builderCardControls(index, editable, first, last, lang)}${readOnly}</div>
+      ${fields}
+      ${datalistId ? builderDatalist(index, builder.fields) : ""}
+      <p class="rp-status rp-status--error" data-rp-b-error></p>
+    </li>`;
+}
+
+/** The "Add a block" control of one group: one button per form block type that group holds. */
+function builderAddBox(group, lang) {
+  const types = Array.isArray(group.types) ? group.types : [];
+  if (!types.length) return "";
+  const buttons = types.map((type) => `<button type="button" class="rp-btn rp-btn--small" data-rp-b-action="add" data-rp-b-add="${escapeHtml(type)}">${escapeHtml(builderTypeLabel(type, true, lang))}</button>`).join("");
+  return `<details class="rp-b-add"><summary class="rp-btn">${escapeHtml(builderCopy("reports.builder.add", lang))}</summary><div class="rp-actions">${buttons}</div></details>`;
+}
+
+/** One side of one diff entry: its `key: value` lines, each value at the page's display cap. */
+function builderDiffSide(label, settings, lang) {
+  const lines = builderSettingLines(settings);
+  const body = lines.length
+    ? `<ul class="rp-settings">${lines.map(builderSettingLine).join("")}</ul>`
+    : `<p class="rp-meta">${escapeHtml(builderCopy("reports.builder.noSettings", lang))}</p>`;
+  return `<div class="rp-b-side"><span class="rp-setting-label">${escapeHtml(label)}</span>${body}</div>`;
+}
+
+/**
+ * The pending-change review: the SAME diff the Apply card in a Perch chat draws (`/card`'s `changes`, built
+ * by `reports/recipe-diff.js`), with the two choices that exist for it — accept it (the one-tap Apply, bound
+ * to the digest the diff was shown with) or start again from the last approved version. Rendered open when
+ * the server already knows there is a change waiting, so the owner sees it before anything is saved.
+ *
+ * A diff the page cannot carry whole (unreadable or truncated) offers NO accept: a digest of a list nobody
+ * saw is not a decision. "Start from the last approved version" STAYS offered in exactly that case — it is
+ * the owner's way out of a diff no page can show, and the save that follows it is an explicit revert (the
+ * sealed revision's own recipe), which the save gate accepts with no digest at all. It is offered only
+ * when the builder carries that sealed recipe (`sealed`).
+ */
+function builderPending(pending, sealed, lang) {
+  const changes = pending != null && Array.isArray(pending.changes) ? pending.changes : [];
+  const unreadable = pending != null && pending.unreadable === true;
+  const truncated = pending != null && pending.truncated === true;
+  const noDecision = unreadable || truncated;
+  const rows = changes.map((change) => {
+    const type = change != null ? String(change.type || "") : "";
+    const label = type === "recipe"
+      ? builderCopy("reports.builder.change.recipe", lang)
+      : type === "order"
+        ? builderCopy("reports.builder.change.order", lang)
+        : visibleText(`${change != null && change.blockId != null ? String(change.blockId) : ""} ${type}`.trim());
+    const word = builderCopy(`reports.builder.change.${change != null ? String(change.change) : "changed"}`, lang);
+    const before = builderDiffSide(builderCopy("reports.builder.before", lang), change != null ? change.before : null, lang);
+    const after = builderDiffSide(builderCopy("reports.builder.after", lang), change != null ? change.after : null, lang);
+    return `<li class="rp-block rp-b-change" data-rp-b-change data-rp-b-change-kind="${escapeHtml(change != null ? String(change.kind || "") : "")}">
+        <span class="rp-b-change-label">${escapeHtml(label)}</span>
+        <span class="rp-b-change-word" data-rp-b-change-word>${escapeHtml(word)}</span>
+        ${before}
+        ${after}
+      </li>`;
+  }).join("");
+  const notice = unreadable
+    ? `<p class="rp-meta">${escapeHtml(builderCopy("reports.builder.pending.unreadable", lang))}</p>`
+    : truncated
+      ? `<p class="rp-meta">${escapeHtml(builderCopy("reports.builder.pending.truncated", lang))}</p>`
+      : "";
+  const accept = noDecision
+    ? ""
+    : `<button type="button" class="rp-btn" data-rp-b-pending-action="accept">${escapeHtml(builderCopy("reports.builder.pending.accept", lang))}</button>`;
+  const startSealed = sealed
+    ? `<button type="button" class="rp-btn" data-rp-b-pending-action="start-sealed">${escapeHtml(builderCopy("reports.builder.pending.startSealed", lang))}</button>`
+    : "";
+  return `<section class="rp-section rp-b-pending" data-rp-b-pending${pending ? "" : " hidden"}>
+      <p class="rp-line" role="status">${escapeHtml(builderCopy("reports.builder.pending.title", lang))}</p>
+      ${notice}
+      <ul class="rp-list" data-rp-b-changes>${rows}</ul>
+      ${accept || startSealed ? `<div class="rp-actions" data-rp-b-pending-actions>${accept}${startSealed}</div>` : ""}
+    </section>`;
+}
+
+/**
+ * The builder: one column of block cards in the three groups (run order kept), "Add a block" per group, the
+ * Save control, the pending-change review, and the recipe JSON under Advanced.
+ *
+ * A reader gets none of it (`owner` is the gate), and a view that carries no builder (a page built by hand,
+ * or any reader's reduced read) draws none of it either, which keeps those pages exactly as they were.
+ */
+function builderSection(report, owner, lang) {
+  if (!owner) return "";
+  const builder = report.builder;
+  if (builder == null || typeof builder !== "object") return "";
+  const schemas = builder.schemas != null && typeof builder.schemas === "object" ? builder.schemas : {};
+  const groups = Array.isArray(builder.groups) ? builder.groups : [];
+  const blocks = builder.recipe != null && Array.isArray(builder.recipe.blocks) ? builder.recipe.blocks : [];
+  const lastIndex = blocks.length - 1;
+  const sections = groups.map((group) => {
+    const cards = [];
+    blocks.forEach((block, index) => {
+      const type = block != null && typeof block.type === "string" ? block.type : "";
+      const schema = Object.hasOwn(schemas, type) ? schemas[type] : null;
+      const groupKey = schema != null ? schema.group : "data";
+      if (groupKey !== group.key) return;
+      cards.push(builderCard(block, index, schema, builder, lang, index === 0, index === lastIndex));
+    });
+    return `<div class="rp-section rp-b-group" data-rp-b-group="${escapeHtml(String(group.key))}">
+        <h4 class="rp-label">${escapeHtml(builderCopy(`reports.builder.group.${group.key}`, lang))}</h4>
+        <ul class="rp-list rp-b-cards" data-rp-b-cards="${escapeHtml(String(group.key))}">${cards.join("")}</ul>
+        ${builderAddBox(group, lang)}
+      </div>`;
+  }).join("");
+  const empty = blocks.length ? "" : `<p class="rp-meta" data-rp-b-empty>${escapeHtml(builderCopy("reports.builder.empty", lang))}</p>`;
+  const json = JSON.stringify(builder.recipe == null ? { blocks: [] } : builder.recipe, null, 2);
+  const rev = Number(builder.rev) || 0;
+  return `<section class="rp-section rp-builder" id="recipe" data-rp-builder data-rp-b-builder-rev="${escapeHtml(String(rev))}">
+      <h3 class="rp-label">${escapeHtml(t("projectReports.section.recipe", lang))}</h3>
+      ${empty}
+      ${sections}
+      <ul class="rp-errors" data-rp-b-errors></ul>
+      <div class="rp-actions"><button type="button" class="rp-btn" data-rp-b-action="save">${escapeHtml(builderCopy("reports.builder.save", lang))}</button></div>
+      <p class="rp-status" role="status" aria-live="polite" data-rp-b-status></p>
+      ${builderPending(builder.pending, builder.sealedRecipe != null && typeof builder.sealedRecipe === "object", lang)}
+      <details class="rp-advanced rp-b-advanced"><summary class="rp-btn">${escapeHtml(builderCopy("reports.builder.advanced", lang))}</summary>
+        <p class="rp-meta">${escapeHtml(builderCopy("reports.builder.advancedHint", lang))}</p>
+        <label class="rp-field"><span class="rp-meta">${escapeHtml(builderCopy("reports.builder.advanced", lang))}</span>
+          <textarea class="rp-input rp-textarea" data-rp-b-advanced rows="14" spellcheck="false" autocomplete="off">${escapeHtml(json)}</textarea></label>
+      </details>
+    </section>`;
+}
+
 /** The custom steps and the sites they may reach, each with its approval state. */
 function stepsSection(report, owner, lang) {
   if (!owner) return "";
@@ -847,7 +1170,7 @@ export function projectReportPageHtml(view, lang = "en") {
     ${scheduleSection(report, owner, lang)}
     ${settingsSection(report, owner, lang)}
     ${recipientsSection(report, owner, lang)}
-    ${recipeSection(report, owner, lang)}
+    ${report.builder ? builderSection(report, owner, lang) : recipeSection(report, owner, lang)}
     ${stepsSection(report, owner, lang)}
     ${historySection(report, owner, lang)}
     ${removeSection(report, owner, lang)}
