@@ -45,6 +45,8 @@ Skills are markdown files in `skills/` that define behavioral prompts for the AI
 
 | Skill | File | Purpose |
 |---|---|---|
+| **Board** | `board.md` | Work the project board — cards and tracker items, plans, results, decision cards and daily briefings |
+| **Bot Messaging** | `bot-messaging.md` | A bot's messages to contacts — drafts the owner sends, and the bot's own inbox |
 | **Crow Crosspost** | `crow-crosspost.md` | F.12 cross-app publishing — mirror a post from one federated bundle to another via pure-function transforms. |
 | **Crow Identity** | `crow-identity.md` | Identity attestations — link federated app handles to your Crow root identity with signed, publicly-verifiable proofs. |
 | **Developer Kit** | `developer-kit.md` | Guide third-party developers through building and submitting Crow extensions to the registry |
