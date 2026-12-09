@@ -15,10 +15,129 @@ import { generateToken, validateToken, shouldSkipGates } from "../shared/confirm
 import { createNotification } from "../shared/notifications.js";
 import { parseChordPro, transposeAst, renderChordProHtml, extractChords, isChordPro, parseSongMeta } from "./chordpro.js";
 import { getChordDiagram } from "./chord-diagrams.js";
-import { actorFromEnv } from "../research/actor.js";
+import { actorFromEnv, isOwner, resolveCallActor } from "../research/actor.js";
+import { callCredential, isOwnerCallCredential } from "../gateway/call-credential.js";
+import { isOperatorVoice } from "../shared/project-share-scope.js";
 import { blogCssRefusal } from "../gateway/routes/blog-css.js";
 import { guardBlogServer } from "./bot-owner-only.js";
 import { editBlogPost, uniqueSlug, createBlogPost } from "./post-edit.js";
+import { refusal } from "../shared/refusal.js";
+import { PUBLIC_VIEW_COLUMNS } from "./public-view.js";
+import { collectChartBindingsDetailed } from "./chart-bindings.js";
+import {
+  blogPublishSealInstalled,
+  blogSettingsSealInstalled,
+  publicBlogSettingsSealedView,
+  sealPublicBlogSettingsSealed,
+  sealPublicPostSealed,
+  withdrawPublicPostSealed,
+} from "../shared/blog-publish-seam.js";
+
+/**
+ * The one model-facing line a blog server without the publish seal answers (116 R1). It is not
+ * owner-facing copy: it tells the model where publishing actually works instead of letting it retry a
+ * write this process cannot seal.
+ */
+const NO_PUBLISH_SEAL = refusal({
+  what: "Publish refused",
+  why: "publishing needs the Crow dashboard or the gateway connection",
+});
+
+/**
+ * The line a public-setting write is refused with (116 R2/R4) — the SAME answer for both halves of the
+ * rule: a process that holds no seal (a stdio server: a setting it wrote could never be one the public
+ * pages render, since they fall back to the code defaults for anything unsealed) and a caller that is
+ * not a positive owner (a peer, a door token, an unmarked caller). Model-facing only.
+ */
+const NO_SETTINGS_SEAL = refusal({
+  what: "Settings refused",
+  why: "changing the public blog's settings needs the Crow dashboard or the gateway connection",
+});
+
+/**
+ * The one model-facing line a non-owner's publish gets (116 R4), in EVERY era: pre-era, converted, or a
+ * process that holds no seal at all. It says who can publish and where, so the model stops retrying a
+ * write Crow will never make for it. Nothing is written when it is answered.
+ */
+export const OWNER_PUBLISH_ONLY =
+  "Only the owner can publish a post: ask them to publish it from the Blog page in the Crow dashboard.";
+
+/**
+ * The model-facing note a publish appends when the seal could NOT bind some of the post's chart
+ * sections (#355). ONE fixed machine reason per section (`other-project`, `shared-dataset`,
+ * `project-mismatch`, `unresolvable`), with the section id and the case-study id, so the bot can tell
+ * the owner exactly which chart will draw nothing and why. Empty when every section bound.
+ * @param {Array<{sectionId: number, caseStudyId: number, reason: string}>} unbound
+ * @returns {string}
+ */
+export function unboundChartNote(unbound) {
+  if (!Array.isArray(unbound) || unbound.length === 0) return "";
+  const items = unbound.map((u) => `section ${u.sectionId} (case study ${u.caseStudyId}): ${u.reason}`);
+  return `\n\nChart sections not bound to a dataset, so they will draw nothing: ${items.join("; ")}.`;
+}
+
+/**
+ * Turn a post's publish seal `withdrawn` BEFORE its row stops being public (116 R1). Withdrawing
+ * needs no key of its own, so this is a no-op in a process that holds no seal; a ledger that cannot
+ * be written is logged and the row is still taken off the site (a draft row serves nothing, and a
+ * ledger that cannot be read refuses every post anyway).
+ */
+function withdrawBeforeRowChange(id) {
+  try {
+    withdrawPublicPostSealed(id);
+  } catch (err) {
+    console.warn(`[blog] post ${id}: the publish seal could not be withdrawn (${err?.code || err?.message || err}); the row is still being taken off the public site`);
+  }
+}
+
+/**
+ * Is this ACTOR a POSITIVE owner? The actor question alone: `isOwner` (the gateway's owner mounts, the
+ * internal owner writes) or the frozen operator-voice actor. A peer, an unknown/unmarked caller and
+ * every bot are NOT the owner (116 R3). `ownerCall` below is what a tool asks: it puts the call's own
+ * credential first.
+ */
+function isSealingOwner(actor) {
+  return isOwner(actor) || isOperatorVoice(actor);
+}
+
+/**
+ * Is THIS CALL the owner's — the per-call decision every publish and public-setting write asks
+ * (116 R4)?
+ *
+ * 1. A credential the gateway VERIFIED for this request decides positively: the operator's full local
+ *    MCP token, or the operator's own OAuth client (`isOwnerCallCredential`). Nothing a caller sends
+ *    (a header, `_meta`, a tool argument) can produce that mark — it is built server-side from the
+ *    verified credential alone.
+ * 2. A credential that is NOT the owner's — a path-scoped door token, a paired instance's bearer — is
+ *    never the owner, whatever actor this server was built with. This is what closes the mount-actor
+ *    hole: the gateway's `/blog-mcp` mount is built with whatever actor the process env names, and a
+ *    per-call narrowing must be able to take ownership away, never leave it to the mount.
+ * 3. With NO credential mark at all — an in-process mount (the tool router, the operator's own voice
+ *    turn), a stdio spawn, a test — nothing narrowed the call, so the resolved actor answers, as it
+ *    always has. The gateway's `/blog-mcp` mount resolves to `unknown` there (its env names no actor),
+ *    so this fallback grants nothing by itself.
+ */
+function ownerCall(extra, baseActor, resolveActor) {
+  if (isOwnerCallCredential(extra)) return true;
+  if (callCredential(extra)) return false;
+  return isSealingOwner(resolveActor(baseActor, extra));
+}
+
+/**
+ * Seal the PUBLIC blog settings after an owner write (the gateway's own blog server only — a stdio
+ * server refuses before writing, see NO_SETTINGS_SEAL). `submitted` is exactly the key/value map the
+ * tool wrote; the seal carries every other key forward from its verified record (never from a row), so
+ * a bot's write to an untouched key can never be blessed (116 R3). A seal that cannot be written is
+ * logged and the public pages then render the code defaults, which is the one outcome a bot cannot
+ * influence.
+ */
+function sealPublicSettingUpdates(submitted) {
+  try {
+    sealPublicBlogSettingsSealed(submitted);
+  } catch (err) {
+    console.warn(`[blog] the public settings could not be sealed (${err?.code || err?.message || err}); public pages render the code defaults`);
+  }
+}
 
 export function createBlogServer(dbPath, options = {}) {
   const server = new McpServer(
@@ -32,6 +151,10 @@ export function createBlogServer(dbPath, options = {}) {
   // construction-time base actor (a stdio server's process env, or the actor the gateway built the
   // server with) is fixed here, and each call may only narrow it.
   const baseActor = options.baseActor || actorFromEnv(process.env);
+  // The OWNER question for one call (116 R4): the gateway's verified credential first, the mount's
+  // actor only when the call carried no credential mark at all. So a per-call narrowing can take
+  // ownership away, and the mount's base actor alone never makes a call the owner. See `ownerCall`.
+  const callIsOwner = (extra) => ownerCall(extra, baseActor, resolveCallActor);
   // Read by tests (and the callers that build this server): who is calling.
   server.blog = { actor: baseActor };
 
@@ -106,6 +229,10 @@ export function createBlogServer(dbPath, options = {}) {
         return { content: [{ type: "text", text: `Post ${id} was not updated (${edited.reason}).` }], isError: true };
       }
 
+      // The row changed, so a seal taken over it no longer matches: the ledger is told rather than left
+      // claiming a live post every public reader would refuse by digest (116 R1). Republishing re-seals.
+      withdrawBeforeRowChange(id);
+
       return { content: [{ type: "text", text: `Updated post ${id}: ${edited.changedFields.join(", ")}.` }] };
     }
   );
@@ -118,7 +245,20 @@ export function createBlogServer(dbPath, options = {}) {
       id: z.number().describe("Post ID"),
       confirm_token: z.string().max(100).describe('Confirmation token — pass "" on first call to get a preview, then pass the returned token to execute'),
     },
-    async ({ id, confirm_token }) => {
+    async ({ id, confirm_token }, extra) => {
+      // PUBLISHING IS THE OWNER'S ACT, IN EVERY ERA (116 R4). Any caller that is not a POSITIVE owner —
+      // a bot, a peer, a door token, an unmarked gateway caller — writes NOTHING and is told where
+      // publishing works. The check runs before the row is even read, so a refused publish answers the
+      // same line whatever the id names.
+      if (!callIsOwner(extra)) {
+        return { content: [{ type: "text", text: OWNER_PUBLISH_ONLY }], isError: true };
+      }
+      // The seal is installed only in a process that holds the instance key (the gateway, at boot), so
+      // an owner's stdio blog server — their own spawn — has no way to record that they published this
+      // post, and a post it published could never be served by a reader that checks the seal.
+      if (!blogPublishSealInstalled()) {
+        return { content: [{ type: "text", text: NO_PUBLISH_SEAL }], isError: true };
+      }
       const existing = await db.execute({ sql: "SELECT * FROM blog_posts WHERE id = ?", args: [id] });
       if (existing.rows.length === 0) {
         return { content: [{ type: "text", text: `Post ${id} not found. Use crow_list_posts to see available posts.` }], isError: true };
@@ -146,6 +286,39 @@ export function createBlogServer(dbPath, options = {}) {
         args: [id],
       });
 
+      // The sections the seal could NOT bind (a chart the project tie refused: see
+      // `servers/blog/chart-bindings.js`). Model-facing only: the owner is told nothing new on any page,
+      // but the bot that published can say which charts will draw nothing and why.
+      let unbound = [];
+      {
+        // SEAL WHAT THE PUBLIC PAGE WILL PRINT, from the row AS THE PUBLISH LEFT IT — the same canonical
+        // object, and therefore the same digest, that every public reader recomputes. The chart bindings
+        // are collected from the same moment, so a section repointed afterwards draws nothing (116 R2).
+        // A publish that cannot be sealed is undone: "published" and "sealed" are one state, never two.
+        const sealed = await db.execute({ sql: `SELECT ${PUBLIC_VIEW_COLUMNS} FROM blog_posts WHERE id = ?`, args: [id] });
+        try {
+          const collected = await collectChartBindingsDetailed(db, sealed.rows[0]?.content);
+          const outcome = sealPublicPostSealed(sealed.rows[0], { charts: collected.charts });
+          unbound = [...collected.unbound, ...(outcome?.unbound || [])];
+        } catch (err) {
+          await db.execute({
+            sql: "UPDATE blog_posts SET status = ?, published_at = ? WHERE id = ?",
+            args: [post.status, post.published_at, id],
+          });
+          return {
+            content: [{
+              type: "text",
+              text: refusal({
+                what: `Post ${id} was not published`,
+                why: `Crow could not seal it (${err?.code || err?.message || err}), so the public site would not serve it`,
+                next: "publish it again from the Crow dashboard, or check that this instance's secrets directory is readable",
+              }),
+            }],
+            isError: true,
+          };
+        }
+      }
+
       try {
         await createNotification(db, {
           title: `Published: ${post.title}`,
@@ -156,7 +329,7 @@ export function createBlogServer(dbPath, options = {}) {
       } catch {}
 
       return {
-        content: [{ type: "text", text: `Published! ${post.visibility === "public" ? `View at /blog/${post.slug}` : `Visibility: ${post.visibility} (change to "public" to make it accessible at /blog/${post.slug})`}` }],
+        content: [{ type: "text", text: `Published! ${post.visibility === "public" ? `View at /blog/${post.slug}` : `Visibility: ${post.visibility} (change to "public" to make it accessible at /blog/${post.slug})`}` + unboundChartNote(unbound) }],
       };
     }
   );
@@ -169,13 +342,16 @@ export function createBlogServer(dbPath, options = {}) {
       id: z.number().describe("Post ID"),
     },
     async ({ id }) => {
-      const result = await db.execute({
+      const existing = await db.execute({ sql: "SELECT id FROM blog_posts WHERE id = ?", args: [id] });
+      if (existing.rows.length === 0) {
+        return { content: [{ type: "text", text: `Post ${id} not found. Use crow_list_posts to see available posts.` }], isError: true };
+      }
+      // The ledger goes first: a crash between the two leaves the post unserved, never live-but-unsealed.
+      withdrawBeforeRowChange(id);
+      await db.execute({
         sql: "UPDATE blog_posts SET status = 'draft', updated_at = datetime('now') WHERE id = ?",
         args: [id],
       });
-      if (result.rowsAffected === 0) {
-        return { content: [{ type: "text", text: `Post ${id} not found. Use crow_list_posts to see available posts.` }], isError: true };
-      }
       return { content: [{ type: "text", text: `Post ${id} reverted to draft.` }] };
     }
   );
@@ -298,6 +474,9 @@ export function createBlogServer(dbPath, options = {}) {
         }
       }
 
+      // A published post's seal is withdrawn before the row goes, so the record of it being public ends
+      // with the post rather than outliving it.
+      if (post.status === "published") withdrawBeforeRowChange(id);
       await db.execute({ sql: "DELETE FROM blog_posts WHERE id = ?", args: [id] });
       return { content: [{ type: "text", text: `Deleted post ${id}.` }] };
     }
@@ -414,15 +593,22 @@ export function createBlogServer(dbPath, options = {}) {
       podcast_language: z.string().max(10).optional().describe("Podcast language code (e.g. 'en', 'es', 'fr')"),
       songbook_on_index: z.boolean().optional().describe("Show songbook posts on the main blog index (default: true)"),
     },
-    async ({ action, title, tagline, author, theme, theme_mode, theme_serif, theme_blog_mode, podcast_category, podcast_type, podcast_owner_email, podcast_cover_url, podcast_language, songbook_on_index }) => {
+    async ({ action, title, tagline, author, theme, theme_mode, theme_serif, theme_blog_mode, podcast_category, podcast_type, podcast_owner_email, podcast_cover_url, podcast_language, songbook_on_index }, extra) => {
       if (action === "get") {
-        const result = await db.execute({
-          sql: "SELECT key, value FROM dashboard_settings WHERE key LIKE 'blog_%'",
-          args: [],
-        });
+        // 116 R3: report the SEALED values when a verified record exists (what the public site
+        // renders), never a row a bot wrote. With no record yet, the rows answer as they always did.
         const settings = {};
-        for (const r of result.rows) {
-          settings[r.key.replace("blog_", "")] = r.value;
+        const sealed = publicBlogSettingsSealedView();
+        if (sealed && sealed.values) {
+          for (const [key, value] of Object.entries(sealed.values)) settings[key.replace("blog_", "")] = value;
+        } else {
+          const result = await db.execute({
+            sql: "SELECT key, value FROM dashboard_settings WHERE key LIKE 'blog_%'",
+            args: [],
+          });
+          for (const r of result.rows) {
+            settings[r.key.replace("blog_", "")] = r.value;
+          }
         }
         const effectiveMode = settings.theme_mode || "dark";
         const serif = settings.theme_serif !== "false";
@@ -433,6 +619,19 @@ export function createBlogServer(dbPath, options = {}) {
           text += `\n\nPodcast Settings:\n  Category: ${settings.podcast_category || "Society & Culture"}\n  Type: ${settings.podcast_type || "episodic"}\n  Owner Email: ${settings.podcast_owner_email || "(not set)"}\n  Cover Image: ${settings.podcast_cover_url || "(not set)"}\n  Language: ${settings.podcast_language || "en"}`;
         }
         return { content: [{ type: "text", text }] };
+      }
+
+      // CHANGING A PUBLIC SETTING IS THE OWNER'S SEALED ACT (116 R2/R3). The seal is installed only in
+      // a process that holds the instance key (the gateway, at boot), so a stdio blog server — a bot's,
+      // or the operator's own spawn — refuses before writing anything: a setting nothing can seal is a
+      // setting the public pages render as the code defaults, so writing it would only lose the owner's.
+      // R3/R4 adds the other half: only a POSITIVE owner — decided per CALL (`callIsOwner`: the
+      // gateway's verified owner credential, or the mount's own actor when the call carried no
+      // credential at all) — may seal. A peer, a door token, an unmarked caller and a self-written OAuth
+      // row reach this mount but are not the owner, so they are refused here — a public setting they
+      // wrote could never be one the public site renders.
+      if (!blogSettingsSealInstalled() || !callIsOwner(extra)) {
+        return { content: [{ type: "text", text: NO_SETTINGS_SEAL }], isError: true };
       }
 
       const updates = [];
@@ -470,6 +669,10 @@ export function createBlogServer(dbPath, options = {}) {
         });
       }
 
+      // The public pages render ONLY these submitted keys' new values; every other key is carried
+      // forward from the verified record (or its code default), never from the rows (116 R3).
+      sealPublicSettingUpdates(Object.fromEntries(updates));
+
       return { content: [{ type: "text", text: `Updated ${updates.length} blog setting(s).` }] };
     }
   );
@@ -481,22 +684,29 @@ export function createBlogServer(dbPath, options = {}) {
     {
       css: z.string().max(10000).describe("Custom CSS to apply as overrides"),
     },
-    async ({ css }) => {
+    async ({ css }, extra) => {
       // The value is printed inside a <style> element on the public blog, so a
       // value the blog would refuse to render is refused here too — nothing is
       // written, and the refusal says what it objected to without repeating the
       // value back.
-      const refusal = blogCssRefusal(css);
-      if (refusal) {
+      const cssRefusal = blogCssRefusal(css);
+      if (cssRefusal) {
         return {
-          content: [{ type: "text", text: `Custom CSS not saved (${refusal}): the public blog would refuse to render it. Nothing was written.` }],
+          content: [{ type: "text", text: `Custom CSS not saved (${cssRefusal}): the public blog would refuse to render it. Nothing was written.` }],
           isError: true,
         };
+      }
+      // Custom CSS is a PUBLIC setting too (it is printed into every public page), so it takes the same
+      // owner's-seal refusal as the settings tool above (116 R3/R4): a process with no seal, or a caller
+      // that is not a positive owner, changes nothing a visitor sees.
+      if (!blogSettingsSealInstalled() || !callIsOwner(extra)) {
+        return { content: [{ type: "text", text: NO_SETTINGS_SEAL }], isError: true };
       }
       await db.execute({
         sql: "INSERT INTO dashboard_settings (key, value, updated_at) VALUES ('blog_custom_css', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = datetime('now')",
         args: [css, css],
       });
+      sealPublicSettingUpdates({ blog_custom_css: css });
       return { content: [{ type: "text", text: `Custom CSS saved (${css.length} chars). Changes are live immediately.` }] };
     }
   );

@@ -11,6 +11,7 @@
 
 import { formField } from "../../shared/components.js";
 import { upsertSetting, readSettings } from "../registry.js";
+import { sealBlogSettingsAfterSave, sealedBlogSettingValues } from "../public-settings-seal.js";
 
 export default {
   id: "theme",
@@ -31,10 +32,14 @@ export default {
     // to merge globals + overrides; a plain SELECT on dashboard_settings would
     // show stale values after any local save.
     const bs = Object.fromEntries(await readSettings(db, "blog_theme_%"));
+    // 116 R3: render the SEALED values when a verified record exists (never a row a bot wrote), so an
+    // unchanged submit re-seals them. With no record yet, the rows render exactly as before.
+    const sealed = sealedBlogSettingValues();
+    const shown = sealed ? { ...bs, ...sealed } : bs;
 
-    const currentThemeMode = bs.blog_theme_mode || "dark";
-    const currentSerif = bs.blog_theme_serif !== "false";
-    const currentBlogMode = bs.blog_theme_blog_mode || "";
+    const currentThemeMode = shown.blog_theme_mode || "dark";
+    const currentSerif = shown.blog_theme_serif !== "false";
+    const currentBlogMode = shown.blog_theme_blog_mode || "";
 
     return `<form method="POST">
       <input type="hidden" name="action" value="update_theme">
@@ -85,11 +90,16 @@ export default {
         blog_theme_serif: req.body.theme_serif,
         blog_theme_blog_mode: req.body.theme_blog_mode,
       };
+      const submitted = {};
       for (const [key, value] of Object.entries(themeFields)) {
         if (value !== undefined) {
           await upsertSetting(db, key, value);
+          submitted[key] = value;
         }
       }
+      // The public blog's theme flags are PUBLIC settings, so the owner's save seals them too (116
+      // R2/R3) — exactly the keys this form submitted, never a row it did not touch.
+      await sealBlogSettingsAfterSave(submitted, "theme");
       res.redirectAfterPost("/dashboard/settings?section=theme");
       return true;
     }

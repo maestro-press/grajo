@@ -179,6 +179,16 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // lives in `secrets/box-files-pending/<id>.json`, never in crow.db. The approval acts on exactly what
   // this MAC covers, so a bot that can write crow.db cannot rewrite what the owner is approving.
   "box:pending",
+  // 116 — the public blog's PUBLISH seal: one MAC per post over (post id, slug, the digest of its
+  // canonical public view, generation), kept in a host file, never in crow.db, so a contained bot
+  // that can write `blog_posts` cannot make the public site serve text the owner never published.
+  // See `servers/shared/blog-publish-seal.js` (host-only).
+  "blog:publish",
+  // 116 R2 — the blog-wide PUBLIC SETTINGS seal: one MAC over the digest of every `blog_*` row the
+  // public blog renders (site title, tagline, author, theme flags, custom CSS, podcast fields). A
+  // bot that rewrites a settings row changes nothing a visitor sees. Same host module; a separate
+  // family so a settings MAC can never be replayed as a post seal (or the other way round).
+  "blog:settings",
   // #95 — SESSION GRANTS (`servers/shared/session-grants.js`, host-only): the raw-token verifier a
   // connected Claude session presents on `/session/*` (a verifier, so the store can find the grant by
   // the token it was handed), and the whole-record MAC over that grant's authority fields. The store

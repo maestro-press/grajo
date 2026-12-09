@@ -719,6 +719,37 @@ try {
   console.error("[bot-shares] boot failed:", err.message);
 }
 
+// The public blog's PUBLISH seal (116 R1): importing it installs its seam in this process, so the blog
+// server mounted here (the `/blog-mcp` mount, the tool router, the operator's own voice turn) can seal a
+// post the owner publishes, while a stdio blog server — a bot's, or an owner's own spawn — finds no seal
+// installed and refuses to publish. Nothing is sealed here; the ERA step just below records the owner's
+// decision about posts that were already public (116 R4).
+try {
+  const { setBlogPublishLockBudget } = await import("../shared/blog-publish-seal.js");
+  // A seal write blocks on its file lock synchronously: bound it in THIS process (the event loop serves
+  // every request) to 200 ms; a contended write then fails and its caller says so.
+  setBlogPublishLockBudget(200);
+} catch (err) {
+  console.error("[blog-publish] the publish seal could not be loaded; publishing from this gateway will be refused:", err.message);
+}
+
+// The blog's publish ERA (116 R4): record `converted` once — nothing is sealed here — and ring ONE
+// owner notice pointing at the confirm page while published+public posts are on hold (at most daily).
+// From then on an unsealed public post is not served; the owner confirms theirs from the Blog panel.
+// Never takes the gateway down: a failure logs one line and the next boot converts.
+try {
+  const { runBlogPublishEraBoot } = await import("./boot/blog-publish-era.js");
+  const _blogEraDb = createDbClient();
+  try {
+    const _blogEra = await runBlogPublishEraBoot({ db: _blogEraDb });
+    if (_blogEra.state !== "converted") console.error(`[blog-publish] boot did not complete (${_blogEra.reason || _blogEra.state})`);
+  } finally {
+    _blogEraDb.close();
+  }
+} catch (err) {
+  console.error("[blog-publish] era boot failed:", err.message);
+}
+
 // Keyed token verifiers, the PAIRED-INSTANCE family (§1b/§8 PR 4 of the same design): convert every
 // legacy (bare sha256) `crow_instances.auth_token_hash` to its `h1.` form, record the pre-conversion
 // value the re-pair proof is keyed by (design D4) in `secrets/peer-tokens.json`, and alarm on any

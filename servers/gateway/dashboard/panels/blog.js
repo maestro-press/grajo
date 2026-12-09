@@ -1,13 +1,169 @@
 /**
  * Blog Panel — List, create, edit, preview, publish posts
+ *
+ * Plus (116 R4) the owner's confirm page at `/dashboard/blog/confirm-public`: the posts that are HELD
+ * because Crow cannot confirm the owner published them. `mountBlogHeldRoutes` registers that nested path
+ * before the dashboard's single-segment `/dashboard/:panelId` route, dispatching back into this same
+ * panel, so it gets the dashboard's normal chrome. The rules there are the History panel's: an OWNER
+ * SESSION only (a local password sign-in on this Crow — `isLocalPasswordSessionOn`), a relayed socket is
+ * refused by `dashboardAuth` before it arrives, the path is not in `PUBLIC_FUNNEL_PREFIXES`, and the POST
+ * carries the dashboard's `_csrf` field.
  */
 
 import { escapeHtml, dataTable, section, formField, badge, actionBar, formatDate } from "../shared/components.js";
 import { csrfInput } from "../shared/csrf.js";
 import { ICON_DEPLOY } from "../shared/empty-state-icons.js";
 import { t, tJs } from "../shared/i18n.js";
-import { getBlogSettings, pageShell } from "../../routes/blog-public.js";
+import { getBlogSettings, pageShell, renderPublicPostPage } from "../../routes/blog-public.js";
 import { renderMarkdown, OWNER_MEDIA_BASE } from "../../../blog/renderer.js";
+import { PUBLIC_VIEW_COLUMNS } from "../../../blog/public-view.js";
+import { collectChartBindingsDetailed } from "../../../blog/chart-bindings.js";
+import { blogPublishSealInstalled, sealPublicPostSealed, withdrawPublicPostSealed } from "../../../shared/blog-publish-seam.js";
+import { HELD_POSTS_PATH, HELD_ROWS_SQL, confirmHeldPosts, heldPostsDigest, heldRowsOf } from "../../blog/held-posts.js";
+import { isLocalPasswordSessionOn } from "../local-session.js";
+import { sealBlogSettingsAfterSave } from "../settings/public-settings-seal.js"
+
+/**
+ * Seal a post the dashboard just published (116 R1).
+ *
+ * The seal is what makes the public site serve the post at all, so this runs right after the UPDATE and
+ * seals the row AS THE PUBLISH LEFT IT — together with the live-chart bindings its content references
+ * (116 R2), so a section repointed at another project's dataset afterwards draws nothing. A dashboard
+ * that could not seal says so in the log and leaves the post published-but-unsealed: nothing a reader
+ * in a converted era serves, and no owner-facing copy until the hold page lands.
+ */
+async function sealPublishedPost(db, id) {
+  const postId = Number(id);
+  if (!Number.isSafeInteger(postId) || postId < 1) return;
+  if (!blogPublishSealInstalled()) {
+    console.warn(`[blog] post ${postId}: this process holds no publish seal, so the published post will not be served publicly`);
+    return;
+  }
+  const { rows } = await db.execute({ sql: `SELECT ${PUBLIC_VIEW_COLUMNS} FROM blog_posts WHERE id = ?`, args: [postId] });
+  if (rows.length === 0) return;
+  try {
+    const collected = await collectChartBindingsDetailed(db, rows[0].content);
+    const outcome = sealPublicPostSealed(rows[0], { charts: collected.charts });
+    // #355: a section the project tie refused is NOT bound (its chart draws nothing). The owner sees no
+    // new wording here; the log says which ones, for whoever looks (the publish tool tells the bot).
+    const unbound = [...collected.unbound, ...(outcome?.unbound || [])];
+    if (unbound.length > 0) {
+      console.warn(`[blog] post ${postId}: ${unbound.length} chart section(s) were not bound to a dataset: ${
+        unbound.map((u) => `${u.sectionId} (case study ${u.caseStudyId}): ${u.reason}`).join("; ")}`);
+    }
+  } catch (err) {
+    console.warn(`[blog] post ${postId}: the publish seal could not be written (${err?.code || err?.message || err}); the post will not be served publicly`);
+  }
+}
+
+/**
+ * Take a post's publish seal out of `live` BEFORE its row stops being public (116 R1). The ledger goes
+ * first so a crash in between leaves the post unserved, never live-but-changed; the row is still written
+ * afterwards, because a draft, an archived row or a deleted row serves nothing on its own.
+ */
+function withdrawBeforeRowChange(id) {
+  try {
+    withdrawPublicPostSealed(id);
+  } catch (err) {
+    console.warn(`[blog] post ${id}: the publish seal could not be withdrawn (${err?.code || err?.message || err}); the row is still being taken off the public site`);
+  }
+}
+
+/**
+ * The owner's confirm page (116 R4): the nested path this panel also serves.
+ * @see servers/gateway/blog/held-posts.js
+ */
+export const BLOG_HELD_PATH = HELD_POSTS_PATH;
+
+/**
+ * Mount the nested held-posts path on the dashboard router (before `/dashboard/:panelId`), dispatching to
+ * this panel's handler so the page carries the dashboard's normal chrome. Exported so a test can mount
+ * exactly what production mounts, behind the real auth + CSRF middleware.
+ * @param {import("express").Router} router
+ * @param {(req, res, next) => void} dispatch
+ */
+export function mountBlogHeldRoutes(router, dispatch) {
+  router.all(HELD_POSTS_PATH, dispatch);
+}
+
+/**
+ * The owner's confirm page (116 R4).
+ *
+ * OWNER FIRST, before a row is read. Then: every held published+public post, each with a PREVIEW that is
+ * its candidate public view rendered by the public post page's own renderer, inside
+ * `<iframe sandbox="" srcdoc="…">` (no scripts, no same-origin) with the srcdoc escaped — every string
+ * on this page comes from bot-writable rows and is escaped. The button posts the digest over the shown
+ * set; `confirmHeldPosts` (servers/gateway/blog/held-posts.js) seals exactly those posts when nothing
+ * changed, and otherwise says so and seals nothing.
+ */
+async function heldPostsPage(req, res, { db, layout, lang }) {
+  let owner = false;
+  try { owner = (await isLocalPasswordSessionOn(db, req)) === true; } catch { owner = false; }
+  if (!owner) {
+    res.status(403);
+    return layout({
+      title: t("blog.pageTitle", lang),
+      content: `<div class="alert alert-error">${escapeHtml(t("fixit.flash.ownerOnly", lang))}</div>`,
+    });
+  }
+
+  // A POST confirms the digest it shows. Anything else (no digest, a changed set) seals nothing and the
+  // page says so — the words are the same for either, because the owner's next step is the same. A seals
+  // file that cannot be locked or read this moment confirmed nothing either: the page is drawn again as
+  // it stands (the log carries the reason), never a claim that the posts changed.
+  let changed = false;
+  if (req.method === "POST") {
+    const posted = req.body && typeof req.body.digest === "string" ? req.body.digest : "";
+    try {
+      changed = !/^[0-9a-f]{64}$/.test(posted) || (await confirmHeldPosts(db, posted)) === null;
+    } catch (err) {
+      console.warn(`[blog] the owner's confirmation could not run (${err?.code || err?.message || err})`);
+    }
+  }
+
+  const { rows } = await db.execute({ sql: HELD_ROWS_SQL, args: [] });
+  const held = heldRowsOf(rows || []);
+  const settings = await getBlogSettings(db);
+
+  const items = [];
+  for (const row of held) {
+    let preview = "";
+    try {
+      preview = await renderPublicPostPage(db, row, { settings });
+    } catch (err) {
+      // A post whose view cannot be rendered is shown with no preview; it is still listed, and the
+      // owner can still confirm the set (the digest covers the canonical view, not the rendering).
+      console.warn(`[blog] post ${row.id}: the preview could not be rendered (${err?.message || err})`);
+    }
+    const title = String(row.title ?? "");
+    items.push(`<li style="margin:1.5rem 0;list-style:none">
+  <div style="font-weight:600">${escapeHtml(title)}</div>
+  <div class="mono" style="font-size:0.8rem;color:var(--crow-text-muted);margin:0.25rem 0 0.5rem">/blog/${escapeHtml(String(row.slug ?? ""))}</div>
+  <iframe sandbox="" srcdoc="${escapeHtml(preview)}" title="${escapeHtml(title)}" style="width:100%;height:420px;border:1px solid var(--crow-border);border-radius:8px;background:#fff"></iframe>
+</li>`);
+  }
+
+  const digest = held.length > 0 ? heldPostsDigest(held) : "";
+  const changedNotice = changed
+    ? `<div class="alert alert-error">${escapeHtml(t("blog.held.changed", lang))}</div>`
+    : "";
+  const form = held.length > 0
+    ? `<form method="POST" style="margin:1.5rem 0 0">
+    <input type="hidden" name="digest" value="${digest}">
+    ${csrfInput(req)}
+    <button class="btn btn-primary" type="submit">${escapeHtml(t("blog.held.confirm", lang))}</button>
+  </form>`
+    : "";
+
+  const content = `<div style="max-width:48rem">
+  <h2 style="margin-bottom:1rem">${escapeHtml(t("blog.held.heading", lang))}</h2>
+  ${changedNotice}
+  <ul style="padding:0;margin:0">${items.join("")}</ul>
+  ${form}
+</div>`;
+
+  return layout({ title: t("blog.pageTitle", lang), content });
+}
 
 export default {
   id: "blog",
@@ -19,6 +175,10 @@ export default {
   preload: true,
 
   async handler(req, res, { db, layout, lang }) {
+    // The owner's confirm page, mounted on its own nested path (116 R4).
+    const path = String(req.path || "").replace(/\/+$/, "");
+    if (path === HELD_POSTS_PATH) return heldPostsPage(req, res, { db, layout, lang });
+
     // Handle POST actions
     if (req.method === "POST") {
       const { action } = req.body;
@@ -49,11 +209,15 @@ export default {
           sql: "UPDATE blog_posts SET status = 'published', published_at = datetime('now'), updated_at = datetime('now'), visibility = CASE WHEN visibility = 'private' THEN 'public' ELSE visibility END WHERE id = ?",
           args: [req.body.id],
         });
+        // PUBLISHING IS ALSO THE OWNER'S SEAL (116 R1): the public site serves this post only while its
+        // row still hashes to what was sealed here. Without it the post is not served publicly at all.
+        await sealPublishedPost(db, req.body.id);
         res.redirectAfterPost("/dashboard/blog");
         return;
       }
 
       if (action === "unpublish") {
+        withdrawBeforeRowChange(req.body.id);
         await db.execute({
           sql: "UPDATE blog_posts SET status = 'draft', updated_at = datetime('now') WHERE id = ?",
           args: [req.body.id],
@@ -63,6 +227,7 @@ export default {
       }
 
       if (action === "delete") {
+        withdrawBeforeRowChange(req.body.id);
         await db.execute({ sql: "DELETE FROM blog_posts WHERE id = ?", args: [req.body.id] });
         res.redirectAfterPost("/dashboard/blog");
         return;
@@ -75,6 +240,9 @@ export default {
           sql: "INSERT INTO dashboard_settings (key, value, updated_at) VALUES ('blog_songbook_on_index', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = ?, updated_at = datetime('now')",
           args: [newVal, newVal],
         });
+        // 116 R3: a PUBLIC blog setting changed from the owner's dashboard, so exactly this key is
+        // sealed (the seal carries every other key forward from the verified record).
+        await sealBlogSettingsAfterSave({ blog_songbook_on_index: newVal }, "blog");
         res.redirectAfterPost("/dashboard/blog");
         return;
       }
@@ -85,6 +253,10 @@ export default {
           return res.redirectAfterPost("/dashboard/blog");
         }
         const slug = title.toLowerCase().replace(/[^a-z0-9\s-]/g, "").replace(/\s+/g, "-").slice(0, 80);
+        // An edit of a LIVE post changes the row the seal was taken over, so the seal is withdrawn first:
+        // the post leaves the public site until it is published again. (Same end state as the reader's own
+        // digest check, stated in the ledger rather than only discovered by it.)
+        withdrawBeforeRowChange(id);
         await db.execute({
           sql: "UPDATE blog_posts SET title = ?, slug = ?, content = ?, tags = ?, visibility = ?, cover_image_key = ?, updated_at = datetime('now') WHERE id = ?",
           args: [title, slug, content, tags || null, visibility || "private", cover_image_key || null, id],

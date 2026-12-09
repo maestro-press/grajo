@@ -1130,6 +1130,18 @@ export const translations = {
   "blog.collections.previous": { en: "Previous", es: "Anterior" },
   "blog.collections.next": { en: "Next", es: "Siguiente" },
   "blog.collections.allEntries": { en: "All entries", es: "Todas las entradas" },
+  // 116 R4: the held-posts notice and the owner's confirm page. These four lines are the whole of the
+  // new owner-facing copy (EN + ES), verbatim as decided.
+  "blog.held.notice": {
+    en: "Some public blog posts are on hold because Crow can't confirm you published them. Open the list to confirm the ones that are yours.",
+    es: "Algunas entradas públicas del blog están en espera porque Crow no puede confirmar que las publicaste tú. Abre la lista para confirmar las que son tuyas.",
+  },
+  "blog.held.heading": { en: "Confirm your public posts", es: "Confirma tus entradas públicas" },
+  "blog.held.confirm": { en: "Confirm these posts", es: "Confirmar estas entradas" },
+  "blog.held.changed": {
+    en: "These posts changed after you opened this, so nothing was confirmed. Look again and choose.",
+    es: "Estas entradas cambiaron después de que abriste esta página, así que no se confirmó nada. Vuelve a revisarlas y elige.",
+  },
   "blog.collections.document": { en: "Document", es: "Documento" },
 
   // ─── Memory Panel ───

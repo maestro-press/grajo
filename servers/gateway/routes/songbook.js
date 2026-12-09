@@ -12,6 +12,8 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createDbClient, escapeLikePattern } from "../../db.js";
 import { renderSongPage, renderSongbookIndex, renderSetlistPage } from "../../blog/songbook-renderer.js";
+import { publicViewOf, publicViewColumns } from "../../blog/public-view.js";
+import { publicBlogSettingsVerdict, readBlogPublishEraState, servePublicPost, servedPublicPosts } from "../../shared/blog-publish-seal.js";
 import { BUNDLES_DIR, APP_BUNDLES } from "../bundles-config.js";
 
 /**
@@ -41,15 +43,22 @@ export function resolveSunvoxLibFile(file) {
 }
 
 /**
- * Get blog settings from dashboard_settings table.
+ * The blog settings a PUBLIC songbook page may render (116 R2/R3). The `blog:settings` seal decides: a
+ * verified record answers the values it SEALED (never the rows), exactly as the blog pages do. A
+ * pre-era install renders its rows, as it does today.
  */
 async function getBlogSettings(db) {
   const result = await db.execute({
     sql: "SELECT key, value FROM dashboard_settings WHERE key LIKE 'blog_%'",
     args: [],
   });
+  const rowMap = {};
+  for (const r of result.rows) rowMap[r.key] = r.value;
+  const verdict = publicBlogSettingsVerdict(rowMap);
   const s = {};
-  for (const r of result.rows) s[r.key.replace("blog_", "")] = r.value;
+  if (verdict.use && verdict.values) {
+    for (const [key, value] of Object.entries(verdict.values)) s[key.replace("blog_", "")] = value;
+  }
   return {
     title: s.title || "Crow Blog",
     tagline: s.tagline || "",
@@ -59,6 +68,23 @@ async function getBlogSettings(db) {
     themeSerif: s.theme_serif !== "false",
     themeBlogMode: s.theme_blog_mode || "",
   };
+}
+
+/**
+ * May a PUBLIC setlist page be rendered at all (116 R4)?
+ *
+ * A setlist's own fields — its name, description, each item's `key_override` and its notes — live in
+ * bot-writable crow.db and NOTHING seals them: no owner action binds them the way publishing binds a
+ * post's public view. So on a CONVERTED install they are not something Crow can say the owner
+ * published, and the page answers 404 — the same rule the post seal applies to an unsealed row.
+ *
+ * A pre-era install (no era record yet, or `pre-era`) renders exactly what it always rendered; an
+ * unreadable record fails CLOSED, exactly as the post and settings readers do.
+ * @returns {boolean}
+ */
+export function setlistsServable() {
+  const era = readBlogPublishEraState();
+  return era.state === "absent" || era.state === "pre-era";
 }
 
 /**
@@ -86,6 +112,10 @@ export default function songbookRouter() {
       if (isNaN(setlistId)) {
         return res.status(404).send("Setlist not found");
       }
+      // A converted install serves no unsealed setlist (116 R4): read nothing, answer like a missing one.
+      if (!setlistsServable()) {
+        return res.status(404).send("Setlist not found");
+      }
 
       const setlist = await db.execute({
         sql: "SELECT * FROM songbook_setlists WHERE id = ?",
@@ -110,7 +140,7 @@ export default function songbookRouter() {
       // clause a setlist naming a private or unlisted song would publish that
       // song's title, slug and key on the Funnel-public songbook.
       const items = await db.execute({
-        sql: `SELECT si.*, bp.title, bp.slug, bp.content, bp.author
+        sql: `SELECT si.post_id, si.position, si.key_override, si.notes, ${publicViewColumns("bp")}
               FROM songbook_setlist_items si
               JOIN blog_posts bp ON bp.id = si.post_id
               WHERE si.setlist_id = ? AND bp.status = 'published' AND bp.visibility = 'public'
@@ -118,7 +148,10 @@ export default function songbookRouter() {
         args: [setlistId],
       });
 
-      const html = renderSetlistPage(s, items.rows, { blogSettings: settings });
+      // A setlist can only list songs the owner published (116 R1): a refused song is left out, and the
+      // numbering closes up over it.
+      const songs = servedPublicPosts(items.rows);
+      const html = renderSetlistPage(s, songs, { blogSettings: settings });
       res.type("html").send(html);
     } catch (err) {
       console.error("[songbook] Setlist page error:", err);
@@ -136,20 +169,21 @@ export default function songbookRouter() {
       const escaped = escapeLikePattern("songbook");
 
       const posts = await db.execute({
-        sql: `SELECT id, slug, title, content, author, tags, published_at
-              FROM blog_posts
-              WHERE status = 'published' AND visibility = 'public'
-              AND tags LIKE ? ESCAPE '\\'
-              ORDER BY published_at DESC
+        sql: `SELECT ${publicViewColumns("bp")}
+              FROM blog_posts bp
+              WHERE bp.status = 'published' AND bp.visibility = 'public'
+              AND bp.tags LIKE ? ESCAPE '\\'
+              ORDER BY bp.published_at DESC
               LIMIT 100`,
         args: [`%${escaped}%`],
       });
 
-      if (posts.rows.length === 0) {
+      const songs = servedPublicPosts(posts.rows);
+      if (songs.length === 0) {
         return res.status(404).send("Not found");
       }
 
-      const html = renderSongbookIndex(posts.rows, { blogSettings: settings });
+      const html = renderSongbookIndex(songs, { blogSettings: settings });
       res.type("html").send(html);
     } catch (err) {
       console.error("[songbook] Index error:", err);
@@ -167,15 +201,18 @@ export default function songbookRouter() {
       const slug = req.params.slug;
 
       const result = await db.execute({
-        sql: "SELECT * FROM blog_posts WHERE slug = ? AND status = 'published' AND visibility = 'public'",
+        sql: `SELECT ${publicViewColumns("bp")} FROM blog_posts bp WHERE bp.slug = ? AND bp.status = 'published' AND bp.visibility = 'public'`,
         args: [slug],
       });
 
-      if (result.rows.length === 0) {
+      // A song is served only as the owner published it (116 R1): a song row edited after publishing —
+      // its chords, its title, its `**Audio:**` line — is a 404, like a song that never existed.
+      const row = result.rows[0];
+      if (!row || !servePublicPost(row)) {
         return res.status(404).send("Song not found");
       }
 
-      const post = result.rows[0];
+      const post = publicViewOf(row);
       const targetKey = req.query.key || undefined;
       const instrument = req.query.instrument === "piano" ? "piano" : "guitar";
 

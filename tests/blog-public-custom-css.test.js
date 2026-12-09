@@ -573,9 +573,14 @@ test("crow_blog_customize_theme refuses a value the blog would not render, and w
     assert.equal(await stored(), before, "nothing was written");
   }
 
+  // 116 R4: a renderable value is not REFUSED for what it is — but saving a public setting is the
+  // owner's act, and this stdio server carries no positive owner (no owner credential, and no owner
+  // actor), so the save is refused with the fixed settings line and NOTHING is written.
   const ok = await client.callTool({ name: "crow_blog_customize_theme", arguments: { css: "body{background:#012345}" } });
-  assert.ok(!ok.isError, "a renderable value is not refused");
-  assert.equal(await stored(), "body{background:#012345}", "a renderable value is still saved");
+  assert.equal(ok.isError, true, "a non-owner does not save it either");
+  const okText = (ok.content || []).filter((c) => c.type === "text").map((c) => c.text).join("\n");
+  assert.equal(okText, "Settings refused: changing the public blog's settings needs the Crow dashboard or the gateway connection.");
+  assert.equal(await stored(), before, "a renderable value is not written either");
 });
 
 // --- (d) every other blog_* setting is escaped or allowlisted --------------------------------

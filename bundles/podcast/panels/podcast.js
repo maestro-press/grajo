@@ -7,6 +7,51 @@
 
 import { join } from "node:path";
 
+/**
+ * The gateway's import-free blog-seal SEAM, loaded from the app root — the same `appImport` shape this
+ * panel already uses for the components and the podcast feed parser (116 R2).
+ *
+ * NEVER the key-holding seal module: a panel runs inside the gateway process, and the seam is the one
+ * door that reaches the host's seal without putting `token-hmac.key` on this file's import graph.
+ */
+async function blogSealSeam(appRoot) {
+  const { pathToFileURL } = await import("node:url");
+  return import(pathToFileURL(join(appRoot, "servers/shared/blog-publish-seam.js")).href);
+}
+
+/**
+ * Seal one episode AS THE PUBLISH LEFT IT (116 R1/R2), with the live-chart bindings its show notes
+ * reference. Answers null on success, or a short reason the caller can undo the publish with.
+ */
+async function sealEpisode(db, appRoot, id) {
+  const postId = Number(id);
+  if (!Number.isSafeInteger(postId) || postId < 1) return "bad-id";
+  const seam = await blogSealSeam(appRoot);
+  if (!seam.blogPublishSealInstalled()) return "no-seal";
+  const { pathToFileURL } = await import("node:url");
+  const { PUBLIC_VIEW_COLUMNS } = await import(pathToFileURL(join(appRoot, "servers/blog/public-view.js")).href);
+  const { collectChartBindings } = await import(pathToFileURL(join(appRoot, "servers/blog/chart-bindings.js")).href);
+  const { rows } = await db.execute({ sql: `SELECT ${PUBLIC_VIEW_COLUMNS} FROM blog_posts WHERE id = ?`, args: [postId] });
+  if (rows.length === 0) return "missing";
+  try {
+    const charts = await collectChartBindings(db, rows[0].content);
+    seam.sealPublicPostSealed(rows[0], { charts });
+    return null;
+  } catch (err) {
+    return err?.code || err?.message || "seal-failed";
+  }
+}
+
+/** Turn an episode's seal `withdrawn` BEFORE its row leaves the public site (116 R2). */
+async function withdrawEpisode(appRoot, id) {
+  try {
+    const seam = await blogSealSeam(appRoot);
+    seam.withdrawPublicPostSealed(id);
+  } catch (err) {
+    console.warn(`[podcast] post ${id}: the publish seal could not be withdrawn (${err?.code || err?.message || err}); the row is still being taken off the public site`);
+  }
+}
+
 async function handler(req, res, { db, layout, appRoot }) {
   const { pathToFileURL } = await import("node:url");
   const componentsPath = join(appRoot, "servers/gateway/dashboard/shared/components.js");
@@ -53,15 +98,31 @@ async function handler(req, res, { db, layout, appRoot }) {
     }
 
     if (action === "publish") {
+      const id = req.body.id;
       await db.execute({
         sql: "UPDATE blog_posts SET status = 'published', published_at = datetime('now') WHERE id = ?",
-        args: [req.body.id],
+        args: [id],
       });
+      // PUBLISHING IS THE OWNER'S SEALED ACT (116 R1/R2): the public podcast feed serves this episode only
+      // while its seal verifies against the row. "Published" and "sealed" are one state here too, so an
+      // episode this panel could not seal goes straight back to draft rather than sitting on the
+      // dashboard as published while the public feed refuses it.
+      const sealFailure = await sealEpisode(db, appRoot, id);
+      if (sealFailure) {
+        await db.execute({
+          sql: "UPDATE blog_posts SET status = 'draft', published_at = NULL WHERE id = ?",
+          args: [id],
+        });
+        console.warn(`[podcast] post ${id}: not published (the blog publish seal could not be written: ${sealFailure})`);
+      }
       res.redirectAfterPost("/dashboard/podcast");
       return;
     }
 
     if (action === "unpublish") {
+      // WITHDRAWN FIRST, then the row (116 R2): a crash in between leaves the episode unserved, never
+      // live-but-changed.
+      await withdrawEpisode(appRoot, req.body.id);
       await db.execute({
         sql: "UPDATE blog_posts SET status = 'draft', published_at = NULL WHERE id = ?",
         args: [req.body.id],
@@ -71,6 +132,7 @@ async function handler(req, res, { db, layout, appRoot }) {
     }
 
     if (action === "delete") {
+      await withdrawEpisode(appRoot, req.body.id);
       await db.execute({ sql: "DELETE FROM blog_posts WHERE id = ?", args: [req.body.id] });
       res.redirectAfterPost("/dashboard/podcast");
       return;

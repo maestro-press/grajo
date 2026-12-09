@@ -18,13 +18,60 @@ import { isChordPro } from "../../blog/chordpro.js";
 import { generateRss, generateAtom } from "../../blog/rss.js";
 import { generatePodcastFeed } from "../../blog/podcast-rss.js";
 import { LEGACY_FONT_IMPORT as FONT_IMPORT, legacyDesignTokensCss as designTokensCss } from "../dashboard/shared/design-tokens-legacy.js";
-import { isAvailable, getObject } from "../../storage/s3-client.js";
+import { isAvailable, getObject, defaultBucket } from "../../storage/s3-client.js";
 import { setMediaResponseHeaders } from "../../blog/media-policy.js";
 import { loadCollectionsConfig } from "../blog/collections-config.js";
 import { sanitizeLimitedHtml } from "../../blog/limited-html.js";
 import { t, SUPPORTED_LANGS } from "../dashboard/shared/i18n.js";
 import { safeBlogCss } from "./blog-css.js";
 import { safePublicUrl, safePublicEmail } from "../../blog/public-setting-values.js";
+import { publicViewOf, publicViewColumns, PUBLIC_VIEW_COLUMNS } from "../../blog/public-view.js";
+import { publicBlogSettingsVerdict, verifyPublicPost, servePublicPost, servedPublicPosts } from "../../shared/blog-publish-seal.js";
+
+/** The one WHERE every public listing starts from: the row claims to be public. */
+const PUBLIC_ROW = "WHERE status = 'published' AND visibility = 'public'";
+
+/**
+ * The rows one ordered query returns that the OWNER published as they stand (116 R1).
+ *
+ * The seal is checked against the row, so a listing needs the whole public view of every candidate —
+ * including its content, which is what the digest covers. Reading the table in CHUNK-sized pages keeps
+ * one Funnel-public request from loading a whole blog at once: `skip` counts SERVED rows (so a page of
+ * the public index is always `want` posts, whatever was refused in between), and the read stops as soon
+ * as enough served rows are in hand. `project` shrinks what is KEPT (the sitemap and the counters only
+ * need a field or two), so a long listing does not hold every body in memory.
+ *
+ * @param {object} db
+ * @param {{where: string, args?: any[], order?: string, skip?: number, want?: number,
+ *          project?: (row: object) => any, columns?: string}} query
+ * @returns {Promise<any[]>}
+ */
+async function servedRows(db, {
+  where, args = [], order = "", skip = 0, want = 500, project = null,
+  columns = PUBLIC_VIEW_COLUMNS,
+}) {
+  const CHUNK = 64;
+  const out = [];
+  let rawOffset = 0;
+  let servedSeen = 0;
+  for (;;) {
+    const { rows } = await db.execute({
+      sql: `SELECT ${columns} FROM blog_posts ${where} ${order} LIMIT ${CHUNK} OFFSET ${rawOffset}`,
+      args,
+    });
+    if (rows.length === 0) return out;
+    rawOffset += rows.length;
+    const served = new Set(servedPublicPosts(rows));
+    for (const row of rows) {
+      if (!served.has(row)) continue;
+      servedSeen += 1;
+      if (servedSeen <= skip) continue;
+      out.push(project ? project(row) : row);
+      if (out.length >= want) return out;
+    }
+    if (rows.length < CHUNK) return out;
+  }
+}
 
 // Slugs under /blog/* that other routers (or earlier routes in this
 // router) handle. Guards /blog/:slug from swallowing them if the mount
@@ -44,7 +91,7 @@ const RESERVED_BLOG_SLUGS = new Set([
  * Falls back to CROW_GATEWAY_URL env var, then localhost.
  */
 function getSiteUrl(req) {
-  const forwardedHost = req.get('X-Forwarded-Host');
+  const forwardedHost = req && typeof req.get === "function" ? req.get('X-Forwarded-Host') : undefined;
   if (forwardedHost) {
     const proto = req.get('X-Forwarded-Proto') || req.protocol;
     return `${proto}://${forwardedHost}`;
@@ -53,24 +100,52 @@ function getSiteUrl(req) {
 }
 
 /**
- * Get blog settings from dashboard_settings table.
+ * Every `blog_*` row, keyed by its full setting name. This is the exact map the `blog:settings` seal
+ * covers (116 R2), so the writer and the reader hash the same rows.
  */
-export async function getBlogSettings(db) {
+export async function readBlogSettingRows(db) {
   const result = await db.execute({
     sql: "SELECT key, value FROM dashboard_settings WHERE key LIKE 'blog_%'",
     args: [],
   });
+  const rows = {};
+  for (const r of result.rows) rows[r.key] = r.value;
+  return rows;
+}
+
+/**
+ * The `blog_*` values a PUBLIC page may render, or null when it must render the code defaults (116 R2/R3).
+ *
+ * A verified settings record answers the values it SEALED (never the rows), so a bot that rewrites
+ * `blog_title` or the podcast fields changes nothing a visitor sees. With no record yet the install is
+ * still pre-era and its rows answer as they always did; a forged record, a corrupt file or a converted
+ * install with no record answers null, so the page renders the code defaults. Both public settings
+ * readers (`getBlogSettings` here and the songbook's) go through this one decision.
+ */
+export async function sealedBlogSettingRows(db) {
+  const rowMap = await readBlogSettingRows(db);
+  const verdict = publicBlogSettingsVerdict(rowMap);
+  return verdict.use ? verdict.values : null;
+}
+
+/**
+ * Get blog settings from dashboard_settings table — as PUBLIC pages may render them (116 R2).
+ */
+export async function getBlogSettings(db) {
+  const rowMap = await sealedBlogSettingRows(db);
   const s = {};
-  for (const r of result.rows) s[r.key.replace("blog_", "")] = r.value;
+  if (rowMap) for (const [key, value] of Object.entries(rowMap)) s[key.replace("blog_", "")] = value;
 
   const songbookEscaped = escapeLikePattern("songbook");
-  const songbookCount = await db.execute({
-    sql: `SELECT COUNT(*) AS n FROM blog_posts
-          WHERE status = 'published' AND visibility = 'public'
-          AND tags LIKE ? ESCAPE '\\'`,
+  // The nav link appears only when a SERVED songbook post exists (116 R1): the seal decides what the
+  // public site knows about, and that includes whether it has a songbook at all.
+  const hasSongbookPosts = (await servedRows(db, {
+    where: `${PUBLIC_ROW} AND tags LIKE ? ESCAPE '\\'`,
     args: [`%${songbookEscaped}%`],
-  });
-  const hasSongbookPosts = Number(songbookCount.rows[0]?.n || 0) > 0;
+    order: "ORDER BY published_at DESC",
+    want: 1,
+    project: () => true,
+  })).length > 0;
 
   return {
     title: s.title || "Crow Blog",
@@ -133,7 +208,10 @@ function entryHtml(slug, title, excerpt, extra = "") {
         </li>`;
 }
 
-/** Prev/next links among one project's published case studies ("" when none or no table). */
+/** Prev/next links among one project's published case studies ("" when none or no table).
+ *
+ * A neighbour is another POST, so it has to serve on its own seal before its title or slug appears in
+ * this post's navigation (116 R1). */
 async function renderChapterNav(db, postId, chapterNav, lang) {
   const projectId = chapterNav.projectId;
   let prev;
@@ -145,16 +223,19 @@ async function renderChapterNav(db, postId, chapterNav, lang) {
     });
     const order = selfRow[0]?.display_order;
     if (order == null) return "";
-    const neighbour = (cmp, dir) => db.execute({
-      sql: `SELECT cs.display_order, bp.slug, bp.title
-              FROM data_case_studies cs JOIN blog_posts bp ON bp.id = cs.blog_post_id
-             WHERE cs.project_id = ? AND cs.display_order ${cmp} ?
-               AND bp.status = 'published' AND bp.visibility = 'public'
-             ORDER BY cs.display_order ${dir} LIMIT 1`,
-      args: [projectId, order],
-    });
-    prev = (await neighbour("<", "DESC")).rows[0];
-    next = (await neighbour(">", "ASC")).rows[0];
+    const neighbour = async (cmp, dir) => {
+      const { rows } = await db.execute({
+        sql: `SELECT ${publicViewColumns("bp")}, cs.display_order
+                FROM data_case_studies cs JOIN blog_posts bp ON bp.id = cs.blog_post_id
+               WHERE cs.project_id = ? AND cs.display_order ${cmp} ?
+                 AND bp.status = 'published' AND bp.visibility = 'public'
+               ORDER BY cs.display_order ${dir} LIMIT 64`,
+        args: [projectId, order],
+      });
+      return servedPublicPosts(rows)[0] || undefined;
+    };
+    prev = await neighbour("<", "DESC");
+    next = await neighbour(">", "ASC");
   } catch (err) {
     if (isMissingCaseStudiesTable(err)) return "";
     throw err;
@@ -185,7 +266,7 @@ async function renderCaseStudiesSection(db, section, lang) {
   try {
     ({ rows } = await db.execute({
       sql: `
-        SELECT cs.id AS cs_id, cs.display_order, bp.slug, bp.title AS bp_title, bp.excerpt
+        SELECT ${publicViewColumns("bp")}, cs.display_order
         FROM data_case_studies cs
         JOIN blog_posts bp ON bp.id = cs.blog_post_id
         WHERE cs.project_id = ?
@@ -196,11 +277,12 @@ async function renderCaseStudiesSection(db, section, lang) {
       `,
       args: [section.projectId],
     }));
+    rows = servedPublicPosts(rows);
   } catch (err) {
     if (!isMissingCaseStudiesTable(err)) throw err;
   }
   const empty = section.emptyText || t("blog.collections.empty", lang);
-  const items = rows.map((r) => entryHtml(r.slug, r.bp_title, r.excerpt)).join("");
+  const items = rows.map((r) => entryHtml(r.slug, r.title, r.excerpt)).join("");
   return `
   <h2 style="margin-top:2rem;">${escapeHtml(section.heading)}</h2>
   <ol style="list-style:none;padding-left:0;">
@@ -216,17 +298,11 @@ function docLinkHref(docLinks, slug) {
 
 /** A tag section: published, public posts carrying one tag. */
 async function renderTagSection(db, section, lang) {
-  const { rows } = await db.execute({
-    sql: `
-      SELECT slug, title, excerpt
-      FROM blog_posts
-      WHERE status = 'published'
-        AND visibility = 'public'
-        AND tags LIKE ? ESCAPE '\\'
-      ORDER BY published_at DESC
-      LIMIT 200
-    `,
+  const rows = await servedRows(db, {
+    where: `${PUBLIC_ROW} AND tags LIKE ? ESCAPE '\\'`,
     args: [`%${escapeLikePattern(section.tag)}%`],
+    order: "ORDER BY published_at DESC",
+    want: 200,
   });
   if (rows.length === 0 && section.hideIfEmpty) return "";
   const items = rows.map((r) => {
@@ -585,25 +661,122 @@ function contentLinksAny(content, needles) {
 }
 
 /**
- * True when a PUBLISHED PUBLIC post's body links `key`. The SQL keeps the work
- * small — `instr` per needle, never LIKE (a `%` or `_` inside a key stays
- * literal), and no SQL is built from the key text, only plain bound parameters -
- * while the BOUNDARY of each hit is settled here in JS, because SQL cannot look
- * at the character after a match.
+ * True when a SERVED public post USES `key` — as its cover, or linked from its body (116 R2).
+ *
+ * The rows are the same candidates the route used before; the difference is that each one must also
+ * SERVE: the seal (116 R1) decides that, so a key named by a row a bot flipped to published, or by
+ * one edited after the owner published it, is not a grant. A pre-era row still serves, so every key
+ * an unsealed published post uses keeps working exactly as it did.
  * @param {object} db
  * @param {string} key
- * @returns {Promise<boolean>}
+ * @returns {Promise<object|null>} the row that grants the key, or null (the caller needs it to know
+ *   whether the post serves SEALED — R3's bucket rule applies only then)
  */
-async function contentLinksKey(db, key) {
+async function servedPostUsesKey(db, key) {
   const needles = linkNeedles(key);
-  if (needles.length === 0) return false;
+  const linkClause = needles.map(() => "instr(content, ?) > 0").join(" OR ");
   const { rows } = await db.execute({
-    sql: `SELECT content FROM blog_posts
+    sql: `SELECT ${PUBLIC_VIEW_COLUMNS} FROM blog_posts
            WHERE status = 'published' AND visibility = 'public'
-             AND (${needles.map(() => "instr(content, ?) > 0").join(" OR ")})`,
-    args: needles,
+             AND (cover_image_key = ?${linkClause ? ` OR ${linkClause}` : ""})`,
+    args: [key, ...needles],
   });
-  return rows.some((row) => contentLinksAny(row.content, needles));
+  if (rows.length === 0) return null;
+  const served = new Set(servedPublicPosts(rows));
+  return rows.find((row) => served.has(row) && (row.cover_image_key === key || contentLinksAny(row.content, needles))) || null;
+}
+
+/**
+ * The buckets a SEALED post's media key may be read from (116 R3): this instance's own files bucket
+ * (however the storage server names it — `<prefix>-files`, or the legacy `crow-files` when no prefix
+ * is configured) plus the legacy `crow-files` name. A `storage_files` row pointing anywhere else is a
+ * key in a bucket this public route does not publish from, so it is refused.
+ * @returns {Set<string>}
+ */
+function allowedMediaBuckets() {
+  const out = new Set(["crow-files"]);
+  try {
+    const own = defaultBucket();
+    if (typeof own === "string" && own) out.add(own);
+  } catch { /* no storage configured: only the legacy bucket is granted */ }
+  return out;
+}
+
+/**
+ * The PUBLIC post page for one SERVED row, exactly as `GET /blog/:slug` prints it (116 R4).
+ *
+ * One renderer for one page: the public route below and the owner's confirm page
+ * (`/dashboard/blog/confirm-public`, which previews a HELD post's candidate view) both call this, so what
+ * the owner reviews is what a visitor would see. It reads only the row it is given (plus chapter
+ * navigation from the collections config) and returns the whole HTML document.
+ *
+ * @param {object} db
+ * @param {object} row a `PUBLIC_VIEW_COLUMNS` row
+ * @param {{settings: object, siteUrl?: string}} o
+ * @returns {Promise<string>} the page
+ */
+export async function renderPublicPostPage(db, row, { settings, siteUrl: rawSiteUrl = null }) {
+  // Everything printed below comes from the VIEW, never from the row directly, so a field added to a
+  // template later cannot be one the seal does not cover.
+  const post = publicViewOf(row);
+
+  const html = renderMarkdown(post.content);
+  // Phase 8.5: inject blog-hydrate.js on posts that contain
+  // case-study figures, so static <img> fallbacks become live
+  // Chart.js/Leaflet widgets. Inspected on the rendered content to
+  // avoid loading the hydrate script + vendored Chart.js/Leaflet on
+  // non-case-study posts. Served from the tea-maps bundle's shared
+  // mount so everything (vendored deps + shared renderer) resolves
+  // off a single origin.
+  const hasFigures = /<figure\s+class="crow-(chart|map)"/i.test(html);
+  const hydrateScript = hasFigures
+    ? `\n<script defer data-hydrate-entry="1" data-bundle-version="3" src="/blog/assets/shared/blog-hydrate.js?v=3"></script>`
+    : "";
+  const tags = (post.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+  const tagsHtml = tags.length > 0
+    ? `<div class="tags" style="margin-top:0.5rem">${tags.map((t) => `<a href="/blog/tag/${encodeURIComponent(t)}">${escapeHtml(t)}</a>`).join(" ")}</div>`
+    : "";
+
+  // Chapter navigation: only when the collections config names a
+  // chapterNav and this post carries its tag. Neighbours come from
+  // data_case_studies.display_order within the configured project.
+  const navCfg = loadCollectionsConfig();
+  const chapterNavHtml = navCfg.enabled && navCfg.chapterNav && tags.includes(navCfg.chapterNav.tag)
+    ? await renderChapterNav(db, post.id, navCfg.chapterNav, navCfg.lang)
+    : "";
+
+  const coverHtml = post.cover_image_key
+    ? `<figure style="margin:-0.5rem 0 2rem"><img src="/blog/media/${encodeURIComponent(post.cover_image_key)}" alt="${escapeHtml(post.title)}" style="width:100%;border-radius:12px;max-height:400px;object-fit:cover"></figure>`
+    : "";
+
+  // The origin is derived from the request's forwarded host, so it is
+  // client-shaped text: escaped like every other value in an attribute.
+  const siteUrl = escapeHtml(rawSiteUrl == null ? getSiteUrl(null) : rawSiteUrl);
+  const ogImage = post.cover_image_key
+    ? `\n  <meta property="og:image" content="${siteUrl}/blog/media/${encodeURIComponent(post.cover_image_key)}">`
+    : "";
+  const ogMeta = `
+  <meta property="og:title" content="${escapeHtml(post.title)}">
+  <meta property="og:description" content="${escapeHtml(post.excerpt || "")}">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="${siteUrl}/blog/${escapeHtml(post.slug)}">
+  <meta name="author" content="${escapeHtml(post.author || settings.author || "")}">${ogImage}`;
+
+  const content = `<article class="post-single">
+  <h1>${escapeHtml(post.title)}</h1>
+  ${coverHtml}
+  <div class="meta">
+    <span class="date">${formatDate(post.published_at)}</span>${post.author ? ` · ${escapeHtml(post.author)}` : ""}
+    ${tagsHtml}
+  </div>
+  <div class="body">${html}</div>
+  ${chapterNavHtml}
+  <div class="post-footer">
+    <a href="/blog">← Back to all posts</a>
+  </div>
+</article>${hydrateScript}`;
+
+  return pageShell(settings, { title: post.title, content, ogMeta });
 }
 
 /**
@@ -647,24 +820,31 @@ export default function blogPublicRouter({ storage = {} } = {}) {
     const db = createDbClient();
     try {
       const settings = await getBlogSettings(db);
-      const page = parseInt(req.query.page || "1", 10);
+      // A page number is a SERVED-page number now, so it is bounded: a request for page 10 000 would
+      // otherwise walk the table looking for posts to refuse.
+      const page = Math.min(Math.max(1, parseInt(req.query.page || "1", 10) || 1), 1000);
       const perPage = 10;
       const offset = (page - 1) * perPage;
 
       const songbookFilter = settings.songbookOnIndex ? "" : " AND (tags IS NULL OR tags NOT LIKE '%songbook%')";
-      const posts = await db.execute({
-        sql: `SELECT id, slug, title, excerpt, author, tags, published_at, cover_image_key FROM blog_posts WHERE status = 'published' AND visibility = 'public'${songbookFilter} ORDER BY published_at DESC LIMIT ? OFFSET ?`,
-        args: [perPage + 1, offset],
+      // Only posts the OWNER published as they stand (116 R1): a row a bot flipped to published, or one
+      // edited after publishing, is not on the public index at all — its title never appears here.
+      const display = await servedRows(db, {
+        where: `${PUBLIC_ROW}${songbookFilter}`,
+        order: "ORDER BY published_at DESC",
+        skip: offset,
+        want: perPage + 1,
       });
 
-      const hasMore = posts.rows.length > perPage;
-      const display = posts.rows.slice(0, perPage);
+      const hasMore = display.length > perPage;
+      const pagePosts = display.slice(0, perPage);
 
       let content;
-      if (display.length === 0) {
+      if (pagePosts.length === 0) {
         content = `<div class="empty-state"><h2>No posts yet</h2><p>Check back soon.</p></div>`;
       } else {
-        const cards = display.map((p, i) => {
+        const cards = pagePosts.map((row, i) => {
+          const p = publicViewOf(row);
           const tags = (p.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
           const tagsHtml = tags.length > 0
             ? `<div class="tags">${tags.map((t) => `<a href="/blog/tag/${encodeURIComponent(t)}">${escapeHtml(t)}</a>`).join("")}</div>`
@@ -706,12 +886,9 @@ export default function blogPublicRouter({ storage = {} } = {}) {
     const db = createDbClient();
     try {
       const settings = await getBlogSettings(db);
-      const posts = await db.execute({
-        sql: "SELECT slug, title, excerpt, author, published_at, tags FROM blog_posts WHERE status = 'published' AND visibility = 'public' ORDER BY published_at DESC LIMIT 50",
-        args: [],
-      });
+      const posts = await servedRows(db, { where: PUBLIC_ROW, order: "ORDER BY published_at DESC", want: 50 });
       const siteUrl = getSiteUrl(req);
-      const xml = generateRss({ title: settings.title, description: settings.tagline, siteUrl, author: settings.author, posts: posts.rows });
+      const xml = generateRss({ title: settings.title, description: settings.tagline, siteUrl, author: settings.author, posts: posts.map(publicViewOf) });
       res.type("application/rss+xml").send(xml);
     } finally {
       db.close();
@@ -723,12 +900,9 @@ export default function blogPublicRouter({ storage = {} } = {}) {
     const db = createDbClient();
     try {
       const settings = await getBlogSettings(db);
-      const posts = await db.execute({
-        sql: "SELECT slug, title, excerpt, author, published_at, tags FROM blog_posts WHERE status = 'published' AND visibility = 'public' ORDER BY published_at DESC LIMIT 50",
-        args: [],
-      });
+      const posts = await servedRows(db, { where: PUBLIC_ROW, order: "ORDER BY published_at DESC", want: 50 });
       const siteUrl = getSiteUrl(req);
-      const xml = generateAtom({ title: settings.title, description: settings.tagline, siteUrl, author: settings.author, posts: posts.rows });
+      const xml = generateAtom({ title: settings.title, description: settings.tagline, siteUrl, author: settings.author, posts: posts.map(publicViewOf) });
       res.type("application/atom+xml").send(xml);
     } finally {
       db.close();
@@ -740,18 +914,19 @@ export default function blogPublicRouter({ storage = {} } = {}) {
     const db = createDbClient();
     try {
       const settings = await getBlogSettings(db);
-      const posts = await db.execute({
-        sql: "SELECT slug, title, excerpt, content, author, published_at, tags, cover_image_key FROM blog_posts WHERE status = 'published' AND visibility = 'public' AND tags LIKE '%podcast%' ORDER BY published_at DESC LIMIT 200",
-        args: [],
+      const posts = await servedRows(db, {
+        where: `${PUBLIC_ROW} AND tags LIKE '%podcast%'`,
+        order: "ORDER BY published_at DESC",
+        want: 200,
       });
 
-      if (posts.rows.length === 0) {
+      if (posts.length === 0) {
         res.type("application/xml").send(`<?xml version="1.0" encoding="UTF-8"?>\n<rss version="2.0"><channel><title>${escapeHtml(settings.title)}</title><description>No episodes yet.</description></channel></rss>`);
         return;
       }
 
       const siteUrl = getSiteUrl(req);
-      const xml = await generatePodcastFeed(posts.rows, {
+      const xml = await generatePodcastFeed(posts.map(publicViewOf), {
         title: settings.title,
         tagline: settings.tagline,
         author: settings.author,
@@ -775,16 +950,19 @@ export default function blogPublicRouter({ storage = {} } = {}) {
   router.get("/blog/sitemap.xml", async (req, res) => {
     const db = createDbClient();
     try {
-      const posts = await db.execute({
-        sql: "SELECT slug, updated_at, published_at FROM blog_posts WHERE status = 'published' AND visibility = 'public' ORDER BY published_at DESC",
-        args: [],
+      // Only served posts, and only what the sitemap prints is kept in memory (116 R1).
+      const posts = await servedRows(db, {
+        where: PUBLIC_ROW,
+        order: "ORDER BY published_at DESC",
+        want: 2000,
+        project: (row) => ({ slug: row.slug, updated_at: row.updated_at, published_at: row.published_at }),
       });
       const siteUrl = getSiteUrl(req);
 
       let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
       xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
       xml += `  <url>\n    <loc>${escapeHtml(siteUrl)}/blog</loc>\n  </url>\n`;
-      for (const post of posts.rows) {
+      for (const post of posts) {
         const lastmod = post.updated_at || post.published_at;
         xml += `  <url>\n`;
         xml += `    <loc>${escapeHtml(siteUrl)}/blog/${escapeHtml(post.slug)}</loc>\n`;
@@ -809,12 +987,10 @@ export default function blogPublicRouter({ storage = {} } = {}) {
   router.get("/blog/registry.json", async (req, res) => {
     const db = createDbClient();
     try {
-      // Check if blog owner has opted into registry listing
-      const listedResult = await db.execute({
-        sql: "SELECT value FROM dashboard_settings WHERE key = 'blog_listed'",
-        args: [],
-      });
-      const listed = listedResult.rows.length > 0 && listedResult.rows[0].value === "true";
+      // Check if blog owner has opted into registry listing. `blog_listed` is a PUBLIC setting, so
+      // it comes from the same sealed map as the rest (116 R2): a bot flipping it on lists nothing.
+      const settingsRows = await sealedBlogSettingRows(db).catch(() => null);
+      const listed = settingsRows?.blog_listed === "true";
       if (!listed) {
         res.status(404).json({ error: "not_listed" });
         return;
@@ -823,17 +999,16 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       const settings = await getBlogSettings(db);
       const siteUrl = getSiteUrl(req);
 
-      const countResult = await db.execute({
-        sql: "SELECT COUNT(*) as cnt FROM blog_posts WHERE status = 'published' AND visibility = 'public'",
-        args: [],
+      // The counts are the number of posts the public site really serves (116 R1): a refused post is not
+      // hinted at by a count either.
+      const served = await servedRows(db, {
+        where: PUBLIC_ROW,
+        order: "ORDER BY published_at DESC",
+        want: 5000,
+        project: (row) => ({ published_at: row.published_at }),
       });
-      const postCount = Number(countResult.rows[0].cnt);
-
-      const lastResult = await db.execute({
-        sql: "SELECT published_at FROM blog_posts WHERE status = 'published' AND visibility = 'public' ORDER BY published_at DESC LIMIT 1",
-        args: [],
-      });
-      const lastPublished = lastResult.rows.length > 0 ? lastResult.rows[0].published_at : null;
+      const postCount = served.length;
+      const lastPublished = served.length > 0 ? served[0].published_at : null;
 
       res.set("Cache-Control", "public, max-age=3600");
       res.json({
@@ -859,11 +1034,12 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       const settings = await getBlogSettings(db);
       const siteUrl = getSiteUrl(req);
 
-      const countResult = await db.execute({
-        sql: "SELECT COUNT(*) as cnt FROM blog_posts WHERE status = 'published' AND visibility = 'public'",
-        args: [],
-      });
-      const postCount = Number(countResult.rows[0].cnt);
+      const postCount = (await servedRows(db, {
+        where: PUBLIC_ROW,
+        order: "ORDER BY published_at DESC",
+        want: 5000,
+        project: () => true,
+      })).length;
 
       res.set("Cache-Control", "public, max-age=3600");
       res.json({
@@ -889,16 +1065,19 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       const tag = req.params.tag;
       const escaped = escapeLikePattern(tag);
 
-      const posts = await db.execute({
-        sql: "SELECT id, slug, title, excerpt, author, tags, published_at FROM blog_posts WHERE status = 'published' AND visibility = 'public' AND tags LIKE ? ESCAPE '\\' ORDER BY published_at DESC LIMIT 50",
+      const posts = await servedRows(db, {
+        where: `${PUBLIC_ROW} AND tags LIKE ? ESCAPE '\\'`,
         args: [`%${escaped}%`],
+        order: "ORDER BY published_at DESC",
+        want: 50,
       });
 
       let content;
-      if (posts.rows.length === 0) {
+      if (posts.length === 0) {
         content = `<div class="empty-state"><h2>No posts tagged "${escapeHtml(tag)}"</h2><p><a href="/blog">← All posts</a></p></div>`;
       } else {
-        const cards = posts.rows.map((p, i) => {
+        const cards = posts.map((row, i) => {
+          const p = publicViewOf(row);
           const tags = (p.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
           const tagsHtml = tags.length > 0
             ? `<div class="tags">${tags.map((t) => `<a href="/blog/tag/${encodeURIComponent(t)}">${escapeHtml(t)}</a>`).join("")}</div>`
@@ -939,13 +1118,27 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       //       the songbook turn into it, or its percent-encoded spelling (per
       //       segment, and the whole-key form the songbook emits for a SunVox
       //       project).
-      //
       // There is no third rule. A storage_files row's `reference_id` naming a
       // published public post is NOT a grant: the uploader supplies it, so a
       // bot could point any object at any published post and have
       // `/blog/media` serve it on this Funnel-public route. A file becomes
       // public when a post actually USES it — as its cover, or linked in its
       // text — and not before.
+      //
+      // 116 R2: the post must also SERVE, i.e. be one the OWNER published as it
+      // stands (the publish seal's decision). So a key named by a row a bot
+      // flipped to published, or by a published row edited afterwards, is not a
+      // grant either, and the key must be one the SERVED post's sealed view
+      // names. A pre-era row still serves, so an install's existing media keeps
+      // working exactly as before.
+      //
+      // The BUCKET is then the storage row's own, and only as far as a key the
+      // sealed view names is concerned: the row is read for its type and bucket
+      // (a key is only meaningful inside the bucket it was stored in), and it
+      // never grants anything by itself. 116 R3: a SEALED post's key is published
+      // only from this instance's files bucket (or the legacy `crow-files`) — a
+      // row pointing anywhere else is refused — while a pre-era post keeps its
+      // own bucket as before.
       //
       // And a storage row of another KIND is never served here, however it is
       // linked: (b) and (c) are about a blog post's USE of a key, not about the
@@ -955,28 +1148,33 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       // (NULL/'', the older inline uploads) qualify.
       if (!s3Key) return res.status(404).send("Not found");
       const rows = await db.execute({
-        sql: `SELECT sf.mime_type, sf.bucket,
-                     EXISTS (
-                       SELECT 1 FROM blog_posts bp_cover
-                        WHERE bp_cover.cover_image_key = sf.s3_key
-                          AND bp_cover.status = 'published' AND bp_cover.visibility = 'public') AS is_cover
+        sql: `SELECT sf.mime_type, sf.bucket
                 FROM storage_files sf
                WHERE sf.s3_key = ?
                  AND (sf.reference_type = 'blog_post'
                       OR sf.reference_type IS NULL
-                      OR sf.reference_type = '')
-               LIMIT 1`,
+                      OR sf.reference_type = '')`,
         args: [s3Key],
       });
 
       if (rows.rows.length === 0) {
         return res.status(404).send("Not found");
       }
-      const file = rows.rows[0];
-      const allowed = Number(file.is_cover) > 0 || (await contentLinksKey(db, s3Key));
-      if (!allowed) {
+      const servingPost = await servedPostUsesKey(db, s3Key);
+      if (!servingPost) {
         return res.status(404).send("Not found");
       }
+
+      // 116 R3: a SEALED post publishes only from THIS INSTANCE's files bucket (or the legacy
+      // `crow-files`), so a `storage_files` row an uploader pointed at another bucket grants nothing
+      // for a sealed key (`s3_key` is UNIQUE, so the row's own bucket is the only choice there is). A
+      // pre-era post keeps the row's own bucket, exactly as before.
+      const sealedPost = verifyPublicPost(servingPost).reason === "sealed";
+      if (sealedPost) {
+        const named = rows.rows[0].bucket ? String(rows.rows[0].bucket) : "";
+        if (named && !allowedMediaBuckets().has(named)) return res.status(404).send("Not found");
+      }
+      const file = rows.rows[0];
 
       if (!(await storageIsAvailable())) {
         return res.status(503).send("Storage unavailable");
@@ -1074,11 +1272,15 @@ export default function blogPublicRouter({ storage = {} } = {}) {
       const slug = req.params.slug;
 
       const result = await db.execute({
-        sql: "SELECT * FROM blog_posts WHERE slug = ? AND status = 'published' AND visibility = 'public'",
+        sql: `SELECT ${PUBLIC_VIEW_COLUMNS} FROM blog_posts WHERE slug = ? AND status = 'published' AND visibility = 'public'`,
         args: [slug],
       });
 
-      if (result.rows.length === 0) {
+      // SERVED ONLY AS PUBLISHED (116 R1): the row must be the one the owner sealed — same title, same
+      // body, same slug, same cover. An edited or never-sealed row is a plain 404, exactly like a post
+      // that does not exist, so a refused post says nothing about itself.
+      const row = result.rows[0];
+      if (!row || !servePublicPost(row)) {
         res.status(404).type("html").send(pageShell(settings, {
           title: "Not Found",
           content: `<div class="empty-state"><h2>Post not found</h2><p><a href="/blog">← Back to blog</a></p></div>`,
@@ -1086,7 +1288,9 @@ export default function blogPublicRouter({ storage = {} } = {}) {
         return;
       }
 
-      const post = result.rows[0];
+      // Everything printed below comes from the VIEW, never from the row directly, so a field added to a
+      // template later cannot be one the seal does not cover.
+      const post = publicViewOf(row);
 
       // Songbook posts redirect to their canonical songbook URL
       if (post.tags?.includes("songbook") && isChordPro(post.content)) {
@@ -1094,63 +1298,8 @@ export default function blogPublicRouter({ storage = {} } = {}) {
         return res.redirect(301, `/blog/songbook/${post.slug}${qs}`);
       }
 
-      const html = renderMarkdown(post.content);
-      // Phase 8.5: inject blog-hydrate.js on posts that contain
-      // case-study figures, so static <img> fallbacks become live
-      // Chart.js/Leaflet widgets. Inspected on the rendered content to
-      // avoid loading the hydrate script + vendored Chart.js/Leaflet on
-      // non-case-study posts. Served from the tea-maps bundle's shared
-      // mount so everything (vendored deps + shared renderer) resolves
-      // off a single origin.
-      const hasFigures = /<figure\s+class="crow-(chart|map)"/i.test(html);
-      const hydrateScript = hasFigures
-        ? `\n<script defer data-hydrate-entry="1" data-bundle-version="3" src="/blog/assets/shared/blog-hydrate.js?v=3"></script>`
-        : "";
-      const tags = (post.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
-      const tagsHtml = tags.length > 0
-        ? `<div class="tags" style="margin-top:0.5rem">${tags.map((t) => `<a href="/blog/tag/${encodeURIComponent(t)}">${escapeHtml(t)}</a>`).join(" ")}</div>`
-        : "";
-
-      // Chapter navigation: only when the collections config names a
-      // chapterNav and this post carries its tag. Neighbours come from
-      // data_case_studies.display_order within the configured project.
-      const navCfg = loadCollectionsConfig();
-      const chapterNavHtml = navCfg.enabled && navCfg.chapterNav && tags.includes(navCfg.chapterNav.tag)
-        ? await renderChapterNav(db, post.id, navCfg.chapterNav, navCfg.lang)
-        : "";
-
-      const coverHtml = post.cover_image_key
-        ? `<figure style="margin:-0.5rem 0 2rem"><img src="/blog/media/${encodeURIComponent(post.cover_image_key)}" alt="${escapeHtml(post.title)}" style="width:100%;border-radius:12px;max-height:400px;object-fit:cover"></figure>`
-        : "";
-
-      // The origin is derived from the request's forwarded host, so it is
-      // client-shaped text: escaped like every other value in an attribute.
-      const siteUrl = escapeHtml(getSiteUrl(req));
-      const ogImage = post.cover_image_key
-        ? `\n  <meta property="og:image" content="${siteUrl}/blog/media/${encodeURIComponent(post.cover_image_key)}">`
-        : "";
-      const ogMeta = `
-  <meta property="og:title" content="${escapeHtml(post.title)}">
-  <meta property="og:description" content="${escapeHtml(post.excerpt || "")}">
-  <meta property="og:type" content="article">
-  <meta property="og:url" content="${siteUrl}/blog/${escapeHtml(post.slug)}">
-  <meta name="author" content="${escapeHtml(post.author || settings.author || "")}">${ogImage}`;
-
-      const content = `<article class="post-single">
-  <h1>${escapeHtml(post.title)}</h1>
-  ${coverHtml}
-  <div class="meta">
-    <span class="date">${formatDate(post.published_at)}</span>${post.author ? ` · ${escapeHtml(post.author)}` : ""}
-    ${tagsHtml}
-  </div>
-  <div class="body">${html}</div>
-  ${chapterNavHtml}
-  <div class="post-footer">
-    <a href="/blog">← Back to all posts</a>
-  </div>
-</article>${hydrateScript}`;
-
-      res.type("html").send(pageShell(settings, { title: post.title, content, ogMeta }));
+      // One renderer for this page (the owner's confirm page previews a held post through it too).
+      res.type("html").send(await renderPublicPostPage(db, row, { settings, siteUrl: getSiteUrl(req) }));
     } catch (err) {
       console.error("[blog] Post error:", err);
       res.status(500).send("Error loading post");

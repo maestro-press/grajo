@@ -5,6 +5,7 @@
 import { formField } from "../../shared/components.js";
 import { t } from "../../shared/i18n.js";
 import { upsertSetting } from "../registry.js";
+import { sealBlogSettingsAfterSave, sealedBlogSettingValues } from "../public-settings-seal.js";
 
 export default {
   id: "blog",
@@ -22,8 +23,13 @@ export default {
       sql: "SELECT key, value FROM dashboard_settings WHERE key LIKE 'blog_%'",
       args: [],
     });
-    const bs = {};
-    for (const r of result.rows) bs[r.key] = r.value;
+    const rows = {};
+    for (const r of result.rows) rows[r.key] = r.value;
+    // 116 R3: the form shows what the PUBLIC SITE renders — the sealed values when a verified record
+    // exists — so an unchanged submit re-seals them and never a row a bot wrote. With no record yet it
+    // renders the rows exactly as before.
+    const sealed = sealedBlogSettingValues();
+    const bs = sealed ? { ...rows, ...sealed } : rows;
 
     return `<form method="POST">
       <input type="hidden" name="action" value="update_blog">
@@ -44,12 +50,18 @@ export default {
     if (action !== "update_blog") return false;
 
     const fields = ["blog_title", "blog_tagline", "blog_author", "blog_theme", "blog_listed"];
+    const submitted = {};
     for (const key of fields) {
       const value = req.body[key];
       if (value !== undefined) {
         await upsertSetting(db, key, value);
+        submitted[key] = value;
       }
     }
+    // The owner's save ALSO seals what the public pages render (116 R2/R3): exactly the keys this form
+    // submitted, so a bot editing an untouched row afterwards cannot change the site title or tagline a
+    // visitor sees — and the save cannot bless it either.
+    await sealBlogSettingsAfterSave(submitted, "blog");
     res.redirectAfterPost("/dashboard/settings?section=blog");
     return true;
   },

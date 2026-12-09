@@ -170,6 +170,14 @@ export const DATASET_HARD_LINK = "that dataset file is a hard link to another fi
 /** The refusal a caller naming another project when CREATING a database gets. */
 export const DATASET_OWN_PROJECT_ONLY = "a database can only be created in the caller's own project";
 
+/**
+ * The refusal a TIED caller gets for the shared `datasets/` folder: it is the operator's own cupboard,
+ * so a caller bound to a project reaches only that project's own `databases/` folder. Import it rather
+ * than matching the sentence by hand (the publish seal maps it to its own machine reason).
+ */
+export const DATASET_SHARED_REFUSED =
+  "the shared datasets/ folder is not available here; only the project's own databases folder can be read";
+
 export const DEFAULT_MAX_ROWS = 5000;
 /** Result size cap (serialized rows). */
 export const DEFAULT_MAX_BYTES = 8 * 1024 * 1024;
@@ -408,10 +416,7 @@ export function resolveDatasetPath(p, opts = {}) {
   if (inDatasets) {
     // The shared folder is the operator's own cupboard: only a caller allowed it (the owner) reaches it.
     if (tied && opts.sharedAllowed !== true) {
-      return {
-        ok: false,
-        reason: "the shared datasets/ folder is not available here; only the project's own databases folder can be read",
-      };
+      return { ok: false, reason: DATASET_SHARED_REFUSED };
     }
     return { ok: true, path: r };
   }

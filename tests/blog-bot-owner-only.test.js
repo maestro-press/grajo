@@ -80,6 +80,15 @@ before(async () => {
   scope = await import("../servers/shared/project-share-scope.js");
   ({ BLOG_TOOL_CLASS } = await import("../servers/blog/bot-owner-only.js"));
 
+  // 116 R1/R2: publishing — and changing a public blog setting — is the OWNER's SEALED act, so this
+  // process needs the instance key and the host's blog seal, exactly as the gateway's boot installs
+  // them (the in-process blog server reaches the seal through servers/shared/blog-publish-seam.js;
+  // without one it refuses both). Nothing else in this file changes: the same tools, the same
+  // assertions, the same counts.
+  const { ensureKey } = await import("../servers/shared/token-mac.js");
+  ensureKey({ allowCreate: true, mirrorConverted: false, h1ValuesExist: false });
+  await import("../servers/shared/blog-publish-seal.js");
+
   // The contact crow_share_post would write a row against, if its handler ran.
   await db.execute({
     sql: `INSERT INTO contacts (crow_id, display_name, ed25519_pubkey, secp256k1_pubkey, origin)
@@ -354,10 +363,22 @@ test("the frozen operator-voice actor publishes for real (create → publish tok
   assert.equal((await copy.call("crow_list_posts", {})).text, OWNER_ONLY_TEXT);
 });
 
-test("the owner and an unidentified caller create and publish as before", { timeout: 120_000 }, async () => {
+test("the owner creates and publishes as before; an unidentified caller is refused", { timeout: 120_000 }, async () => {
   for (const [label, base] of [["owner", actor.OWNER], ["unknown", actor.UNKNOWN]]) {
     const e = await open({ baseActor: base });
     assert.equal(e.server.blog.actor, base, `${label}: the base actor is the mount's`);
+    if (label === "unknown") {
+      // 116 R4: publishing is the owner's act in EVERY era. An unidentified caller still creates a
+      // draft (unchanged) but its publish writes NOTHING and answers the one owner-publish line.
+      const created = await e.call("crow_create_post", { title: `A post from the ${label}`, content: "Published by the operator." });
+      assert.equal(created.isError, false, created.text);
+      const id = Number(/ID: (\d+)/.exec(created.text)?.[1]);
+      const refused = await e.call("crow_publish_post", { id, confirm_token: "" });
+      assert.equal(refused.isError, true, refused.text);
+      assert.equal(refused.text, "Only the owner can publish a post: ask them to publish it from the Blog page in the Crow dashboard.");
+      assert.equal((await rows("SELECT status FROM blog_posts WHERE id = ?", [id]))[0].status, "draft", `${label}: nothing was published`);
+      continue;
+    }
     const id = await createAndPublish(e.call, `A post from the ${label}`);
 
     // And the read tools answer with the real row.

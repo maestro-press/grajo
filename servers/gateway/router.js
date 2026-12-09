@@ -166,6 +166,13 @@ export function createRouterServer(options = {}) {
       arguments: params || {},
       // Forward the caller's actor (a peer-instance call becomes kind "peer").
       ...forwardActorMeta(extra),
+      // THE BLOG SERVER gets the gateway's own statement on top, because its publishing and
+      // public-setting writes ask for a POSITIVE owner PER CALL (116 R4) and its in-process server
+      // carries the router's actor as its base (an owner when auth is on). `addonCallActor` with an
+      // owner-marked entry gives exactly that: the caller's own narrowing, or — when the call narrows
+      // to nothing — nothing for the operator's verified credential and an explicit `unknown` for a
+      // door token, a peer or an unclassifiable request. So no credential inherits the mount's actor.
+      ...(category === "blog" ? addonCallActor(extra, { ownerActor: true }) : {}),
     });
     return result;
   }

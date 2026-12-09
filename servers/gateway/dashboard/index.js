@@ -90,7 +90,7 @@ import { createDbClient } from "../../db.js";
 
 // Import built-in panels
 import messagesPanel from "./panels/messages.js";
-import blogPanel from "./panels/blog.js";
+import blogPanel, { mountBlogHeldRoutes } from "./panels/blog.js";
 import filesPanel from "./panels/files.js";
 import healthPanel from "./panels/health.js";
 import memoryPanel from "./panels/memory.js";
@@ -103,8 +103,7 @@ import settingsPanel from "./panels/settings.js";
 import contactsPanel from "./panels/contacts.js";
 import botBuilderPanel from "./panels/bot-builder.js";
 import botBoardPanel from "./panels/bot-board.js";
-import historyPanel, { mountHistoryRoutes } from "./panels/history.js";
-import boardPanel from "./panels/board.js";
+import historyPanel, { mountHistoryRoutes } from "./panels/history.js";import boardPanel from "./panels/board.js";
 import designSystemPanel from "./panels/design-system.js";
 import onboardingPanel, { handleIdentityBackupPost, handleCloudProviderPost, handleMeetPost, handlePreviewsPost } from "./panels/onboarding.js";
 import connectPanel from "./panels/connect.js";
@@ -1420,6 +1419,11 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   // dashboard's normal chrome. Owner-only, GET and POST alike — the panel
   // checks (dashboard/index.js's `/dashboard/:panelId` never sees them).
   mountHistoryRoutes(router, (req, res, next) => dispatchPanel(req, res, next, "history"));
+  // The Blog panel's own nested page (116 R4): `/dashboard/blog/confirm-public`, where the owner confirms
+  // the public posts the seal cannot verify. Registered before the single-segment panel route and
+  // dispatched to the same panel, so it gets the dashboard's normal chrome. Owner-session only, GET and
+  // POST alike (the panel checks).
+  mountBlogHeldRoutes(router, (req, res, next) => dispatchPanel(req, res, next, "blog"));
   router.all("/dashboard/:panelId", (req, res, next) => {
     const panelId = req.params.panelId;
     // Skip if it matches login/logout (already handled)
