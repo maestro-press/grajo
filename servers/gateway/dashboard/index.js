@@ -140,6 +140,7 @@ import stagedPageRouter from "../routes/staged-page.js";
 import mailApiRouter from "../routes/mail-api.js";
 import boxFilesRouter from "../routes/box-files.js";
 import boxFilesPendingRouter from "../routes/box-files-pending.js";
+import boxFilesPeopleRouter from "../routes/box-files-people.js";
 import { forgetTokenProviderForAccount, tokenProviderForAccount } from "../boot/mail-boot.js";
 import messagesDraftsRouter from "../routes/messages-drafts-api.js";
 import sharingBotAclRouter from "../routes/sharing-bot-acl-api.js";
@@ -1076,6 +1077,13 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   // prefix, no-store on every answer). Nothing is written to Box until the owner approves it here — see
   // routes/box-files-pending.js's header and box-files/approve.js.
   router.use(boxFilesPendingRouter(dashboardAuth));
+
+  // Box files (phase 2b): the owner's Box ADDRESS BOOK — `/dashboard/box-files/people` (the list) with
+  // `POST .../people/add` and `POST .../people/remove`. The same slot and rails as the two Box routers
+  // above (session + CSRF, Funnel refused upstream and again inside the router, owner-only on its
+  // prefix, no-store on every answer). Crow assigns tasks and @mentions only to people on this list, and
+  // the list is an owner file in `secrets/`, never a crow.db table — see routes/box-files-people.js.
+  router.use(boxFilesPeopleRouter(dashboardAuth));
 
   // Crow Messages' draft API (bot-door plan, PR A): the owner's own surface for a draft of a message
   // to a conversation — read, autosave (compare-and-set on the version), send and discard. The same

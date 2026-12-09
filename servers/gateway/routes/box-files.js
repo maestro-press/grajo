@@ -68,6 +68,7 @@ import { createFlowStore } from "../mail/oauth/state.js";
 import { challengeFor, newVerifier } from "../mail/oauth/pkce.js";
 import { BOX_ENDPOINTS, BOX_FILES_DISPLAY_OWNER, BoxFilesError, gatewayBoxFilesClient } from "../box-files/client.js";
 import { readBoxFilesSecrets } from "../box-files/secrets.js";
+import { BOX_FILES_PEOPLE_PATH } from "./box-files-people.js";
 
 /** The page. */
 export const BOX_FILES_PATH = "/dashboard/box-files";
@@ -140,6 +141,8 @@ export const BOX_FILES_KEYS = Object.freeze({
   revokeFailed: "boxFiles.revokeFailed",
   // the local credential could not be removed, so nothing was disconnected
   notDisconnected: "boxFiles.notDisconnected",
+  // phase 2b: the way to the Box ADDRESS BOOK, whose title is the link's own words (no new sentence)
+  peopleTitle: "boxFiles.people.title",
 });
 
 /**
@@ -242,6 +245,7 @@ code.uri { display:block; overflow-wrap:anywhere; background:var(--card); border
 .field input { width:100%; min-height:44px; font-size:16px; padding:10px; border:1px solid var(--line); border-radius:8px; background:var(--card); color:var(--ink); }
 button { min-height:44px; padding:10px 14px; font:inherit; border-radius:8px; border:1px solid var(--line); background:var(--card); color:var(--ink); cursor:pointer; }
 button.primary { background:var(--teal); border-color:var(--teal); color:#fff; }
+a.open { color:var(--teal); }
 .status { border-radius:8px; padding:10px; }
 .status.ok { background:#e6f4f1; color:#0e6b62; }
 .status.bad { background:var(--warn-soft); color:var(--warn); }
@@ -344,6 +348,7 @@ function renderPage({ lang, status, error, address, redirectUri, savedClientId, 
 <h1>${e(c("title"))}</h1>
 ${noticeOf({ lang, status, error, address })}
 <p class="intro">${e(c("intro"))}</p>
+<p class="intro"><a class="open" href="${e(BOX_FILES_PEOPLE_PATH)}">${e(c("peopleTitle"))}</a></p>
 <section class="card">
 ${guideStep({ number: 1, title: c("guideStep1Title"), body: c("guideStep1Body"), label: seeLabel, see: c("guideStep1See") })}
 ${guideStep({ number: 2, title: c("guideStep2Title"), body: c("guideStep2Body"), label: seeLabel, see: c("guideStep2See") })}

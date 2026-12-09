@@ -19,6 +19,14 @@
  *   new_version   {file_id, sha256, size, expected_version_id|null}
  *   create_folder {parent_id, name}
  *   copy          {file_id, parent_id, name|null}
+ *   task          {file_id, action, message, due_at|null, completion_rule, assignees: [login…]}
+ *   comment       {file_id, message, mentions: [login…]}
+ *
+ * The last two are phase 2b's: a task or a comment the AI asked for is sealed over EXACTLY the words it
+ * will send and the PEOPLE it names (the address book's logins, sorted so one set has one seal), and it
+ * holds no bytes (`sha256`/`size` appear only on the two byte operations). A comment's message carries
+ * the AI's own `@{name}` tokens; the logins they resolve to are the sealed `mentions`, so Approve can
+ * never tag somebody the owner did not see on the card.
  *
  * `new_version`'s `expected_version_id` is sealed when the request is STAGED, from the version Crow
  * last saw in its seen ledger and from nothing else: with NO entry for that file the sealed value is
@@ -73,6 +81,11 @@ import { t } from "../dashboard/shared/i18n.js";
 import { ensureBoxFilesSecretsDir } from "./secrets.js";
 import { seenVersionOf } from "./seen.js";
 import {
+  BOX_COMMENT_MENTIONS_MAX, BOX_COMMENT_MESSAGE_MAX, BOX_TASK_ACTIONS, BOX_TASK_ASSIGNEES_MAX,
+  BOX_TASK_MESSAGE_MAX, BOX_TASK_RULES, dueDateOf, messageOf,
+} from "./tasks.js";
+import { normalLogin } from "./people.js";
+import {
   ensureTrustedDir, readSecretBytes, readSecretJson, removeSecretFile, trustedDir, writeSecretFileAtomic,
 } from "./host-file.js";
 
@@ -88,8 +101,11 @@ export const BOX_PENDING_MAX_BYTES = 500 * 1024 * 1024;
 export const BOX_PENDING_MAX_ITEM_BYTES = 50 * 1024 * 1024;
 /** A request older than this is expired by the sweep. */
 export const BOX_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-/** A record is a few hundred bytes; anything this large is not one. */
-export const BOX_PENDING_MAX_RECORD_BYTES = 64 * 1024;
+/**
+ * A record is a few hundred bytes — except a phase-2b comment, whose sealed message may be 10,000
+ * characters (up to 40 KB of UTF-8 once JSON-escaped). Anything larger than this is not one.
+ */
+export const BOX_PENDING_MAX_RECORD_BYTES = 256 * 1024;
 /**
  * An orphan `.bin`/`.tmp`/`.claim` is removed only once it is this old: a staging writes its bytes
  * BEFORE the record, so a young `.bin` with no record is a staging in flight, not litter.
@@ -104,13 +120,43 @@ export const BOX_PENDING_ORPHAN_MIN_AGE_MS = 60 * 1000;
 export const BOX_PENDING_CLAIM_REFUSED_KEY = "boxFiles.claimRefused";
 export const BOX_PENDING_CLAIM_REFUSED_TEXT = t(BOX_PENDING_CLAIM_REFUSED_KEY, "en");
 /** The operations a request may carry. */
-export const BOX_PENDING_OPS = Object.freeze(["upload", "new_version", "create_folder", "copy"]);
+export const BOX_PENDING_OPS = Object.freeze([
+  "upload", "new_version", "create_folder", "copy", "task", "comment",
+]);
 /** The request states. `open` is the only one that can be approved. */
 export const BOX_PENDING_STATES = Object.freeze(["open", "done", "check_in_box", "failed", "expired", "discarded"]);
 /** The one grouped bell's key (and the notification row's `source`). */
 export const BOX_PENDING_GROUP_KEY = "box-files:pending";
 /** Where the bell opens. */
 export const BOX_PENDING_REVIEW_PATH = "/dashboard/box-files/pending";
+
+/**
+ * How the people who differ on a "half-assigned" refusal are carried: the two LISTS the card says in
+ * words (`boxFiles.diffAdds` / `boxFiles.diffMissing`), one display name (`Name (login)`) per entry. The
+ * caps are generous next to the 200 people an address book may hold and never truncate a real refusal;
+ * they only keep a doctored record from being an unbounded page. A record a build before round 3 wrote
+ * carries the finished line as one string, which is read as it is and shown in the language it was made in.
+ */
+export const BOX_PENDING_DIFF_MAX = 200;
+export const BOX_PENDING_DIFF_NAME_MAX = 300;
+
+/** One side of a diff: the strings of a list, capped (never a number, an object or a nested list). */
+function diffNames(value) {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter((entry) => typeof entry === "string")
+    .slice(0, BOX_PENDING_DIFF_MAX)
+    .map((entry) => entry.slice(0, BOX_PENDING_DIFF_NAME_MAX));
+}
+
+/** A stored `result.diff`, as this module reads it: the two lists, or an older build's one string. */
+function pendingDiffShape(value) {
+  if (typeof value === "string") return value;
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return { added: diffNames(value.added), missing: diffNames(value.missing) };
+  }
+  return null;
+}
 
 /** The fixed English words of the bell. A notification row holds one string (as phase 1's do). */
 export const BOX_PENDING_BELL = Object.freeze({
@@ -165,6 +211,22 @@ const boxId = (value) => {
   return null;
 };
 
+/**
+ * A list of address-book logins, in the seal's own order: trimmed, lower-cased, de-duplicated and
+ * SORTED, so one set of people has exactly one seal (and idempotent staging can recognise it).
+ */
+const loginList = (value, max) => {
+  if (!Array.isArray(value)) return null;
+  if (value.length > max) return null;
+  const logins = [];
+  for (const entry of value) {
+    const login = normalLogin(entry);
+    if (!login) return null;
+    if (!logins.includes(login)) logins.push(login);
+  }
+  return logins.sort();
+};
+
 const nameOf = (value) => {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -202,6 +264,28 @@ function pendingTargetShape(op, target) {
     const name = nameOf(target.name);
     if (!parentId || !name) throw new TypeError("box-files: a folder needs a parent id and a name");
     return { parent_id: parentId, name };
+  }
+  if (op === "task") {
+    const fileId = boxId(target.file_id);
+    const action = BOX_TASK_ACTIONS.includes(target.action) ? target.action : null;
+    const message = messageOf(target.message, BOX_TASK_MESSAGE_MAX);
+    const due = dueDateOf(target.due_at);
+    if (!fileId || !action || !message || !due.ok) throw new TypeError("box-files: a task needs a file, an action and a message");
+    const completionRule = target.completion_rule === undefined || target.completion_rule === null
+      ? "all_assignees"
+      : (BOX_TASK_RULES.includes(target.completion_rule) ? target.completion_rule : null);
+    const assignees = loginList(target.assignees, BOX_TASK_ASSIGNEES_MAX);
+    if (!completionRule || !assignees || assignees.length === 0) {
+      throw new TypeError("box-files: a task needs a completion rule and 1 to 10 people");
+    }
+    return { file_id: fileId, action, message, due_at: due.value, completion_rule: completionRule, assignees };
+  }
+  if (op === "comment") {
+    const fileId = boxId(target.file_id);
+    const message = messageOf(target.message, BOX_COMMENT_MESSAGE_MAX);
+    const mentions = loginList(target.mentions === undefined ? [] : target.mentions, BOX_COMMENT_MENTIONS_MAX);
+    if (!fileId || !message || !mentions) throw new TypeError("box-files: a comment needs a file, a message and its mentions");
+    return { file_id: fileId, message, mentions };
   }
   const fileId = boxId(target.file_id);
   const parentId = boxId(target.parent_id);
@@ -245,8 +329,26 @@ function targetSealFields(op, target) {
     return { file_id: value("file_id"), sha256: value("sha256"), size: value("size"), expected_version_id: value("expected_version_id") };
   }
   if (op === "create_folder") return { parent_id: value("parent_id"), name: value("name") };
+  if (op === "task") {
+    return {
+      file_id: value("file_id"),
+      action: value("action"),
+      message: value("message"),
+      due_at: value("due_at"),
+      completion_rule: value("completion_rule"),
+      assignees: Array.isArray(t.assignees) ? t.assignees : null,
+    };
+  }
+  if (op === "comment") {
+    return {
+      file_id: value("file_id"),
+      message: value("message"),
+      mentions: Array.isArray(t.mentions) ? t.mentions : null,
+    };
+  }
   if (op === "copy") return { file_id: value("file_id"), parent_id: value("parent_id"), name: value("name") };
-  // Not one of the four operations: the whole target is sealed as it stands, so an edit is still visible.
+  // Not one of THIS MODULE'S operations: the whole target is sealed as it stands, so an edit is still
+  // visible rather than being reinterpreted as some other request.
   return t;
 }
 
@@ -327,6 +429,11 @@ function toRecord(parsed) {
       code: typeof parsed.result.code === "string" ? parsed.result.code : null,
       file: typeof parsed.result.file === "string" ? parsed.result.file : null,
       name: typeof parsed.result.name === "string" ? parsed.result.name : null,
+      // The people who differ on a "half-assigned" refusal, as the card showed them. Display only, like
+      // every other outcome field: it sits outside the seal and can lie, never act. This build writes
+      // the two LISTS (`{added, missing}`), so the card can say them in the reader's language; a record
+      // a build before it wrote carries the finished line as one string and is read as it is.
+      diff: pendingDiffShape(parsed.result.diff),
     }
     : null;
   return {
@@ -799,10 +906,11 @@ export async function stagePendingWrite({
  * logs it) instead of leaving a half-approved record another click could write.
  *
  * The outcome fields are NOT sealed: they are what the gateway observed, shown to the owner, and a
- * doctored one can only lie about a result — never cause a write.
+ * doctored one can only lie about a result — never cause a write. `diff` is a half-assigned refusal's
+ * two lists of display names (`{added, missing}`), or a line a build before round 3 finished itself.
  */
 export async function settlePendingRecord({
-  crowHome, id, state, code = null, file = null, name = null, now, claim = null,
+  crowHome, id, state, code = null, file = null, name = null, diff = null, now, claim = null,
 } = {}) {
   const home = homeOf(crowHome);
   const read = readPendingRecord({ crowHome: home, id });
@@ -815,7 +923,7 @@ export async function settlePendingRecord({
   const next = {
     ...read.record,
     state: BOX_PENDING_STATES.includes(state) ? state : "failed",
-    result: { code: typeof code === "string" ? code : null, file: file ?? null, name: name ?? null },
+    result: { code: typeof code === "string" ? code : null, file: file ?? null, name: name ?? null, diff: diff ?? null },
     settled_at: iso(now),
   };
   try {

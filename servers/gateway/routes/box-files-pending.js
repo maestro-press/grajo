@@ -17,6 +17,10 @@
  *     escaped;
  *   - the root folder, a lock held by someone else, an unrecorded Box-side change (until "Replace
  *     anyway") and the same sha1 are all refused before any upload;
+ *   - a task's or a comment's WORDS are shown WHOLE (the message's own cap, never a display width) in a
+ *     plain block that scrolls (CSS `max-height` + `overflow:auto`, `white-space: pre-wrap` so a newline
+ *     stays a line break): there is no collapsed preview and no "show all" — what the owner reads is
+ *     exactly what Approve sends;
  *   - the outcome shown is the READ-BACK's: "Done", or "check in Box" when what Crow read differs. It
  *     comes from the settled record, never from a query string, so a crafted URL cannot claim success.
  *
@@ -46,8 +50,11 @@ import {
   settlePendingRecord,
 } from "../box-files/pending-store.js";
 import {
-  BOX_PENDING_FAILURE_CODES, approvePendingWrite, boxPendingFailureText, describePendingRecord,
+  BOX_PENDING_FAILURE_CODES, approvePendingWrite, boxPendingFailureText, cardPersonName, cleanDisplayMessage,
+  cleanDisplayName, describePendingRecord,
 } from "../box-files/approve.js";
+import { matchPerson, peopleForMatching, peopleNameOf } from "../box-files/people.js";
+import { BOX_COMMENT_MESSAGE_MAX, BOX_TASK_MESSAGE_MAX, mentionTokens } from "../box-files/tasks.js";
 
 /** The list page; one card is `<this>/<id>`. */
 export const BOX_FILES_PENDING_PATH = BOX_PENDING_REVIEW_PATH;
@@ -61,6 +68,27 @@ export const BOX_FILES_PENDING_KEYS = Object.freeze({
   cardNewVersion: "boxFiles.cardNewVersion",
   cardFolder: "boxFiles.cardFolder",
   cardCopy: "boxFiles.cardCopy",
+  // phase 2b: the task line (each alternative of "{review or complete}" is its own approved key, and
+  // the date-less form is the same sentence without its "by {date}" clause when no due date was given),
+  // the completion rule, the comment line, the notify warning and the repeat warning.
+  cardTaskReview: "boxFiles.cardTaskReview",
+  cardTaskComplete: "boxFiles.cardTaskComplete",
+  cardTaskReviewNoDate: "boxFiles.cardTaskReviewNoDate",
+  cardTaskCompleteNoDate: "boxFiles.cardTaskCompleteNoDate",
+  taskRuleAll: "boxFiles.cardTaskRuleAll",
+  taskRuleAny: "boxFiles.cardTaskRuleAny",
+  cardComment: "boxFiles.cardComment",
+  notifyWarning: "boxFiles.cardNotifyWarning",
+  // Approved by the owner with the round-5 lines: a warning on the card, never a refusal.
+  repeatComment: "boxFiles.card.repeatComment",
+  // the refusals that are sentences to the owner, not tool text
+  duplicateTask: "boxFiles.duplicateTask",
+  halfAssigned: "boxFiles.halfAssigned",
+  // round 3: what fills the half-assigned line's `{diff}` — words per side, joined with "; "
+  diffAdds: "boxFiles.diffAdds",
+  diffMissing: "boxFiles.diffMissing",
+  notInAddressBook: "boxFiles.notInAddressBook",
+  notCollaborator: "boxFiles.notCollaborator",
   approve: "boxFiles.approve",
   notNow: "boxFiles.notNow",
   replaceAnyway: "boxFiles.replaceAnyway",
@@ -101,6 +129,10 @@ main { max-width: 40rem; margin: 0 auto; padding: 20px 14px 40px; display:grid; 
 h1 { font-size:1.35rem; margin:0; }
 .card { background:var(--sky); border:1px solid var(--line); border-radius:12px; padding:14px; display:grid; gap:10px; min-width:0; }
 .sentence { margin:0; overflow-wrap:anywhere; }
+/* The words the owner is approving, WHOLE: the block scrolls instead of growing without bound (a
+   10,000 character comment is a page on its own) and never truncates anything, and pre-wrap keeps the
+   newlines and tabs the message really carries. */
+.msg { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; max-height:22rem; overflow:auto; }
 .meta { font-size:13px; color:var(--dim); overflow-wrap:anywhere; }
 .warn { font-size:13px; color:var(--warn); background:var(--warn-soft); border-radius:6px; padding:6px 8px; }
 .status { border-radius:8px; padding:10px; }
@@ -123,11 +155,94 @@ async function pageLang(db, req) {
 
 const folderLabel = (desc) => desc?.folder?.path || desc?.folder?.name || null;
 
+/**
+ * A half-assigned refusal's `{diff}` in the owner's language: the people the request would ADD and the
+ * people it MISSES, each side in words (`boxFiles.diffAdds` / `boxFiles.diffMissing`), joined with
+ * "; ". A side with nobody in it is left out entirely, so a one-sided difference never reads as an
+ * empty list. The record carries the two lists (never a finished sentence), so a card opened in the
+ * other language says the other language's words; a record a build before round 3 settled carries the
+ * line it wrote then, which is shown as it is.
+ */
+export function pendingDiffText(diff, lang) {
+  const added = Array.isArray(diff?.added) ? diff.added : [];
+  const missing = Array.isArray(diff?.missing) ? diff.missing : [];
+  const parts = [];
+  if (added.length) parts.push(fill(boxPendingText("diffAdds", lang), { names: added.join(", ") }));
+  if (missing.length) parts.push(fill(boxPendingText("diffMissing", lang), { names: missing.join(", ") }));
+  if (parts.length) return parts.join("; ");
+  return typeof diff === "string" ? diff : "";
+}
+
+/**
+ * The people a task names, as the card shows them: `Name (login)` — the NAME is Box's own display name
+ * where Box answered one (an OPEN request), else the owner's address-book name, else the login, and the
+ * LOGIN in brackets is what says WHICH person that is. Every name goes through `cardPersonName`, so a
+ * control, bidi or zero-width character in a name Box handed back shows as a visible `\uXXXX`, and no
+ * name on the card can look like part of Box's markup. A settled card has no live Box read, and the
+ * address book is still the owner's own list.
+ */
+function taskPeople(record, desc, crowHome) {
+  const logins = Array.isArray(record.target.assignees) ? record.target.assignees : [];
+  const fromBox = new Map((desc?.people || []).map((person) => [person.login, person.name]));
+  const { people } = peopleForMatching({ crowHome });
+  return logins.map((login) => {
+    const name = cardPersonName(fromBox.get(login) || peopleNameOf({ people, login }) || login);
+    return `${name} (${login})`;
+  });
+}
+
+/**
+ * A comment's message as the card shows it: every `@{name}` becomes `@` and the person's display name
+ * plus their login in brackets, so the owner reads who will be tagged — and never the markup Box would
+ * store. The WHOLE message is used: the block carries every word that will be sent (its own cap,
+ * `BOX_COMMENT_MESSAGE_MAX`, never a display width), so the mention tokens are found in that full text
+ * — a mention at character 8,000 is still a mention. The message and every name are passed through the
+ * card's cleaning first (staging already refuses an invisible character or a look-alike of Box's
+ * markup, and a name Box hands back is cleaned here); a name also loses the three characters the markup
+ * is built from, so no name on the card can look like a tag.
+ */
+export function commentPreview(record, desc, crowHome) {
+  const message = cleanDisplayMessage(
+    typeof record.target.message === "string" ? record.target.message : "",
+    BOX_COMMENT_MESSAGE_MAX,
+  );
+  const { people } = peopleForMatching({ crowHome });
+  const names = new Map((desc?.mentions || []).map((person) => [person.login, cardPersonName(person.name)]));
+  const { tokens } = mentionTokens(message);
+  if (!tokens.length) return message;
+  let out = "";
+  let cursor = 0;
+  for (const token of tokens) {
+    const match = matchPerson({ people, value: token.inner });
+    const login = match.ok ? match.person.login : null;
+    const name = names.get(login) || cardPersonName(peopleNameOf({ people, login })) || cardPersonName(token.inner);
+    out += `${message.slice(cursor, token.start)}@${name}${login ? ` (${login})` : ""}`;
+    cursor = token.end;
+  }
+  return out + message.slice(cursor);
+}
+
 /** The sentence a request is shown with. `{file}` and `{folder}` come from Box wherever Box knows them. */
-function sentenceOf(record, desc, lang) {
+function sentenceOf(record, desc, lang, crowHome) {
   const c = (name) => boxPendingText(name, lang);
   // A settled request has no live Box read; the name it recorded when it settled is the one to show.
-  const file = desc?.file?.name || desc?.stagedName || record.result?.file || "";
+  const file = desc?.file?.name || desc?.stagedName || cleanDisplayName(record.result?.file || "");
+  if (record.op === "task") {
+    // The approved task line, with the alternative the request chose ("review"/"complete") and — when
+    // the owner gave no due date — the same sentence without its "by {date}" clause. A settled request
+    // whose file name Crow never learned has nothing to name, and gets no sentence.
+    if (!file) return "";
+    const people = taskPeople(record, desc, crowHome).join(", ");
+    const date = typeof record.target.due_at === "string" ? record.target.due_at : "";
+    const complete = record.target.action === "complete";
+    const name = complete
+      ? (date ? "cardTaskComplete" : "cardTaskCompleteNoDate")
+      : (date ? "cardTaskReview" : "cardTaskReviewNoDate");
+    return fill(c(name), { people, file, date });
+  }
+  if (record.op === "comment") {
+    return file ? fill(c("cardComment"), { file }) : "";
+  }
   if (!file && record.state !== "open") return "";
   if (record.op === "upload") {
     return fill(c("cardUpload"), {
@@ -151,8 +266,9 @@ function sentenceOf(record, desc, lang) {
 }
 
 /** The fixed line for a settled outcome, in the owner's language. `done`, `check in Box`, `locked`,
- *  `no change` and `unrecorded change` have their own approved keys; every other reason is one of the
- *  approved `boxFiles.failure.*` lines (and the unknown person in a lock line is `boxFiles.unknownPerson`). */
+ *  `no change`, `unrecorded change` and phase 2b's four refusals have their own approved keys; every
+ *  other reason is one of the approved `boxFiles.failure.*` lines (and the unknown person in a lock line
+ *  is `boxFiles.unknownPerson`). */
 function outcomeOf(record, lang) {
   const c = (name) => boxPendingText(name, lang);
   const failure = (name) => boxPendingFailureText(name, lang);
@@ -165,9 +281,45 @@ function outcomeOf(record, lang) {
   }
   if (code === "no_change") return { kind: "bad", text: c("noChange") };
   if (code === "unrecorded_change") return { kind: "bad", text: fill(c("unrecordedChange"), { file }) };
+  // Phase 2b's four refusals are owner-facing sentences with their own approved keys.
+  if (code === "duplicate_task") return { kind: "bad", text: fill(c("duplicateTask"), { file }) };
+  if (code === "half_assigned") {
+    return { kind: "bad", text: fill(c("halfAssigned"), { file, diff: pendingDiffText(record.result?.diff, lang) }) };
+  }
+  if (code === "not_in_address_book") return { kind: "bad", text: fill(c("notInAddressBook"), { name: record.result?.name || "" }) };
+  if (code === "not_collaborator") return { kind: "bad", text: fill(c("notCollaborator"), { name: record.result?.name || "" }) };
   if (record.state === "expired" || code === "expired") return { kind: "bad", text: failure("expired") };
   if (code && BOX_PENDING_FAILURE_CODES.includes(code)) return { kind: "bad", text: failure(code) };
   return { kind: "bad", text: failure("read_back") };
+}
+
+/**
+ * Phase 2b's card detail: the completion rule, the exact words that will be sent, and the warnings.
+ * Nothing here is derived from Box except the people's names: the words are the SEALED ones, so what the
+ * card shows and what Approve sends cannot disagree. Every string on the way to the page — the task's
+ * message, the comment preview and every person's name — is cleaned first, and the MESSAGE is cleaned
+ * whole (its own cap, `BOX_TASK_MESSAGE_MAX` / `BOX_COMMENT_MESSAGE_MAX`): the block that carries it
+ * scrolls, and no word of it is ever left out.
+ */
+export function taskCommentDetail(record, { desc, lang, crowHome }) {
+  const c = (name) => boxPendingText(name, lang);
+  if (record.op === "task") {
+    const rule = record.target.completion_rule === "any_assignee" ? c("taskRuleAny") : c("taskRuleAll");
+    const message = cleanDisplayMessage(String(record.target.message || ""), BOX_TASK_MESSAGE_MAX);
+    return `<div class="meta">${e(rule)}</div>
+<div class="msg">${e(message)}</div>
+<div class="warn">${e(c("notifyWarning"))}</div>`;
+  }
+  if (record.op === "comment") {
+    const mentions = Array.isArray(record.target.mentions) ? record.target.mentions : [];
+    const file = desc?.file?.name || record.result?.file || "";
+    // The notify warning only when somebody is mentioned; the repeat warning is advice, never a refusal.
+    const warning = mentions.length > 0 ? `<div class="warn">${e(c("notifyWarning"))}</div>` : "";
+    const repeat = desc?.repeat ? `<div class="warn">${e(fill(c("repeatComment"), { file }))}</div>` : "";
+    return `<div class="msg">${e(commentPreview(record, desc, crowHome))}</div>
+${warning}${repeat}`;
+  }
+  return "";
 }
 
 /** The version/sha1/who line, for a new version (from Box, never from the request). */
@@ -181,15 +333,16 @@ function metaOf(record, desc) {
 }
 
 /** One request's card markup: the sentence, the Box-derived detail, the state, and the buttons. */
-function cardHtml(record, { desc, lang, csrf, blocked = false, showActions = true }) {
+function cardHtml(record, { desc, lang, csrf, blocked = false, showActions = true, crowHome }) {
   const c = (name) => boxPendingText(name, lang);
   const action = `${BOX_FILES_PENDING_PATH}/${record.id}`;
   const hidden = `<input type="hidden" name="_csrf" value="${e(csrf)}">`;
   const status = record.state === "open" ? "" : outcomeOf(record, lang);
   const statusHtml = status ? `<div class="status ${status.kind}" role="status">${e(status.text)}</div>` : "";
-  const sentence = sentenceOf(record, desc, lang);
+  const sentence = sentenceOf(record, desc, lang, crowHome);
+  const detail = record.state === "open" ? taskCommentDetail(record, { desc, lang, crowHome }) : "";
   const warning = blocked
-    ? `<div class="warn">${e(fill(c("unrecordedChange"), { file: desc?.file?.name || record.result?.file || "" }))}</div>`
+    ? `<div class="warn">${e(fill(c("unrecordedChange"), { file: desc?.file?.name || cleanDisplayName(record.result?.file || "") }))}</div>`
     : "";
   // "Replace anyway" answers the card the owner is LOOKING at: the version id it shows rides along in a
   // hidden field, and the server accepts the answer only for that exact Box state.
@@ -206,6 +359,7 @@ ${blocked ? `<form method="post" action="${e(action)}/approve" style="display:in
   }
   return `<section class="card">
 ${sentence ? `<div class="sentence">${e(sentence)}</div>` : ""}
+${detail}
 ${metaOf(record, desc)}
 ${warning}
 ${statusHtml}
@@ -303,9 +457,11 @@ export function boxFilesPendingRouter(dashboardAuth, deps = {}) {
 
   /** One request's card, with whatever Box says about it right now. */
   async function cardFor(record, { lang, csrf, blocked = false }) {
-    const desc = record.state === "open" ? await describePendingRecord({ record, client }) : null;
+    const desc = record.state === "open"
+      ? await describePendingRecord({ record, client, crowHome: homeOf(), now: nowOf() })
+      : null;
     const isBlocked = blocked || Boolean(desc?.ok && desc.unrecorded);
-    return cardHtml(record, { desc: desc?.ok ? desc : null, lang, csrf, blocked: isBlocked });
+    return cardHtml(record, { desc: desc?.ok ? desc : null, lang, csrf, blocked: isBlocked, crowHome: homeOf() });
   }
 
   /* --------------------------------------------------------------------- the list */
@@ -435,6 +591,7 @@ export function boxFilesPendingRouter(dashboardAuth, deps = {}) {
       code: outcome.code,
       file: outcome.file ?? null,
       name: outcome.name ?? null,
+      diff: outcome.diff ?? null,
       now: nowOf(),
       claim: claim.token,
     });

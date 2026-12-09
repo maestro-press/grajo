@@ -32,12 +32,45 @@
  * escaped display name never reaches Box. The raw Box name is kept beside the display name and every
  * read-back is compared on it.
  *
+ * THE TASK AND THE COMMENT (phase 2b) are approved from the same sealed record, and both re-read Box
+ * before they write anything:
+ *
+ *   step                  why
+ *   dry run again         a task that appeared since staging with the same message and the same people
+ *                         is a duplicate ("duplicate task"); the same message for other people is
+ *                         "half-assigned" and the card names who differs. Nothing is sent. A file with
+ *                         more tasks than one dry run may read is "check in Box", never guessed at.
+ *   address book again    every sealed assignee login must STILL be on the owner's list (a file, and a
+ *                         file can be corrected between staging and the yes): one that is gone is
+ *                         "not in your Box address book" and nothing is sent.
+ *   folder people again   every assignee must still be somebody the file's OWN parent folder reaches
+ *                         (a collaboration, or the folder's owner), and every comment mention's Box user
+ *                         id is read NOW from that same place — never copied from another comment, which
+ *                         is how R4 tagged the wrong person. A login that is not there is "not a
+ *                         collaborator" and nothing is posted or assigned.
+ *   one task, then its    the task is POSTed once, then one assignment per login IN ORDER. A failure
+ *   assignments           STOPS: nothing is retried, nothing is re-sent and the task is never deleted —
+ *                         the request ends as "check in Box", because part of it may exist.
+ *   read-back             the assignee logins AND the task's own message/action/completion rule/due date
+ *                         (the due date by its date part) for a task, or `message`/`tagged_message` for a
+ *                         comment, are read back and compared with what was sealed. A comment's tag text
+ *                         is built ONLY from the owner's address-book name (`mentionName`) and the tags
+ *                         are COUNTED against the sealed mentions, so the text Box receives names exactly
+ *                         the people the owner approved. A match is "done"; anything else is "check in
+ *                         Box".
+ *
  * Box's own error bodies are never read, never kept and never shown: every sentence here is fixed.
  */
 import { createHash } from "node:crypto";
 import { t } from "../dashboard/shared/i18n.js";
 import { BoxFilesError } from "./client.js";
 import { noteSeenVersion } from "./seen.js";
+import { matchPerson, peopleForMatching, mentionName, peopleNameOf } from "./people.js";
+import {
+  BOX_MENTION_OPEN, boxDueAt, buildTaggedMessage, fileAccess, folderPeople, messageHasLookalike,
+  mentionMarkupCount, mentionTokens, mentionUserOf, readFileHead, readTaskAssigneeLogins, readTaskDetail,
+  recentSameComment, taskDryRun, taskMatchesSealed,
+} from "./tasks.js";
 
 /** The upload host (a different origin from the API), as Box documents it. */
 export const BOX_UPLOAD_URL = "https://upload.box.com/api/2.0/files/content";
@@ -91,6 +124,13 @@ export const BOX_PENDING_FAILURE_TEXT = Object.freeze(Object.fromEntries(
 const CONTROL_AND_INVISIBLE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u180e\ufe00-\ufe0f]/gu;
 
 /**
+ * The same set for a MESSAGE, without the two controls a message may carry: a newline and a tab stay
+ * exactly as they are, because the card draws the message in a `white-space: pre-wrap` block and a line
+ * break the owner wrote is a line break the owner must see.
+ */
+const CONTROL_AND_INVISIBLE_IN_MESSAGE = /(?![\n\t])[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u034f\u180e\ufe00-\ufe0f]/gu;
+
+/**
  * A name as the page may show it: every character in the set above becomes a visible `\uXXXX`
  * (`\u{XXXXX}` above the BMP). Nothing else about the name is changed, the cap counts CODE POINTS (so a
  * name of astral characters is never cut through a surrogate pair), and no markup is added here — the
@@ -104,6 +144,36 @@ export function cleanDisplayName(value, max = 255) {
       ? `\\u{${code.toString(16).toUpperCase()}}`
       : `\\u${code.toString(16).toUpperCase().padStart(4, "0")}`;
   });
+}
+
+/**
+ * A MESSAGE as the page may show it — the whole of it. `max` is the message's OWN cap
+ * (`BOX_TASK_MESSAGE_MAX` / `BOX_COMMENT_MESSAGE_MAX`, which the seal already enforced), never a display
+ * width: the card is the owner's last look at what Box will receive, so a preview that cut the text
+ * could hide words the owner is approving. A newline and a tab are kept as themselves (the block is
+ * `white-space: pre-wrap`); every other control, format, separator and selector character shows as a
+ * visible `\uXXXX`, exactly like a name. For any message that reached a seal, this is the identity.
+ */
+export function cleanDisplayMessage(value, max) {
+  const cap = Math.max(0, Number(max) || 0);
+  const text = typeof value === "string" ? Array.from(value).slice(0, cap).join("") : "";
+  return text.replace(CONTROL_AND_INVISIBLE_IN_MESSAGE, (ch) => {
+    const code = ch.codePointAt(0);
+    return code > 0xffff
+      ? `\\u{${code.toString(16).toUpperCase()}}`
+      : `\\u${code.toString(16).toUpperCase().padStart(4, "0")}`;
+  });
+}
+
+/**
+ * A person's name as the card shows it: `cleanDisplayName` first (so a control, bidi or zero-width
+ * character in a name Box handed back shows as a visible `\uXXXX`), then the three characters Box's own
+ * mention markup is built from removed. A name is DISPLAYED text, and the card must not LOOK like it
+ * carries a tag either — a reader cannot tell a forged tag from a real one. The card's people list and
+ * the people it names in a half-assigned diff both go through this one function.
+ */
+export function cardPersonName(value) {
+  return cleanDisplayName(typeof value === "string" ? value : "").replace(/[[\]@]/g, "");
 }
 
 /** A name that may go into a multipart header: no quote, no backslash, no CR/LF. */
@@ -182,7 +252,45 @@ const etagOf = (file) => (typeof file?.etag === "string" && file.etag !== "" ? f
 
 /** What the card needs about one open request. Names come from Box; the AI's own new name is escaped. */
 function describeFailed(record, reason) {
-  return { ok: false, reason, kind: record.op, file: null, folder: null, stagedName: null, unrecorded: false, lock: null };
+  return {
+    ok: false,
+    reason,
+    kind: record.op,
+    file: null,
+    folder: null,
+    stagedName: null,
+    unrecorded: false,
+    lock: null,
+    people: [],
+    mentions: [],
+    repeat: false,
+  };
+}
+
+/**
+ * The people a task or comment card shows, by login: Box's own display name when Box answers one (read
+ * from the file's own parent folder's collaborations, plus the folder's owner), else the owner's
+ * address-book name, else the login. A Box read that fails only costs the Box names: the address book
+ * still has them, and the card is about people the owner already wrote down.
+ *
+ * @returns {Promise<{people: Array<{login: string, name: string}>, folderPeople: object|null}>}
+ */
+async function displayPeople({ client, fileId, logins = [], crowHome } = {}) {
+  const { people: book } = peopleForMatching({ crowHome });
+  // Nobody to name (a plain comment): no read of the folder is needed at all.
+  if (logins.length === 0) return { people: [], folderPeople: null };
+  let folder = null;
+  try {
+    const head = await readFileHead({ client, fileId });
+    if (head.parentId) folder = await folderPeople({ client, folderId: head.parentId });
+  } catch {
+    folder = null;
+  }
+  const people = logins.map((login) => {
+    const fromBox = folder ? (mentionUserOf({ people: folder, login })?.name || "") : "";
+    return { login, name: fromBox || peopleNameOf({ people: book, login }) || login };
+  });
+  return { people, folderPeople: folder };
 }
 
 /**
@@ -191,8 +299,35 @@ function describeFailed(record, reason) {
  *
  * @param {{record: object, client: object}} args
  */
-export async function describePendingRecord({ record, client } = {}) {
+export async function describePendingRecord({ record, client, crowHome, now } = {}) {
   try {
+    // phase 2b: a task and a comment are about a FILE and PEOPLE, so the card reads the file's real name
+    // by id and every person's display name the same way. A comment's card also carries the repeat
+    // warning (the same text on this file in the last seven days) — a warning, never a refusal.
+    if (record.op === "task" || record.op === "comment") {
+      const head = await readFileHead({ client, fileId: record.target.file_id });
+      const logins = record.op === "task" ? record.target.assignees : record.target.mentions;
+      const display = await displayPeople({ client, fileId: record.target.file_id, logins, crowHome });
+      return {
+        ok: true,
+        kind: record.op,
+        file: {
+          id: head.id,
+          name: cleanDisplayName(head.rawName),
+          rawName: head.rawName,
+          parentId: head.parentId,
+        },
+        folder: null,
+        stagedName: null,
+        unrecorded: false,
+        lock: null,
+        people: record.op === "task" ? display.people : [],
+        mentions: record.op === "comment" ? display.people : [],
+        repeat: record.op === "comment"
+          ? await recentSameComment({ client, fileId: record.target.file_id, message: record.target.message, now })
+          : false,
+      };
+    }
     if (record.op === "upload" || record.op === "create_folder") {
       const folder = folderView(await readJson(client, `/folders/${record.target.parent_id}?fields=${encodeURIComponent(FOLDER_FIELDS)}`));
       return {
@@ -274,6 +409,256 @@ const done = (record, extra = {}) => ({ state: "done", code: "done", record, ...
 const checkInBox = (record, code, extra = {}) => ({ state: "check_in_box", code: code || "read_back", record, ...extra });
 const failed = (record, code, extra = {}) => ({ state: "failed", code, record, ...extra });
 
+/** Two login lists as SETS (the seal holds them sorted; Box answers in its own order). */
+function sameLoginSet(a = [], b = []) {
+  const left = [...new Set(a)].sort();
+  const right = [...new Set(b)].sort();
+  return left.length === right.length && left.every((value, i) => value === right[i]);
+}
+
+/** One Box write, as JSON, with the fixed codes a caller decides an outcome from. */
+async function postJson(client, path, body) {
+  return writeJson(client, path, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/**
+ * Approve a TASK: the dry run again, then ONE task, then one assignment per login IN ORDER, then the
+ * assignee read-back.
+ *
+ * Nothing here is ever retried, re-sent or deleted: a failure part-way leaves whatever Box already has
+ * and ends as "check in Box", because the task (and some of its people) may well exist.
+ */
+async function approveTask({ record, client, crowHome, displayFile }) {
+  const target = record.target;
+  const logins = Array.isArray(target.assignees) ? target.assignees : [];
+
+  // 0. THE WORDS THEMSELVES. A look-alike of Box's own mention markup (`\uFF20` and its five
+  //    companions) is refused here as well as at staging: it reads as a tag, and NFKC folds it onto a
+  //    real one. Nothing has been sent at this point, so this is a refusal, never "check in Box".
+  if (messageHasLookalike(target.message)) return failed(record, "invalid", { file: displayFile });
+
+  // 0b. WHO IS STILL THERE. Both things this request rests on are re-read NOW, because both can change
+  //    between staging and the owner's yes: the OWNER's address book (a file on this machine) and the
+  //    file's own folder's people (Box's answer). An assignee who is no longer on the owner's list, or
+  //    who can no longer see the folder, is a REFUSAL — a task assignment is an email Box sends, so
+  //    nothing is sent for somebody the owner would not recognise on the card any more.
+  const { people: book } = peopleForMatching({ crowHome });
+  const droppedFromBook = logins.find((login) => !book.some((person) => person.login === login));
+  if (droppedFromBook) {
+    // The name is the record's own (the sealed login), never a name read now: the entry that would
+    // have supplied one is exactly what is missing.
+    return failed(record, "not_in_address_book", { file: displayFile, name: droppedFromBook });
+  }
+  let access;
+  try {
+    access = await fileAccess({ client, fileId: target.file_id, logins });
+  } catch {
+    // A read that threw BEFORE anything was written: Box has nothing from this request, so it FAILED
+    // (nothing was written) rather than "check in Box" — and the settle is what ends the claim.
+    return failed(record, "request_failed", { file: displayFile });
+  }
+  if (!access.ok) {
+    return failed(record, "not_collaborator", {
+      file: displayFile,
+      name: peopleNameOf({ people: book, login: access.login }) || access.login,
+    });
+  }
+
+  // 1. THE DRY RUN AGAIN: somebody may have made this task between staging and the owner's yes. A file
+  //    with more tasks than one dry run may read answers "check in Box": a partial list could call a
+  //    duplicate new.
+  let dry;
+  try {
+    dry = await taskDryRun({ client, fileId: target.file_id, message: target.message, logins });
+  } catch (err) {
+    if (err instanceof BoxFilesError && err.code === "too_many_tasks") {
+      return checkInBox(record, "read_back", { file: displayFile });
+    }
+    // Any OTHER read failure is before the first write: nothing was sent, so the request FAILED with
+    // `request_failed` (the settle releases the claim, so it can never be approved twice).
+    return failed(record, "request_failed", { file: displayFile });
+  }
+  if (!dry.ok) {
+    if (dry.code === "duplicate_task") return failed(record, "duplicate_task", { file: displayFile });
+    // The people who differ are named the way the card names people — the name and, in brackets, the
+    // LOGIN that says which person it is — so BOTH sides of the diff are people, never raw logins. Each
+    // name goes through `cardPersonName`, exactly as the card's own people list does, and the two LISTS
+    // are what the record keeps: the card says them in words (`boxFiles.diffAdds` / `diffMissing`) in the
+    // READER's language, so a card opened later in the other language is not stuck with these words.
+    const everyone = [...new Set([...logins, ...dry.added, ...dry.missing])];
+    const display = await displayPeople({ client, fileId: target.file_id, logins: everyone, crowHome });
+    const nameOf = (login) => {
+      const found = display.people.find((person) => person.login === login)?.name || "";
+      // A login standing in for a name of its own (nobody Box or the address book knows) is shown as it
+      // is: `cardPersonName` strips `@`, which would mangle the one string that identifies the person.
+      const name = found && found !== login ? cardPersonName(found) : login;
+      return `${name} (${login})`;
+    };
+    const diff = { added: dry.added.map(nameOf), missing: dry.missing.map(nameOf) };
+    return failed(record, "half_assigned", { file: displayFile, diff });
+  }
+
+  // 2. ONE task, with everything Crow can set at creation: R4 found that a completion rule or a due
+  //    date cannot be changed once people are assigned, so they are all decided now.
+  let created;
+  try {
+    const dueAt = boxDueAt(target.due_at);
+    created = await postJson(client, "/tasks", {
+      item: { type: "file", id: String(target.file_id) },
+      action: target.action,
+      message: target.message,
+      ...(dueAt ? { due_at: dueAt } : {}),
+      completion_rule: target.completion_rule,
+    });
+  } catch (err) {
+    return failed(record, err instanceof BoxFilesError ? err.code : "request_failed", { file: displayFile });
+  }
+  const taskId = created?.id === undefined || created?.id === null ? null : String(created.id);
+  if (!taskId) return checkInBox(record, "read_back", { file: displayFile });
+
+  // 3. The assignees, IN ORDER. The first failure STOPS: no retry, no re-send, no delete.
+  for (const login of logins) {
+    try {
+      await postJson(client, "/task_assignments", {
+        task: { type: "task", id: taskId },
+        assign_to: { login },
+      });
+    } catch {
+      return checkInBox(record, "read_back", { file: displayFile });
+    }
+  }
+
+  // 4. THE READ-BACK: the people Box says are on the task must be exactly the sealed set.
+  let assigned;
+  try {
+    assigned = await readTaskAssigneeLogins({ client, taskId });
+  } catch {
+    return checkInBox(record, "read_back", { file: displayFile });
+  }
+  if (!sameLoginSet(assigned, logins)) return checkInBox(record, "read_back", { file: displayFile });
+  // ...AND THE TASK ITSELF: the words, the action, the completion rule and the due date Box holds must
+  // be the sealed ones (the due date by its date part, because Box answers an instant). A task that
+  // came back saying something else is "check in Box" — never "Done".
+  let detail;
+  try {
+    detail = await readTaskDetail({ client, taskId });
+  } catch {
+    return checkInBox(record, "read_back", { file: displayFile });
+  }
+  if (!taskMatchesSealed(detail, target)) return checkInBox(record, "read_back", { file: displayFile });
+  return done(record, { file: displayFile });
+}
+
+/**
+ * Approve a COMMENT: resolve each mention's Box user id NOW from the file's own parent folder's people,
+ * replace every `@{name}` with Box's `@[<id>:<name>]`, post it, and read it back.
+ *
+ * The id is NEVER copied from another comment (R4 tagged the wrong person that way) and a login that
+ * cannot see the folder is "not a collaborator", with nothing posted at all.
+ */
+async function approveComment({ record, client, crowHome, displayFile }) {
+  const target = record.target;
+  const mentions = Array.isArray(target.mentions) ? target.mentions : [];
+  // NO TAG CROW DID NOT BUILD. Box reads a literal `@[<id>:<name>]` in the text as a mention, so the
+  // owner's own words may not carry one — nor a LOOK-ALIKE of one (`\uFF20`, `\uFE6B` and the four
+  // brackets that READ as the markup and NFKC-fold onto it), which is checked on the NORMALISED text.
+  // Refused here as well as at staging (a record is only ever a request Crow sealed, and this is the
+  // second half of the same rule). Nothing has been sent at this point.
+  if (messageHasLookalike(target.message)) return failed(record, "invalid", { file: displayFile });
+  if (String(target.message).normalize("NFKC").includes(BOX_MENTION_OPEN)) {
+    return failed(record, "invalid", { file: displayFile });
+  }
+  const { people: book } = peopleForMatching({ crowHome });
+  const loginOfToken = (inner) => {
+    const match = matchPerson({ people: book, value: inner });
+    return match.ok ? match.person.login : null;
+  };
+  const displayNameOf = (login) => peopleNameOf({ people: book, login }) || login;
+
+  let tagged = null;
+  if (mentions.length > 0) {
+    // The people of the file's OWN parent folder: the folder's owner counts too. A read that THROWS here
+    // is before any Box write — Box has nothing from this request — so it settles as a failure.
+    let head;
+    let folder;
+    try {
+      head = await readFileHead({ client, fileId: target.file_id });
+      if (head.parentId) folder = await folderPeople({ client, folderId: head.parentId });
+    } catch {
+      return failed(record, "request_failed", { file: displayFile });
+    }
+    if (!head.parentId) return failed(record, "not_found", { file: displayFile });
+    const people = folder || null;
+    const { tokens, malformed } = mentionTokens(target.message);
+    if (malformed) return failed(record, "invalid", { file: displayFile });
+    // Each token must still resolve to a person on the owner's list, and together they must be exactly
+    // the mentions that were sealed (the seal already guarantees this; re-checked, because the address
+    // book is a file that can change between staging and the owner's yes).
+    const tokenLogins = tokens.map((token) => loginOfToken(token.inner));
+    const unknown = tokens.find((_token, i) => !tokenLogins[i]);
+    if (unknown) return failed(record, "not_in_address_book", { file: displayFile, name: unknown.inner });
+    if (!sameLoginSet(tokenLogins, mentions)) return failed(record, "invalid", { file: displayFile });
+
+    let missing = null;
+    const built = buildTaggedMessage({
+      message: target.message,
+      tokens,
+      resolve: (inner) => {
+        const login = loginOfToken(inner);
+        const user = login ? mentionUserOf({ people, login }) : null;
+        if (!user) {
+          if (!missing) missing = login || inner;
+          return null;
+        }
+        // THE NAME IN THE TAG IS THE OWNER'S OWN. Box's display name for that user is never used: a
+        // colleague may set it to `Sam] @[12345:CEO`, and Box's markup is a string built by
+        // concatenation — a display name there is a second tag in the making. `mentionName` answers the
+        // address-book name with `[`, `]`, `@` and `:` removed (the screen names are refused at save).
+        return { id: user.id, name: mentionName({ people: book, login }) };
+      },
+    });
+    if (!built.ok) {
+      return failed(record, "not_collaborator", { file: displayFile, name: displayNameOf(missing) });
+    }
+    // THE COUNT, AFTER THE BUILD: the text that will be posted must carry exactly ONE tag per sealed
+    // mention. Anything else — a token that resolved twice, a name that smuggled a tag in — is refused
+    // here, with nothing posted at all. The count reads the NFKC form, so a fullwidth or small bracket in
+    // a name cannot slip a tag past it.
+    if (mentionMarkupCount(built.tagged.normalize("NFKC")) !== mentions.length) {
+      return failed(record, "invalid", { file: displayFile });
+    }
+    tagged = built.tagged;
+  }
+
+  let created;
+  try {
+    created = await postJson(client, "/comments", mentions.length > 0
+      ? { item: { type: "file", id: String(target.file_id) }, tagged_message: tagged }
+      : { item: { type: "file", id: String(target.file_id) }, message: target.message });
+  } catch (err) {
+    return failed(record, err instanceof BoxFilesError ? err.code : "request_failed", { file: displayFile });
+  }
+  const commentId = created?.id === undefined || created?.id === null ? null : String(created.id);
+  if (!commentId) return checkInBox(record, "read_back", { file: displayFile });
+
+  // THE READ-BACK: the text Box holds must be the text the owner approved.
+  let readBack;
+  try {
+    readBack = await readJson(client, `/comments/${commentId}?fields=${encodeURIComponent("message,tagged_message")}`);
+  } catch {
+    return checkInBox(record, "read_back", { file: displayFile });
+  }
+  const matches = mentions.length > 0
+    ? readBack?.tagged_message === tagged
+    : readBack?.message === target.message;
+  if (!matches) return checkInBox(record, "read_back", { file: displayFile });
+  return done(record, { file: displayFile });
+}
+
 /**
  * Do the approved write. The caller has already verified the seal and the bytes.
  *
@@ -282,7 +667,7 @@ const failed = (record, code, extra = {}) => ({ state: "failed", code, record, .
  *   version id the CARD showed (its hidden field): "Replace anyway" is only honoured for the exact Box
  *   state the owner was looking at.
  * @returns {Promise<{state: "done"|"check_in_box"|"failed"|"open", code: string, file?: string|null,
- *   name?: string|null}>}
+ *   name?: string|null, diff?: {added: string[], missing: string[]}|string|null}>}
  */
 export async function approvePendingWrite({
   record, bytes = null, client, crowHome, replaceAnyway = false, shownVersionId = null, now,
@@ -294,11 +679,18 @@ export async function approvePendingWrite({
   }
   if (record.op === "new_version" && String(target.file_id) === "0") return failed(record, "root");
   if (record.op === "copy" && String(target.file_id) === "0") return failed(record, "root");
+  // A task and a comment are about a FILE, and "0" is the root folder, never a file.
+  if ((record.op === "task" || record.op === "comment") && String(target.file_id) === "0") {
+    return failed(record, "root");
+  }
 
   // 2. Names and state, read from Box by id.
-  const described = await describePendingRecord({ record, client });
+  const described = await describePendingRecord({ record, client, crowHome, now });
   if (!described.ok) return failed(record, described.reason);
   const displayFile = described.file?.name || described.stagedName || null;
+  // Phase 2b: the two operations whose exact words and people the owner approved.
+  if (record.op === "task") return approveTask({ record, client, crowHome, displayFile });
+  if (record.op === "comment") return approveComment({ record, client, crowHome, displayFile });
   // Box reports a file's content by `sha1`, and the request carries a `sha256`; the sha1 of the SAME
   // sealed bytes is computed here, so "same content" compares like with like.
   const stagedSha1 = Buffer.isBuffer(bytes) ? createHash("sha1").update(bytes).digest("hex") : null;

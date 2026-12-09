@@ -346,3 +346,21 @@ test("the Spanish page keeps the same controls, with Spanish words", async () =>
   assert.ok(page.text.includes(`data-copy="${CALLBACK}"`), "the Copy button still carries the exact URI");
   assert.equal(page.text.includes(CLIENT_SECRET), false, "the secret is never on the Spanish page");
 });
+
+/* ----------------------------------------------------- phase 2b: the address book */
+
+// The Box page is where the owner keeps the list of people Crow may assign a task to or mention, so it
+// carries the way there. The LINK's words are the address book's approved title (no new sentence).
+test("the Box page links to the Box address book, in both languages", async () => {
+  const world = await startApp({ home: await makeHome() });
+  const page = await get(world, BOX_FILES_PATH);
+  assert.ok(
+    page.text.includes(`<a class="open" href="/dashboard/box-files/people">${translations["boxFiles.people.title"].en}</a>`),
+    "the link and its approved words are on the page",
+  );
+  assert.ok(visibleText(page.text).includes(translations["boxFiles.people.title"].en));
+
+  const spanish = await get(world, BOX_FILES_PATH, { lang: "es" });
+  assert.ok(visibleText(spanish.text).includes(translations["boxFiles.people.title"].es), "and in Spanish");
+  assert.ok(spanish.text.includes('href="/dashboard/box-files/people"'), "the link is the same in both languages");
+});

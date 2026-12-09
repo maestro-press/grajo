@@ -14,6 +14,20 @@
  * the phase-1 door's published surface is a pinned list, so a mount that does not ask keeps exactly its
  * three read tools).
  *
+ * Phase 2b adds what a task or a comment needs, and they are published only when the caller asks for
+ * them (`taskTools: true`, which boot passes — a mount that does not ask keeps exactly the surface it
+ * had, which is what makes the phase-1 door's pinned list still a pinned list):
+ *
+ *   - three FREE reads — `box_file_tasks`, `box_task_assignments`, `box_file_comments` — with no card;
+ *   - two STAGING tools — `box_create_task`, `box_comment` — which, exactly like the four file writes,
+ *     write NOTHING to Box. Each runs its dry run first (a task that is already on the file for the same
+ *     people is a duplicate and is not staged; the same message for other people is "half-assigned" and
+ *     the answer names who differs), resolves every person through the OWNER's address book
+ *     (`./people.js`) — never a guessed login — reads the file's tasks through every page Box offers
+ *     (refusing over the cap rather than answering from a partial list), checks that every assignee can
+ *     actually see the file, refuses a comment whose own words carry Box's `@[` mention markup, and
+ *     seals the request in `./pending-store.js`.
+ *
  * NOTHING THAT WRITES DOES SO FROM HERE. Every write tool STAGES a request in
  * `./pending-store.js` — a sealed record under `<CROW_HOME>/secrets/box-files-pending/` — and answers
  * `{staged: true, id, review_url}` plus the sentence that says the owner must approve it. The write
@@ -43,12 +57,19 @@ import { isRelayedSocket } from "../../shared/bot-doors.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { localOperatorAuth } from "../local-token.js";
 import { mountMcpServer } from "../routes/mcp.js";
+import { t } from "../dashboard/shared/i18n.js";
 import {
   BOX_ERROR_TEXT, BoxFilesError, gatewayBoxFilesClient, startBoxFilesKeepAlive,
 } from "./client.js";
 import {
   BOX_PENDING_MAX_ITEM_BYTES, BOX_PENDING_REVIEW_PATH, stagePendingWrite,
 } from "./pending-store.js";
+import { matchPerson, peopleForMatching, peopleNameOf } from "./people.js";
+import {
+  BOX_COMMENT_MENTIONS_MAX, BOX_COMMENT_MESSAGE_MAX, BOX_MENTION_OPEN, BOX_TASK_ASSIGNEES_MAX,
+  BOX_TASK_MESSAGE_MAX, diffText, dueDateOf, fileAccess, mentionTokens, messageOf, readFileComments,
+  readFileTasks, readTaskAssignments, taskDryRun,
+} from "./tasks.js";
 import { noteSeenVersion } from "./seen.js";
 
 /** The mount prefix. The door itself answers on `<prefix>/mcp`, `<prefix>/sse`, `<prefix>/messages`. */
@@ -72,8 +93,41 @@ export const BOX_FILES_WRITE_TOOL_NAMES = Object.freeze([
 ]);
 
 /**
- * Every sentence the write tools can answer with, as fixed English (`tool texts are English`). None of
- * them ever says the write happened: `staged` names the page where the OWNER approves it.
+ * The phase-2b TASK and COMMENT tools, published only when the caller asks for them (`taskTools: true`,
+ * which boot passes). `BOX_FILES_TASK_READ_TOOL_NAMES` are free reads; `BOX_FILES_TASK_WRITE_TOOL_NAMES`
+ * only ever stage, never write.
+ */
+export const BOX_FILES_TASK_READ_TOOL_NAMES = Object.freeze([
+  "box_file_tasks", "box_task_assignments", "box_file_comments",
+]);
+export const BOX_FILES_TASK_WRITE_TOOL_NAMES = Object.freeze(["box_create_task", "box_comment"]);
+export const BOX_FILES_TASK_TOOL_NAMES = Object.freeze([
+  ...BOX_FILES_TASK_READ_TOOL_NAMES, ...BOX_FILES_TASK_WRITE_TOOL_NAMES,
+]);
+
+/**
+ * Every sentence the task and comment tools answer with, as fixed English (`tool texts are English`).
+ * None of them ever says the write happened: `staged` (2a's) names the page where the OWNER approves.
+ *
+ * `not_collaborator` and `check_in_box` are NOT new owner-facing copy: they are the dashboard's own
+ * approved sentences (`boxFiles.notCollaborator`, `boxFiles.checkInBox`) read through the same lookup,
+ * so the tool and the card cannot say two different things about the same refusal.
+ */
+export const BOX_TASK_TOOL_TEXT = Object.freeze({
+  not_in_address_book: (name) => `${name} is not in the Box address book. Nothing was staged.`,
+  ambiguous_person: (name) => `More than one person in the Box address book matches ${name}. Use one of their Box logins. Nothing was staged.`,
+  not_collaborator: (name) => t("boxFiles.notCollaborator", "en").replace("{name}", () => String(name || "")),
+  check_in_box: t("boxFiles.checkInBox", "en"),
+  duplicate: "A task with this message and these people is already on that file. Nothing was staged.",
+  half_assigned: (diff) => `A task with this message is already on that file for different people: ${diff}. Nothing was staged.`,
+  bad_due_date: "due_at must be a real calendar date written as YYYY-MM-DD. Nothing was staged.",
+  bad_message: "That message is empty, too long, or carries control characters. Nothing was staged.",
+  bad_mentions: "Every @{name} in the message must be one of the mentions, exactly once, and the message may not carry any other @{...} token. Nothing was staged.",
+});
+
+/**
+ * Every sentence the file WRITE tools can answer with, as fixed English (`tool texts are English`).
+ * None of them ever says the write happened: `staged` names the page where the OWNER approves it.
  */
 export const BOX_PENDING_TOOL_TEXT = Object.freeze({
   staged: (reviewUrl) => `Nothing has been written to Box. The owner approves this at ${reviewUrl}.`,
@@ -131,6 +185,11 @@ function ok(data) {
   return { content: [{ type: "text", text: JSON.stringify(data, null, 2) }] };
 }
 
+/** Phase 2b's reads answer COMPACT JSON: one line per result, so a page of tasks costs few tokens. */
+function compact(data) {
+  return { content: [{ type: "text", text: JSON.stringify(data) }] };
+}
+
 function notConnected() {
   return { content: [{ type: "text", text: BOX_NOT_CONNECTED_TEXT }], isError: true };
 }
@@ -178,6 +237,16 @@ async function jsonOf(response, code = "request_failed") {
 /** Box ids are numeric strings; anything else never reaches a URL path. */
 const ID_RE = /^[0-9]{1,20}$/;
 
+/** A Box id as a tool argument: a numeric string or a safe integer, and nothing else. */
+const BOX_ID_INPUT = z.union([z.string(), z.number().int()]).describe("A numeric Box id, as a string or a number.");
+
+/** A tool's id argument, as the numeric string a URL path may carry ("" when it is not one). */
+function idOf(value) {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? String(value) : "";
+  const text = typeof value === "string" ? value.trim() : "";
+  return ID_RE.test(text) ? text : "";
+}
+
 /**
  * Read a file's content under the cap, WHILE it streams: a body larger than the cap is abandoned at
  * the chunk that crosses it, so a mis-sized file can never be buffered into memory.
@@ -220,6 +289,7 @@ async function readCapped(response) {
  * @param {object} [options]
  * @param {object} [options.client] the Box client (tests inject one; the gateway passes the process-wide client)
  * @param {boolean} [options.writeTools] publish the four phase-2a STAGING tools as well as the readers
+ * @param {boolean} [options.taskTools] publish phase-2b's three free reads and two STAGING tools
  * @param {string|(() => string)} [options.crowHome] this instance's home (the pending records' directory)
  * @param {Function} [options.notify] the bell seam (`({id, op, groupKey, actionUrl}) => Promise`)
  * @param {number} [options.maxUploadBytes] the decoded content cap (a test seam; 50 MB in production)
@@ -318,6 +388,37 @@ export function createBoxFilesServer(options = {}) {
     },
   );
 
+  /* ------------------------------------------------------- staging helpers */
+
+  /** Root is never a write target (Box refuses it, and so does this). */
+  const isRoot = (id) => String(id ?? "").trim() === "0";
+
+  const stagedAnswer = (staged) => {
+    const reviewUrl = `${BOX_PENDING_REVIEW_PATH}/${staged.id}`;
+    return ok({
+      staged: true,
+      id: staged.id,
+      review_url: reviewUrl,
+      message: BOX_PENDING_TOOL_TEXT.staged(reviewUrl),
+    });
+  };
+
+  const stageFailure = (code) => refused(BOX_PENDING_TOOL_TEXT[code] || BOX_PENDING_TOOL_TEXT.store, code);
+
+  /** Stage one request; the store owns the seals, the caps and the idempotency. */
+  const stage = async (op, target, bytes) => {
+    const staged = await stagePendingWrite({
+      crowHome: homeOf(),
+      op,
+      target,
+      bytes,
+      requestedBy: { kind: "owner", label: "Box tools" },
+      ...(options.notify === undefined ? {} : { notify: options.notify }),
+    });
+    if (!staged.ok) return stageFailure(staged.code);
+    return stagedAnswer(staged);
+  };
+
   /* ------------------------------------------------------------------ write tools */
 
   /**
@@ -336,35 +437,6 @@ export function createBoxFilesServer(options = {}) {
       if (bytes.length === 0 || bytes.toString("base64") !== raw) return { error: "base64" };
       if (bytes.length > maxUploadBytes) return { error: "too_large" };
       return { bytes };
-    };
-
-    /** Root is never a write target (Box refuses it, and so does this). */
-    const isRoot = (id) => String(id ?? "").trim() === "0";
-
-    const stagedAnswer = (staged) => {
-      const reviewUrl = `${BOX_PENDING_REVIEW_PATH}/${staged.id}`;
-      return ok({
-        staged: true,
-        id: staged.id,
-        review_url: reviewUrl,
-        message: BOX_PENDING_TOOL_TEXT.staged(reviewUrl),
-      });
-    };
-
-    const stageFailure = (code) => refused(BOX_PENDING_TOOL_TEXT[code] || BOX_PENDING_TOOL_TEXT.store, code);
-
-    /** Stage one request; the store owns the seals, the caps and the idempotency. */
-    const stage = async (op, target, bytes) => {
-      const staged = await stagePendingWrite({
-        crowHome: homeOf(),
-        op,
-        target,
-        bytes,
-        requestedBy: { kind: "owner", label: "Box tools" },
-        ...(options.notify === undefined ? {} : { notify: options.notify }),
-      });
-      if (!staged.ok) return stageFailure(staged.code);
-      return stagedAnswer(staged);
     };
 
     tool(
@@ -424,6 +496,190 @@ export function createBoxFilesServer(options = {}) {
     );
   }
 
+  /* ---------------------------------------------------- phase 2b: tasks, comments */
+
+  if (options.taskTools === true) {
+    /**
+     * Resolve what the AI named against the OWNER's address book, one at a time, in the order it named
+     * them. The first miss refuses the whole call: nothing is ever staged for a partially known set of
+     * people, and a login is never guessed.
+     *
+     * @returns {{ok: true, logins: string[], people: Array<{name: string, login: string}>}
+     *   | {ok: false, answer: object}}
+     */
+    const resolvePeople = (names) => {
+      const { people } = peopleForMatching({ crowHome: homeOf() });
+      const logins = [];
+      for (const name of names) {
+        const match = matchPerson({ people, value: name });
+        if (!match.ok) {
+          const text = match.code === "ambiguous"
+            ? BOX_TASK_TOOL_TEXT.ambiguous_person(String(name || ""))
+            : BOX_TASK_TOOL_TEXT.not_in_address_book(String(name || ""));
+          return {
+            ok: false,
+            answer: refused(text, match.code === "ambiguous" ? "ambiguous_person" : "not_in_address_book"),
+          };
+        }
+        if (!logins.includes(match.person.login)) logins.push(match.person.login);
+      }
+      return { ok: true, logins, people };
+    };
+
+    /* ------------------------------------------------------------------ reads */
+
+    tool(
+      "box_file_tasks",
+      "List the tasks on one Box file: each task's id, action, message, completion rule and due date. Read-only.",
+      z.object({ file_id: BOX_ID_INPUT }).strict(),
+      async (args) => {
+        const fileId = idOf(args.file_id);
+        if (!fileId) return failed("not_found");
+        const tasks = await readFileTasks({ client, fileId });
+        return compact({ file_id: fileId, tasks });
+      },
+    );
+
+    tool(
+      "box_task_assignments",
+      "List who is assigned to one Box task, and whether each person has completed it. Read-only.",
+      z.object({ task_id: BOX_ID_INPUT }).strict(),
+      async (args) => {
+        const taskId = idOf(args.task_id);
+        if (!taskId) return failed("not_found");
+        // EVERY page of the assignments, not just Box's first one of a hundred.
+        const assignments = await readTaskAssignments({ client, taskId });
+        return compact({ task_id: taskId, assignments });
+      },
+    );
+
+    tool(
+      "box_file_comments",
+      "List the comments on one Box file: the message, the message with its mentions, who wrote it and when. Read-only.",
+      z.object({ file_id: BOX_ID_INPUT }).strict(),
+      async (args) => {
+        const fileId = idOf(args.file_id);
+        if (!fileId) return failed("not_found");
+        const comments = await readFileComments({ client, fileId });
+        return compact({ file_id: fileId, comments });
+      },
+    );
+
+    /* --------------------------------------------------------------- staging */
+
+    tool(
+      "box_create_task",
+      "Ask people to review or complete one Box file. Nothing is written to Box by this call: it checks the file's existing tasks, resolves every assignee in the owner's Box address book, and stages the request for the owner to approve. Box emails each assignee as soon as the request is approved.",
+      z.object({
+        file_id: BOX_ID_INPUT,
+        action: z.enum(["review", "complete"]),
+        message: z.string().min(1).max(BOX_TASK_MESSAGE_MAX),
+        due_at: z.string().optional().describe("The due date as YYYY-MM-DD."),
+        completion_rule: z.enum(["all_assignees", "any_assignee"]).optional(),
+        assignees: z.array(z.string()).min(1).max(BOX_TASK_ASSIGNEES_MAX),
+      }).strict(),
+      async (args) => {
+        if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        const fileId = idOf(args.file_id);
+        if (!fileId) return failed("not_found");
+        const message = messageOf(args.message, BOX_TASK_MESSAGE_MAX);
+        if (!message) return refused(BOX_TASK_TOOL_TEXT.bad_message, "message");
+        const due = dueDateOf(args.due_at);
+        if (!due.ok) return refused(BOX_TASK_TOOL_TEXT.bad_due_date, "due_at");
+        const resolved = resolvePeople(args.assignees);
+        if (!resolved.ok) return resolved.answer;
+
+        // EVERY ASSIGNEE MUST BE ABLE TO SEE THE FILE, and this is the same read approve performs: the
+        // file's own parent folder's people (its owner counts). An assignment is an email Box sends to
+        // somebody the owner picked, so a person who cannot open the file is refused here — nothing is
+        // staged for a set of people Box would bounce.
+        const access = await fileAccess({ client, fileId, logins: resolved.logins });
+        if (!access.ok) {
+          return refused(
+            BOX_TASK_TOOL_TEXT.not_collaborator(peopleNameOf({ people: resolved.people, login: access.login })),
+            "not_collaborator",
+          );
+        }
+
+        // THE DRY RUN, before anything is staged: a task already on the file for the same people is not
+        // sent again, and the same message for other people is refused with the names that differ.
+        // A file with more tasks than one dry run may read is not "clear": the answer is the approved
+        // "check it in Box" sentence, never a partial list that could call a duplicate new.
+        let dry;
+        try {
+          dry = await taskDryRun({ client, fileId, message, logins: resolved.logins });
+        } catch (err) {
+          if (err instanceof BoxFilesError && err.code === "too_many_tasks") {
+            return refused(BOX_TASK_TOOL_TEXT.check_in_box, "read_back");
+          }
+          throw err;
+        }
+        if (!dry.ok) {
+          if (dry.code === "duplicate_task") return refused(BOX_TASK_TOOL_TEXT.duplicate, "duplicate_task");
+          const diff = diffText({
+            added: dry.added,
+            missing: dry.missing,
+            nameOf: (login) => peopleNameOf({ people: resolved.people, login }),
+          });
+          return refused(BOX_TASK_TOOL_TEXT.half_assigned(diff), "half_assigned");
+        }
+
+        return stage("task", {
+          file_id: fileId,
+          action: args.action,
+          message,
+          due_at: due.value,
+          completion_rule: args.completion_rule === undefined ? "all_assignees" : args.completion_rule,
+          assignees: resolved.logins,
+        }, null);
+      },
+    );
+
+    tool(
+      "box_comment",
+      "Comment on one Box file, optionally mentioning people. Write @{name} in the message where each mention goes and list the same names in `mentions`; every mention is resolved in the owner's Box address book. Nothing is written to Box by this call: it stages the request for the owner to approve, and Box emails each mentioned person as soon as it is approved.",
+      z.object({
+        file_id: BOX_ID_INPUT,
+        message: z.string().min(1).max(BOX_COMMENT_MESSAGE_MAX),
+        mentions: z.array(z.string()).max(BOX_COMMENT_MENTIONS_MAX).optional(),
+      }).strict(),
+      async (args) => {
+        if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        const fileId = idOf(args.file_id);
+        if (!fileId) return failed("not_found");
+        const message = messageOf(args.message, BOX_COMMENT_MESSAGE_MAX);
+        if (!message) return refused(BOX_TASK_TOOL_TEXT.bad_message, "message");
+        const named = Array.isArray(args.mentions) ? args.mentions : [];
+        const resolved = resolvePeople(named);
+        if (!resolved.ok) return resolved.answer;
+
+        // The message's own `@{name}` tokens ARE the mention list: every token names exactly one of the
+        // mentions, every mention is named exactly once, and no other token exists. A message that
+        // disagrees with its mentions is refused while it is still only a request.
+        const { tokens, malformed } = mentionTokens(message);
+        const normal = (value) => String(value || "").trim().toLowerCase();
+        const tokenNames = tokens.map((token) => normal(token.inner));
+        const mentionNames = named.map(normal);
+        const tokensAgree = !malformed
+          && tokenNames.length === mentionNames.length
+          && tokenNames.every((name) => mentionNames.includes(name))
+          && mentionNames.every((name) => tokenNames.filter((token) => token === name).length === 1);
+        // AND NO TAG CROW DID NOT BUILD. Box reads `@[<id>:<name>]` as a mention, so a literal `@[` in
+        // the owner's own words is a tag for somebody the owner never saw on the card: refused here,
+        // beside the token check, and refused again at approve (`approveComment`), where the tags the
+        // build produced are also COUNTED against the sealed mentions. The check reads the NFKC form and
+        // not only the raw text: a fullwidth or small `@`/`[` READS as the markup and NFKC-folds onto it,
+        // and `messageOf` has already refused those six code points outright. The refusal reuses the
+        // message's own approved sentence — no new wording.
+        if (!tokensAgree || message.normalize("NFKC").includes(BOX_MENTION_OPEN)) {
+          return refused(BOX_TASK_TOOL_TEXT.bad_mentions, "mentions");
+        }
+
+        return stage("comment", { file_id: fileId, message, mentions: resolved.logins }, null);
+      },
+    );
+  }
+
   return server;
 }
 
@@ -440,7 +696,8 @@ export function createBoxFilesServer(options = {}) {
  *
  * @param {object} app
  * @param {{sessionManager: object, authMiddleware: Function|null, peerExposureGate?: Function,
- *   client?: object, writeTools?: boolean, startKeepAlive?: boolean, mount?: Function}} deps
+ *   client?: object, writeTools?: boolean, taskTools?: boolean, startKeepAlive?: boolean,
+ *   mount?: Function}} deps
  * @returns {{path: string}}
  */
 export function installBoxFilesDoor(app, deps = {}) {
@@ -449,7 +706,11 @@ export function installBoxFilesDoor(app, deps = {}) {
   app.use(BOX_FILES_MOUNT_PATH, boxFilesMountAuth());
   mount(app, BOX_FILES_MOUNT_PATH, () => createBoxFilesServer({
     client,
-    ...(deps.writeTools === true ? { writeTools: true, crowHome: deps.crowHome, notify: deps.notify } : {}),
+    ...(deps.writeTools === true ? { writeTools: true } : {}),
+    ...(deps.taskTools === true ? { taskTools: true } : {}),
+    ...(deps.writeTools === true || deps.taskTools === true
+      ? { crowHome: deps.crowHome, notify: deps.notify }
+      : {}),
   }), deps.sessionManager, deps.authMiddleware ?? null, deps.peerExposureGate);
   if (deps.startKeepAlive !== false) {
     try {

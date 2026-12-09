@@ -6863,6 +6863,44 @@ export const translations = {
   "boxFiles.failure.read_back": { en: "Box answered, but what Crow read back is different. Check it in Box.", es: "Box respondió, pero lo que Crow leyó después es distinto. Revísalo en Box." },
   "boxFiles.unknownPerson": { en: "someone", es: "alguien" },
   "boxFiles.claimRefused": { en: "Crow is already handling that request. Nothing was sent.", es: "Crow ya está atendiendo esa solicitud. No se envió nada." },
+  // Box files (phase 2b), the OPERATOR-APPROVED copy for TASKS, COMMENTS and the Box ADDRESS BOOK,
+  // verbatim from the approved plan (§6). The plan's one "task" row carries BOTH alternatives of
+  // "{review or complete}" in one sentence, and a card must say one of them: each alternative is its own
+  // key here (`cardTaskReview` / `cardTaskComplete`), and `…NoDate` is the same sentence when the owner
+  // gave no due date (there is nothing to put after "by"). The rule row's two halves are two keys for
+  // the same reason. `{people}`, `{file}`, `{date}`, `{diff}` and `{name}` are filled with the values the
+  // card SHOWED (Box's own names where Box knows them, escaped), so the words and the values agree.
+  "boxFiles.cardTaskReview": { en: "Ask {people} to review {file} by {date}.", es: "Pedir a {people} que revisen {file} antes del {date}." },
+  "boxFiles.cardTaskComplete": { en: "Ask {people} to complete {file} by {date}.", es: "Pedir a {people} que completen {file} antes del {date}." },
+  "boxFiles.cardTaskReviewNoDate": { en: "Ask {people} to review {file}.", es: "Pedir a {people} que revisen {file}." },
+  "boxFiles.cardTaskCompleteNoDate": { en: "Ask {people} to complete {file}.", es: "Pedir a {people} que completen {file}." },
+  "boxFiles.cardTaskRuleAny": { en: "Done when any one of them finishes", es: "Termina cuando cualquiera lo complete" },
+  "boxFiles.cardTaskRuleAll": { en: "Done when all of them finish", es: "Termina cuando todos lo completen" },
+  "boxFiles.cardComment": { en: "Comment on {file}:", es: "Comentar en {file}:" },
+  "boxFiles.cardNotifyWarning": { en: "Box emails each person as soon as you approve. This cannot be undone quietly.", es: "Box envía un correo a cada persona en cuanto apruebes. No se puede deshacer sin que lo noten." },
+  // Approved by the owner with the round-5 lines (EN and ES). A WARNING on the card, never a refusal.
+  "boxFiles.card.repeatComment": { en: "This same comment was posted on {file} in the last 7 days.", es: "Este mismo comentario se publicó en {file} en los últimos 7 días." },
+  "boxFiles.duplicateTask": { en: "This task is already on {file} for the same people. Nothing was sent.", es: "Esta tarea ya está en {file} para las mismas personas. No se envió nada." },
+  "boxFiles.halfAssigned": { en: "A task with this message is on {file}, but for different people: {diff}. Change it in Box.", es: "Hay una tarea con este mensaje en {file}, pero para otras personas: {diff}. Cámbiala en Box." },
+  // The owner approved these two rows "as proposed" (round 3, EN and ES verbatim): what fills `{diff}`
+  // says who the request would add and who it misses in WORDS rather than `+`/`-` symbols. The card
+  // joins the two parts with "; " and leaves out whichever one is empty.
+  "boxFiles.diffAdds": { en: "adds {names}", es: "agrega a {names}" },
+  "boxFiles.diffMissing": { en: "missing {names}", es: "falta {names}" },
+  "boxFiles.notInAddressBook": { en: "{name} is not in your Box address book.", es: "{name} no está en tu libreta de direcciones de Box." },
+  "boxFiles.notCollaborator": { en: "{name} cannot be mentioned: they do not have access to this folder.", es: "No se puede mencionar a {name}: no tiene acceso a esta carpeta." },
+  // The address book page (servers/gateway/routes/box-files-people.js). Its "fields" row is one row in
+  // the approval ("Name / Box login (email)"); the two halves are the two field labels on the form.
+  "boxFiles.people.title": { en: "People in Box", es: "Personas en Box" },
+  "boxFiles.people.help": { en: "Crow assigns tasks and mentions only to people on this list.", es: "Crow asigna tareas y menciona solo a las personas de esta lista." },
+  "boxFiles.people.fieldsName": { en: "Name", es: "Nombre" },
+  "boxFiles.people.fieldsLogin": { en: "Box login (email)", es: "Usuario de Box (correo)" },
+  "boxFiles.people.unknownLogin": { en: "Box does not know this login.", es: "Box no reconoce este usuario." },
+  // Round 3, approved by the owner "as proposed" (EN and ES verbatim): the form's own button (it was
+  // the generic "Save" word, which no longer fits a list you ADD to — the row buttons keep Remove) and
+  // the one line an invalid name or login gets (it was the generic "a field was invalid" one).
+  "boxFiles.people.add": { en: "Add person", es: "Agregar persona" },
+  "boxFiles.people.invalid": { en: "Check the name and the Box login (an email address), then try again. Nothing was saved.", es: "Revisa el nombre y el usuario de Box (un correo), y vuelve a intentarlo. No se guardó nada." },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];
