@@ -53,10 +53,12 @@ const SHARED_USER = Object.freeze({ kind: "contact", id: "crow-user-contact-1" }
 
 const open = [];
 let copied = 0;
-// Mid-day UTC TOMORROW: the once-a-day keys are UTC dates, and a clock seeded from the real time crossed
-// UTC midnight inside a test when CI ran late in the evening. The comment store stamps comments with the
-// real time, so the fake clock must stay after them (the quiet period): the next UTC day's noon is 12 to
-// 36 hours ahead of any real "now", and a test's steps from there never reach the following midnight.
+// The whole file runs on this ONE fake clock, and every timestamp the watcher reads comes from it: a
+// comment's `ts` (re-stamped by `stampComment`, because the bundle writes the real clock), each pickup
+// row's `started_at`/`ended_at`, and the day keys derived from those. Nothing depends on what time of day
+// the run happens at, so no test can straddle a UTC midnight. Mid-day UTC, a day ahead: the timeline
+// starts away from a day boundary, and a comment that a helper ever forgets to re-stamp can only be
+// OLDER than the clock (the quiet period's satisfied direction), never so new that it has not elapsed.
 const CLOCK_START = (() => { const d = new Date(); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 12, 0, 0); })();
 let clock = CLOCK_START;
 
@@ -140,6 +142,18 @@ async function addVersion(db, { n, reportId, artifact }) {
   });
 }
 
+/**
+ * Re-stamp one comment with the fake clock and answer that stamp. The bundle (`comments.js`) takes a
+ * comment's `ts` from the real `Date.now()`, while the watcher reads time only through `deps.now` — the
+ * quiet period subtracts a comment's `ts` from it. A comment left on the real clock would drag a test out
+ * of the fake timeline (and, within ~20 minutes of UTC midnight, across it: the day's budget reset and a
+ * budget test's last check saw no pickup). So every comment a test relies on is stamped here instead.
+ */
+async function stampComment(db, commentId, ts = clock) {
+  await db.execute({ sql: "UPDATE artifact_comments SET ts = ? WHERE id = ?", args: [ts, Number(commentId)] });
+  return ts;
+}
+
 /** A new thread by `author` (a contact is tainted, as a reader's comment is); a link reader also gets the
  *  side row a recipient comment leaves. Returns the thread id, the comment id and its stored `ts`. */
 async function startThread(db, report, artifact, { author, versionN = 1, text = "A question about the table." } = {}) {
@@ -147,16 +161,23 @@ async function startThread(db, report, artifact, { author, versionN = 1, text = 
     artifactId: artifact, versionN, anchor: { kind: "whole" }, text, author, tainted: author.kind === "contact",
   });
   const first = (await db.execute({
-    sql: "SELECT id, ts FROM artifact_comments WHERE thread_id = ? ORDER BY id LIMIT 1", args: [made.threadId],
+    sql: "SELECT id FROM artifact_comments WHERE thread_id = ? ORDER BY id LIMIT 1", args: [made.threadId],
   })).rows[0];
+  const ts = await stampComment(db, first.id);
   if (author.id === LINK_READER.id) {
     await db.execute({
       sql: `INSERT INTO report_recipient_comments (comment_id, thread_id, report_id, recipient_id, run_id, via, created_at)
             VALUES (?, ?, ?, ?, 'rrn-x', 'link', ?)`,
-      args: [Number(first.id), String(made.threadId), report.id, author.id, Number(first.ts)],
+      args: [Number(first.id), String(made.threadId), report.id, author.id, ts],
     });
   }
-  return { threadId: made.threadId, commentId: Number(first.id), ts: Number(first.ts) };
+  return { threadId: made.threadId, commentId: Number(first.id), ts };
+}
+
+/** A reply in an existing thread, re-stamped the same way: a reply is a batch's newest comment too. */
+async function addReply(db, { threadId, text, author, tainted = false }) {
+  const made = await bundleComments.addComment(db, { threadId, text, author, tainted });
+  return { ...made, ts: await stampComment(db, made.commentId) };
 }
 
 async function setSetting(db, key, value) {
@@ -289,7 +310,7 @@ test("2. the owner's and a bot's comments never trigger a pickup", async () => {
   await setSetting(db, pickup.PICKUP_ENABLED_KEY, "true");
   const { report, artifact } = await liveReport(db);
   const ownerThread = await startThread(db, report, artifact, { author: OWNER, text: "A note to self." });
-  await bundleComments.addComment(db, { threadId: ownerThread.threadId, text: "More from the owner.", author: OWNER });
+  await addReply(db, { threadId: ownerThread.threadId, text: "More from the owner.", author: OWNER });
   await startThread(db, report, artifact, { author: BOT_AUTHOR, text: "A bot note." });
   clock += 60 * MIN;
   const { deps, calls } = turnDeps();
@@ -300,7 +321,7 @@ test("2. the owner's and a bot's comments never trigger a pickup", async () => {
   assert.equal((await pickupRows(db)).length, 0);
 
   // The control: a reader's comment in the owner's own thread triggers, and only that comment is the batch.
-  const reply = await bundleComments.addComment(db, { threadId: ownerThread.threadId, text: "A reader asks.", author: LINK_READER, tainted: true });
+  const reply = await addReply(db, { threadId: ownerThread.threadId, text: "A reader asks.", author: LINK_READER, tainted: true });
   clock += 60 * MIN;
   await pickup.pickupTick(db, deps);
   await settle();
