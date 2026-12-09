@@ -263,7 +263,7 @@ test("the page draws one card per block, in the three groups and in run order", 
   // "Add a block" per group, listing that group's form blocks and nothing else.
   const adds = [...s.document.querySelectorAll("[data-rp-b-add]")].map((btn) => btn.getAttribute("data-rp-b-add"));
   assert.ok(adds.includes("rss") && adds.includes("table"));
-  assert.equal(adds.includes("chart"), false, "an Advanced-only type is never offered");
+  assert.equal(adds.includes("chart"), true, "a chart is offered now: its plain settings are a form");
 });
 
 test("a block whose form has no inputs says what it does, not that it has nothing to set", async () => {

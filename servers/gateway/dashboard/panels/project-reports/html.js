@@ -899,6 +899,22 @@ function builderCardControls(index, editable, first, last, lang) {
 }
 
 /**
+ * Can a form edit this block? Its type must have a form, and every key in its settings must be a field that
+ * form describes: a key it does not know (a chart's `spec`, a legacy `text` body, `tiles`) would be DROPPED by
+ * the next save, so the card is read-only instead. `isFormEditable` in `reports/block-schema.js` is the same
+ * rule on the server, and the page's client computes it from the same schema for a card it draws itself.
+ */
+function builderBlockEditable(block, schema) {
+  if (schema == null || schema.advancedOnly !== false) return false;
+  const settings = block != null && block.settings != null && typeof block.settings === "object"
+    && !Array.isArray(block.settings)
+    ? block.settings
+    : {};
+  const names = new Set((Array.isArray(schema.fields) ? schema.fields : []).map((field) => field.name));
+  return Object.keys(settings).every((key) => names.has(key));
+}
+
+/**
  * One block as a card: its type and id, its settings as short text, its controls, and — for a block a form
  * can edit — its fields, closed until Edit is pressed.
  *
@@ -913,7 +929,7 @@ function builderCard(block, index, schema, builder, lang, first, last) {
   const settings = block != null && typeof block.settings === "object" && !Array.isArray(block.settings)
     ? block.settings
     : {};
-  const editable = schema != null && schema.advancedOnly === false;
+  const editable = builderBlockEditable(block, schema);
   const datalistId = builder.fields && builder.fields.length ? `rp-b-fields-${index}` : "";
   // A form block with no inputs (`ai_commentary`) says what it DOES, when the table carries a line for that
   // type (`reports.builder.cardText.<type>`); every other input-less card says it has nothing to set.

@@ -24,18 +24,24 @@
  * field yields a token naming that field, and every token a v1 field can produce is a schema field name.
  * A field is `{name, kind, required, choices?, min?, max?, maxLength?, integer?, notBlank?, items?,
  * maxItems?, label, help}`, and a block may state `oneOf` (groups of field names of which exactly ONE
- * must be set). `integer` says the validator refuses a fraction, and `notBlank` says it refuses a value
- * that is empty after trimming; the agreement tests drive each flag, so neither can drift from the
- * validator it restates.
+ * must be set) or `requiredUnless` (pairs of a field and the condition that excuses it: the field must be
+ * SET unless that condition holds, and must be ABSENT when it does — the smaller construct for a field a
+ * second setting decides, like `chart`'s `y`, which counting items does not take). `integer` says the
+ * validator refuses a fraction, and `notBlank` says it refuses a value that is empty after trimming; the
+ * agreement tests drive each flag, so neither can drift from the validator it restates.
  *
  * The choice lists and numeric caps are restated here from their validator (they are module-local there)
  * and the same test drives a value outside each choice and a value past each bound.
  *
  * WHAT THIS MODEL CANNOT CARRY, and so what is NOT in a v1 schema (a block carrying one is Advanced-only,
  * unless noted):
- *   - `chart`: its settings are `spec` (an arbitrary Vega-Lite object, required) and `dataFrom`. An object
- *     is not a field kind, and a form must not hand the owner a raw spec, so NO chart setting is
- *     expressible: chart is Advanced-only until the block gains plain chart-kind settings of its own.
+ *   - `chart`'s SPEC shape (`spec`, an arbitrary Vega-Lite object) is not expressible: an object is not a
+ *     field kind, and a form must not hand the owner a raw spec. So a chart carrying `spec` is Advanced
+ *     (read-only) while the block's PLAIN shape — chart type, the two columns, how values combine, an
+ *     optional series column, the kind of x values and a title — is the form. Nothing converts one shape
+ *     into the other: a spec holds more than a form can, so the conversion only loses things. A chart is
+ *     Advanced-only when its settings carry `spec`, and also when they carry `dataFrom` (both shapes take
+ *     it, and no form field describes it, so a form never drops it).
  *   - `http_csv`: `method`, `userAgent`, `minIntervalMs`, `credential`, `tiles` and `dedupeColumn` (v1 is
  *     `url` only). `tiles` is an array of objects; the rest is left out to keep the first form small.
  *   - `http_json`: `method`, `userAgent`, `minIntervalMs`, `credential` and `columns` (an object; v1 is
@@ -94,9 +100,9 @@ const GROUP_OF_KIND = Object.freeze({
 /**
  * The types a form edits, in the builder's run order: get data, shape, show.
  *
- * `chart` is NOT here: its only settings are a raw Vega-Lite spec, which the field model cannot express and
- * a form must not ask for (see the header), so it is Advanced-only until the block gains plain chart-kind
- * settings.
+ * `chart` is here for its PLAIN settings (chart type, x and y, how to combine, an optional series column,
+ * the kind of x values, a title). A chart block carrying a raw `spec` is Advanced-only anyway, because
+ * `spec` is no form field (see the header).
  */
 export const FORM_BLOCK_TYPES = Object.freeze([
   // get data
@@ -114,6 +120,7 @@ export const FORM_BLOCK_TYPES = Object.freeze([
   "text",
   "table",
   "cards",
+  "chart",
   "map",
   "ai_commentary",
 ]);
@@ -130,7 +137,6 @@ const DECLARED_ADVANCED_TYPES = Object.freeze([
   "dataset",
   "enrich_lookup",
   "link_template",
-  "chart",
   "annotate",
 ]);
 
@@ -216,6 +222,12 @@ const WORKSPACE_PATH_MAX = 400;
 /** A filter list: `blocks/shape/filter.js` LIST_MAX and LIST_ENTRY_MAX. */
 const FILTER_LIST_MAX = 50;
 const FILTER_LIST_ENTRY_MAX = 200;
+/** A chart's column name or title: `blocks/present/chart.js` TEXT_MAX. */
+const CHART_TEXT_MAX = 200;
+/** The plain chart shape's choice lists, in the order the form offers them (each one's default first). */
+const CHART_KINDS = Object.freeze(["bar", "line", "point", "area"]);
+const CHART_AGGREGATES = Object.freeze(["none", "count", "sum", "mean"]);
+const CHART_X_TYPES = Object.freeze(["nominal", "temporal", "quantitative"]);
 
 /** The fields of each form block type. An Advanced-only type has none. */
 const FIELDS = Object.freeze({
@@ -291,6 +303,23 @@ const FIELDS = Object.freeze({
     fieldOf("cards", { name: "maxRows", kind: "number", required: false, integer: true, min: 1 }),
     fieldOf("cards", { name: "heading", kind: "text", required: false }),
   ]),
+  // The plain chart shape. `y` is not `required`: counting items takes no y, so the two directions of that
+  // rule are the block-level `requiredUnless` below (the block's own `validate` refuses y either way).
+  chart: Object.freeze([
+    fieldOf("chart", { name: "kind", kind: "choice", required: true, values: CHART_KINDS }),
+    fieldOf("chart", {
+      name: "x", kind: "data_field", required: true, notBlank: true, maxLength: CHART_TEXT_MAX,
+    }),
+    fieldOf("chart", {
+      name: "y", kind: "data_field", required: false, notBlank: true, maxLength: CHART_TEXT_MAX,
+    }),
+    fieldOf("chart", {
+      name: "aggregate", kind: "choice", required: false, values: CHART_AGGREGATES,
+    }),
+    fieldOf("chart", { name: "color", kind: "data_field", required: false, maxLength: CHART_TEXT_MAX }),
+    fieldOf("chart", { name: "xType", kind: "choice", required: false, values: CHART_X_TYPES }),
+    fieldOf("chart", { name: "title", kind: "text", required: false, maxLength: CHART_TEXT_MAX }),
+  ]),
   map: Object.freeze([
     fieldOf("map", { name: "latField", kind: "data_field", required: true, notBlank: true }),
     fieldOf("map", { name: "lonField", kind: "data_field", required: true, notBlank: true }),
@@ -311,17 +340,32 @@ const ONE_OF = Object.freeze({
   mail_alerts: Object.freeze([Object.freeze(["label", "folder"])]),
 });
 
+/**
+ * The conditional rules stated as "this field, unless that setting says otherwise". A field named here must
+ * be SET unless its condition holds, and must be ABSENT when it does: `chart`'s `y` is the column of numbers
+ * a chart draws, so it is needed — unless the chart counts items, which draws no column and therefore takes
+ * no `y` at all. The block's own `validate` refuses both wrong directions, and the agreement test drives
+ * them, so the rule cannot drift from the validator.
+ */
+const REQUIRED_UNLESS = Object.freeze({
+  chart: Object.freeze([
+    Object.freeze({ field: "y", unless: Object.freeze({ field: "aggregate", is: "count" }) }),
+  ]),
+});
+
 /** No fields: a frozen empty list, so a caller may rely on `fields` always being an array. */
 const NO_FIELDS = Object.freeze([]);
 
 /**
- * One block type's form: its registry kind, the builder group it sits in, whether it is Advanced-only, and
- * its fields. `unknown_block` for a type the registry does not have (a type the registry DOES have but no
- * form describes is Advanced-only with no fields, never unknown).
+ * One block type's form: its registry kind, the builder group it sits in, whether it is Advanced-only, its
+ * fields, and the block-level conditionals it states (`oneOf`, `requiredUnless`). `unknown_block` for a type
+ * the registry does not have (a type the registry DOES have but no form describes is Advanced-only with no
+ * fields, never unknown).
  *
  * @param {string} type
  * @returns {{ok: true, type: string, kind: string, group: "data"|"shape"|"show", advancedOnly: boolean,
- *   fields: object[]}|{ok: false, code: "unknown_block"}}
+ *   fields: object[], oneOf?: string[][], requiredUnless?: {field: string, unless: object}[]}
+ *   |{ok: false, code: "unknown_block"}}
  */
 export function blockSchema(type) {
   if (typeof type !== "string" || type === "" || !Object.hasOwn(BLOCKS, type)) {
@@ -339,6 +383,8 @@ export function blockSchema(type) {
   // A block-level conditional (exactly one of a group) is stated only where one exists, so a caller
   // never has to read an empty list.
   if (Object.hasOwn(ONE_OF, type)) schema.oneOf = ONE_OF[type];
+  // And so is a field a second setting excuses, with its own condition.
+  if (Object.hasOwn(REQUIRED_UNLESS, type)) schema.requiredUnless = REQUIRED_UNLESS[type];
   return Object.freeze(schema);
 }
 

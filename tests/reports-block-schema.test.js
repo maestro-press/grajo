@@ -22,18 +22,19 @@ const { BLOCK_SCHEMA_COPY, BLOCK_SCHEMA_COPY_FINAL } = await import(
 const { BLOCKS, validateRecipe } = await import("../servers/gateway/reports/blocks/index.js");
 
 /**
- * The builder's own order: get data, shape, show. `chart` is deliberately absent (its only settings are a
- * raw Vega-Lite spec, which no form field can carry), so it is classified with the Advanced-only types.
+ * The builder's own order: get data, shape, show. `chart` sits with the show blocks for its PLAIN settings
+ * (chart type, the two columns, how values combine); a chart block carrying a raw `spec` is Advanced-only
+ * by `isFormEditable`, because `spec` is no form field.
  */
 const FORM_ORDER = Object.freeze([
   "rss", "http_csv", "http_json", "mail_alerts", "workspace_file",
   "filter", "sort", "dedupe_seen", "diff_last",
-  "text", "table", "cards", "map", "ai_commentary",
+  "text", "table", "cards", "chart", "map", "ai_commentary",
 ]);
 
 /** The Advanced-only types, written out here so an unclassified new registry type fails this file. */
 const ADVANCED_ORDER = Object.freeze([
-  "custom", "layered_map", "choropleth", "dataset", "enrich_lookup", "link_template", "chart", "annotate",
+  "custom", "layered_map", "choropleth", "dataset", "enrich_lookup", "link_template", "annotate",
 ]);
 
 const FIELD_KINDS = new Set(["text", "url", "number", "choice", "data_field", "list", "bool"]);
@@ -272,11 +273,65 @@ test("an Advanced-only type offers no field, so its own token lands on the block
       assert.equal(names.has(token), false, `${type}: token ${JSON.stringify(token)} has no form field`);
     }
   }
-  // The concrete case: a chart's own token names the raw spec no form field can carry.
-  assert.deepEqual(BLOCKS.chart.validate({}), ["spec"]);
-  assert.deepEqual([...schemaOf("chart").fields], []);
-  assert.deepEqual(validateRecipe({ blocks: [{ id: "b1", type: "chart", settings: {} }] }), ["blocks[0].spec"]);
+  // The concrete case: a custom step's own token names the step no form field can carry.
   assert.deepEqual(validateRecipe({ blocks: [{ id: "b1", type: "custom", settings: {} }] }), ["blocks[0].step"]);
+});
+
+/**
+ * The plain chart shape, which is the one form field set the chart block gained: its fields and choices in
+ * the documented order, and the ONE rule the field list cannot carry — `y` is needed unless the chart
+ * counts items, and counting takes no `y` — stated as `requiredUnless` and driven in both directions.
+ */
+test("chart's plain shape is a form, and its y is the one field a second setting excuses", () => {
+  const schema = schemaOf("chart");
+  assert.equal(schema.advancedOnly, false, "a chart with plain settings is a form block");
+  assert.equal(schema.group, "show", "it sits with the blocks that show something");
+  assert.deepEqual(fieldNames("chart"), ["kind", "x", "y", "aggregate", "color", "xType", "title"]);
+
+  const byName = new Map(schema.fields.map((field) => [field.name, field]));
+  assert.equal(byName.get("kind").kind, "choice");
+  assert.equal(byName.get("kind").required, true);
+  assert.deepEqual(byName.get("kind").choices.map((choice) => choice.value), ["bar", "line", "point", "area"]);
+  assert.equal(byName.get("x").kind, "data_field");
+  assert.equal(byName.get("x").required, true);
+  assert.equal(byName.get("x").notBlank, true);
+  assert.equal(byName.get("x").maxLength, 200);
+  assert.equal(byName.get("y").kind, "data_field");
+  assert.equal(byName.get("y").required, false, "the block-level rule decides, not the field list");
+  assert.equal(byName.get("y").maxLength, 200);
+  assert.deepEqual(
+    byName.get("aggregate").choices.map((choice) => choice.value),
+    ["none", "count", "sum", "mean"],
+    "the default is offered first, as every choice list here is",
+  );
+  assert.equal(byName.get("color").kind, "data_field");
+  assert.equal(byName.get("color").required, false);
+  assert.deepEqual(
+    byName.get("xType").choices.map((choice) => choice.value),
+    ["nominal", "temporal", "quantitative"],
+  );
+  assert.equal(byName.get("title").kind, "text");
+  assert.equal(byName.get("title").maxLength, 200);
+
+  // The rule itself: y is needed unless counting, and counting takes no y at all.
+  assert.deepEqual(schema.requiredUnless, [{ field: "y", unless: { field: "aggregate", is: "count" } }]);
+  assert.ok(Object.isFrozen(schema.requiredUnless) && Object.isFrozen(schema.requiredUnless[0]), "frozen");
+  const plain = { kind: "bar", x: "month", y: "sales" };
+  assert.deepEqual(BLOCKS.chart.validate(plain), [], "a plain chart with a y is fine");
+  assert.deepEqual(BLOCKS.chart.validate({ kind: "bar", x: "month" }), ["y"], "no y is refused");
+  const counting = { kind: "bar", x: "month", aggregate: "count" };
+  assert.deepEqual(BLOCKS.chart.validate(counting), [], "counting items needs no y");
+  assert.deepEqual(BLOCKS.chart.validate({ ...counting, y: "sales" }), ["y"], "and takes none");
+  assert.deepEqual(validateRecipe({ blocks: [{ id: "b1", type: "chart", settings: { x: "month" } }] }),
+    ["blocks[0].kind", "blocks[0].y"], "the recipe check names both missing fields");
+
+  // Both shapes at once belong to no block: the token names `spec`, which no form field describes.
+  assert.deepEqual(BLOCKS.chart.validate({ spec: { mark: "bar" }, kind: "bar", x: "m" }), ["spec"]);
+  // A chart that carries a spec stays Advanced-only: the form has no field for it, and a save must never
+  // drop it. So does one carrying `dataFrom`, which both shapes take and no field describes.
+  assert.equal(isFormEditable({ type: "chart", settings: { spec: { mark: "bar" } } }), false);
+  assert.equal(isFormEditable({ type: "chart", settings: { ...plain, dataFrom: "items" } }), false);
+  assert.equal(isFormEditable({ type: "chart", settings: plain }), true);
 });
 
 test("isFormEditable refuses an unknown settings key and every Advanced-only type", () => {
