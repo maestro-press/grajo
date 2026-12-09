@@ -804,16 +804,129 @@ test("config validates the chunk window and keeps today's defaults", () => {
 });
 
 // Last: these leave sessions that look busy, which would make other retranscribes refuse.
+const STAND_IN = Symbol("standIn");
+
+/** Remember how a stand-in ended and keep the tail of its stderr, so a failure can say why. */
+function watchStandIn(child) {
+  if (child[STAND_IN]) return child[STAND_IN];
+  const state = { exit: null, stderr: "" };
+  child[STAND_IN] = state;
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (d) => { state.stderr = (state.stderr + d).slice(-2048); });
+  child.stderr?.unref(); // like the child itself: never holds the test runner open
+  child.once("exit", (code, signal) => { state.exit = { code, signal }; });
+  return state;
+}
+
 /** A live process whose command line names transcribe.js, the way a real worker's does. */
 function standInWorker() {
-  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "transcribe.js"], { stdio: "ignore" });
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)", "transcribe.js"],
+    { stdio: ["ignore", "ignore", "pipe"] });
   child.unref(); // never holds the test runner open, even if an assertion fails before kill()
+  watchStandIn(child);
   return child;
 }
 
+/**
+ * A stand-in that is READY, not merely spawned. `spawn` fires as soon as the exec happened, so it
+ * says nothing about the process staying there: a stand-in can die on the spot (a loaded container's
+ * thread or memory limit), and a zombie answers an empty /proc command line, so `pidAlive` is the
+ * only honest answer. Poll it, and count it ready only once it has stayed the worker for `settleMs`
+ * — a stand-in that dies at once is alive on the very first poll, which is exactly the flake this
+ * guards against. One replacement is allowed, and a stand-in that never gets there throws an error
+ * saying what every attempt did.
+ */
+async function readyStandIn({ timeoutMs = 5000, settleMs = 200, spawnStandIn = standInWorker } = {}) {
+  const attempts = [];
+  const children = [];
+  let deadlinePassed = false;
+  try {
+    for (let n = 1; n <= 2; n++) {
+      const child = spawnStandIn();
+      children.push(child);
+      const state = watchStandIn(child);
+      const started = await new Promise((ok) => {
+        child.once("spawn", () => ok(true));
+        child.once("error", () => ok(false));
+      });
+      let ready = false;
+      let aliveSince = null;
+      const until = Date.now() + timeoutMs;
+      while (started && !state.exit) {
+        if (worker.pidAlive(child.pid)) {
+          if (aliveSince === null) aliveSince = Date.now();
+          if (Date.now() - aliveSince >= settleMs) { ready = true; break; }
+        } else {
+          aliveSince = null; // a zombie reads false; do not let an earlier yes count
+        }
+        if (Date.now() >= until) { deadlinePassed = true; break; }
+        await new Promise((ok) => setTimeout(ok, 20));
+      }
+      attempts.push({ n, started, exit: state.exit, stderr: state.stderr });
+      if (ready) return child;
+      if (!started || !state.exit) break; // it did not die: a replacement would not help
+    }
+    throw new Error("the stand-in worker never became the worker pidAlive describes "
+      + `(${deadlinePassed ? "the deadline passed" : "it exited first"}): `
+      + attempts.map((a) => `attempt ${a.n} ${a.started ? "started" : "did not start"}, `
+        + `${a.exit ? `exit code ${a.exit.code}, signal ${a.exit.signal}` : "no exit"}, `
+        + `stderr ${JSON.stringify(a.stderr)}`).join("; "));
+  } catch (err) {
+    for (const c of children) { try { c.kill("SIGKILL"); } catch { /* already gone */ } }
+    throw err;
+  }
+}
+
+test("the stand-in is checked only once its command line names transcribe.js", async () => {
+  const spawned = [];
+  const spawnTracked = (cmd, args, opts) => {
+    const child = spawn(cmd, args, opts);
+    child.unref();
+    spawned.push(child);
+    return child;
+  };
+  // The node path and the file name arrive through the environment, so no SHELL command line names
+  // transcribe.js — otherwise a check on the shell would pass and prove nothing.
+  const spawnShell = (sleepS) => spawnTracked("/bin/sh",
+    ["-c", `sleep ${sleepS}; exec "$NODE" -e "setTimeout(() => {}, 60000)" "$WORKER"`],
+    { stdio: "ignore", env: { ...process.env, NODE: process.execPath, WORKER: "transcribe.js" } });
+  try {
+    // NOT YET: the shell is still asleep, so it has not made its OWN exec of node yet. libuv waits
+    // for the exec of the program it started — here the shell — so `spawn` has already fired, but
+    // the process is still the shell. The false is about the command line, not about timing: read
+    // the stand-in's own command line too, so a slow box cannot turn this into a yes.
+    const early = spawnShell(30);
+    await new Promise((ok) => early.once("spawn", ok));
+    assert.equal(worker.pidAlive(early.pid), false, "a shell that has not exec'd node yet is not the worker");
+    assert.doesNotMatch(readFileSync(`/proc/${early.pid}/cmdline`, "utf8"), /transcribe\.js/,
+      "its own command line does not name the worker, so the false is not a matter of timing");
+
+    // LATE: the shell sleeps a moment and only its own later exec makes the command line name
+    // transcribe.js. The readiness wait answers for the worker, not for the shell it started as.
+    const child = await readyStandIn({ spawnStandIn: () => spawnShell(0.3) });
+    spawned.push(child);
+    assert.equal(worker.pidAlive(child.pid), true,
+      "the wait returned the child once its command line named the worker");
+
+    // A stand-in that dies at once says why, and how many attempts it took.
+    await assert.rejects(
+      readyStandIn({
+        spawnStandIn: () => spawnTracked(process.execPath, ["-e", "process.exit(3)", "transcribe.js"],
+          { stdio: ["ignore", "ignore", "pipe"] }),
+      }),
+      (err) => {
+        assert.match(err.message, /exit code 3/);
+        assert.match(err.message, /attempt 2/);
+        assert.doesNotMatch(err.message, /deadline passed/);
+        return true;
+      });
+  } finally {
+    for (const c of spawned) { try { c.kill("SIGKILL"); } catch { /* already gone */ } }
+  }
+});
+
 test("--retranscribe refuses while anything could be writing the session", async () => {
-  const child = standInWorker();
-  await new Promise((ok) => child.once("spawn", ok));
+  const child = await readyStandIn();
   assert.equal(worker.pidAlive(child.pid), true);
   assert.equal(worker.pidAlive(process.pid), false, "a live pid that is not a worker does not count");
   const env = envFor("http://127.0.0.1:9/v1/audio/transcriptions");
