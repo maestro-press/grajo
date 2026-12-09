@@ -212,8 +212,9 @@ export function houseStylePromptBlock(hs) {
 // its env (mcp_writer.mjs applySyncDoorEnv). A key-less host presigns it here like the rest.
 const PRESIGN_KINDS = ["bot", "board", "artifacts", "board-thread", "sync"];
 // The core bot doors' actor kinds (design D2), presigned only for a def the catalog will serve
-// through the doors (the instance flag AND the def's own opt-in, coreDoorsWanted).
-const CORE_DOOR_KINDS = ["memory", "projects"];
+// through the doors (the instance flag AND the def's own opt-in, coreDoorsWanted). "storage" is the
+// storage door (backlog 129): the file tools under the bot's own scoped key, never crow.db.
+const CORE_DOOR_KINDS = ["memory", "projects", "storage"];
 
 /**
  * True when the bot works a project board: it is linked to a project and its

@@ -858,3 +858,132 @@ export function isAllowedMimeType(mimeType) {
   if (!mimeType) return true; // Allow unknown types
   return !BLOCKED_MIME_TYPES.has(mimeType);
 }
+
+/* ------------------------------------------------------------------ a scoped backend ---- */
+
+/**
+ * THE BOT-SCOPED STORAGE BACKEND, bound to ONE configuration (backlog 129: the storage door).
+ *
+ * The module-level client above belongs to the PROCESS — the gateway's own, built from the
+ * instance's `storage.shared.*` settings or the env. The storage door runs `createStorageServer`
+ * INSIDE the gateway, for a bot, and must give it the instance's bot-scoped key
+ * (`<CROW_HOME>/secrets/bot-storage.json`, servers/shared/bot-storage-key.js) instead: never the
+ * instance ROOT credential, and without touching the global client every owner route uses. So the
+ * server is handed these functions through its own `options.s3` seam. ONE key serves every bot on a
+ * host, so it isolates nothing by itself — what a bot reaches is decided by the server the gateway
+ * builds for that verified bot (its frozen actor and the by-row `storage_files` checks).
+ *
+ * The semantics are the HYDRATED child's, exactly (`_hydrated` above), because the same operator
+ * policy applies to the key: it may NOT list buckets, may NOT ask about or create the bucket
+ * (HeadBucket is s3:ListBucket with no prefix, which the policy's `s3:prefix` condition refuses),
+ * and may NOT list the bucket root. So:
+ *   - the availability probe lists ONE key under `bots/` (an empty answer is available);
+ *   - bucket statistics sum exactly the four granted prefixes (`BOT_STORAGE_PREFIXES`);
+ *   - no call ever touches `bucketExists` / `makeBucket` / `listBuckets`;
+ *   - an S3 AccessDenied reads `storage refused this location` (a policy gap, not a dead backend).
+ *
+ * @param {object} config servers/shared/bot-storage-key.js's `config`
+ *   (`{endpoint, useSSL, region, bucketPrefix, accessKey, secretKey}`)
+ * @param {{createClient?: Function}} [deps] `createClient` is a test seam: it receives the client
+ *   options and answers a MinIO-shaped object, so a test drives a fake backend and never the network.
+ * @returns {{isAvailable: Function, uploadObject: Function, getPresignedUrl: Function,
+ *   getPresignedUploadUrl: Function, deleteObject: Function, getBucketStats: Function,
+ *   defaultBucket: Function}} the names createStorageServer's `options.s3` reads
+ */
+export function createScopedStorageBackend(config, { createClient } = {}) {
+  const cfg = config && typeof config === "object" ? config : {};
+  const { host, port } = _splitHostPort(cfg.endpoint || "");
+  const client = host && cfg.secretKey
+    ? (typeof createClient === "function"
+      ? createClient({
+        host, port, useSSL: cfg.useSSL === true, region: cfg.region || "us-east-1",
+        accessKey: cfg.accessKey, secretKey: cfg.secretKey,
+      })
+      : new Minio.Client({
+        endPoint: host, port, useSSL: cfg.useSSL === true,
+        accessKey: cfg.accessKey, secretKey: cfg.secretKey, region: cfg.region || "us-east-1",
+      }))
+    : null;
+  if (!client) console.error(`[storage] scoped backend: no usable endpoint/secret; storage is off`);
+
+  const bucketOf = () => `${cfg.bucketPrefix || "crow"}-files`;
+  const need = () => {
+    if (!client) throw new Error("Storage not configured");
+    return client;
+  };
+  const scopedCall = async (run) => {
+    try {
+      return await run();
+    } catch (err) {
+      if (!isAccessDenied(err)) throw err;
+      throw refusedLocationError(err);
+    }
+  };
+
+  /** The four granted prefixes, summed (never the bucket root). */
+  const listPrefix = async (bucket, prefix) => {
+    const c = need();
+    return scopedCall(() => new Promise((resolve, reject) => {
+      const objects = [];
+      const stream = c.listObjectsV2(bucket, prefix, true);
+      stream.on("data", (obj) => objects.push(obj));
+      stream.on("error", reject);
+      stream.on("end", () => resolve(objects));
+    }));
+  };
+
+  return {
+    defaultBucket: bucketOf,
+
+    async isAvailable() {
+      if (!client) return false;
+      const bucket = bucketOf();
+      try {
+        if (typeof client.listObjectsV2Query === "function") {
+          await client.listObjectsV2Query(bucket, HYDRATED_PROBE_PREFIX, "", "", 1, "");
+          return true;
+        }
+        const stream = client.listObjectsV2(bucket, HYDRATED_PROBE_PREFIX, false);
+        return await new Promise((resolve, reject) => {
+          stream.once("data", () => { if (typeof stream.destroy === "function") stream.destroy(); resolve(true); });
+          stream.once("end", () => resolve(true));
+          stream.once("error", reject);
+        });
+      } catch (err) {
+        if (isAccessDenied(err)) throw refusedLocationError(err);
+        return false;
+      }
+    },
+
+    async uploadObject(key, data, opts = {}) {
+      const bucket = opts.bucket || bucketOf();
+      const metaData = opts.contentType ? { "Content-Type": opts.contentType } : {};
+      await scopedCall(() => need().putObject(bucket, key, data, data.length, metaData));
+    },
+
+    async getPresignedUrl(key, opts = {}) {
+      return need().presignedGetObject(opts.bucket || bucketOf(), key, opts.expiry || 3600);
+    },
+
+    async getPresignedUploadUrl(key, opts = {}) {
+      return scopedCall(() => need().presignedPutObject(opts.bucket || bucketOf(), key, opts.expiry || 3600));
+    },
+
+    async deleteObject(key, bucket) {
+      await scopedCall(() => need().removeObject(bucket || bucketOf(), key));
+    },
+
+    async getBucketStats(bucket) {
+      const target = bucket || bucketOf();
+      let fileCount = 0;
+      let totalSizeBytes = 0;
+      for (const prefix of BOT_STORAGE_PREFIXES) {
+        for (const obj of await listPrefix(target, prefix)) {
+          fileCount += 1;
+          totalSizeBytes += obj.size || 0;
+        }
+      }
+      return { fileCount, totalSizeBytes };
+    },
+  };
+}

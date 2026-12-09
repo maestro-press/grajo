@@ -3,7 +3,7 @@
  *
  * Kinds signed with the one per-boot key (each its own MAC domain, so none
  * replays as another): "bot" (phone), "board", "board-thread", "artifacts", "secrets",
- * "mail-draft", "report-pickup", "sharing", "reports", "memory", "projects", "sync"
+ * "mail-draft", "report-pickup", "sharing", "reports", "memory", "projects", "storage", "sync"
  * over the v1 tuple below, and the session-bound (v2) kind "peer-relay"
  * (the loopback relay to paired peers, item 46 PR-B, below).
  *
@@ -216,6 +216,25 @@ export function signProjectsActor({ botId, threadId, gatewayType } = {}) {
 /** Constant-time check of a presented projects door signature. False without a key. */
 export function verifyProjectsActorSig({ botId, threadId, gatewayType, sig } = {}) {
   return verifyActorSig({ kind: "projects", botId, threadId, gatewayType, sig });
+}
+
+// ---- the storage door's actor headers (backlog 129: /storage-bot/mcp) ----
+//
+// The storage door serves the file tools to a bot from the gateway, under the instance's
+// BOT-SCOPED S3 key (one per host, never the instance root credential), so the bot needs no crow.db
+// and no instance credential; what a bot reaches is the gateway's decision, not the key's. Kind
+// "storage" is its own MAC domain, so no memory/projects signature replays here, nor this one there.
+// A key-less bot host gets its signature from the signing relay (routes/actor-sign.js), which signs
+// only a live session's (or a running job's) own tuple.
+
+/** Signature for the storage door's actor headers, or null without a key / bot id. */
+export function signStorageActor({ botId, threadId, gatewayType } = {}) {
+  return signActor({ kind: "storage", botId, threadId, gatewayType });
+}
+
+/** Constant-time check of a presented storage door signature. False without a key. */
+export function verifyStorageActorSig({ botId, threadId, gatewayType, sig } = {}) {
+  return verifyActorSig({ kind: "storage", botId, threadId, gatewayType, sig });
 }
 
 // ---- bot sync door actor headers (F1 §3.1, PR2 T9: POST /sync-bot/enqueue) ----
@@ -562,7 +581,7 @@ function messageFor(kind, { botId, sessionId, threadId, gatewayType, jobId, work
   if (kind === "mail-draft") return v1Message({ kind, botId, threadId, gatewayType: null });
   // report-pickup: the same shape over `<pickupId>:<turnId>`, gatewayType null (signReportPickupActor).
   if (kind === "report-pickup") return v1Message({ kind, botId, threadId, gatewayType: null });
-  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects" || kind === "sync") return v1Message({ kind, botId, threadId, gatewayType });
+  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects" || kind === "storage" || kind === "sync") return v1Message({ kind, botId, threadId, gatewayType });
   return null;
 }
 

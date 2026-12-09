@@ -14,16 +14,36 @@
  * bind is a later step; until then the doors narrow what a bot does through these tools, and the
  * stdio path stays available behind the rollout flag.)
  *
+ * THE STORAGE DOOR (backlog 129) is the same shape for `crow-storage` at `/storage-bot/mcp`: it runs
+ * `createStorageServer` in the gateway, so a contained bot needs no crow.db for the file tools — and
+ * it runs with the instance's BOT-SCOPED storage key (`<CROW_HOME>/secrets/bot-storage.json`, read
+ * here and handed to the server's `options.s3` seam), NEVER this instance's ROOT storage credential,
+ * which is exactly what the fd-pipe hydration gives a stdio child today. That key is shared by every
+ * bot on the host (scripts/ops/minio-bot-storage.sh provisions one per instance, path-scoped to
+ * `projects/*`, `bots/*`, `studio/*` and `sunvox-studio/*`), so the isolation between bots is the
+ * GATEWAY's, never the credential's: the server is built per verified bot with that bot as its
+ * frozen base actor, the file tools' by-row checks read `storage_files` under that bot's share
+ * scope, and a project-less upload lands under `bots/<bot id>/`. Its own token family, its own signed
+ * actor kind (`storage`), the same verified opt-in, and the same share gate as the other two: a
+ * project upload lands in the bot's home project (or a project it holds a write share of) and the
+ * bucket root is never written. No key file (or an unusable one) leaves every storage tool answering
+ * the same "not configured" outcome the stdio child gives. The three SDXL background tools are NOT
+ * built into the door's server (`backgroundTools: false`): they would make the GATEWAY call the image
+ * service on the host's loopback and set the instance-wide background, for a bot that could reach
+ * neither. The stdio child keeps them.
+ *
  * THREE CREDENTIALS, ALL REQUIRED (the mount guard below, installed by boot/mcp-mounts.js in front of
  * each MCP mount exactly as the sharing and reports doors' guards are):
  *
- *   1. a bearer of the door's OWN path-scoped family (`MEMORY_BOT_TOKEN` / `PROJECTS_BOT_TOKEN`,
- *      servers/gateway/local-token.js), rotated at every boot and accepted on that door's
- *      `(mcp|sse|messages)` paths only. The guard validates it itself, so no other family — not the
- *      operator's full local token, not the other door's token, not a peer's bearer — opens a door;
- *   2. a signed actor of the door's own kind (`memory` / `projects`, scripts/pi-bots/actor-sig.mjs)
- *      over (bot, thread, gateway), with its own MAC domain so no other door's signature replays
- *      here, nor this one there;
+ *   1. a bearer of the door's OWN path-scoped family (`MEMORY_BOT_TOKEN` / `PROJECTS_BOT_TOKEN` /
+ *      `STORAGE_BOT_TOKEN`, servers/gateway/local-token.js), minted at boot (the same
+ *      `rotateFamilyTokensAtBoot` step as the sync-bot and addon-bot tokens) and accepted on
+ *      that door's `(mcp|sse|messages)` paths only. The guard validates it itself, so no other
+ *      family — not the operator's full local token, not another door's token, not a peer's bearer —
+ *      opens a door;
+ *   2. a signed actor of the door's own kind (`memory` / `projects` / `storage`,
+ *      scripts/pi-bots/actor-sig.mjs) over (bot, thread, gateway), with its own MAC domain so no
+ *      other door's signature replays here, nor this one there;
  *   3. the bot's VERIFIED definition (servers/shared/bot-def-store.js readVerifiedBotDef), which
  *      must carry the owner's opt-in `core_doors: true`. A definition that does not verify — changed
  *      outside Crow, its MAC gone, an unknown bot — is refused 403, as is one that never opted in:
@@ -68,31 +88,39 @@
 import { createDbClient } from "../db.js";
 import { createMemoryServer } from "../memory/server.js";
 import { createProjectServer } from "../research/server.js";
+import { createStorageServer } from "../storage/server.js";
+import { createScopedStorageBackend } from "../storage/s3-client.js";
 import { askerRank, RANK_CLOUD } from "../memory/summary-recall.js";
 import { readVerifiedBotDef } from "../shared/bot-def-store.js";
 import { isRelayedSocket } from "../shared/bot-doors.js";
+import { BOT_STORAGE_KEY_MISSING, readBotStorageKey } from "../shared/bot-storage-key.js";
+import { resolveCrowHome } from "../shared/crow-home.js";
 import { CORE_DOORS_DEF_KEY, defOptsIntoCoreDoors } from "../shared/core-doors-flag.js";
 import { doorFetchFlagOn } from "../shared/door-fetch-flag.js";
 import { createRelayedDoorFetch, refusedFetch } from "./door-page-fetch.js";
 import { currentCaller } from "./caller-context.js";
 import { applySyncDoorChange } from "./routes/sync-bot-door.js";
 import { syncDoorPolicyFor } from "../shared/sync-door-policy.js";
-import { MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, localOperatorAuth } from "./local-token.js";
-import { verifyMemoryActorSig, verifyProjectsActorSig } from "../../scripts/pi-bots/actor-sig.mjs";
+import { MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, STORAGE_BOT_TOKEN, localOperatorAuth } from "./local-token.js";
+import { verifyMemoryActorSig, verifyProjectsActorSig, verifyStorageActorSig } from "../../scripts/pi-bots/actor-sig.mjs";
 
 /** The mount prefixes and the one path each bot config names. */
 export const MEMORY_BOT_MCP_PREFIX = "/memory-bot";
 export const MEMORY_BOT_DOOR_PATH = "/memory-bot/mcp";
 export const PROJECTS_BOT_MCP_PREFIX = "/projects-bot";
 export const PROJECTS_BOT_DOOR_PATH = "/projects-bot/mcp";
+export const STORAGE_BOT_MCP_PREFIX = "/storage-bot";
+export const STORAGE_BOT_DOOR_PATH = "/storage-bot/mcp";
 
 /** The actor-signature kinds; each its own MAC domain in actor-sig.mjs. */
 export const MEMORY_BOT_ACTOR_KIND = "memory";
 export const PROJECTS_BOT_ACTOR_KIND = "projects";
+export const STORAGE_BOT_ACTOR_KIND = "storage";
 
 /** The token scopes a request carries once a guard admitted it (local-token.js's path scopes). */
 export const MEMORY_BOT_TOKEN_SCOPE = "memory-bot";
 export const PROJECTS_BOT_TOKEN_SCOPE = "projects-bot";
+export const STORAGE_BOT_TOKEN_SCOPE = "storage-bot";
 
 /**
  * The per-bot opt-in is a field of the bot DEFINITION (servers/shared/core-doors-flag.js). The
@@ -110,11 +138,15 @@ const DOORS = Object.freeze({
     prefix: PROJECTS_BOT_MCP_PREFIX, kind: PROJECTS_BOT_ACTOR_KIND, scope: PROJECTS_BOT_TOKEN_SCOPE,
     token: PROJECTS_BOT_TOKEN, verify: verifyProjectsActorSig,
   }),
+  storage: Object.freeze({
+    prefix: STORAGE_BOT_MCP_PREFIX, kind: STORAGE_BOT_ACTOR_KIND, scope: STORAGE_BOT_TOKEN_SCOPE,
+    token: STORAGE_BOT_TOKEN, verify: verifyStorageActorSig,
+  }),
 });
 
 function doorOf(name) {
   const door = DOORS[name];
-  if (!door) throw new TypeError(`core bot door must be "memory" or "projects", got ${String(name)}`);
+  if (!door) throw new TypeError(`core bot door must be "memory", "projects" or "storage", got ${String(name)}`);
   return door;
 }
 
@@ -166,7 +198,8 @@ function egressListOf(def) {
 
 /**
  * The auth wrapper `boot/mcp-mounts.js` installs in front of `mountMcpServer(app, "/memory-bot", …)`
- * (door "memory") or `mountMcpServer(app, "/projects-bot", …)` (door "projects").
+ * (door "memory"), `mountMcpServer(app, "/projects-bot", …)` (door "projects") or
+ * `mountMcpServer(app, "/storage-bot", …)` (door "storage").
  *
  * A request is admitted when ALL hold: its bearer is a live token of the door's own family; the
  * actor headers carry the door's kind, a bot id and a signature over (bot, thread, gateway) that
@@ -174,7 +207,7 @@ function egressListOf(def) {
  * existing session, that session was opened by this same verified tuple. A token or signature
  * failure is 401; a verified bot whose definition does not verify or never opted in is 403.
  *
- * @param {"memory"|"projects"} doorName
+ * @param {"memory"|"projects"|"storage"} doorName
  * @param {{createDb?: Function, validateToken?: (req: object, token: string) => Promise<boolean>,
  *   verifyActor?: Function, readDef?: (db: object, botId: string) => Promise<object>,
  *   sessionStores?: () => Array<Map<string, {owner?: string}>>}} [deps]
@@ -502,5 +535,106 @@ export function createProjectsBotServer(options = {}) {
     ...(options.instructions ? { instructions: options.instructions } : {}),
     actor,
     ...seams,
+  });
+}
+
+/* ------------------------------------------------------------------ the storage door */
+
+/**
+ * The backend a door-served storage server uses when the bot has NO usable key: nothing is
+ * configured, so every storage tool answers createStorageServer's own "Storage is not configured"
+ * result — the same outcome the stdio child reaches through `useNoStorage` + a null client. The
+ * server still registers its tools (as the child does); only the calls say storage is off.
+ */
+function storageOffBackend() {
+  const refuse = async () => { throw new Error("Storage not configured"); };
+  return {
+    isAvailable: async () => false,
+    uploadObject: refuse,
+    getPresignedUrl: refuse,
+    getPresignedUploadUrl: refuse,
+    deleteObject: refuse,
+    getBucketStats: refuse,
+    defaultBucket: () => "crow-files",
+  };
+}
+
+/**
+ * The instance's BOT-SCOPED storage backend, read HOST-SIDE from
+ * `<CROW_HOME>/secrets/bot-storage.json` (servers/shared/bot-storage-key.js) — the credential
+ * scripts/ops/minio-bot-storage.sh provisions for bots, path-scoped to `projects/*`, `bots/*`,
+ * `studio/*` and `sunvox-studio/*`. It is NEVER this instance's `storage.shared.*` settings and
+ * never the identity: the door holds no seed, and the gateway's own S3 client is left untouched.
+ * ONE key serves every bot on the host (see the header), so it isolates nothing by itself: what a
+ * bot reaches is decided by the server, which is built for that verified bot alone.
+ *
+ * No key file is a NORMAL state (storage off, no line: the bot's writer already says so once per
+ * spawn). A key file that exists and cannot be used is a FAULT, and gets one line naming the reason
+ * (never a value), exactly as the bot engine reports the two differently.
+ *
+ * @param {string} botId the verified bot (for the one log line only)
+ * @param {{readKey?: Function, createClient?: Function, crowHome?: string}} [deps] test seams
+ */
+function botStorageBackend(botId, { readKey = readBotStorageKey, createClient, crowHome } = {}) {
+  let read;
+  try {
+    read = readKey({ crowHome: crowHome || resolveCrowHome() });
+  } catch {
+    read = { config: null, reason: "the bot storage key file could not be read" };
+  }
+  if (!read || !read.config) {
+    const reason = (read && read.reason) || "no bot storage key";
+    if (reason !== BOT_STORAGE_KEY_MISSING) {
+      console.warn(`[storage-bot] ${botId}: shared storage is off (${reason})`);
+    }
+    return storageOffBackend();
+  }
+  return createScopedStorageBackend(read.config, { createClient });
+}
+
+/**
+ * Build the storage server for the bot the door's guard verified (read from the caller context).
+ *
+ * The bot is the server's frozen BASE actor (`{kind: "bot", id, botSession: true}`, frozen), exactly
+ * as for the other two doors, so no per-call `_meta` or header widens it and the share gate
+ * (servers/shared/project-share-scope.js) decides every call with the verified identity: a project
+ * upload into the bot's home project (or a write share), a project-less upload under
+ * `bots/<bot id>/`, a `storage_files` row written by the gateway with the bot as the uploader. The
+ * caps a bot gets (1 MB base64, the bucket quota, the 300 s URL cap, no bucket override, no
+ * blog_post attachment) are createStorageServer's own, unchanged: this is the same server the stdio
+ * child runs, minus the three SDXL background tools (`backgroundTools: false`): those make the
+ * process that runs the server call the image service on the host's loopback and set the
+ * instance-wide background, which is exactly the reach a contained bot does not have. There is no
+ * per-bot CALL cap yet (the same backlog the memory and projects doors have): the only limits are
+ * the storage server's own, above.
+ *
+ * `verifyActor` is the door's own credential, checked by the MOUNT GUARD and never here; boot names
+ * it on this factory so the mount reads as a SIGNED bot door in boot/mcp-mounts.js
+ * (tests/mcp-writer-owner-mounts.test.js classifies every mount by that name).
+ *
+ * @param {{instructions?: string, verifyActor?: Function, createServer?: Function, caller?: object,
+ *   dbPath?: string, storageKey?: {config: object|null, reason: string}, createClient?: Function,
+ *   crowHome?: string}} [options]
+ *   `storageKey`/`createClient`/`crowHome` are test seams for the bot-scoped key and its backend; the
+ *   production mount (boot/mcp-mounts.js) passes none of them.
+ */
+export function createStorageBotServer(options = {}) {
+  if (options.verifyActor !== undefined && typeof options.verifyActor !== "function") {
+    throw new TypeError("createStorageBotServer: verifyActor must be the door's actor verifier (the mount guard runs it)");
+  }
+  const { actor } = doorBot(STORAGE_BOT_TOKEN_SCOPE, options.caller);
+  const build = typeof options.createServer === "function" ? options.createServer : createStorageServer;
+  const backend = botStorageBackend(actor.id, {
+    ...(options.storageKey ? { readKey: () => options.storageKey } : {}),
+    createClient: options.createClient,
+    crowHome: options.crowHome,
+  });
+  return build(options.dbPath, {
+    ...(options.instructions ? { instructions: options.instructions } : {}),
+    baseActor: actor,
+    s3: backend,
+    // The SDXL background tools would make this gateway call the image service on its own loopback
+    // and set the instance-wide background for a bot; the door serves the file tools only.
+    backgroundTools: false,
   });
 }

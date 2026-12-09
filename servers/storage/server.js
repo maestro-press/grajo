@@ -549,10 +549,20 @@ export function createStorageServer(dbPath, options = {}) {
     }
   );
 
-  // --- crow_generate_background ---
+  // --- the SDXL background tools (crow_generate_background / crow_list_backgrounds /
+  // --- crow_set_background) ---
+  // These three make THIS process call the image service on the host's loopback (SDXL_SERVICE_URL,
+  // default 127.0.0.1:3005) and set the INSTANCE-WIDE background. A gateway-served bot door omits
+  // them (`options.backgroundTools === false`, servers/gateway/core-bot-doors.js
+  // createStorageBotServer): a contained bot has no network of its own, so a call through the door
+  // would be the GATEWAY reaching loopback for it, and the background it sets is the instance's, not
+  // the bot's. The stdio child (the owner's own path) keeps all three unchanged.
+  const backgroundToolsEnabled = options.backgroundTools !== false;
+  /** Register one of the background tools, or nothing at all when this server leaves them out. */
+  const backgroundTool = (...args) => (backgroundToolsEnabled ? server.tool(...args) : undefined);
   const SDXL_SERVICE_URL = process.env.SDXL_SERVICE_URL || "http://127.0.0.1:3005";
 
-  server.tool(
+  backgroundTool(
     "crow_generate_background",
     "Generate a new AI background image via SDXL Turbo. The image is set as the companion's current background automatically. IMPORTANT: First generation after cold start takes 15-20s for model loading. If you get a 'loading' response, wait 30 seconds and try ONE more time. Never retry in a loop.",
     {
@@ -620,7 +630,7 @@ export function createStorageServer(dbPath, options = {}) {
   );
 
   // --- crow_list_backgrounds ---
-  server.tool(
+  backgroundTool(
     "crow_list_backgrounds",
     "List previously generated background images in the gallery",
     {},
@@ -651,7 +661,7 @@ export function createStorageServer(dbPath, options = {}) {
   );
 
   // --- crow_set_background ---
-  server.tool(
+  backgroundTool(
     "crow_set_background",
     "Set a previously generated gallery image as the current companion background",
     {

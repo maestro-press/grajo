@@ -22,11 +22,11 @@ import { mountMcpServer } from "../routes/mcp.js";
 import { enforcePeerExposure } from "../peer-exposure.js";
 import { connectedServers } from "../proxy.js";
 import { createBoardMcpServer } from "../board-mcp.js";
-import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, SYNC_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
+import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, STORAGE_BOT_TOKEN, SYNC_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
 import { peerRelayRouter } from "../routes/peer-relay.js";
 import { addonDoorsRouter } from "../routes/addon-doors.js";
 import { actorSignRouter } from "../routes/actor-sign.js";
-import { initGatewayActorKey, verifyActorSig, verifyBoardActorSig, verifyArtifactsActorSig, verifyBoardThreadActorSig, verifySecretsActorSig, verifySharingActorSig, verifyReportsActorSig, verifyMemoryActorSig, verifyProjectsActorSig, verifyReportPickupActorSig } from "../../../scripts/pi-bots/actor-sig.mjs";
+import { initGatewayActorKey, verifyActorSig, verifyBoardActorSig, verifyArtifactsActorSig, verifyBoardThreadActorSig, verifySecretsActorSig, verifySharingActorSig, verifyReportsActorSig, verifyMemoryActorSig, verifyProjectsActorSig, verifyStorageActorSig, verifyReportPickupActorSig } from "../../../scripts/pi-bots/actor-sig.mjs";
 import { pathToFileURL } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -101,15 +101,17 @@ export async function rotateCloudDoorTokenAtBoot({
  * mounted, so no token file is made for it), and the bot sync door's when
  * `CROW_BOT_CORE_DOORS` is (it is mounted under that same flag, so a minted
  * `secrets/sync-bot-token` with the flag off would only point a bot's block at
- * a path the gateway does not serve).
+ * a path the gateway does not serve). The storage door's token is minted under that same
+ * core-doors flag, for the same reason: `/storage-bot/mcp` is not mounted with it off.
  */
 export async function rotateFamilyTokensAtBoot({
   createDb = createDbClient, log = console, env = process.env,
-  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [SYNC_BOT_TOKEN, "sync-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
+  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [STORAGE_BOT_TOKEN, "storage-bot"], [SYNC_BOT_TOKEN, "sync-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
 } = {}) {
   for (const [tok, label] of tokens) {
     if (tok === ADDON_BOT_TOKEN && !addonBrokerFlagOn(env)) continue;
     if (tok === SYNC_BOT_TOKEN && !coreDoorsFlagOn(env)) continue;
+    if (tok === STORAGE_BOT_TOKEN && !coreDoorsFlagOn(env)) continue;
     try {
       const tokenDb = createDb();
       try {
@@ -515,19 +517,23 @@ export async function mountMcpServers(app, deps) {
     console.warn(`[gateway] reports mount skipped: ${err.message}`);
   }
   // Core bot doors (design D2): /memory-bot/mcp and /projects-bot/mcp, the memory and project tools
-  // served HERE to a bot, so the bot reaches them without opening crow.db. Mounted core (like
-  // /sharing-bot and /reports) behind each door's own guard: that door's path-scoped token (rotated
-  // above with the families), a signed actor of that door's kind, and a VERIFIED bot definition that
-  // opted in (`core_doors: true`), or 401/403 before any handler. The server is the owner's own
-  // factory with the verified bot as its base actor (core-bot-doors.js), so every existing bot rule
-  // applies. They are NOT /memory and /projects — those stay the owner's. A failure never blocks boot.
+  // served HERE to a bot, so the bot reaches them without opening crow.db. The storage door
+  // (/storage-bot/mcp, backlog 129) joins them: the file tools, under the instance's BOT-SCOPED
+  // storage key (one per host, never the instance root credential; the isolation between bots is
+  // the gateway's). Mounted core (like /sharing-bot and /reports) behind each door's own guard: that door's
+  // path-scoped token (rotated above with the families), a signed actor of that door's kind, and a
+  // VERIFIED bot definition that opted in (`core_doors: true`), or 401/403 before any handler. The
+  // server is the owner's own factory with the verified bot as its base actor
+  // (core-bot-doors.js), so every existing bot rule applies. They are NOT /memory, /projects or
+  // /storage — those stay the owner's. A failure never blocks boot.
   //
   // THESE MOUNTS ARE SIGNED, AND SAY SO WHERE THEY ARE WRITTEN DOWN: the factories name the door's
-  // verifier (`verifyActor: verifyMemoryActorSig` / `verifyProjectsActorSig`), which is what the
-  // owner-mount audit (tests/mcp-writer-owner-mounts.test.js) reads as a signed bot door.
+  // verifier (`verifyActor: verifyMemoryActorSig` / `verifyProjectsActorSig` /
+  // `verifyStorageActorSig`), which is what the owner-mount audit
+  // (tests/mcp-writer-owner-mounts.test.js) reads as a signed bot door.
   try {
     const {
-      coreBotDoorMountAuth, coreBotDoorCaller, createMemoryBotServer, createProjectsBotServer,
+      coreBotDoorMountAuth, coreBotDoorCaller, createMemoryBotServer, createProjectsBotServer, createStorageBotServer,
     } = await import("../core-bot-doors.js");
     const { coreDoorsFlagOn } = await import("../../shared/core-doors-flag.js");
     if (!coreDoorsFlagOn()) throw new Error("the core-doors flag is off");
@@ -536,7 +542,9 @@ export async function mountMcpServers(app, deps) {
     mountMcpServer(app, "/memory-bot", () => createMemoryBotServer({ instructions, syncManager, verifyActor: verifyMemoryActorSig }), sessionManager, authMiddleware, peerExposureGate, { callerFor: coreBotDoorCaller("memory") });
     app.use("/projects-bot", coreBotDoorMountAuth("projects", { createDb: createDbClient, verifyActor: verifyProjectsActorSig, sessionStores: storesOf("projects-bot") }));
     mountMcpServer(app, "/projects-bot", () => createProjectsBotServer({ instructions, verifyActor: verifyProjectsActorSig }), sessionManager, authMiddleware, peerExposureGate, { callerFor: coreBotDoorCaller("projects") });
-    console.log("[gateway] core bot doors mounted at /memory-bot/mcp and /projects-bot/mcp");
+    app.use("/storage-bot", coreBotDoorMountAuth("storage", { createDb: createDbClient, verifyActor: verifyStorageActorSig, sessionStores: storesOf("storage-bot") }));
+    mountMcpServer(app, "/storage-bot", () => createStorageBotServer({ instructions, verifyActor: verifyStorageActorSig }), sessionManager, authMiddleware, peerExposureGate, { callerFor: coreBotDoorCaller("storage") });
+    console.log("[gateway] core bot doors mounted at /memory-bot/mcp, /projects-bot/mcp and /storage-bot/mcp");
   } catch (err) {
     console.warn(`[gateway] core bot doors skipped: ${err.message}`);
   }

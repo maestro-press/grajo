@@ -46,6 +46,11 @@
  * bot's identity and project scope come from that verified definition, never from the
  * request. They are NOT `/memory` and `/projects`, which stay the owner's surfaces.
  *
+ * THE STORAGE DOOR (backlog 129) adds `/storage-bot/mcp`: the file tools served by the
+ * gateway under the bot's OWN scoped storage key, so a bot needs neither crow.db nor this
+ * instance's storage credential for them. Its own token family, its own signed `storage`
+ * actor, and a verified, opted-in definition. It is NOT `/storage`, which stays the owner's.
+ *
  * THE BOT SYNC DOOR (F1 §3.1) adds `/sync-bot/enqueue`: the ONE path a sandboxed writer's
  * memory or Ramble change reaches a paired peer through, since a bot holds no `K_sync`.
  * It is a plain POST route (not an MCP mount), behind the `sync` token family, a signed
@@ -77,6 +82,7 @@ export const BOT_DOOR_PREFIXES = Object.freeze([
   "/reports/mcp",  // the reports door (report proposals only), under the reports token and a signed `reports` actor
   "/memory-bot/mcp",  // the core memory door (D2), under the memory-bot token, a signed `memory` actor and a verified, opted-in definition
   "/projects-bot/mcp",  // the core projects door (D2), under the projects-bot token, a signed `projects` actor and a verified, opted-in definition
+  "/storage-bot/mcp",  // the storage door (backlog 129), under the storage-bot token, a signed `storage` actor and a verified, opted-in definition
   "/addon-bot/",  // the add-on broker door (D3b): /addon-bot/<addon-id>/mcp, under the addon-bot token, a signed `addon` actor and a verified, opted-in definition
   "/mail-draft/mcp",  // Crow Mail's drafting mount: a per-turn `mdt_` token and a `mail-draft` actor signature
   "/report-pickup/mcp",  // a report pickup's mount: a per-turn `rpk_` token and a `report-pickup` actor signature

@@ -30,7 +30,7 @@ import {
 } from "../server-registry.js";
 import { botsDbPath, resolveSqlitePath } from "./instance-paths.mjs";
 import { BRAVE_PIN_DIR, BRAVE_PIN_ENTRY, BRAVE_PIN_ENTRY_REL, isBlankedEnvName, PINNED_CHILD_BLANKED_ENV, PINNED_KEEP_INHERITED, PINNED_PROXY_ENV, verifyPinnedInstall } from "./brave-pin.mjs";
-import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor } from "./actor-sig.mjs";
+import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor, signStorageActor } from "./actor-sig.mjs";
 // Leaf module (no imports): the core bot doors' rollout rule, shared with the gateway's door guard.
 import { coreDoorsRequested } from "../../servers/shared/core-doors-flag.js";
 import { addonBrokerRequested, defGrantsAddon, encodeAddonThread, ADDON_ID_RE } from "../../servers/shared/addon-broker-flag.js";
@@ -386,25 +386,29 @@ function reportsBlock(crowHome, { botId, threadId, gatewayType, port } = {}) {
 /**
  * The core bot doors (design D2): the catalog names a bot's memory and project selections keep
  * (`crow-memory`, `crow-projects`), the door each maps to, its token file (in <crowHome>/secrets, the
- * 0700 dir the pi sandbox masks for bots) and its signed actor kind.
+ * 0700 dir the pi sandbox masks for bots) and its signed actor kind. `crow-storage` is the storage
+ * door (backlog 129): the same shape, so a bot that selected it reaches the file tools over HTTP
+ * under its own scoped storage key instead of a stdio child with crow.db bound.
  */
 export const CORE_DOOR_SERVERS = Object.freeze({
   "crow-memory": Object.freeze({ path: "/memory-bot/mcp", tokenFile: "memory-bot-token", kind: "memory", sign: signMemoryActor }),
   "crow-projects": Object.freeze({ path: "/projects-bot/mcp", tokenFile: "projects-bot-token", kind: "projects", sign: signProjectsActor }),
+  "crow-storage": Object.freeze({ path: "/storage-bot/mcp", tokenFile: "storage-bot-token", kind: "storage", sign: signStorageActor }),
 });
 
 /**
  * The ONE reviewed table of servers the gateway serves through a door: name -> the exact mount path
  * of THIS instance's gateway its http `{url, headers}` block points at (each is where that door's
  * block is built above), so the stdio child that would open crow.db / tasks.db is not spawned for
- * them. Anything NOT in the table (crow-blog, crow-storage, every installed bundle's server,
- * pm-workspace, the remote proxy, ...) counts as NEEDING the database. A listed name only counts
+ * them. Anything NOT in the table (crow-blog, every installed bundle's server, pm-workspace, the
+ * remote proxy, ...) counts as NEEDING the database. A listed name only counts
  * while its block is really that door: an http url on loopback, at the gateway's port, at exactly
  * that path (a name-collision block aimed anywhere else still needs the database), never a stdio one.
  */
 const DOOR_PATHS = Object.freeze({
   "crow-memory": CORE_DOOR_SERVERS["crow-memory"].path,     // the core doors (CORE_DOOR_SERVERS)
   "crow-projects": CORE_DOOR_SERVERS["crow-projects"].path,
+  "crow-storage": CORE_DOOR_SERVERS["crow-storage"].path,   // the storage door (backlog 129)
   [BOT_SHARING_SERVER]: SHARING_BOT_DOOR_PATH,              // /sharing-bot/mcp
   [REPORTS_SERVER]: "/reports/mcp",
   board: "/board/mcp",
@@ -1085,6 +1089,13 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
   }
   for (const spec of CONDITIONAL_SERVERS) {
     if (isBotExcludedServer(spec.name)) continue; // never in a bot's config (BOT_EXCLUDED_SERVERS)
+    // A conditional core server can be door-served too (crow-storage, backlog 129): the door block
+    // needs no env, so its own `missing` templates never apply, and it owes no fd hydration.
+    if (doorBlocks[spec.name]) {
+      servers[spec.name] = doorBlocks[spec.name];
+      coreNames.push(spec.name);
+      continue;
+    }
     const { block, missing } = coreBlock(spec, binding, repoEnv, node);
     if (missing.length) unconfigured[spec.name] = `unconfigured: missing ${missing.join(", ")}`;
     else {

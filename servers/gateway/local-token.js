@@ -757,6 +757,13 @@ export const MEMORY_BOT_TOKEN = pathScopedToken({ name: "memory-bot", hashKey: "
 const MEMORY_BOT_PATH_RE = /^\/memory-bot\/(?:mcp|sse|messages)$/;
 export const PROJECTS_BOT_TOKEN = pathScopedToken({ name: "projects-bot", hashKey: "mcp_projects_bot_token_hash", createdKey: "mcp_projects_bot_token_created" });
 const PROJECTS_BOT_PATH_RE = /^\/projects-bot\/(?:mcp|sse|messages)$/;
+// The storage door (backlog 129): the bots' token for /storage-bot/(mcp|sse|messages) ONLY
+// (servers/gateway/core-bot-doors.js createStorageBotServer), so a bot reaches the storage tools
+// without opening crow.db and without ever holding this instance's storage credential. Same family
+// shape as the two above; on its mount a token proves only "a bot's config", never who: the door's
+// guard also requires a signed `storage` actor and a VERIFIED bot definition that opted in.
+export const STORAGE_BOT_TOKEN = pathScopedToken({ name: "storage-bot", hashKey: "mcp_storage_bot_token_hash", createdKey: "mcp_storage_bot_token_created" });
+const STORAGE_BOT_PATH_RE = /^\/storage-bot\/(?:mcp|sse|messages)$/;
 
 // Bot sync door (F1 §3.1, PR2 T9): the bots' token for `POST /sync-bot/enqueue` ONLY — the one route
 // a contained bot's write reaches a peer through, without ever holding K_sync. It is NOT an MCP mount
@@ -935,6 +942,9 @@ export function localTokenAuthMiddleware(db) {
       }
       if (!req.localTokenAuth && PROJECTS_BOT_PATH_RE.test(req.path) && await PROJECTS_BOT_TOKEN.validate(db, token)) {
         req.localTokenAuth = { token: "local-mcp", scope: "projects-bot" };
+      }
+      if (!req.localTokenAuth && STORAGE_BOT_PATH_RE.test(req.path) && await STORAGE_BOT_TOKEN.validate(db, token)) {
+        req.localTokenAuth = { token: "local-mcp", scope: "storage-bot" };
       }
       if (!req.localTokenAuth && ADDON_BOT_PATH_RE.test(req.path) && await ADDON_BOT_TOKEN.validate(db, token)) {
         req.localTokenAuth = { token: "local-mcp", scope: "addon-bot" };

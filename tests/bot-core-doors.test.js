@@ -592,7 +592,7 @@ test("D5a decision: doors only together with no database; anything else makes th
   }
 
   // The pure decision, and the reviewed list it reads.
-  assert.ok(DOOR_SERVED_SERVERS.includes("crow-memory") && !DOOR_SERVED_SERVERS.includes("crow-blog") && !DOOR_SERVED_SERVERS.includes("crow-storage"));
+  assert.ok(DOOR_SERVED_SERVERS.includes("crow-memory") && !DOOR_SERVED_SERVERS.includes("crow-blog") && DOOR_SERVED_SERVERS.includes("crow-storage"));
   const PORT = process.env.CROW_GATEWAY_PORT || 3001;
   const door = { url: `http://127.0.0.1:${PORT}/memory-bot/mcp`, headers: {} };
   const stdio = { command: "node", args: [] };
