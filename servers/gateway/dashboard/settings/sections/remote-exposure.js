@@ -37,7 +37,9 @@
  * button style, Use is the plainer one and nothing is pre-selected or focused. Use runs the SAME Check the
  * button runs, on the SNAPSHOT's value, and only `ok` writes the owner file: any other answer shows
  * `useFailedCheck` followed by that Check result's sentence, writes nothing, and spends one of the Check
- * budget's six slots (rev 4.1, lane B's approval condition).
+ * budget's six slots (rev 4.1, lane B's approval condition). Use is a ONE-TIME answer: once the snapshot
+ * records `used` or `ignored` the prompt is gone, and a Use posted anyway changes nothing (the same rule
+ * the render side applies) — the answer is read from the owner's own secrets file, never from a form.
  */
 import { createHash } from "node:crypto";
 import { writeSetting } from "../registry.js";
@@ -403,6 +405,9 @@ export default {
         // owner saw is what is checked and, on `ok`, written.
         const legacy = legacyOriginState();
         const value = legacy.present && !legacy.fault ? legacy.value : null;
+        // The owner already answered (Used it or Ignored it): the offer is spent, and a Use replayed after
+        // that writes nothing and spends no Check. Same rule as the render side's `legacy.resolution` guard.
+        if (legacy.resolution) return back();
         if (!value) return back();
         // It must be an address at all before anything is probed (the approved "bad address" line, and no
         // Check slot spent on a value no probe can judge).

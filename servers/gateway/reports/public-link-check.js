@@ -23,14 +23,16 @@
  *
  * NO REDIRECTS, NO CREDENTIALS, 5 s EACH, NO BODY KEPT. The host is resolved ONCE
  * (`pinnedTargetOf`, self-target.js) and the socket is pinned to the judged address (`pinnedLookup`): a
- * DNS answer that changes between the judgement and the connect cannot move the probe. EVERY resolver
- * answer is judged before the first request (lane B's F1): an answer that is link-local, cloud metadata
- * or otherwise refused for a single address makes the whole Check `forbidden_target`, and NOTHING is
- * dialled. `safeRequest`'s `allowAddressFn` accepts only the exact addresses that were judged here — it is
- * never `() => true`, which would have let a name that answered with `[127.0.0.1, 169.254.169.254]` reach
- * the metadata endpoint through the own-host verdict. Own-host stays allowed for these three fixed paths —
- * a same-host Caddy in front of the listener is a normal install — and `safeRequest` runs with
- * `agent: false`, so no environment proxy is used either.
+ * DNS answer that changes between the judgement and the connect cannot move the probe. An OWN-HOST name
+ * (at least one answer is this box, so every answer is kept and judged here) that carries a link-local,
+ * cloud-metadata or otherwise refused answer makes the whole Check `forbidden_target`, and NOTHING is
+ * dialled (lane B's F1). A name off this box is not the same case: `pinnedTargetOf` DROPS a refused answer
+ * there and pins the rest, so a forbidden answer beside a public one is dropped and never dialled, and the
+ * Check goes on with the vetted set. `safeRequest`'s `allowAddressFn` accepts only the exact addresses
+ * that were judged here — it is never `() => true`, which would have let a name that answered with
+ * `[127.0.0.1, 169.254.169.254]` reach the metadata endpoint through the own-host verdict. Own-host stays
+ * allowed for these three fixed paths — a same-host Caddy in front of the listener is a normal install —
+ * and `safeRequest` runs with `agent: false`, so no environment proxy is used either.
  *
  * RATE LIMITED: 6 checks a minute per owner session (the page's own budget; the CLI takes the same limiter
  * under its own key). The counter lives in THIS process, so a CLI run starts from zero every time: there is
@@ -166,8 +168,9 @@ async function defaultRequest(url, { lookupFn, allowAddressFn } = {}) {
     headers: PROBE_HEADERS,
     mode: "other",
     timeoutMs: PUBLIC_LINK_CHECK_TIMEOUT_MS,
-    // The address was judged before this call (own-host is legitimate for these three fixed paths;
-    // link-local/metadata made the whole Check `forbidden_target`). `safeRequest` still refuses a
+    // The address was judged before this call (own-host is legitimate for these three fixed paths; a
+    // forbidden answer on an own-host name made the whole Check `forbidden_target`, and a forbidden answer
+    // on any other name was dropped from this list before it was built). `safeRequest` still refuses a
     // forbidden literal itself, whatever this answers.
     allowAddressFn: typeof allowAddressFn === "function" ? allowAddressFn : () => false,
     ...(lookupFn ? { lookupFn } : {}),
@@ -288,8 +291,11 @@ export async function checkPublicLinkOrigin(rawOrigin, { log } = {}) {
   // that refuses the connection.
   if (verdict && verdict.unresolved) return say(CHECK_CODES.refused);
 
-  // EVERY answer is judged BEFORE any request: one link-local or metadata answer refuses the WHOLE Check,
-  // so nothing is dialled at all (not even the loopback answer beside it).
+  // Every entry of this list is judged BEFORE any request. For an OWN-HOST name the list is EVERY answer,
+  // so one link-local or metadata answer refuses the WHOLE Check and nothing is dialled at all (not even
+  // the loopback answer beside it). For a name off this box `pinnedTargetOf` already dropped the refused
+  // answers while building the pin, so a forbidden answer beside a public one was dropped, never dialled,
+  // and this loop only ever sees the vetted set.
   const addresses = judgedAddresses(verdict, origin);
   if (addresses.some((a) => forbiddenAnswer(a.address))) return say(CHECK_CODES.forbiddenTarget);
 

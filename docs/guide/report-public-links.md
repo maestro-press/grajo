@@ -27,10 +27,13 @@ Two habits keep that rule true, and both are part of every front below:
 1. **Map only the listener's port.** One address, one port, one backend.
 2. **Never add or strip response headers on that host.** The listener already sends the headers that
    keep a report page safe (`Content-Security-Policy: sandbox`, `X-Robots-Tag: noindex`,
-   `Cache-Control: no-store`, `Referrer-Policy: no-referrer`). A front that deletes or rewrites them —
-   Caddy's `header_down -Content-Security-Policy`, a Cloudflare Transform Rule on CSP — silently
-   removes the protection the page depends on, and **Check** cannot see the difference. If a front
-   wants to add its own security headers, that is fine; removing or weakening the listener's is not.
+   `Cache-Control: no-store`, `Referrer-Policy: no-referrer`). Don't add, remove or rewrite
+   `Content-Security-Policy`: **Check** passes only when that header is exactly the listener's, so a
+   changed one fails Check (safely: nothing unsafe is served). Don't remove or weaken the listener's
+   other headers either. Check reads only the status code, `Content-Security-Policy` and
+   `X-Robots-Tag`, so it won't notice a front that strips `Cache-Control` or `Referrer-Policy`. Caddy's
+   `header_down -Content-Security-Policy` and a Cloudflare Transform Rule on CSP are the usual edits
+   that break a working front.
 
 ## Set it up
 
