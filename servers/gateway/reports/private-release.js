@@ -51,7 +51,7 @@ import { canonicalJson } from "./recipe-hash.js";
 import { ensureReportLinkKey } from "./link-token.js";
 import { reportIsPrivate } from "./private-only.js";
 import {
-  LINK_CAPABLE_DELIVERY_MODES, PRIVATE_LAYER, boundarySetReceipt,
+  LINK_CAPABLE_DELIVERY_MODES, PRIVATE_LAYER, PRIVATE_LAYER_PUBLIC_LINK, boundarySetReceipt,
   privateSetsInRecipe, sealedSetAudience,
 } from "./private-layers.js";
 import {
@@ -1070,6 +1070,131 @@ async function artifactSealedRuns(db, { artifactId } = {}) {
   return { runs, refused, unpinnable };
 }
 
+/** The destinations a PUBLISH reaches: they are judged strictly (`publishEvidenceDamaged`, #366). */
+const PUBLISH_GATE_DESTINATIONS = Object.freeze([DEST_PUBLISH, DEST_BLOG]);
+
+/** The versions a mapping row must account for: every version but the artifact's first (`n > 1`), exactly the
+ *  strays query the bot read path uses (`layer-privacy.js` `artifactPrivateLayerRefusal`). */
+const STRAY_VERSION_SQL = `SELECT COUNT(*) AS n FROM artifact_versions av
+   WHERE av.artifact_id = ? AND av.n > 1
+     AND NOT EXISTS (SELECT 1 FROM report_versions rv
+                      WHERE rv.artifact_id = av.artifact_id AND rv.n = av.n)`;
+
+/** One evidence read: `{rows}` for an answer, `{rows: [], error: true}` when it could not be answered at all. */
+async function evidenceRead(db, sql, args) {
+  try {
+    const { rows } = await db.execute({ sql, args });
+    return { rows: Array.isArray(rows) ? rows : [] };
+  } catch {
+    return { rows: [], error: true };
+  }
+}
+
+/**
+ * IS THIS ARTIFACT A REPORT'S AT ALL, and can that be answered? Any `report_versions` row of ANY version, or
+ * a report that still names it as its own primary artifact (`reports.artifact_id`, the column a go-live seal
+ * covers), says yes. Both rows are bot-writable, so a MISSING row is never an answer by itself: a bot deleting
+ * the one row that said whose artifact this is must not make it ordinary (#366).
+ *
+ * A MISSING or unreadable table is `unreadable: true`: this module only loads in the gateway, where the
+ * reports migrations always create `report_versions` and `reports`, so a table that is not there was DROPPED —
+ * and nothing here can say what the artifact is either way, so every caller refuses. The two halves are asked
+ * in their OWN reads, so one table that is gone never hides what the other one still says.
+ *
+ * Never throws.
+ *
+ * @param {object} db a libsql-shaped client
+ * @param {string} artifactId
+ * @returns {Promise<{member: boolean, unreadable: boolean}>}
+ */
+async function reportArtifactMembership(db, artifactId) {
+  const id = text(artifactId);
+  const versions = await evidenceRead(db,
+    "SELECT 1 AS n FROM report_versions WHERE artifact_id = ? LIMIT 1", [id]);
+  const claims = versions.rows.length
+    ? { rows: [] }
+    : await evidenceRead(db, "SELECT 1 AS n FROM reports WHERE artifact_id = ? LIMIT 1", [id]);
+  if (versions.error || claims.error) return { member: false, unreadable: true };
+  return { member: versions.rows.length > 0 || claims.rows.length > 0, unreadable: false };
+}
+
+/**
+ * THE STRICT PUBLISH EVIDENCE JUDGEMENT (#366): is this artifact's reports evidence DAMAGED, i.e. can nothing
+ * say from seals that VERIFY that every version of it is one a release could cover?
+ *
+ * `report_versions`, `reports.artifact_id` and `report_state` (where a run's mail seal lives) are all rows in
+ * bot-writable crow.db, so a contained bot can DELETE the row that makes an artifact a report's, or the seal
+ * that says what a version drew. Neither may open the publish gate: an artifact whose evidence went missing is
+ * the hard refusal (`private_layer_public_link`), never "nothing private is drawn". The judgements are the
+ * ones the bot READ path already makes (`layer-privacy.js` `artifactPrivateLayerRefusal(…, {nonOwner: true})`),
+ * asked of the same helpers (`sealOfVersion`, `drawnSetsOfRun`, `reportRowOf`):
+ *
+ *   1. no mapping row for it, but a report still claims the artifact (`reports.artifact_id`) or another
+ *      version still carries a mapping row → damaged;
+ *   2. a mapping row whose seal does not verify or does not NAME its version, whose report row is gone, or
+ *      that carries no run id (a preview row included: no verified record names it, and a preview no record
+ *      names counts as private) → damaged;
+ *   3. a version (`n > 1`, `STRAY_VERSION_SQL`) with no mapping row → damaged — one a bot added, or one whose
+ *      row a bot deleted, is a version no seal accounts for;
+ *   4. a `report_versions` (or `reports`) read that fails for ANY reason — a MISSING table included → damaged.
+ *      This module only loads in the gateway, where the reports migrations always create those tables, so a
+ *      table that is not there was DROPPED (`DROP TABLE` is the same bot's to run against bot-writable
+ *      crow.db) and the artifact it held the evidence for is withheld, never called ordinary (#366).
+ *
+ * A version whose VERIFIED record drew a private set that NO release can name is damaged too: a preview (it
+ * never authorises anything) and a set with no readable receipt (nothing to pin). `artifactReleaseChoice`
+ * would otherwise skip a preview run altogether (`artifactSealedRuns` only counts `refused`).
+ *
+ * Never throws.
+ *
+ * @param {object} db a libsql-shaped client
+ * @param {{artifactId: string}} input
+ * @returns {Promise<boolean>} true = refuse (the hard refusal), false = the ordinary judgement may go ahead
+ */
+async function publishEvidenceDamaged(db, { artifactId } = {}) {
+  const id = text(artifactId);
+  if (!id) return true;
+  let rows;
+  try {
+    ({ rows } = await db.execute({
+      sql: `SELECT report_id, run_id, n, "trigger" FROM report_versions WHERE artifact_id = ?`, args: [id],
+    }));
+  } catch {
+    // #366: this module only loads where the reports migrations always create these tables, so a
+    // `report_versions` that is not there was DROPPED (crow.db is bot-writable) — damaged, never "this
+    // instance has no reports half". A table that cannot be read says nothing either.
+    return true;
+  }
+  // A report may still name this artifact as its own primary artifact (`reports.artifact_id`, the column a
+  // go-live seal covers), or another version may still carry a mapping row: then the row that said whose this
+  // version is was deleted, and this is not an ordinary artifact.
+  if (!rows.length) {
+    const membership = await reportArtifactMembership(db, id);
+    return membership.unreadable || membership.member;
+  }
+  for (const row of rows) {
+    const reportId = text(row.report_id);
+    const runId = text(row.run_id);
+    if (!reportId) return true;
+    const found = await reportRowOf(db, reportId);
+    if (found.refusal) return true;
+    if (!runId) return true; // no verified record can name it (a preview row included)
+    const { names } = await sealOfVersion(db, { reportId, runId, artifactId: id, n: row.n });
+    if (!names) return true; // the seal is gone, or it names another version
+    const drawn = await drawnSetsOfRun(db, { report: found.row, runId });
+    if (!drawn.ok) return true;
+    if (!drawn.sets.length) continue; // this version drew nothing private: it needs no release
+    if (drawn.preview) return true; // a preview never authorises anything
+    if (drawn.sets.some((set) => !set.digest)) return true; // nothing to pin: no release can name it
+  }
+  try {
+    const { rows: strays } = await db.execute({ sql: STRAY_VERSION_SQL, args: [id] });
+    return Number(strays[0]?.n) > 0;
+  } catch {
+    return true; // cannot prove every version has a mapping row
+  }
+}
+
 /**
  * Does this artifact hold any version whose VERIFIED seal draws a private boundary set (with a receipt to
  * pin)? The panel asks this when an action names NO bot: a private layer with nobody to ask about may not go
@@ -1308,6 +1433,142 @@ export async function artifactReleaseChoice(db, { artifactId, destination, crowH
   return { ...tuple, digest: botReleaseChoiceDigest(tuple), unreleasable: false };
 }
 
+/**
+ * THE PUBLISH-TIME GATE for one artifact at one destination (#347 + #37): publishing a report's artifact at the
+ * artifact public link takes what the artifact shows OUTSIDE Crow, so every sealed run that drew a private map
+ * layer needs the owner's RELEASE for that destination first — exactly like a share link or a bot.
+ *
+ * One question, one answer:
+ *   `null`                       nothing private is drawn by a verified seal, or the owner already released
+ *                                every drawn set for this destination at its recipe revision (publish as today);
+ *   `private_only_project`       the report's project is private-reports-only: nothing may leave Crow from it;
+ *   `private_layer_public_link`  something private was drawn that no release can name (no readable receipt), the
+ *                                artifact's reports evidence is DAMAGED (#366: a deleted mapping row, a deleted or
+ *                                edited seal, a stray version — see `publishEvidenceDamaged`), or the judgement
+ *                                cannot be made at all — go-live's hard refusal, nothing written;
+ *   `private_layer_choice`       the owner has not answered yet, with the checked tuple (`choice`) the owner's
+ *                                page shows and writes the release from.
+ *
+ * `artifactReleaseChoice` IS the "does this artifact draw a private layer" question (`artifactDrawsPrivateLayer`)
+ * plus its answer: it derives the runs from seals that VERIFY and NAME their version, so no bot-writable row can
+ * add or remove one. Nothing here writes anything.
+ *
+ * @param {object} db
+ * @param {{artifactId: string, destination: string, crowHome?: string}} input
+ * @returns {Promise<null|{refusal: string, choice?: object}>}
+ */
+export async function artifactPublishRefusal(db, { artifactId, destination, crowHome } = {}) {
+  // A target with no release destination has nothing to ask: the caller's own target rule decides.
+  if (!isReleaseDestination(destination)) return null;
+  const id = text(artifactId);
+  let choice;
+  try {
+    choice = await artifactReleaseChoice(db, { artifactId: id, destination, crowHome });
+  } catch (e) {
+    // A private-reports-only project answers its own code; anything else is a judgement this module could not
+    // make, which is the hard refusal (nothing leaves Crow on an unanswered question).
+    if (e && e.code === PRIVATE_ONLY_PROJECT) return { refusal: PRIVATE_ONLY_PROJECT };
+    return { refusal: PRIVATE_LAYER_PUBLIC_LINK };
+  }
+  // #366: the publish destinations (`publish`, `blog`) are judged STRICTLY. `artifactReleaseChoice` can only
+  // offer a release for runs a VERIFIED seal names, so a row or a seal a bot deleted simply disappears from it
+  // (and `artifactSealedRuns` only counts `refused`): without this, deleting evidence would clear the gate.
+  if (PUBLISH_GATE_DESTINATIONS.includes(destination) && await publishEvidenceDamaged(db, { artifactId: id })) {
+    return { refusal: PRIVATE_LAYER_PUBLIC_LINK };
+  }
+  if (choice == null) return null;
+  if (choice.unreleasable) return { refusal: PRIVATE_LAYER_PUBLIC_LINK };
+  return { refusal: PRIVATE_LAYER_CHOICE, choice };
+}
+
+/**
+ * MAY ONE VERSION OF AN ARTIFACT BE SHOWN at these destinations, TODAY? A published artifact shows exactly one
+ * version to people who are not the owner, so that version has to be clear at every destination it is published
+ * to — now, not when the publish was made: a release withdrawn afterwards makes the version unclear again.
+ *
+ * The judgement is the SAME one the publish gate and the owner's page use, so a publication can never show a
+ * version the gate would refuse. Each `report_versions` row naming this version is a QUESTION (the table is
+ * bot-writable), and the version counts only through a seal that VERIFIES and NAMES it (`sealOfVersion`).
+ *
+ *   not a report version at all (no mapping row)   → clear (an ordinary page, document or diagram)
+ *   no mapping row, but the artifact is still a report's → NOT clear (#366: the row a bot deleted)
+ *     (a report claims it through `reports.artifact_id`, or another version still has a mapping row)
+ *   a mapping row, but no verifying seal names it  → NOT clear: nothing can say what it drew
+ *   its seal names no private set                  → clear (exactly what `artifactReleaseChoice` skips too)
+ *   a private set with no receipt to pin           → NOT clear (no release can ever name it)
+ *   a private set not covered for a destination    → NOT clear
+ *   a preview record that names a private set      → NOT clear (a preview never authorises anything)
+ *   a version (n > 1) with no mapping row          → NOT clear (#366: a version no seal accounts for)
+ *   a reports table that is missing or unreadable → NOT clear: this module only loads where the reports
+ *     (`report_versions`, `reports`, `report_state`) migrations always created those tables, so a table that
+ *     is gone was DROPPED (crow.db is bot-writable) — never "an ordinary artifact" (#366)
+ *
+ * NEVER FALLS BACK to an older version: a caller that finds the shown version unclear reports it WITHHELD
+ * (`version: null`).
+ *
+ * @param {object} db
+ * @param {{artifactId: string, n: *, destinations?: string[], crowHome?: string}} input
+ * @returns {Promise<boolean>}
+ */
+export async function artifactVersionClear(db, { artifactId, n, destinations = [], crowHome } = {}) {
+  const id = text(artifactId);
+  const version = Number(n);
+  if (!id || !Number.isSafeInteger(version) || version < 1) return false;
+  const asked = (Array.isArray(destinations) ? destinations : []).filter(isReleaseDestination);
+  if (!asked.length) return true; // nothing was asked about this version: nothing to withhold for
+  let rows = [];
+  try {
+    ({ rows } = await db.execute({
+      sql: "SELECT report_id, run_id FROM report_versions WHERE artifact_id = ? AND n = ?",
+      args: [id, version],
+    }));
+  } catch {
+    // #366: a MISSING `report_versions` table is not an ordinary version here. This module only loads where the
+    // reports migrations always create it, so a table that is not there was DROPPED (crow.db is bot-writable),
+    // and nothing here can say what the version drew: withhold it. An unreadable table is no different.
+    return false;
+  }
+  // The mapping row a bot deleted must not clear the version: a report that still claims this artifact as its
+  // own (`reports.artifact_id`, the column a go-live seal covers), or a mapping row another version still
+  // carries, is enough to withhold it — the rule the bot read path follows (`layer-privacy.js`
+  // `artifactPrivateLayerRefusal`).
+  const membership = await reportArtifactMembership(db, id);
+  if (membership.unreadable) return false; // a reports half that cannot be read is not "ordinary"
+  if (!rows.length) return !membership.member;
+  for (const row of rows) {
+    const reportId = text(row.report_id);
+    const runId = text(row.run_id);
+    if (!reportId || !runId) return false;
+    const found = await reportRowOf(db, reportId);
+    if (found.refusal) return false;
+    if (await reportIsPrivate(db, found.row)) return false;
+    const { names } = await sealOfVersion(db, { reportId, runId, artifactId: id, n: version });
+    if (!names) return false;
+    const drawn = await drawnSetsOfRun(db, { report: found.row, runId });
+    if (!drawn.ok) return false;
+    if (!drawn.sets.length) continue;
+    if (drawn.preview) return false;
+    if (drawn.sets.some((set) => !set.digest)) return false;
+    const revision = await runRevisionOf(db, { reportId, runId });
+    if (!revision.ok) return false;
+    for (const destination of asked) {
+      const covered = await privateReleaseCovers(db, {
+        report: found.row, destination, recipeRev: revision.recipeRev, drawnSets: drawn.sets, crowHome,
+      });
+      if (!covered) return false;
+    }
+  }
+  // Every version (n > 1) of this artifact must carry a mapping row: one a bot added, or one whose row a bot
+  // deleted, is a version no seal accounts for, and no version of such an artifact may be shown publicly.
+  try {
+    const { rows: strays } = await db.execute({ sql: STRAY_VERSION_SQL, args: [id] });
+    if (Number(strays[0]?.n) > 0) return false;
+  } catch {
+    return false; // cannot prove every version has a mapping row
+  }
+  return true;
+}
+
 // The host half of the seam `layer-privacy.js` reads (`servers/shared/private-release-seam.js`): coverage is
 // asked from a module that may not hold this key, and the ask/notice is recorded by the key-free notices
 // module. Installing on IMPORT is what makes a gateway that loaded this module answer; a bot's stdio child
@@ -1315,6 +1576,8 @@ export async function artifactReleaseChoice(db, { artifactId, destination, crowH
 installPrivateReleaseImpl({
   covers: (db, input) => privateReleaseCovers(db, input),
   note: (input) => notePrivateLayerAsk(input),
+  publishRefusal: (db, input) => artifactPublishRefusal(db, input),
+  versionClear: (db, input) => artifactVersionClear(db, input),
 });
 
 export default privateReleaseCovers;

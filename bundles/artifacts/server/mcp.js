@@ -194,6 +194,46 @@ export const TOOL_CLASSES = Object.freeze({
 // 1a-L1; pinned by the error-path sentinel sweep in tests/artifacts-mcp.test.js).
 const fail = (e) => ({ content: [{ type: "text", text: `[${e.code || "error"}] ${e.message}` }], isError: true });
 
+/** Where the owner answers the private-map-layer question for one report (`servers/gateway/routes/report-private-layers.js`). */
+export const PRIVATE_LAYERS_PAGE = "/dashboard/reports/";
+
+/** The report id shape `servers/gateway/reports/store.js` mints (`rpt-` and 16 hex digits). A report id that is
+ *  not this shape gets no line at all: `reports.report_id` is bot-writable, and this text reaches a model
+ *  UNGATED, so only a value with no room for anything but hex enters it. */
+const REPORT_ID_SHAPE = /^rpt-[0-9a-f]{16}$/;
+
+/**
+ * THE ONE MODEL-FACING LINE for an artifact publish refused by a private map layer (#347 + #37): where the
+ * OWNER allows it. One line per report the owner's choice names, report ids only (shape-checked, then
+ * URL-encoded), because an AI holding the owner's connection may say what is missing but can never approve it —
+ * the tool takes no digest and no choice, and only the owner's own page writes the release.
+ *
+ * Empty for any other error, and empty when the choice names no usable report id: the refusal itself still
+ * stands. Never throws.
+ *
+ * `target` is the publish target the caller named: the release the owner has to give is the one the TARGET
+ * needs (`publish` for the artifact public link, `blog` for the public blog post), so a blog publish asks to
+ * allow "blog" — the same line otherwise, word for word.
+ *
+ * @param {*} err the error `store.publishArtifact` threw
+ * @param {string} [target] the target the publish named ("app" or "blog")
+ * @returns {string[]}
+ */
+export function privateLayerOwnerHint(err, target = "app") {
+  if (!err || err.code !== "private_layer_choice") return [];
+  const destination = target === "blog" ? "blog" : "publish";
+  const runs = err.choice && Array.isArray(err.choice.runs) ? err.choice.runs : [];
+  const seen = new Set();
+  const lines = [];
+  for (const run of runs) {
+    const id = run && typeof run === "object" ? String(run.reportId ?? "") : "";
+    if (!REPORT_ID_SHAPE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    lines.push(`Ask the owner to allow "${destination}" for this report on its private map layers page: ${PRIVATE_LAYERS_PAGE}${encodeURIComponent(id)}/private-layers`);
+  }
+  return lines;
+}
+
 /** The source fields a caller sends as one tool argument. A text longer than
  *  LIMITS.inlineSourceChars cannot be written reliably by a model (the output
  *  limit truncates it), so an INLINE tool refuses it before any store call and
@@ -739,6 +779,12 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
   // #37: publish to a destination, or take it off one. The owner's full local token only: a bot
   // (signed or not), a scoped token, a peer or an OAuth client never publishes. The store refuses
   // anyone but the owner as well, so a later dashboard route keeps the same rule.
+  //
+  // #347: a report artifact whose sealed versions draw a private map layer is NOT published until the OWNER
+  // allows it for the artifact public link (`store.publishArtifact`'s gate, refusal `private_layer_choice`).
+  // This schema has NO digest and NO choice argument, deliberately: an AI holding the owner's connection must
+  // never be able to approve its own publish. The caller is only told the page the owner answers it on, in the
+  // refusal's own lines (`privateLayerOwnerHint`) — the description stays the wording the owner approved.
   tool("artifact_publish", "Owner only. Publish an approved version of an artifact as an app on the launcher, or take it off (unpublish: true). version: a number, or \"latest\" to follow the newest clean version up to the current one; omitted, the default mode applies.",
     { artifact_id: z.string(), target: z.enum(["app", "blog"]), version: z.union([z.number().int().positive(), z.literal("latest")]).optional(),
       name: z.string().max(60).optional(), icon: z.string().max(40).optional(), unpublish: z.boolean().optional() },
@@ -746,7 +792,15 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
       scopedOut(scope);
       if (!isOwner(actor)) throw Object.assign(new Error("only the owner publishes an artifact"), { code: "forbidden" });
       if (a.unpublish) return store.unpublishArtifact(db, { artifactId: a.artifact_id, target: a.target, actor });
-      return { publication: await store.publishArtifact(db, { artifactId: a.artifact_id, target: a.target, version: a.version, name: a.name, icon: a.icon, actor }) };
+      try {
+        return { publication: await store.publishArtifact(db, { artifactId: a.artifact_id, target: a.target, version: a.version, name: a.name, icon: a.icon, actor }) };
+      } catch (e) {
+        // The owner's question, in the ONE model-facing line that says where the owner answers it. The error's
+        // own text and code stay what they were; nothing is accepted from the caller.
+        const hint = privateLayerOwnerHint(e, a.target);
+        if (hint.length) throw Object.assign(e, { message: [e.message, ...hint].join("\n") });
+        throw e;
+      }
     });
 
   tool("artifact_round_done", "Finish a feedback round or question with a short summary.", { artifact_id: z.string(), round_id: z.number().int(), summary: z.string() },

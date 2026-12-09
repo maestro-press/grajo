@@ -62,6 +62,10 @@
  * NOTHING HERE WRITES ANYTHING, and nothing here holds a key.
  */
 import { boundaryDirFor } from "../../shared/boundary-sets.js";
+import {
+  REPORTS_LINKS_TABLES, REPORTS_PICKUP_TABLES, REPORTS_RUNS_TABLES, REPORTS_SEND_TABLES, REPORTS_STEPS_TABLES,
+  REPORTS_TABLES, REPORTS_VERSIONS_TABLES,
+} from "../../shared/reports-schema.js";
 import { readVerifiedRunSeal } from "../../shared/reports-seal-seam.js";
 import { notePrivateLayerAsk, releaseCovers } from "../../shared/private-release-seam.js";
 import { PRIVATE_LAYER, boundarySetReceipt, privateSetInRecipe, sealedSetAudience } from "./private-layers.js";
@@ -132,10 +136,79 @@ function isMissingTable(err) {
   return /no such table/i.test(String(err == null ? "" : (err.message ?? err)));
 }
 
+/** Every table `servers/shared/reports-schema.js` creates: the reports half of crow.db, named once. */
+const REPORTS_HALF_TABLES = Object.freeze([
+  ...REPORTS_TABLES, ...REPORTS_RUNS_TABLES, ...REPORTS_VERSIONS_TABLES, ...REPORTS_SEND_TABLES,
+  ...REPORTS_STEPS_TABLES, ...REPORTS_LINKS_TABLES, ...REPORTS_PICKUP_TABLES,
+]);
+
+/**
+ * The migration ids that CREATE the reports half (`scripts/migrations/003[1-5]-reports-*.mjs` and
+ * `0042-reports-pickup.mjs`). The runner's bookkeeping row for any one of them still says this install HAS a
+ * reports half after a bot has dropped every one of its tables.
+ */
+const REPORTS_HALF_MIGRATIONS = Object.freeze([
+  "0031-reports-core", "0032-reports-runs", "0033-reports-versions", "0034-reports-send",
+  "0035-reports-steps", "0042-reports-pickup",
+]);
+
+/**
+ * DOES THIS INSTALL HAVE A REPORTS HALF AT ALL? One table of it still there (`sqlite_master`), or a reports
+ * migration on file in the runner's bookkeeping, is a yes.
+ *
+ * This is what makes a MISSING reports table mean something (#366 R4): an instance whose crow.db was built
+ * with the reports half and then had a table dropped from it is refusing a non-owner reader on evidence a bot
+ * destroyed, while an instance that never had the reports half at all — an artifacts-only database — keeps the
+ * ordinary answer its own ordinary artifacts have always had. One marker is not enough on its own:
+ * `report_versions` missing is exactly what an artifacts-only store answers too.
+ *
+ * Never throws, and answers TRUE (the refusing reading) on any read it did not expect: a catalogue nobody can
+ * read says nothing, so a non-owner is never handed an artifact on it. The one read that answers FALSE is the
+ * bookkeeping table not being there — the migration runner creates it lazily, so its absence means no
+ * migration ever ran here.
+ */
+async function reportsHalfPresent(db) {
+  try {
+    const tables = await db.execute({
+      sql: `SELECT 1 AS n FROM sqlite_master
+             WHERE type = 'table' AND name IN (${REPORTS_HALF_TABLES.map(() => "?").join(", ")})
+             LIMIT 1`,
+      args: [...REPORTS_HALF_TABLES],
+    });
+    if (Array.isArray(tables?.rows) && tables.rows.length) return true;
+  } catch {
+    return true;
+  }
+  try {
+    const migrated = await db.execute({
+      sql: `SELECT 1 AS n FROM schema_migrations
+             WHERE id IN (${REPORTS_HALF_MIGRATIONS.map(() => "?").join(", ")})
+             LIMIT 1`,
+      args: [...REPORTS_HALF_MIGRATIONS],
+    });
+    return Array.isArray(migrated?.rows) && migrated.rows.length > 0;
+  } catch (err) {
+    return !isMissingTable(err);
+  }
+}
+
+/**
+ * What a MISSING reports table means to a NON-OWNER reader: a refusal (`VERSION_UNSEALED`) when this install
+ * has a reports half, and nothing (`null`, the ordinary-artifact answer) when it never had one.
+ *
+ * The gap this leaves — a bot that drops EVERY reports table AND the migration rows is answered as an instance
+ * with no reports half — is backlog 128, which needs a host anchor outside bot-writable crow.db.
+ */
+async function missingReportsTableRefusal(db) {
+  return (await reportsHalfPresent(db)) ? VERSION_UNSEALED : null;
+}
+
 /**
  * One read, saying which kind of failure it was: `{rows}` for an answer, `{missing: true}` when the TABLE is
- * not there (this instance has no reports half at all — an artifacts-only database in a test, a Crow that
- * never ran a report), `{error: true}` for anything else, which every caller treats as a refusal.
+ * not there (`DROP TABLE` on bot-writable crow.db — a database that never had a reports half at all answers the
+ * same way), `{error: true}` for anything else, which every caller treats as a refusal. What a missing TABLE
+ * means is the caller's rule: an ordinary artifact to the OWNER's own reads, and to a NON-OWNER reader a
+ * refusal (`reportsHalfPresent`) when this install has a reports half at all (#366).
  */
 async function read(db, sql, args) {
   try {
@@ -466,7 +539,16 @@ async function nonOwnerReleaseRefusal(db, { reportId, runId, destination, quiet 
  * answered `null` at once — the reports half of crow.db is the only thing that makes an artifact a report's —
  * unless a NON-OWNER asks and a report still names it as its primary artifact (`reports.artifact_id`): then the
  * row a bot deleted is the only thing that ever said whose artifact this is, and every version of it is
- * refused. A version the run's own record names is judged by that record (sealed `privateLayers`, then its
+ * refused.
+ *
+ * A `report_versions` or `reports` TABLE that is not there is the same absence one level up (#366): crow.db is
+ * bot-writable, so a contained bot can `DROP TABLE report_versions` and this instance stays report-less until
+ * the next boot recreates it. A NON-OWNER reader is then refused (`version_unsealed`), never handed an
+ * artifact on a missing table — ON THIS INSTALL: when any one of the reports half's tables is still there or a
+ * reports migration is on file (`reportsHalfPresent`). A database that never had a reports half answers the
+ * same `no such table`, and its own ordinary artifacts must keep showing. The OWNER's own reads keep the old
+ * rule in every case, so their own ordinary artifacts keep showing in a database with no reports half at all.
+ * A version the run's own record names is judged by that record (sealed `privateLayers`, then its
  * sealed `boundarySets`), whatever its row's `trigger` says; a genuine preview — never mailed, never sealed —
  * is judged by its report's current recipe.
  *
@@ -495,15 +577,21 @@ export async function artifactPrivateLayerRefusal(db, artifactId, {
   if (!id) return null;
   const found = await read(db,
     `SELECT report_id, run_id, n, "trigger" FROM report_versions WHERE artifact_id = ?`, [id]);
-  if (found.missing) return null;
+  // #366: a `report_versions` TABLE that is not there is not an ordinary artifact for a NON-OWNER reader ON AN
+  // INSTALL THAT HAS A REPORTS HALF, who is never handed a report artifact on a bot-deletable absence (crow.db
+  // is bot-writable, and `DROP TABLE` leaves this instance report-less until the next boot recreates it). The
+  // OWNER's own reads keep the old rule, and so does a database that never had the reports half at all: a
+  // MISSING table means nothing until `reportsHalfPresent` says this instance has one (R4).
+  if (found.missing) return nonOwner ? await missingReportsTableRefusal(db) : null;
   if (found.error) return RECIPE_UNREADABLE;
   if (!found.rows.length) {
     if (!nonOwner) return null;
     // No mapping row at all. A report may still name this artifact as its own (`reports.artifact_id`, the
     // column a go-live seal covers): then the mapping row was deleted, and a bot must not be handed the
-    // artifact the report's own runs wrote into. A database with no reports half at all answers null.
+    // artifact the report's own runs wrote into. A `reports` table that is gone is the same absence (#366):
+    // a non-owner gets nothing when this install has a reports half; the OWNER's own read still answers null.
     const claimed = await read(db, "SELECT 1 AS n FROM reports WHERE artifact_id = ? LIMIT 1", [id]);
-    if (claimed.missing) return null;
+    if (claimed.missing) return missingReportsTableRefusal(db);
     if (claimed.error) return RECIPE_UNREADABLE;
     return claimed.rows.length ? VERSION_UNSEALED : null;
   }

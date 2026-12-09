@@ -27,7 +27,23 @@ const {
   PRIVATE_LAYER_BOT_TEXT, PRIVATE_ONLY_PROJECT, PRIVATE_ONLY_PROJECT_TEXT,
   artifactPrivateLayerRefusal,
 } = await appImport("servers/gateway/reports/layer-privacy.js");
-const { botDestination, grantDestination } = await appImport("servers/shared/private-layer-destinations.js");
+const { DEST_BLOG, DEST_PUBLISH, botDestination, grantDestination } = await appImport(
+  "servers/shared/private-layer-destinations.js");
+// The private-layer RELEASE, asked through the import-free seam: `servers/gateway/reports/private-release.js`
+// holds the MAC key (`token-mac.js`), so it can never sit on a bot-reachable load path. The seam answers
+// `null` / `true` when no host half is installed in this process (a bundle's own harness, a bot's stdio
+// child); see `publishPrivateGate` and `shownVersion` for why that is the safe direction here.
+const { publishRefusal, privateReleaseInstalled, versionClear } = await appImport(
+  "servers/shared/private-release-seam.js");
+// The approved API wording for the owner's private-layer question (`private-layer-api-copy.js`, key-free).
+const { PRIVATE_LAYER_CHOICE_TEXT } = await appImport("servers/gateway/reports/private-layer-api-copy.js");
+
+/** The two refusal CODES go-live and the owner's page already use, spelled out here because the module that
+ *  owns them (`private-release.js`) is host-only and cannot be imported from this file. `private_layer_choice`
+ *  and `private_layer_public_link` are pinned against the host constants in
+ *  `tests/artifact-publish-private-layer.test.js`. */
+const PRIVATE_LAYER_CHOICE = "private_layer_choice";
+const PRIVATE_LAYER_PUBLIC_LINK = "private_layer_public_link";
 
 /**
  * The destination a VERIFIED actor asks as: `bot:<id>` or `grant:<id>`, or "" for the owner and anybody this
@@ -836,8 +852,145 @@ export async function newestApprovedVersion(db, artifactId) {
   return rows[0]?.n == null ? null : Number(rows[0].n);
 }
 
-/** { mode, version, targets:[{target,name,icon}] } or null when the artifact is not published.
- *  `version` is the version a viewer of the published artifact sees now. */
+/** The publish destination a target names in the private-layer release enum (#347), or "" for a target this
+ *  product does not map. `app` is the artifact public link (`/a/<token>`); `blog` is the public blog post,
+ *  closed today (`PUBLISH_TARGETS_OPEN`) but mapped so the release check is already right when it opens. */
+const PUBLISH_DESTINATIONS = Object.freeze({ app: DEST_PUBLISH, blog: DEST_BLOG });
+
+/** The release destinations a list of publication targets names (each a target string, or a publication
+ *  target row), deduplicated, in the order given. */
+function publishDestinationsOf(targets) {
+  const out = [];
+  for (const entry of Array.isArray(targets) ? targets : []) {
+    const name = typeof entry === "string" ? entry : entry && entry.target;
+    const destination = PUBLISH_DESTINATIONS[name];
+    if (destination && !out.includes(destination)) out.push(destination);
+  }
+  return out;
+}
+
+/** Only a MISSING table means "this database has no reports half at all". Any other read fault means nothing
+ *  here can say what an artifact is. */
+function isMissingTable(err) {
+  return /no such table/i.test(String(err == null ? "" : (err.message ?? err)));
+}
+
+/** One evidence read: `{rows}` for an answer, `{rows: [], missing: true}` for a table that is not there, and
+ *  `{rows: [], error: true}` for any other fault (which the caller refuses on). */
+async function evidenceRead(db, sql, artifactId) {
+  try {
+    const { rows } = await db.execute({ sql, args: [String(artifactId)] });
+    return { rows: Array.isArray(rows) ? rows : [] };
+  } catch (err) {
+    const missing = isMissingTable(err);
+    return { rows: [], missing, error: !missing };
+  }
+}
+
+/** Does this database hold ANY evidence that the artifact is a report's — a `report_versions` row, or a
+ *  report still naming it as its own primary artifact (`reports.artifact_id`, the column a go-live seal
+ *  covers)? Both halves are asked because both rows are bot-writable: deleting the mapping row must not
+ *  turn a report artifact into an ordinary one (#366). Each half in its OWN read, so one table that is gone
+ *  never hides what the other one still says.
+ *
+ *  A MISSING table is an ordinary artifact (`member: false`, readable): this process holds no host half, so a
+ *  database that never had a reports half — a bundle's own harness, a bot's stdio child on an
+ *  artifacts-only store — has nothing to judge. Every OTHER read fault is `unreadable: true` and the callers
+ *  REFUSE on it: a table that cannot be read is not "ordinary", and #366's whole point is that no `catch`
+ *  may open the publish gate. */
+async function reportArtifactMembership(db, artifactId) {
+  const versions = await evidenceRead(db,
+    "SELECT 1 AS n FROM report_versions WHERE artifact_id = ? LIMIT 1", artifactId);
+  const claims = versions.rows.length
+    ? { rows: [] }
+    : await evidenceRead(db, "SELECT 1 AS n FROM reports WHERE artifact_id = ? LIMIT 1", artifactId);
+  if (versions.error || claims.error) return { member: false, unreadable: true };
+  return { member: versions.rows.length > 0 || claims.rows.length > 0, unreadable: false };
+}
+
+/**
+ * THE PUBLISH-TIME PRIVATE-LAYER GATE (#347 + #37), asked BEFORE any write. Publishing an artifact at the
+ * artifact public link shows it outside Crow, so a report artifact whose sealed versions draw a private map
+ * layer needs the owner's RELEASE for `publish` first — the same rule a share link, a bot and go-live already
+ * follow. The judgement is host-side (`private-release.js`, which holds the release MAC key) and is asked
+ * through the import-free seam, never imported here.
+ *
+ *   nothing private / every sealed run already covered → returns, the publish goes ahead as before;
+ *   `private_only_project`   → that project's reports can never leave Crow (the approved sentence);
+ *   `private_layer_choice`   → the owner has not answered: the refusal carries the checked tuple (layers,
+ *                              destinations, recipe revision, digest), and NEVER a way for the caller to answer
+ *                              it — only the owner's own page writes a release;
+ *   anything else            → go-live's hard refusal (`private_layer_public_link`).
+ *
+ * Nothing is written and nothing is audited on any refusal. A process with no host half installed answers
+ * `null` from the seam — but a REPORT artifact (`reportArtifactMembership`: any `report_versions` row, or a
+ * report still claiming it through `reports.artifact_id`) cannot be cleared by a process that cannot judge it,
+ * so that case is the hard refusal too. Nor can a read FAULT: only a MISSING table makes an artifact ordinary
+ * here, and any other error is the hard refusal (#366 — a table nothing can read must never open the gate).
+ *
+ * NOTE FOR #37'S SERVING STEP: this is the publish-time gate plus `getPublication`'s shown-version rule, and
+ * nothing more. Whatever serves a published artifact to somebody other than the owner (the public link) must
+ * ask `privateReleaseCovers` on EVERY request: a release withdrawn after the publish must stop the page, and
+ * only a per-request judgement can do that.
+ */
+async function publishPrivateGate(db, { art, target }) {
+  const destination = PUBLISH_DESTINATIONS[target];
+  if (!destination) return; // a target with no release destination: the target rule above decides
+  const answer = await publishRefusal(db, { artifactId: art.id, destination });
+  if (answer == null) {
+    if (privateReleaseInstalled()) return; // nothing private is drawn, or the owner covered all of it
+    const membership = await reportArtifactMembership(db, art.id);
+    // A reports half that cannot be READ is not "ordinary": nobody here can say what the artifact is (#366).
+    if (membership.unreadable) throw err(PRIVATE_LAYER_PUBLIC_LINK, PRIVATE_LAYER_PUBLIC_LINK);
+    if (!membership.member) return; // an ordinary artifact, nothing a release covers
+    throw err(PRIVATE_LAYER_PUBLIC_LINK, PRIVATE_LAYER_PUBLIC_LINK); // nobody here can judge a report artifact
+  }
+  if (answer.refusal === PRIVATE_ONLY_PROJECT) throw err(PRIVATE_ONLY_PROJECT, PRIVATE_ONLY_PROJECT_TEXT);
+  if (answer.refusal === PRIVATE_LAYER_CHOICE && answer.choice) {
+    throw err(PRIVATE_LAYER_CHOICE, PRIVATE_LAYER_CHOICE_TEXT, { choice: answer.choice });
+  }
+  throw err(PRIVATE_LAYER_PUBLIC_LINK, PRIVATE_LAYER_PUBLIC_LINK);
+}
+
+/**
+ * IS THE VERSION A PUBLICATION WOULD SHOW CLEAR TO SHOW, today, at every destination it is published to?
+ * `false` means it is WITHHELD (`version: null, withheld: "private_layer"`) — never that an older version is
+ * shown instead: a publication shows one version or nothing.
+ *
+ * A version no report mapping row names is an ordinary artifact version and is always clear; a report version
+ * is judged by the same rule the publish gate uses (see `private-release.js` `artifactVersionClear`). A
+ * report artifact in a process with no host half installed is NOT clear: nothing here can say what it drew.
+ * Neither is one whose reports half cannot be read (`reportArtifactMembership`), only one whose reports tables
+ * are MISSING.
+ */
+async function shownVersionClear(db, { artifactId, n, targets }) {
+  const destinations = publishDestinationsOf(targets);
+  if (!destinations.length) return true;
+  // A process with no host half cannot judge a REPORT version, and shows nothing rather than guessing. The
+  // seam answers `true` for "nothing to say", which is right for an ordinary artifact and wrong here. A read
+  // FAULT is withheld too: only a MISSING table is an ordinary artifact (#366).
+  if (!privateReleaseInstalled()) {
+    const membership = await reportArtifactMembership(db, artifactId);
+    return !membership.member && !membership.unreadable;
+  }
+  return versionClear(db, { artifactId, n, destinations });
+}
+
+/** { mode, version, targets:[{target,name,icon}], withheld? } or null when the artifact is not published.
+ *  `version` is the version a viewer of the published artifact sees now, or null when the version that would
+ *  be shown is WITHHELD (`withheld: "private_layer"`).
+ *
+ *  THE SHOWN-VERSION RULE (#347 + #37): under follow-latest the version is `newestApprovedVersion` — the one
+ *  rule — and is shown only when that version is clear at every destination the publication reaches (a private
+ *  map layer it drew needs the owner's release for `publish`/`blog`, now). Under pinned mode the stored
+ *  `published_version` is re-checked the same way, so a release withdrawn after the publish withholds it too.
+ *  NOTHING FALLS BACK to an older version: a publication shows one version or nothing.
+ *
+ *  NOTE FOR #37'S SERVING STEP: this decides WHICH version a publication shows at the moment it is read.
+ *  Whatever serves a published artifact to somebody other than the owner must still call
+ *  `privateReleaseCovers` on EVERY request (`private-release.js`): this answer is one judgement at one moment,
+ *  and a release can be withdrawn between it and the page.
+ */
 export async function getPublication(db, artifactId) {
   const art = (await db.execute({ sql: "SELECT published_version, published_mode FROM artifacts WHERE id=? AND deleted_at IS NULL", args: [artifactId] })).rows[0];
   if (!art) return null;
@@ -845,8 +998,12 @@ export async function getPublication(db, artifactId) {
     .map((r) => ({ target: r.target, name: r.name ?? null, icon: r.icon ?? null }));
   if (!targets.length) return null;
   const mode = art.published_mode === "latest" ? "latest" : "pinned";
-  const version = mode === "latest" ? await newestApprovedVersion(db, artifactId) : (art.published_version == null ? null : Number(art.published_version));
-  return { mode, version, targets };
+  const found = mode === "latest" ? await newestApprovedVersion(db, artifactId) : (art.published_version == null ? null : Number(art.published_version));
+  if (found == null) return { mode, version: null, targets };
+  if (!(await shownVersionClear(db, { artifactId, n: found, targets }))) {
+    return { mode, version: null, targets, withheld: "private_layer" };
+  }
+  return { mode, version: found, targets };
 }
 
 /**
@@ -855,6 +1012,12 @@ export async function getPublication(db, artifactId) {
  * or omitted (PUBLISH_DEFAULT_MODE, on the current version when pinned). The mode and version are
  * the artifact's, shared by its destinations: publishing again sets them for every destination.
  * Audited.
+ *
+ * THE PRIVATE-LAYER GATE COMES FIRST, before anything is written or audited (`publishPrivateGate`): a report
+ * artifact whose sealed versions draw a private map layer is published only once the OWNER has released those
+ * layers for this destination. The caller can never bring that answer with it — the tool's schema has no
+ * digest or choice argument, on purpose: an AI holding the owner's connection must not approve its own
+ * publish. Nor does this function reveal the published artifact: see the note in `getPublication`.
  */
 export async function publishArtifact(db, { artifactId, target, version, name, icon, actor }) {
   if (!isOwner(actor)) throw err("forbidden", "only the owner publishes an artifact");
@@ -864,6 +1027,9 @@ export async function publishArtifact(db, { artifactId, target, version, name, i
   if (Number(art.received) !== 0) throw err("forbidden", "only an artifact made here can be published");
   if (name != null && (typeof name !== "string" || !name.trim() || name.trim().length > 60)) throw err("invalid", "name must be 1 to 60 characters");
   if (icon != null && (typeof icon !== "string" || !ICON_KEY.test(icon))) throw err("invalid", "icon must be an icon key");
+  // #347 + #37: the owner's release for a private map layer, asked BEFORE the version is resolved, so a refusal
+  // leaves no trace of an attempt. Nothing is written or audited below this line when it throws.
+  await publishPrivateGate(db, { art, target });
   const mode = version === "latest" ? "latest" : version == null ? PUBLISH_DEFAULT_MODE : "pinned";
   let n;
   if (mode === "latest") {
