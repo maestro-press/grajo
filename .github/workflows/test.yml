@@ -21,10 +21,13 @@ on:
   push:
     branches: [main]
 
-# Never cancel a main verification run (two quick merges must both get
-# verified); superseded PR pushes are safe to cancel.
+# Superseded pull-request pushes cancel each other: they share one group per
+# ref. A run that is not a pull request gets a group of its own, keyed on the
+# commit, so a later push can neither cancel nor displace an earlier run of
+# main — including one still waiting or blocked. Never cancel a main
+# verification run (two quick merges must both get verified).
 concurrency:
-  group: test-${{ github.workflow }}-${{ github.ref }}
+  group: test-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:

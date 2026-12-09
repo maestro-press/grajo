@@ -79,3 +79,69 @@ test("the suite job installs lsof and verifies it, so the recover-db liveness ga
   assert.match(check[0], /exit 1/, "the lsof check must fail the step when lsof is not installed");
   assert.ok(job.indexOf(check[0]) > job.indexOf(line), "the `command -v lsof` check runs after the install");
 });
+
+// --- concurrency groups: a main push is never displaced by a later one ------
+// A new run in a group cancels runs still WAITING or BLOCKED in that group, even
+// when `cancel-in-progress: false`. Keying the group on the ref therefore means
+// three quick pushes to main drop the middle push's verification run, so a main
+// commit can end up with no check-runs at all. Non-pull-request runs are keyed on
+// the commit instead: each one gets its own group and a later push can neither
+// cancel nor displace an earlier one. Pull-request runs stay keyed on the ref, so
+// a superseded PR push cancels the previous one.
+//
+// The workflows are read as text (the repo has no YAML dependency).
+
+const CONCURRENCY_WORKFLOWS = [
+  { path: ".github/workflows/test.yml", prefix: "test-", keyedOnWorkflow: true },
+  { path: ".github/workflows/python-bundles.yml", prefix: "python-bundles-", keyedOnWorkflow: false },
+];
+
+/** The top-level `concurrency:` block of a workflow, as its own text. */
+function concurrencyBlock(text, path) {
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => /^concurrency:\s*$/.test(l));
+  assert.ok(start >= 0, `${path}: no top-level concurrency: block`);
+  const block = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) { block.push(""); continue; }
+    if (!/^[ \t]/.test(line)) break; // back to a top-level key
+    block.push(line);
+  }
+  assert.ok(block.length > 0, `${path}: concurrency: block is empty`);
+  return block.join("\n");
+}
+
+function concurrencyValue(block, key, path) {
+  const m = new RegExp(`^\\s+${key}:\\s*(.+?)\\s*$`, "m").exec(block);
+  assert.ok(m, `${path}: concurrency.${key} is missing`);
+  return m[1];
+}
+
+test("every CI workflow keys its concurrency group on the commit for non-PR runs", () => {
+  for (const wf of CONCURRENCY_WORKFLOWS) {
+    const text = readFileSync(join(ROOT, wf.path), "utf8");
+    const block = concurrencyBlock(text, wf.path);
+    const group = concurrencyValue(block, "group", wf.path);
+
+    assert.ok(group.startsWith(wf.prefix), `${wf.path}: concurrency group '${group}' should start with '${wf.prefix}'`);
+    if (wf.keyedOnWorkflow) {
+      assert.ok(group.includes("github.workflow"), `${wf.path}: concurrency group '${group}' should name the workflow, so runs of another workflow never share it`);
+    }
+    assert.ok(
+      group.includes("github.event_name == 'pull_request' && github.ref || github.sha"),
+      `${wf.path}: concurrency group '${group}' must be keyed on the ref for a pull request and on the commit for a push`,
+    );
+    assert.doesNotMatch(
+      group,
+      /\$\{\{\s*github\.ref\s*\}\}$/,
+      `${wf.path}: concurrency group '${group}' ends with a bare github.ref, so every push to main shares one group and a later push displaces an earlier one`,
+    );
+
+    assert.equal(
+      concurrencyValue(block, "cancel-in-progress", wf.path),
+      "${{ github.event_name == 'pull_request' }}",
+      `${wf.path}: cancel-in-progress must cancel only superseded pull-request runs`,
+    );
+  }
+});
