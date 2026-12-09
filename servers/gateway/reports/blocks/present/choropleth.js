@@ -18,11 +18,26 @@
  * IT CANNOT FAIL A RUN. Every refusal below is a warning with a code word (the codes are `workspace-file.js`'s
  * own where the meaning is the same: `bad_settings`, `workspace_not_available`, `file_not_found`,
  * `path_refused`, `not_a_file`, `too_large`, `bad_json`, `bad_shape`, `read_failed`, plus
- * `boundary_set_mismatch`), and the section still goes into the document carrying ONE honest sentence
+ * `boundary_set_mismatch` and `private_layer_refused`), and the section still goes into the document carrying
+ * ONE honest sentence
  * (`map_not_drawn`), so a reader of the report learns the map is missing instead of the map quietly being
  * absent. Three counted code words say what the join left out: `choropleth_keys_unmatched:<n>` (rows whose
  * key names no region in the set), `choropleth_values_invalid:<n>` (rows whose value is not a finite number)
  * and `choropleth_regions_dropped:<n>` (regions the byte budget could not keep).
+ *
+ * A PRIVATE SET (a receipt with `audience: "private"` in `servers/shared/boundary-sets.js`: the owner's data
+ * came from a source whose terms allow it in a private household report and nowhere else) is drawn ONLY on a
+ * run whose delivery can never mint a public `/r/<token>` link, judged by the SAME functions `layered_map`
+ * uses (`reports/private-layers.js` `deliveryCanMintPublicLink`: `crow_only`/`dashboard`, or a mail whose tier
+ * is `c`, the owner's own dashboard page). The run's verified live set (`ctx.live`) is what that judgement is
+ * made with when there is one, and only otherwise the report row; anything unknown or unreadable refuses. The
+ * whole map IS that one set, so a refused one draws nothing at all: the one honest sentence goes in and the
+ * code word `private_layer_refused` is warned, exactly as a `layered_map` layer that was left out. A private
+ * set that WAS drawn marks the block's own answer `privateLayers: true`, which `blocks/run-recipe.js` carries
+ * up to the run's mail seal (`reports/mail-seal.js`) so no public `/r/` token is ever minted for that run; the
+ * flag never reaches the document, the value list or the drawing. A drawn map also names its ONE set in the
+ * answer's `boundarySets`, so the seal carries the id itself and a later reader re-judges the run by what it
+ * drew rather than by rows a bot can rewrite (`reports/layer-privacy.js`).
  *
  * A GATED PREVIEW reads NOTHING: when the owner has not approved this block (`ctx.blockUnapproved`), the
  * block returns its input untouched — no file is opened, no section is added and no warning is recorded, so a
@@ -74,6 +89,7 @@
 import {
   BOUNDARY_SET_ID_RE, loadBoundarySet, simplifyGeometry,
 } from "../../../../shared/boundary-sets.js";
+import { PRIVATE_LAYER_REFUSED, deliveryCanMintPublicLink } from "../../private-layers.js";
 import { escapeRecipeText, readItemField } from "../../document.js";
 import { escXml, n2, numberOf, valueText } from "./svg-common.js";
 
@@ -534,6 +550,15 @@ function run(ctx, input) {
     const code = err && typeof err.code === "string" ? err.code : "read_failed";
     return refusal(ctx, unchanged, code);
   }
+  // A private set may be drawn only on a run that can never mint a public link (`private-layers.js`): the
+  // verified live set is what that is judged with when the run has one, else the report row, and anything
+  // unknown refuses. This block's whole map is that one set, so a refused set draws nothing at all.
+  let privateDrawn = false;
+  if (set != null && set.audience === "private") {
+    const rule = ctx?.live != null && typeof ctx.live === "object" ? ctx.live : ctx?.report;
+    if (deliveryCanMintPublicLink(rule)) return refusal(ctx, unchanged, PRIVATE_LAYER_REFUSED);
+    privateDrawn = true;
+  }
   // A recipe may not join on a property the set's own receipt does not name.
   if (set.joinKey !== settings.joinKey) return refusal(ctx, unchanged, "boundary_set_mismatch");
 
@@ -624,6 +649,12 @@ function run(ctx, input) {
   if (invalid > 0) warnings.push({ code: `choropleth_values_invalid:${invalid}` });
   if (rendered.dropped > 0) warnings.push({ code: `choropleth_regions_dropped:${rendered.dropped}` });
   if (warnings.length) out.warnings = warnings;
+  // The block ANSWER for the run's mail seal: never in the document, the value list or the drawing.
+  if (privateDrawn) out.privateLayers = true;
+  // ... and WHICH set this map IS, so the run's seal can re-judge it long after the recipe rows changed
+  // (`reports/mail-seal.js` `boundarySets`, `reports/layer-privacy.js`). One set, already validated by the
+  // loader above; never in the document, the value list or the drawing.
+  out.boundarySets = [settings.boundarySet];
   return out;
 }
 

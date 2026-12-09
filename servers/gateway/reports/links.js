@@ -44,6 +44,13 @@
  *     the report's own default, for a recipient with no tier of their own) narrows or closes a link that
  *     is already in somebody's inbox. The effective scope is returned as `token.scope`, which is the
  *     field the door and the comments module read, and the stored one as `token.storedScope`.
+ *   - THE RECEIPTS THE RUN'S RECIPE NAMES, AS THEY ARE NOW. A private boundary set is private by its
+ *     RECEIPT (`boundary-set add … --private`), and a receipt can change after a run was sealed: the set
+ *     that run drew may only have become private later. So the recipe revision the run used
+ *     (`report_runs.recipe_rev`, filled from the sealed live revision) is re-judged against the current
+ *     receipts on every mint and every resolve (`layer-privacy.js`), and a private set there — or a
+ *     receipt that cannot be read — answers exactly what a run sealed `privateLayers: true` answers: no
+ *     token at mint, a missing token on a resolve.
  *   - THE REPORT'S OWN STANDING. A token is only as open as the report it points at:
  *       - `live` (the status word AND a seal that still verifies over the row as it stands now) behaves
  *         as every other binding above says;
@@ -100,6 +107,7 @@ import { PRE_UPDATE_LINK_BODY, PRE_UPDATE_LINK_TITLE } from "./email/copy.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { readReportsDashboardBase, readReportsPublicOrigin, REPORTS_PUBLIC_ORIGIN_SETTING_KEY } from "../../shared/reports-link-files.js";
 import { privateListInUse, reportIsPrivate } from "./private-only.js";
+import { DEST_SHARE_LINK, runReleaseRefusal } from "./private-release.js";
 
 /** The link kinds a recipient may get. */
 export const LINK_KINDS = Object.freeze(["dashboard", "public-view", "public-comment"]);
@@ -412,6 +420,13 @@ export async function mintLinkToken(db, deps, {
   // its id; who asked for the run is the send door's own check.
   const sealed = await verifyRunMail(db, { reportId, runId, matchRun: false });
   if (!sealed.ok || sealed.pinned == null || !sealed.artifactId) return null;
+  // A PREVIEW record never authorises a link: it exists so a reader can judge what the preview drew.
+  if (text(sealed.trigger) === "preview") return null;
+  // A run that drew a private boundary layer gets no public token unless the OWNER released exactly that
+  // (`reports/private-release.js`): the set's terms allow the owner's own household reports and no share
+  // surface, and the release names the sets and their receipt digests for this recipe revision. A record
+  // that cannot be verified is a refusal too, and so is a set that has no digest to pin.
+  if (await runReleaseRefusal(db, { reportId, runId, destination: DEST_SHARE_LINK })) return null;
   const version = { artifactId: sealed.artifactId, versionN: sealed.pinned };
 
   const approvalNonce = await currentApprovalNonce(db, reportId, recipientId);
@@ -680,6 +695,13 @@ export async function resolveLinkToken(db, deps, rawToken) {
   // binding's, so a second read of `report_runs` would add nothing but a row a bot can write.
   const sealed = await verifyRunMail(db, { reportId, runId, matchRun: false });
   if (!sealed.ok || sealed.artifactId !== artifactId || sealed.pinned !== versionN) return unknown;
+  // PRIVATE IS RETROACTIVE, AND IT IS THE OWNER'S RELEASE THAT LIFTS IT: the sets this run sealed are
+  // re-judged against the receipts AS THEY ARE NOW (`reports/private-release.js`), so a set that became
+  // private after the run was sealed (`boundary-set add --private --replace` over an ordinary set) closes
+  // every link to a run that drew it. The owner's own release for `share_link` at this run's recipe revision,
+  // over exactly these sets and digests, is the only thing that opens it again, and it is checked on every
+  // click. A preview record never opens a page either.
+  if (await runReleaseRefusal(db, { reportId, runId, destination: DEST_SHARE_LINK })) return unknown;
 
   // 6. The recipient, through the same seal check every other reader uses.
   let recipient = null;
@@ -712,6 +734,10 @@ export async function resolveLinkToken(db, deps, rawToken) {
   // 8b. A project that is private-reports-only opens no public link, even one minted before it became
   // private: the same answer as a missing token.
   if (await reportIsPrivate(db, report)) return unknown;
+  // 8c. PRIVATE IS RETROACTIVE, and only the owner's `share_link` release for this run's recipe revision
+  // opens the page: a set that became private after this token was mailed closes it exactly as a run sealed
+  // with `privateLayers: true` does — a missing token, for both the view and the comment.
+  if (await runReleaseRefusal(db, { reportId, runId, destination: DEST_SHARE_LINK })) return unknown;
 
   // 9. The report's standing NOW. Only a live report whose seal still verifies keeps a link fully open; a
   // paused one (or a row whose status word still says live over a seal that no longer verifies, which is

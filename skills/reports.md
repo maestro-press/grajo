@@ -306,6 +306,34 @@ setting a bot can write). For a report in such a project:
 If the owner asks why a report will not go live and the code is one of those two, say so plainly and
 offer `email_link` with tier `c`. Do not suggest ways around it.
 
+## Private map layers
+
+A boundary set the owner added with `scripts/cli/boundary-set.mjs add … --private` carries
+`audience: "private"` in its receipt: its source (a county appraisal district's subdivision layer, say)
+allows it in the owner's own household reports and nowhere else. Such a layer is drawn only on a run that can
+never reach a public reader — `crow_only`, a dashboard, or a mail whose comment tier is `c` (the owner's own
+dashboard page). Everywhere else the map refuses it (`private_layer_refused`): a layer of a `layered_map` is
+left out and the rest of the map is still drawn, a `choropleth`'s map is not drawn at all (its whole map is
+that one set), and the run's mail seal marks the run, so:
+
+- no public `/r/<token>` is ever minted for that run unless the owner released exactly that (`share_link`),
+and one minted before answers like a link that never existed;
+- a recipient whose mail would take the layer outside Crow is not mailed for it unless the owner released
+that destination (the send log says `refused` / `private_layer`), and the owner is told once;
+- a recipe that names such a set asks the owner at go live (`private_layer_choice`: the layers, the
+destinations this delivery reaches, and a digest of what is shown), and only the destinations they check
+are sealed as releases (`email_full`, `share_link`, `publish`, `blog`, `bot:<id>`, `grant:<id>`). The blog
+publish (`scripts/data-dashboard/publish-dashboard-post.mjs`) asks the same way: its first run prints the
+layers and a digest and writes nothing, and `--confirm <digest>` seals the `blog` release;
+- a bot or a connected session that asks is refused in words it can act on and the owner is told once
+(never in a loop); the owner's yes is sealed from `/dashboard/reports/<id>/private-layers`.
+
+The owner allows and withdraws those releases on `/dashboard/reports/<id>/private-layers`, or from a shell
+with `node scripts/cli/report-private-release.mjs list|allow|withdraw`. If the owner asks why a report is
+waiting at go live, say it draws private map layers that need their yes for the destinations this delivery
+reaches, and that the choice is theirs on the report page. A private-reports-only project can never release
+one. Do not suggest putting the layer behind a public link without saying that it leaves Crow for good.
+
 ## Safety rules for the bot
 
 - Never put an address, a token or a password in a recipe, a step, a `params` object, a title or a

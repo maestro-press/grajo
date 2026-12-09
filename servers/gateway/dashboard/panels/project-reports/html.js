@@ -350,6 +350,19 @@ function controls(report, owner, lang) {
   return `<section class="rp-section rp-controls">
       <div class="rp-actions">${buttons.join("")}</div>
       <p class="rp-sender">${sender}</p>
+    </section>
+    ${owner ? choiceSection(report, lang) : ""}`;
+}
+
+/**
+ * Where the go-live answer to a private map layer is shown (the API's 409 `private_layer_choice`): an empty
+ * container the client fills with the warning, one checkbox per destination and its buttons. It renders
+ * NOTHING on the server, so a page that never asks carries no dialog, and its content is DOM text only (the
+ * layer titles are file text, never markup).
+ */
+function choiceSection(report, lang) {
+  return `<section class="rp-section rp-private" data-rp-private hidden>
+      <p class="rp-meta"><a class="rp-project" href="/dashboard/reports/${escapeHtml(report.id)}/private-layers">${escapeHtml(t("projectReports.privateLayers.pageHeading", lang))}</a></p>
     </section>`;
 }
 

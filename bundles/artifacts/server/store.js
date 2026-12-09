@@ -20,6 +20,25 @@ const { flagUntrusted, isTainted } = await appImport("servers/shared/artifact-tr
 const { isOwner, isGrant } = await appImport("servers/research/actor.js");
 // The ONE definition of "where an item started", run inside a grant's create transaction.
 const { ensureItemStatement } = await appImport("servers/shared/shell-items.js");
+// A report artifact drawn from a private boundary set is not something any bot or connected session is handed
+// (servers/gateway/reports/layer-privacy.js: the re-judge, on the artifact's reports and their runs) unless the
+// OWNER released exactly what it drew for that requester (`bot:<id>` / `grant:<id>`).
+const {
+  PRIVATE_LAYER_BOT_TEXT, PRIVATE_ONLY_PROJECT, PRIVATE_ONLY_PROJECT_TEXT,
+  artifactPrivateLayerRefusal,
+} = await appImport("servers/gateway/reports/layer-privacy.js");
+const { botDestination, grantDestination } = await appImport("servers/shared/private-layer-destinations.js");
+
+/**
+ * The destination a VERIFIED actor asks as: `bot:<id>` or `grant:<id>`, or "" for the owner and anybody this
+ * store does not admit. Never the request's own claim: the actor was resolved by the caller's admission chain.
+ */
+export function privateLayerDestinationOf(actor) {
+  if (!actor || typeof actor !== "object") return "";
+  if (isGrant(actor)) return grantDestination(actor.id);
+  if (actor.kind === "bot" && actor.id) return botDestination(actor.id);
+  return "";
+}
 
 const err = (code, message, extra) => Object.assign(new Error(message || code), { code }, extra || {});
 const now = () => Date.now();
@@ -75,10 +94,11 @@ export function grantProjectOf(actor) {
 }
 
 /**
- * Does this artifact belong to the grant's project? The one scope rule, used by get, list, edit and
- * comment alike. An unreadable store answers NO (fail closed).
+ * Does this artifact belong to the grant's project (`shell_items` filing only)? The ACCESS rule, without the
+ * private-layer judgement — a caller that must know "could this actor reach it at all" asks this first
+ * (round 3, item 2: access first, then the private-layer answer).
  */
-export async function grantSeesArtifact(db, actor, artifactId) {
+async function grantHasArtifact(db, actor, artifactId) {
   const projectId = grantProjectOf(actor);
   if (projectId == null) return false;
   try {
@@ -91,6 +111,79 @@ export async function grantSeesArtifact(db, actor, artifactId) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Does this artifact belong to the grant's project, AND is it not a report artifact a private map layer keeps
+ * in the owner's hands? A REPORT artifact drawn from a private boundary set answers NO as well, whatever
+ * project it is filed in: the set's receipt allows it in the owner's own household reports and nowhere else,
+ * and a connected session is not the owner.
+ */
+export async function grantSeesArtifact(db, actor, artifactId) {
+  if (!(await grantHasArtifact(db, actor, artifactId))) return false;
+  try {
+    return !(await artifactPrivateLayerRefusal(db, artifactId, {
+      nonOwner: true, destination: grantDestination(actor.id),
+    }));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Is this artifact a report's whose drawn map keeps it in the owner's hands? ONE question, asked by every
+ * non-owner path (a bot's access, a connected session's scope, a list, a find), so a get and a list never
+ * disagree. Fail closed: a check that throws (or an artifact id that cannot be read) counts as private.
+ *
+ * `nonOwner` is passed on, with the REQUESTER the caller verified (`bot:<id>` / `grant:<id>`): such a reader
+ * also needs every version to be accounted for by a seal that verifies, and needs the owner's release for
+ * exactly what it drew, so deleting the map row or forging the record refuses instead of opening
+ * (`layer-privacy.js`).
+ */
+export async function privateLayerRefused(db, artifactId, destination = "") {
+  try {
+    return !!(await artifactPrivateLayerRefusal(db, artifactId, { nonOwner: true, destination }));
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * The private-layer refusal for one artifact read by one actor, as the code and static sentence a caller may
+ * put on its wire: `null` when nothing refuses it. `private_layer` carries the approved AI-facing sentence
+ * (string 6), and `private_only_project` the approved private-only sentence (string 10).
+ *
+ * @param {object} db
+ * @param {object} actor
+ * @param {string} artifactId
+ * @returns {Promise<{code: string, message: string}|null>}
+ */
+export async function privateLayerRefusalOf(db, actor, artifactId) {
+  const destination = privateLayerDestinationOf(actor);
+  let refused;
+  try {
+    refused = await artifactPrivateLayerRefusal(db, artifactId, { nonOwner: true, destination });
+  } catch {
+    refused = "private_layer";
+  }
+  if (!refused) return null;
+  if (refused === PRIVATE_ONLY_PROJECT) return { code: PRIVATE_ONLY_PROJECT, message: PRIVATE_ONLY_PROJECT_TEXT };
+  // The CODE stays the established not-found (no existence oracle, and the tools' and the bridge's existing
+  // contract), while the MESSAGE is the approved AI-facing sentence the owner's question deserves.
+  return { code: "not_found", message: PRIVATE_LAYER_BOT_TEXT };
+}
+
+/**
+ * The rows of a non-owner's own query it may still see: every row EXCEPT a report artifact whose versions
+ * came from a run (or a recipe) that names a private boundary set. A row the check cannot judge is withheld
+ * (the helper answers a refusal code for anything it cannot prove), so a list and a get never disagree.
+ */
+export async function withholdPrivateLayerArtifacts(db, rows, destination = "") {
+  const kept = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!(await privateLayerRefused(db, row && row.id, destination))) kept.push(row);
+  }
+  return kept;
 }
 
 /**
@@ -113,16 +206,19 @@ export function grantTitleSearchStatement(actor, like, limit = 11) {
   };
 }
 
-/** H6: operator sees everything; a connected session sees what is filed in ITS project; a verified
- *  bot sees what it made or what was explicitly shared with it, never received artifacts; nobody
- *  else sees anything. */
-export async function canAccess(db, actor, art) {
+/**
+ * ACCESS, WITHOUT the private-layer part: may this actor reach this artifact AT ALL on its own rules (the
+ * owner; a connected session's `shell_items` project with the artifact outside the private layer; a bot
+ * that made it or was granted it)? This is the check that runs FIRST — an artifact the actor could not
+ * otherwise reach answers exactly like a missing id, with no ask recorded and no notice rung.
+ */
+export async function canAccessIgnoringPrivateLayer(db, actor, art) {
   if (!art || !actor) return false;
   if (isOwner(actor)) return true;
   // A received artifact stays the owner's: a grant never sees one, the same conservative rule a bot
   // already has (`flagUntrusted`). A received row in the grant's project would otherwise be editable
   // by a connected session that never received it.
-  if (isGrant(actor)) return !flagUntrusted(art.received) && grantSeesArtifact(db, actor, art.id);
+  if (isGrant(actor)) return !flagUntrusted(art.received) && grantHasArtifact(db, actor, art.id);
   if (actor.kind !== "bot" || !actor.id) return false;
   if (flagUntrusted(art.received)) return false;   // received, or unknown → no bot access
   if (art.created_by_bot === actor.id) return true;
@@ -130,10 +226,36 @@ export async function canAccess(db, actor, art) {
   return rows.length > 0;
 }
 
+/** H6: operator sees everything; a connected session sees what is filed in ITS project; a verified
+ *  bot sees what it made or what was explicitly shared with it, never received artifacts; nobody
+ *  else sees anything.
+ *
+ *  A report artifact drawn from a PRIVATE boundary set is the owner's alone, for EVERY caller this admits
+ *  (fix round 3): the access a bot or a connected session already holds — a `artifact_bot_access` row, the
+ *  creator's own artifact, a `shell_items` filing — is refused while the set stays private, and comes back
+ *  when the owner removes the private layer. Nothing is deleted: the grant row stays, the refusal is made
+ *  at each read. A check that cannot answer refuses (fail closed).
+ *
+ *  `canAccessIgnoringPrivateLayer` is the access half on its own: `requireAccess` asks that first, so an
+ *  actor with no access gets the plain not-found and the owner is never told it asked (round 3, item 2). */
+export async function canAccess(db, actor, art) {
+  if (!(await canAccessIgnoringPrivateLayer(db, actor, art))) return false;
+  if (isOwner(actor)) return true;
+  return !(await privateLayerRefused(db, art.id, privateLayerDestinationOf(actor)));
+}
+
 export async function requireAccess(db, actor, id) {
   const art = await getArtifact(db, id);
-  // Same answer for "missing" and "not yours": no existence oracle.
-  if (!art || !(await canAccess(db, actor, art))) throw err("not_found", "no such artifact");
+  // ACCESS FIRST (round 3, item 2): missing, someone else's and "filed in another project" all answer the
+  // SAME not_found, and nothing is asked or rung for a caller that could not reach the artifact anyway.
+  if (!art || !(await canAccessIgnoringPrivateLayer(db, actor, art))) throw err("not_found", "no such artifact");
+  // Only an actor that would otherwise have access gets the private-layer answer, and it is SAID: the
+  // requester is answered the approved AI-facing sentence (string 6), because the question was already put to
+  // the owner and a bot that cannot see why would just retry.
+  if (!isOwner(actor)) {
+    const refusal = await privateLayerRefusalOf(db, actor, art.id);
+    if (refusal) throw Object.assign(new Error(refusal.message), { code: refusal.code });
+  }
   return art;
 }
 
@@ -141,12 +263,14 @@ export async function listArtifacts(db, actor, { limit = 50 } = {}) {
   if (isOwner(actor)) {
     return (await db.execute({ sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT ?", args: [limit] })).rows;
   }
-  // #95: a grant lists exactly what it may get — the same `shell_items` project rule, in one query.
+  // #95: a grant lists exactly what it may get — the same `shell_items` project rule, in one query, minus
+  // the report artifacts a private boundary set keeps out of a connected session's hands.
   if (isGrant(actor)) {
     const projectId = grantProjectOf(actor);
     if (projectId == null) return [];
+    let rows = [];
     try {
-      return (await db.execute({
+      rows = (await db.execute({
         sql: `SELECT a.* FROM artifacts a
                 JOIN shell_items s ON s.item_ref = a.id AND s.item_kind = 'artifact'
                 JOIN project_spaces p ON p.id = s.project_id AND ${GRANT_ACTIVE_PROJECT}
@@ -157,12 +281,16 @@ export async function listArtifacts(db, actor, { limit = 50 } = {}) {
     } catch {
       return [];
     }
+    return withholdPrivateLayerArtifacts(db, rows, privateLayerDestinationOf(actor));
   }
   if (actor?.kind !== "bot" || !actor.id) return [];
-  return (await db.execute({
+  const rows = (await db.execute({
     sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL AND received=0 AND (created_by_bot=? OR id IN (SELECT artifact_id FROM artifact_bot_access WHERE bot_id=?)) ORDER BY updated_at DESC LIMIT ?",
     args: [actor.id, actor.id, limit],
   })).rows;
+  // Fix round 3: a bot's list never names a report artifact a private boundary set keeps out of its hands,
+  // whatever grant or creator claim it holds — the same withholding `artifact_get`/`artifact_find` apply.
+  return withholdPrivateLayerArtifacts(db, rows, privateLayerDestinationOf(actor));
 }
 
 /**

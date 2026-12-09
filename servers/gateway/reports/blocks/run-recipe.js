@@ -86,6 +86,13 @@
  *     has an account to measure its mail block against without this module ever reading the unsealed
  *     column itself. A read that fails leaves "".
  *
+ * A PRESENT BLOCK'S ANSWER may also carry `privateLayers: true`: the `layered_map` and `choropleth` blocks
+ * set it when they drew a boundary set whose receipt says `audience: "private"`
+ * (`reports/private-layers.js`). This function sums
+ * it over the blocks and hands it back, and the run engine seals it (`reports/mail-seal.js`), which is what
+ * refuses a public `/r/<token>` for that run and its mail to any public tier. It never reaches the document,
+ * the key or the drawing.
+ *
  * A present block has a `run` now: it turns the items into a document section (and, for a model block,
  * adds one section of the model's writing). Its failures are the SHAPE kind of failure (a warning), with
  * these exceptions that stop the run instead: `model_changed`, `model_unresolved` and `model_not_local`
@@ -417,7 +424,8 @@ async function boundariesDirFor(db, report, seam, testSeams) {
  * @param {{report: object, recipe: object, run: object, live?: object|null, state?: object}} input
  * @returns {Promise<{items: object[], sections: object[], warnings: object[],
  *   sourceErrors: object[], stateWrites: {key: string, value: *}[], document: object|null,
- *   allowedLinks: string[], summary: object|null, email: {html?: string, text?: string}|null}>}
+ *   allowedLinks: string[], summary: object|null, email: {html?: string, text?: string}|null,
+ *   privateLayers: boolean, boundarySets: string[]}>}
  */
 export async function runRecipe(db, deps, { report, recipe, run, live = null, state = null } = {}) {
   const seam = isPlainObject(deps) ? deps : {};
@@ -474,6 +482,16 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
   const sourceErrors = [];
   let items = [];
   let sections = [];
+  // Did any block answer that it drew a PRIVATE boundary layer? (`blocks/present/layered-map.js`: a set whose
+  // receipt says `audience: "private"`, drawn only on a run that can never mint a public link.) The run's
+  // mail seal carries the fact (`run.js`, `mail-seal.js`), which is what refuses a public `/r/` token for the
+  // run; it never reaches the document, the key or the drawing.
+  let privateLayers = false;
+  // Every boundary set the run DREW, whatever its audience: the block's own `boundarySets` answer, summed and
+  // deduplicated here. The run engine seals it (`reports/mail-seal.js`), and every surface that reads the run
+  // later re-judges exactly these ids (`reports/layer-privacy.js`), never the bot-writable recipe rows. This
+  // is what a block answers for a set it READ even when nothing could be drawn, which is the fail-closed side.
+  const boundarySets = new Set();
   // A custom step's own mail body for this run: null until one answers a valid one, the last one wins.
   let email = null;
   const blocks = Array.isArray(recipe?.blocks) ? recipe.blocks : [];
@@ -593,6 +611,14 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
     }
 
     if (Array.isArray(output?.items)) items = output.items.slice(0, MAX_ITEMS);
+    // A block that drew private data says so, and a later block that draws none never takes it back.
+    if (output != null && output.privateLayers === true) privateLayers = true;
+    // ... and every boundary set it read is named here, so the seal can carry the ids themselves.
+    if (output != null && Array.isArray(output.boundarySets)) {
+      for (const setId of output.boundarySets) {
+        if (typeof setId === "string" && setId) boundarySets.add(setId);
+      }
+    }
     // Only a custom block may name the run's email body, and its own block has already narrowed it to the
     // two string halves (blocks/custom.js): anything that is not a plain object is not a body.
     if (entry.kind === "custom" && isPlainObject(output?.email)) email = { ...output.email };
@@ -635,6 +661,9 @@ export async function runRecipe(db, deps, { report, recipe, run, live = null, st
 
   return {
     items, sections, warnings, sourceErrors, stateWrites, document, allowedLinks, summary, email,
+    privateLayers,
+    // SORTED, so two runs that drew the same sets seal the same list whatever order their blocks ran in.
+    boundarySets: [...boundarySets].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
   };
 }
 

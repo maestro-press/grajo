@@ -90,11 +90,22 @@
  * where the meaning is the same (`bad_settings`, `workspace_not_available`, `file_not_found`,
  * `path_refused`, `not_a_file`, `too_large`, `bad_json`, `bad_shape`, `read_failed`,
  * `choropleth_regions_dropped:<n>`), plus `layer_out_of_view:<boundarySet>`, `points_dropped:<n>`,
- * `png_not_drawn:<code>`, and the group codes `group_value_refused:<n>`, `groups_capped:<n>` and
- * `group_frame_missing:<value>` — and the section still goes into the document, carrying ONE honest sentence
+ * `png_not_drawn:<code>`, `private_layer_refused`, and the group codes `group_value_refused:<n>`,
+ * `groups_capped:<n>` and `group_frame_missing:<value>` — and the section still goes into the document,
+ * carrying ONE honest sentence
  * (`map_not_drawn`) when nothing at all could be drawn, so a reader learns the map is missing instead of
  * the map quietly being absent. A layer that cannot be loaded is left out and its code warned; the layers
  * that did load are still drawn.
+ *
+ * A PRIVATE LAYER (`servers/shared/boundary-sets.js`: a receipt with `audience: "private"`) is drawn ONLY on
+ * a run whose delivery can never mint a public link (`reports/private-layers.js`
+ * `deliveryCanMintPublicLink`: `crow_only`/`dashboard`, or a mail whose tier is `c`, the owner's own
+ * dashboard page). The run's verified live set (`ctx.live`) is what that judgement is made with when there
+ * is one, and only otherwise the report row; anything unknown or unreadable refuses. A refused private layer
+ * is left out like a layer that did not load (`private_layer_refused`, once) and the rest of the map is
+ * drawn. A private layer that WAS drawn marks the block's own answer `privateLayers: true`, which
+ * `blocks/run-recipe.js` carries up to the run's mail seal (`reports/mail-seal.js`) so no public `/r/`
+ * token is ever minted for that run; the flag never reaches the document, the key or the drawing.
  *
  * A GATED PREVIEW READS NOTHING: when the owner has not approved this block (`ctx.blockUnapproved`), the
  * block returns its input untouched — no file is opened, no section is added and no warning is recorded.
@@ -129,6 +140,7 @@
 import {
   BOUNDARY_SET_ID_RE, loadBoundarySet, simplifyGeometry,
 } from "../../../../shared/boundary-sets.js";
+import { PRIVATE_LAYER_REFUSED, deliveryCanMintPublicLink } from "../../private-layers.js";
 import { MAP_LABEL_FIELD, MAP_SHAPE_FIELD, escapeRecipeText, readItemField } from "../../document.js";
 import { MARK_LABEL_RE, MARK_SHAPES } from "../custom.js";
 import { svgToPng } from "../../render/svg-png.js";
@@ -1513,6 +1525,7 @@ function warnSkippedLines(loaded, skippedByLayer, warn) {
  */
 async function groupedRun(ctx, {
   items, sections, title, attribution, group, loaded, pins, dropped, codes, warn, boundaryDir,
+  publicLinkPossible = true, privateDrawn = false,
 }) {
   const max = Number.isInteger(group.max) ? group.max : MAX_GROUP_MAPS;
   const base = `layered-map-${idPart(ctx.blockId)}`;
@@ -1541,6 +1554,7 @@ async function groupedRun(ctx, {
   // per group: the set's own refusal already says why no group can be framed.
   let frameSet = null;
   let framesUnreadable = false;
+  let privateFrames = privateDrawn === true;
   if (!boundaryDir) {
     warn("workspace_not_available");
     framesUnreadable = true;
@@ -1548,6 +1562,17 @@ async function groupedRun(ctx, {
     const load = seamOf(ctx, "loadBoundarySet", loadBoundarySet);
     try {
       frameSet = load(boundaryDir, group.frameSet);
+      // A frame set is drawn too (painted after every layer), so a private one is judged by the same rule:
+      // on a run that could mint a public link it is not read at all, and no group can then be framed.
+      if (frameSet != null && frameSet.audience === "private") {
+        if (publicLinkPossible) {
+          warn(PRIVATE_LAYER_REFUSED);
+          frameSet = null;
+          framesUnreadable = true;
+        } else {
+          privateFrames = true;
+        }
+      }
     } catch (err) {
       warn(err && typeof err.code === "string" ? err.code : "read_failed");
       framesUnreadable = true;
@@ -1664,6 +1689,12 @@ async function groupedRun(ctx, {
     warnSkippedLines(loaded, skippedByLayer, warn);
     if (droppedTotal > 0) warn(`points_dropped:${droppedTotal}`);
     if (codes.length) out.warnings = codes.map((code) => ({ code }));
+    // A private layer that was READ (the layers above, or the frame set) marks the run even when nothing
+    // could be drawn: an unreadable picture is still no reason to let a public link through.
+    if (privateFrames) out.privateLayers = true;
+    // Which sets this map read, for the run's mail seal: reported even when nothing could be drawn, because
+    // the run still READ owner data under those names (fail closed, `reports/mail-seal.js` `boundarySets`).
+    out.boundarySets = boundarySetsOf(loaded, frameSet);
     return out;
   }
 
@@ -1680,7 +1711,32 @@ async function groupedRun(ctx, {
   };
   const out = { items, sections: [...sections, section] };
   if (codes.length) out.warnings = codes.map((code) => ({ code }));
+  if (privateFrames) out.privateLayers = true;
+  out.boundarySets = boundarySetsOf(loaded, frameSet);
   return out;
+}
+
+/**
+ * The boundary set ids one map answer READ and drew: every layer's set and, for a grouped map, the frame set.
+ *
+ * This is the list the run's mail seal carries (`reports/mail-seal.js` `boundarySets`), so a surface that reads
+ * the artifact long after the run re-judges exactly what was drawn instead of trusting the bot-writable recipe
+ * rows (`reports/layer-privacy.js`). It is deliberately generous: a set that was read but left out of the
+ * picture (out of view, an area style over a line layer) is still named, which can only make a later judgement
+ * stricter.
+ *
+ * @param {{layer: {boundarySet: *}, set: object}[]} loaded the layers this run read
+ * @param {{id?: *}|null} frameSet the frame set a grouped map read, when it read one
+ * @returns {string[]}
+ */
+function boundarySetsOf(loaded, frameSet) {
+  const ids = new Set();
+  for (const entry of Array.isArray(loaded) ? loaded : []) {
+    const setId = entry != null && entry.layer != null ? entry.layer.boundarySet : null;
+    if (typeof setId === "string" && setId) ids.add(setId);
+  }
+  if (frameSet != null && typeof frameSet.id === "string" && frameSet.id) ids.add(frameSet.id);
+  return [...ids];
 }
 
 /** The block's run: read the layers and the pins, draw, render the PNG, compose. */
@@ -1729,6 +1785,12 @@ async function run(ctx, input) {
 
   // The layers: read each set from the report's own project folder, the way `choropleth` reads one.
   const loaded = [];
+  // A private set may be drawn only on a run that can never mint a public link (`private-layers.js`); the
+  // verified live set is what that is judged with when the run has one, else the report row, and anything
+  // unknown refuses. `privateDrawn` marks the block's answer for the run's mail seal.
+  const publicLinkPossible = deliveryCanMintPublicLink(ctx?.live != null && typeof ctx.live === "object"
+    ? ctx.live : ctx?.report);
+  let privateDrawn = false;
   if (layerSettings.length) {
     if (!boundaryDir) {
       warn("workspace_not_available");
@@ -1736,7 +1798,17 @@ async function run(ctx, input) {
       const load = seamOf(ctx, "loadBoundarySet", loadBoundarySet);
       for (const [index, layer] of layerSettings.entries()) {
         try {
-          loaded.push({ index, layer, set: load(boundaryDir, layer.boundarySet) });
+          const set = load(boundaryDir, layer.boundarySet);
+          // A private layer this run may not draw is left out like a layer that did not load: the rest of
+          // the map is drawn and the code word says why this one is missing.
+          if (set != null && set.audience === "private") {
+            if (publicLinkPossible) {
+              warn(PRIVATE_LAYER_REFUSED);
+              continue;
+            }
+            privateDrawn = true;
+          }
+          loaded.push({ index, layer, set });
         } catch (err) {
           warn(err && typeof err.code === "string" ? err.code : "read_failed");
         }
@@ -1759,6 +1831,8 @@ async function run(ctx, input) {
       codes,
       warn,
       boundaryDir,
+      publicLinkPossible,
+      privateDrawn,
     });
   }
 
@@ -1807,6 +1881,8 @@ async function run(ctx, input) {
     };
     if (dropped > 0) warn(`points_dropped:${dropped}`);
     if (codes.length) out.warnings = codes.map((code) => ({ code }));
+    if (privateDrawn) out.privateLayers = true;
+    out.boundarySets = boundarySetsOf(loaded, null);
     return out;
   }
 
@@ -1864,6 +1940,9 @@ async function run(ctx, input) {
   };
   const out = { items, sections: [...sections, section] };
   if (codes.length) out.warnings = codes.map((code) => ({ code }));
+  // The block ANSWER for the run's mail seal: never in the document, the key or the drawing.
+  if (privateDrawn) out.privateLayers = true;
+  out.boundarySets = boundarySetsOf(loaded, null);
   return out;
 }
 

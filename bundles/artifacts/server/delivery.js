@@ -19,10 +19,18 @@
 //    retries the SAME choice (the target, or a new session).
 // The engine is injected (servers/gateway/perch-interactive.js
 // getInteractiveEngine), so this module has no gateway imports.
+import { appImport } from "./app-root.js";
 import { roundMessage, setDelivery, UNTRUSTED_ALLOW, reclassifyAtDelivery, failRound, getRound } from "./rounds.js";
 import { audit } from "./store.js";
 import { isLocked, markSessionTainted } from "./trust.js";
 import { verifyTarget } from "./links.js";
+
+// A report artifact drawn from a private boundary set never reaches a bot: the set's receipt allows it in the
+// owner's own household reports and nowhere else, so a round on it is refused BEFORE any text leaves, and a
+// delivery that was queued before the set became private is refused when the sweep retries it
+// (servers/gateway/reports/layer-privacy.js: the re-judge, on the report's recipe and the runs' seals).
+const { artifactPrivateLayerRefusal, PRIVATE_LAYER } = await appImport("servers/gateway/reports/layer-privacy.js");
+const { botDestination } = await appImport("servers/shared/private-layer-destinations.js");
 
 const CAPACITY = new Set(["interactive_capacity", "pi_capacity"]);
 const codeOf = (e) => e?.code || [...CAPACITY].find((c) => String(e?.message || "").includes(c)) || null;
@@ -90,6 +98,15 @@ const ASLEEP = new Set(["session_stopped", "no_such_session"]);
 
 async function deliverClaimed(db, round, { engine, botDef, choice = "chat", createBoardCard = null, actor = { kind: "session" } }) {
   const fail = async (error) => { await failRound(db, round, error); return { status: "failed", error }; };
+  // FIRST, BEFORE ANYTHING LEAVES: a report artifact whose versions came from a run (or a recipe) that names
+  // a private boundary set is not something this product hands to a bot at all. Checked here rather than only
+  // in the route, because the sweep retries a queued round long after the owner sent it. The refusal is ONE
+  // word (`layer-privacy.js`'s reasons are for the log, never for the owner): "cannot send, it stays private".
+  // `nonOwner`: a round is never the owner's own read, so every version must also be accounted for by a seal
+  // that verifies (a bot that deleted a `report_versions` row must not open the artifact this way).
+  if (await artifactPrivateLayerRefusal(db, round.artifact_id, {
+    nonOwner: true, destination: botDestination(round.bot_id),
+  })) return fail(PRIVATE_LAYER);
   if (!botHasArtifactsTools(botDef)) return fail("bot_lacks_artifacts");
   // R2-H1: trust is re-checked from the snapshot NOW, before any text leaves.
   const wasTrusted = !round.untrusted;

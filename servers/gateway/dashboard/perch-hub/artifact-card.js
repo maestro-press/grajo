@@ -55,6 +55,11 @@ export function perchArtifactCardJs(lang = "en") {
   var ART_LINK_WHY='${tJs("perch.artifactLinkAskWhy", lang)}';
   var ART_LINK_YES='${tJs("perch.artifactLinkYes", lang)}';
   var ART_LINK_NO='${tJs("perch.artifactLinkNo", lang)}';
+  var ART_PL_TITLE='${tJs("perch.artifactPrivateLayerTitle", lang)}';
+  var ART_PL_BODY='${tJs("perch.artifactPrivateLayerBody", lang)}';
+  var ART_PL_BOT='${tJs("perch.artifactPrivateLayerBot", lang)}';
+  var ART_PL_ALLOW='${tJs("perch.artifactPrivateLayerAllow", lang)}';
+  var ART_PL_NOT_NOW='${tJs("perch.artifactPrivateLayerNotNow", lang)}';
   var ART_FB='${tJs("perch.artifactFeedback", lang)}';
   var ART_FB_ONE='${tJs("perch.artifactFeedbackOne", lang)}';
   var ART_FB_SHOW='${tJs("perch.artifactFeedbackShow", lang)}';
@@ -311,12 +316,35 @@ export function perchArtifactCardJs(lang = "en") {
     node.appendChild(line('art-title',artFill(ART_LINK_ASK,{title:qt})));
     node.appendChild(line('art-meta',artFill(ART_LINK_WHY,{bot:qb})));
     var acts=document.createElement('div'); acts.className='art-actions';
-    var decide=function(accept){
+    var decide=function(accept, posted){
       return function(){
         yes.disabled=true; no.disabled=true;
         var gen=artGen;
-        artApi('POST','/link-requests/'+encodeURIComponent(String(q.id))+'/decide',{accept:accept}).then(function(r){
+        var body={accept:accept};
+        if(posted) body.privateLayerChoice=posted;
+        artApi('POST','/link-requests/'+encodeURIComponent(String(q.id))+'/decide',body).then(function(r){
           if(!live()||current.sid!==sid||gen!==artGen) return;
+          /* A private map layer the owner has not allowed for this bot: the link is NOT made, and the owner's
+             yes is asked HERE, for THIS bot, with the digest of exactly what they were shown. "Not now"
+             closes the question and posts nothing. */
+          if(!r.ok&&r.status===409&&r.j&&r.j.error==='private_layer_choice'&&r.j.digest){
+            yes.disabled=false; no.disabled=false;
+            var box=acts.querySelector('.art-pl');
+            if(box&&box.parentNode) box.parentNode.removeChild(box);
+            box=document.createElement('div'); box.className='art-pl';
+            box.appendChild(line('art-title',ART_PL_TITLE));
+            var titles=(r.j.layers||[]).map(function(l){return String((l&&(l.title||l.id))||'');}).filter(Boolean).join(', ');
+            box.appendChild(line('art-meta',artFill(ART_PL_BODY,{layers:titles,destinations:artFill(ART_PL_BOT,{bot:qb})})));
+            var allow=document.createElement('button'); allow.type='button'; allow.className='art-link-yes';
+            allow.textContent=ART_PL_ALLOW;
+            allow.onclick=decide(true,{digest:r.j.digest,destinations:r.j.destinations});
+            var later=document.createElement('button'); later.type='button'; later.className='art-link-no';
+            later.textContent=ART_PL_NOT_NOW;
+            later.onclick=function(){ if(box.parentNode) box.parentNode.removeChild(box); yes.disabled=false; no.disabled=false; };
+            box.appendChild(allow); box.appendChild(later);
+            node.appendChild(box);
+            return;
+          }
           if(r.ok||r.status===409){
             if(node.parentNode) node.parentNode.removeChild(node);
             delete artAsks[q.id];

@@ -145,6 +145,7 @@ import { forgetTokenProviderForAccount, tokenProviderForAccount } from "../boot/
 import messagesDraftsRouter from "../routes/messages-drafts-api.js";
 import sharingBotAclRouter from "../routes/sharing-bot-acl-api.js";
 import reportsApiRouter from "../routes/reports-api.js";
+import reportPrivateLayersRouter from "../routes/report-private-layers.js";
 import widgetsRouter from "../routes/widgets.js";
 import { shellRouter, resolveRequestMode, resolveShellPage, nestIsExplicit } from "./shell/request.js";
 import { isLocalPasswordSessionOn } from "./local-session.js";
@@ -1106,6 +1107,12 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   // root, BEFORE this file's csrfMiddleware, so a go-live or a settings write there would skip the
   // CSRF rail entirely. See routes/reports-api.js's header.
   router.use(reportsApiRouter(dashboardAuth));
+
+  // The owner's own page for a report's PRIVATE MAP LAYERS (allow, and withdraw): the same slot and rails as
+  // the reports API above, because an allow or a withdrawal there is as much a decision as a go-live. It is
+  // where a notice about a held delivery sends the owner, and it is the page the go-live dialog's link opens.
+  // See routes/report-private-layers.js.
+  router.use(reportPrivateLayersRouter(dashboardAuth));
 
   // The "What needs me" widget's API (widgets phase 1): the JSON summary both renderers draw and
   // the act endpoint that answers an item in place. Same slot and rails as the phone confirm page

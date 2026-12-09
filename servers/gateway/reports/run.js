@@ -781,6 +781,15 @@ async function runClaimed(db, d, runId, processRunId, expected) {
         // list, never a re-read of `source_json`): the tier `c` mail links them, so a bot that rewrote
         // them after the seal must not change what a resend sends.
         itemAnchors: artifactVersion != null && Array.isArray(written?.itemAnchors) ? written.itemAnchors : null,
+        // Did this run draw a private boundary layer? The block's own answer (`result.privateLayers`, from
+        // `blocks/present/layered-map.js`), which is the only place that knows: a run whose seal says yes
+        // never gets a public `/r/<token>` (mail-seal.js, links.js) and its delivery refuses a public tier.
+        privateLayers: result != null && result.privateLayers === true,
+        // ... and WHICH boundary sets it drew, private or not (`result.boundarySets`, summed by
+        // `blocks/run-recipe.js`). Sealed so a later reader judges the run by what it DREW and not by the
+        // recipe rows a bot can rewrite (`reports/layer-privacy.js`); empty for a run that drew no map, which
+        // then seals no key at all.
+        boundarySets: result != null && Array.isArray(result.boundarySets) ? result.boundarySets : null,
         now: clock(d),
       }) === true;
     } catch {
@@ -798,6 +807,41 @@ async function runClaimed(db, d, runId, processRunId, expected) {
       deliveryThrew = true;
       const note = `Delivery failed: ${redactedText(err?.message || "unknown error", secrets, MESSAGE_MAX)}`;
       errorText = redactedText(errorText ? `${errorText} ${note}` : note, secrets);
+    }
+  } else if (run.trigger === "preview") {
+    // A PREVIEW SEALS WHAT IT DREW, and nothing else: the same record family with `trigger: "preview"`, which
+    // never authorises a send or a link (`reports/private-release.js` refuses a preview record by trigger).
+    // Its purpose is the map layers: a preview version whose rows say nothing can then be judged by what the
+    // preview actually read, and a version no verified record names counts as private for every reader but
+    // the owner (`layer-privacy.js`). A seal that cannot be made changes nothing: the preview is judged by
+    // its recipe rows, as it always was.
+    try {
+      await d.sealRunMail(db, {
+        reportId: run.reportId,
+        runId: run.id,
+        trigger: "preview",
+        requestedBy: run.requestedBy,
+        title: report.title,
+        projectId: live?.projectId ?? null,
+        deliveryMode: live?.deliveryMode,
+        commentTierDefault: live?.commentTierDefault,
+        status,
+        errorText,
+        late: run.late,
+        artifactId: artifactVersion != null ? (written?.artifactId ?? live?.artifactId ?? null) : null,
+        n: artifactVersion,
+        markdown: artifactVersion != null && typeof written?.markdown === "string" ? written.markdown : null,
+        filesJson: artifactVersion != null && typeof written?.filesJson === "string" ? written.filesJson : null,
+        allowedLinksJson: artifactVersion != null && typeof written?.allowedLinksJson === "string"
+          ? written.allowedLinksJson
+          : null,
+        itemAnchors: artifactVersion != null && Array.isArray(written?.itemAnchors) ? written.itemAnchors : null,
+        privateLayers: result != null && result.privateLayers === true,
+        boundarySets: result != null && Array.isArray(result.boundarySets) ? result.boundarySets : null,
+        now: clock(d),
+      });
+    } catch {
+      // A preview no record can be made for is judged by its recipe rows: nothing is mailed either way.
     }
   }
 

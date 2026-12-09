@@ -122,6 +122,11 @@ const GUARDED_MODULES = [
   // the gateway reads it (For You's weather falls back to the home city), and a bot that could
   // import the reader could read the address — the file lives in the directory no sandbox binds.
   "servers/shared/home-location.js",
+  // The private map layer RELEASE store (`servers/gateway/reports/private-release.js`): it mints and checks the
+  // `report:private-release` MAC under the token-mac key and writes the host ledger
+  // `<CROW_HOME>/secrets/report-private-releases.json` that owns each release's generation. A bot that could
+  // import it could allow itself the owner's private map layers. Gateway and owner CLI only.
+  "servers/gateway/reports/private-release.js",
   // The derived sync-outbox key (F1 §2.3): K_sync = HKDF-SHA256(<token-hmac master>, "",
   // "sync:outbox"), written to <CROW_HOME>/secrets/sync-outbox.key. A bot that could read it could
   // forge a sealed outbox row (the MAC's whole point is that it cannot); the loader of the MASTER it

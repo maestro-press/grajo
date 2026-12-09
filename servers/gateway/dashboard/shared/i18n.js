@@ -4807,6 +4807,13 @@ export const translations = {
   "perch.artifactLinkAskWhy": { en: "{bot} asked to bring this artifact's updates and your feedback here.", es: "{bot} pidi\u00f3 traer aqu\u00ed las novedades de este artefacto y tus comentarios." },
   "perch.artifactLinkYes": { en: "Yes, link it", es: "S\u00ed, vincularlo" },
   "perch.artifactLinkNo": { en: "No", es: "No, gracias" },
+  // A private map layer the owner has not allowed for this bot (`servers/gateway/reports/private-release.js`):
+  // the link is NOT made until they allow it here, for this bot, with the digest of what they were shown.
+  "perch.artifactPrivateLayerTitle": { en: "This report shows private map layers", es: "Este informe muestra capas privadas del mapa" },
+  "perch.artifactPrivateLayerBody": { en: "These map layers are marked private: {layers}. {destinations} If you go ahead, they leave Crow and can't be taken back.", es: "Estas capas del mapa están marcadas como privadas: {layers}. {destinations} Si continúas, salen de Crow y no se pueden recuperar." },
+  "perch.artifactPrivateLayerBot": { en: "The bot {bot} can read them.", es: "El bot {bot} puede leerlas." },
+  "perch.artifactPrivateLayerAllow": { en: "Allow", es: "Permitir" },
+  "perch.artifactPrivateLayerNotNow": { en: "Not now", es: "Ahora no" },
   "perch.artifactFeedback": { en: "Feedback on \u201c{title}\u201d v{n} \u00b7 {k} comments", es: "Comentarios sobre \u201c{title}\u201d v{n} \u00b7 {k} comentarios" },
   "perch.artifactFeedbackOne": { en: "Feedback on \u201c{title}\u201d v{n} \u00b7 1 comment", es: "Comentarios sobre \u201c{title}\u201d v{n} \u00b7 1 comentario" },
   "perch.artifactFeedbackShow": { en: "Show what was sent", es: "Ver lo que se envi\u00f3" },
@@ -6752,6 +6759,59 @@ export const translations = {
   "projectReports.recipients.addressMissing": { en: "Enter an email address.", es: "Escribe un correo electrónico." },
   "projectReports.error.generic": { en: "Something went wrong. Try again.", es: "Algo salió mal. Inténtalo de nuevo." },
   "projectReports.error.goLiveNeeded": { en: "This report needs a preview and a new go live. Open the report to do it.", es: "Este informe necesita una vista previa y volver a activarse. Abre el informe para hacerlo." },
+  // A map layer whose boundary set is private (`servers/shared/boundary-sets.js` audience) can never sit
+  // behind a link a reader outside Crow can open: go-live answers `private_layer_public_link` when there is
+  // nothing to pin (no readable record for a drawn private layer), and a private-reports-only project too.
+  "projectReports.error.privateLayerPublicLink": { en: "Nothing was allowed: a private layer this report draws has no readable record, so there is nothing to pin.", es: "No se permitió nada: una capa privada que dibuja este informe no tiene un registro legible, así que no hay nada que fijar." },
+  // ── Private map layers: the owner's own release (`servers/gateway/reports/private-release.js`) ────────
+  // A map layer whose boundary set is private leaves Crow only when the owner says so for the destination
+  // their delivery reaches. The go-live dialog shows this warning, one checkbox per destination, and the
+  // owner's page `/dashboard/reports/<id>/private-layers` allows and withdraws by hand.
+  "projectReports.privateLayers.warningTitle": { en: "This report shows private map layers", es: "Este informe muestra capas privadas del mapa" },
+  "projectReports.privateLayers.warningBody": { en: "These map layers are marked private: {layers}. {destinations} If you go ahead, they leave Crow and can't be taken back.", es: "Estas capas del mapa están marcadas como privadas: {layers}. {destinations} Si continúas, salen de Crow y no se pueden recuperar." },
+  // One line per destination. These are also the checkbox labels.
+  "projectReports.privateLayers.lineEmail": { en: "Each recipient gets them inside the email.", es: "Cada destinatario las recibe dentro del correo." },
+  "projectReports.privateLayers.lineShareLink": { en: "Anyone with the link can open them.", es: "Cualquier persona con el enlace puede abrirlas." },
+  "projectReports.privateLayers.linePublish": { en: "Anyone with the published link can open them.", es: "Cualquier persona con el enlace publicado puede abrirlas." },
+  "projectReports.privateLayers.lineBlog": { en: "They appear in a public blog post.", es: "Aparecen en una entrada pública del blog." },
+  "projectReports.privateLayers.lineBot": { en: "The bot {bot} can read them.", es: "El bot {bot} puede leerlas." },
+  "projectReports.privateLayers.lineSession": { en: "The connected session {session} can read them.", es: "La sesión conectada {session} puede leerlas." },
+  "projectReports.privateLayers.sendAnyway": { en: "Send anyway", es: "Enviar de todos modos" },
+  "projectReports.privateLayers.sendLinkInstead": { en: "Send a link instead", es: "Enviar un enlace en su lugar" },
+  "projectReports.privateLayers.dontSend": { en: "Don't send", es: "No enviar" },
+  "projectReports.privateLayers.allow": { en: "Allow", es: "Permitir" },
+  "projectReports.privateLayers.notNow": { en: "Not now", es: "Ahora no" },
+  // The owner notice when a run (or a resend) reached a destination nothing was released for.
+  "projectReports.privateLayers.notice": { en: "{report} draws private map layers ({layers}) that you haven't allowed for {destination}, so nothing went there. Open it to choose.", es: "{report} dibuja capas privadas del mapa ({layers}) que no has permitido para {destination}, así que no se envió nada. Ábrelo para elegir." },
+  // The answer a bot gets (AI-facing): it can never answer the question itself.
+  "projectReports.privateLayers.botRefusal": { en: "The owner has to allow this report's private map layers for you first; they have been asked.", es: "El propietario tiene que permitirte antes las capas privadas del mapa de este informe; ya se le ha preguntado." },
+  // The owner CLI (`scripts/cli/report-private-release.mjs`).
+  "projectReports.privateLayers.cliAllowed": { en: "allowed {destination} for {report} revision {rev}: {layers}", es: "permitiste {destination} para {report} revisión {rev}: {layers}" },
+  "projectReports.privateLayers.cliWithdrew": { en: "withdrew {destination} for {report}. New sends, links and reads stop now; mail already sent and copies already taken can't be recalled.", es: "retiraste {destination} de {report}. Los envíos, enlaces y lecturas nuevos se detienen ya; el correo ya enviado y las copias ya tomadas no se pueden recuperar." },
+  // The owner page that allows and withdraws.
+  "projectReports.privateLayers.pageHeading": { en: "Allow private map layers", es: "Permitir capas privadas del mapa" },
+  "projectReports.privateLayers.changedWhileYouLooked": { en: "This report changed after you opened this, so nothing was allowed. Look again and choose.", es: "Este informe cambió después de que lo abriste, así que no se permitió nada. Vuelve a mirarlo y elige." },
+  "projectReports.privateLayers.privateOnly": { en: "This project is private-only, so its reports can't leave Crow.", es: "Este proyecto es solo privado, así que sus informes no pueden salir de Crow." },
+  "projectReports.privateLayers.withdrawConfirm": { en: "Withdraw {destination} for this report? New sends, links and reads stop now; mail already sent and copies already taken can't be recalled.", es: "¿Retirar {destination} de este informe? Los envíos, enlaces y lecturas nuevos se detienen ya; el correo ya enviado y las copias ya tomadas no se pueden recuperar." },
+  "projectReports.privateLayers.withdraw": { en: "Withdraw", es: "Retirar" },
+  "projectReports.privateLayers.keepIt": { en: "Keep it", es: "Mantenerlo" },
+  "projectReports.privateLayers.listHeading": { en: "Allowed so far", es: "Permitido hasta ahora" },
+  "projectReports.privateLayers.listEmpty": { en: "Nothing allowed yet.", es: "Todavía no se ha permitido nada." },
+  // The approved SHORT name of each destination (plan list A), used by the notice's {destination} and the
+  // CLI. `bot` and `session` name ONE requester, from a verified source.
+  "projectReports.privateLayers.nameEmailFull": { en: "full email", es: "correo completo" },
+  "projectReports.privateLayers.nameShareLink": { en: "share links", es: "enlaces para compartir" },
+  "projectReports.privateLayers.namePublish": { en: "publishing", es: "publicación" },
+  "projectReports.privateLayers.nameBlog": { en: "the blog", es: "el blog" },
+  "projectReports.privateLayers.nameBot": { en: "the bot {bot}", es: "el bot {bot}" },
+  "projectReports.privateLayers.nameSession": { en: "the connected session {session}", es: "la sesión conectada {session}" },
+  // The dialog's line when the owner has not ticked every place the delivery reaches (string C).
+  "projectReports.privateLayers.notAllTicked": { en: "To go live, tick every place listed, or first change who gets the report so it doesn't reach the places you leave unticked.", es: "Para publicarlo, marca todos los lugares de la lista o cambia antes quién recibe el informe para que no llegue a los lugares que dejes sin marcar." },
+  // One allowed entry's standing, as the CLI and the page both word it.
+  "projectReports.privateLayers.inForce": { en: "in force", es: "vigente" },
+  "projectReports.privateLayers.notInForce": { en: "not in force", es: "no vigente" },
+  // The fallback the owner notice names when a record it cannot read leaves it without a layer title.
+  "projectReports.privateLayers.unknownLayers": { en: "the layers it drew", es: "las capas que dibujó" },
   // Home location (Settings → Home location): the owner's street, city, region and postal code,
   // kept in <CROW_HOME>/secrets/home-location.json (servers/shared/home-location.js).
   "settings.section.homeLocation": { en: "Home location", es: "Ubicación de casa" },

@@ -205,6 +205,9 @@ export const RESERVED_STATE_KEYS = Object.freeze([
  */
 export const RESERVED_STATE_PREFIXES = Object.freeze([
   "source_approval:", "revision_author:", "step_state:", "mail_seal:", "send_rest:", "link_bind:", "run_request:",
+  // A private map layer's RELEASE (`private-release.js`): the owner's own yes for one destination at one
+  // recipe revision, MAC'd under the token-mac key. No recipe block may write one.
+  "private_release:",
 ]);
 
 /**

@@ -148,6 +148,11 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   "report:linkbind",
   // An owner's run request (Run now / Preview), signed by the owner's own route at insert.
   "report:request",
+  // A private map layer's RELEASE: the owner's own choice that the sets one recipe revision draws may
+  // leave Crow for one destination, at one generation counted in a host file. A MAC over the canonical
+  // record in `report_state`, so a bot can delete a release (ask again, which fails closed) but never
+  // forge or repoint one. See `servers/gateway/reports/private-release.js` (host-only).
+  "report:private-release",
   // §1d — bot DEFINITIONS (`pi_bot_defs`): one MAC per row over the canonical form of
   // (bot_id, enabled, project_id, definition, generation), so a contained bot that can write
   // crow.db cannot raise its own policy (`tools.crow_mcp`, `permission_policy`, `write_paths`,

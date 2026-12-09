@@ -39,6 +39,12 @@
  * The check is a PRE-PASS over every unit's recipe, so a study whose Part 2 carries a custom step uploads no
  * figure and touches no row: nothing is written before every dashboard has been read.
  *
+ * A PRIVATE BOUNDARY SET IS REFUSED TOO, in the same PRE-PASS: a `layered_map` block whose layer or frame
+ * set, or a `choropleth` block whose `boundarySet`, names a set whose receipt says `audience: "private"`
+ * (`servers/shared/boundary-sets.js`, read through `servers/gateway/reports/private-layers.js`) may be drawn
+ * in the owner's own reports and nowhere else, and a blog page is a public surface by definition. The refusal
+ * names the dashboard and the set and writes nothing at all: no figure reaches the blog's figures bucket.
+ *
  * WHICH DASHBOARDS: only the ones the CONVERSION LEDGER names (`<CROW_HOME>/secrets/
  * case-study-conversion.json`, the same file `apply-case-studies.mjs` writes). A study converted as one
  * dashboard is recorded under `"<studyId>"`; a study too large for one dashboard is recorded per part, under
@@ -116,9 +122,18 @@
  * nothing (the deadlock the conversion CLI hit on a live run, #316).
  */
 import { pathToFileURL } from "node:url";
+import { createHash } from "node:crypto";
 
 import { createDbClient } from "../../servers/db.js";
 import { runRecipe } from "../../servers/gateway/reports/blocks/run-recipe.js";
+import { privateSetsInRecipe, privateSetInRecipe } from "../../servers/gateway/reports/private-layers.js";
+import { canonicalJson } from "../../servers/gateway/reports/recipe-hash.js";
+import { CONTENT_CHANGED_TEXT } from "../../servers/gateway/reports/private-layer-api-copy.js";
+import { destinationName } from "../../servers/gateway/reports/private-layer-notices.js";
+import { releaseScope, writeRelease } from "../../servers/gateway/reports/private-release.js";
+import { reportIsPrivate } from "../../servers/gateway/reports/private-only.js";
+import { safeText } from "../../servers/shared/sync-outbox-review.js";
+import { boundaryDirFor } from "../../servers/shared/boundary-sets.js";
 import { BODY_MAX_INPUT, bodySizeRefusal, nameFigures, renderDashboardBody }
   from "../../servers/blog/dashboard-publish.js";
 import { generateSlug } from "../../servers/blog/renderer.js";
@@ -132,6 +147,12 @@ export const USAGE = `Usage: node scripts/data-dashboard/publish-dashboard-post.
   --study <id>   the case study whose dashboards the conversion ledger records (required)
   --dry-run      run the recipes, render the figures and print what would be written; writes NOTHING
   --apply        write the figures and the study's post body (a DRAFT; never publishes)
+  --confirm <digest>  allow the private map layers a dashboard draws, exactly as the first run showed them
+
+A dashboard that draws a PRIVATE boundary set (a county's subdivisions, say) is never put on a blog page
+without the owner's own yes: the first run prints the layers and a digest and writes NOTHING, and the same
+run with --confirm <digest> seals the yes for the blog at that dashboard's revision. A private-reports-only
+project can never be published at all.
 
 The post is the study's EXISTING one (data_case_studies.blog_post_id) and its slug is kept as it is. A study
 with NO post gets a new draft post instead, titled with the study's title and linked to it.`;
@@ -181,8 +202,8 @@ export function refusedBlockOf(recipe) {
 
 /** Parse the flags. Both `--name value` and `--name=value` are read; `--dry-run`/`--apply` are booleans. */
 export function parseArgs(argv) {
-  const options = { study: "", apply: false, dryRun: false, help: false };
-  const valueFlags = new Map([["study", "study"]]);
+  const options = { study: "", apply: false, dryRun: false, help: false, confirm: "" };
+  const valueFlags = new Map([["study", "study"], ["confirm", "confirm"]]);
   const bareFlags = new Map([["apply", "apply"], ["dry-run", "dryRun"], ["help", "help"], ["h", "help"]]);
   for (let index = 0; index < argv.length; index += 1) {
     const arg = String(argv[index]);
@@ -209,6 +230,16 @@ export function parseArgs(argv) {
   }
   if (options.apply && options.dryRun) throw new Error("--apply and --dry-run cannot both be given");
   return options;
+}
+
+/**
+ * The boundaries folder of a report's own project (`servers/shared/boundary-sets.js`), or null when the row
+ * names no project: a null folder makes `privateSetInRecipe` treat every set the recipe names as private.
+ */
+function projectBoundariesDirOf(report) {
+  const raw = report == null ? null : report.project_id;
+  const id = Number(raw);
+  return Number.isInteger(id) && id > 0 ? boundaryDirFor(id) : null;
 }
 
 /** One row from the live database, or null. */
@@ -413,7 +444,7 @@ async function renderPlannedRuns({
  */
 export async function publishDashboardPost({
   studyId, apply = false, home = process.env.CROW_HOME, out = () => {}, err = () => {},
-  deps = {}, now = () => new Date(),
+  deps = {}, now = () => new Date(), confirm = null,
 } = {}) {
   const line = (text) => out(`${text}\n`);
   const problem = (text) => err(`${text}\n`);
@@ -570,6 +601,9 @@ export async function publishDashboardPost({
     // header). A study whose Part 2 carries a custom step therefore uploads no figure and touches no row:
     // the refusal comes first, naming the dashboard and the block, with nothing written.
     const planned = [];
+    // The private map layers a dashboard draws, gathered before anything runs: the owner's yes is asked FIRST,
+    // with nothing uploaded and no row touched, exactly as the allow-list refusals above are.
+    const privateAsks = [];
     for (const unit of units) {
       const where = unitName(studyId, unit.part);
       const report = await readOne(db, "SELECT * FROM reports WHERE id = ?", [unit.entry.reportId]);
@@ -595,7 +629,72 @@ export async function publishDashboardPost({
           + ` "${blocked.type || "(no type)"}", which this publish will not run: ${why}.`
           + ` Allowed block types: ${ALLOWED_BLOCK_TYPES.join(", ")}.`);
       }
+      // A private boundary layer never reaches a public page without the OWNER's own yes for the blog
+      // (`servers/gateway/reports/private-release.js`): gathered here, asked after every dashboard has been
+      // read and before any of them runs. A private-reports-only project has no yes to give at all.
+      const dir = projectBoundariesDirOf(report);
+      if (await reportIsPrivate(db, report)) {
+        return refusal("This project is private-only, so its reports can't leave Crow.");
+      }
+      const privateSets = privateSetsInRecipe(recipe, dir);
+      if (privateSets.length) {
+        const rev = releaseScope(report.recipe_rev);
+        if (!rev) {
+          return refusal("Nothing was allowed: a private layer this report draws has no readable record, so there is nothing to pin.");
+        }
+        if (privateSets.some((set) => !set.digest)) {
+          return refusal("Nothing was allowed: a private layer this report draws has no readable record, so there is nothing to pin.");
+        }
+        privateAsks.push({
+          report,
+          where,
+          recipeRev: Number(rev),
+          layers: privateSets.map((set) => ({ id: set.id, title: set.title })),
+          setIds: privateSets.map((set) => set.id),
+          setDigests: privateSets.map((set) => ({ id: set.id, digest: set.digest })),
+        });
+      }
       planned.push({ unit, where, report, recipe });
+    }
+
+    // 5a2. THE PRIVATE MAP LAYERS, ASKED AND ANSWERED BEFORE ANY RECIPE RUNS. The digest binds the answer to
+    // exactly what the first run showed; a mismatch writes NOTHING. With --confirm and --apply the yes is
+    // sealed for the blog at each dashboard's own revision, and the publish goes on.
+    if (privateAsks.length) {
+      const titlesOf = (ask) => ask.layers
+        .map((layer) => safeText(layer.title || layer.id)).filter(Boolean).join(", ");
+      const digest = createHash("sha256").update(canonicalJson({
+        destination: "blog",
+        reports: privateAsks.map((ask) => ({
+          reportId: ask.report.id,
+          recipeRev: ask.recipeRev,
+          layers: ask.layers,
+          setIds: ask.setIds,
+          setDigests: ask.setDigests,
+        })),
+      })).digest("hex");
+      if (!confirm) {
+        for (const ask of privateAsks) {
+          problem(`This would let these private map layers leave Crow for ${destinationName("blog", "en")}`
+            + ` at revision ${ask.recipeRev}: ${titlesOf(ask)}.`);
+        }
+        problem(`To allow it, run the same command again with --confirm ${digest}.`);
+        problem("Nothing was written.");
+        return { exitCode: 1 };
+      }
+      if (String(confirm) !== digest) return refusal(CONTENT_CHANGED_TEXT);
+      if (apply) {
+        for (const ask of privateAsks) {
+          await writeRelease(db, {
+            report: ask.report,
+            destination: "blog",
+            recipeRev: ask.recipeRev,
+            setIds: ask.setIds,
+            setDigests: ask.setDigests,
+            actor: { kind: "owner" },
+          });
+        }
+      }
     }
 
     // 5b. EACH DASHBOARD, IN PART ORDER, RUN FRESH FROM ITS LATEST SAVED RECIPE. A preview run writes no run
@@ -844,6 +943,7 @@ export async function main({
   const published = await publishDashboardPost({
     studyId: Number(options.study),
     apply: options.apply === true,
+    confirm: options.confirm || null,
     out,
     err,
     deps,

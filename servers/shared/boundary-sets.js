@@ -38,6 +38,14 @@
  *   the file carries, for `--show`) and `precision` (the simplification tolerance in degrees the file was
  *   written at).
  *
+ * THE AUDIENCE is the receipt's optional `audience`, and its ONLY value is the literal `private` (`--private`
+ * on the CLI). A set carrying it came from a source whose terms allow it in the owner's own household
+ * reports and nowhere else (a county appraisal district's subdivision layer): `loadBoundarySet` hands it
+ * back, a map block (`layered_map` or `choropleth`) will not draw it on a run that could mint a public link,
+ * and that run's mail seal carries the fact so no public `/r/` token is ever minted for it. A receipt whose
+ * `audience` is present but is ANYTHING else (a typo, an empty string, `null`) is `boundary_set_mismatch`: an
+ * unknown audience is never read as "public".
+ *
  * THE FILE, checked after the parse: a `FeatureCollection` whose `features` is a non-empty array; every
  * feature a plain object with a plain `properties` and a `Polygon`/`MultiPolygon`/`LineString`/
  * `MultiLineString` geometry. A polygon's every ring is closed and has at least four positions; a
@@ -243,7 +251,8 @@ function receiptText(value, max) {
  * @param {Buffer|string} bytes the file's bytes
  * @param {string} id the set id (already regex-checked)
  * @returns {{id: string, title: string, source: string, licence: string, retrieved: string,
- *   joinKey: string, features: number, properties: string[]|null, precision: number|null}}
+ *   joinKey: string, features: number, properties: string[]|null, precision: number|null,
+ *   audience: "private"|null}}
  * @throws {Error} `bad_json` | `bad_shape` | `boundary_set_mismatch`
  */
 export function parseProvenance(bytes, id) {
@@ -281,6 +290,13 @@ export function parseProvenance(bytes, id) {
     }
     precision = receipt.precision;
   }
+  // The audience: absent is an ordinary set, present is EXACTLY `private`. Anything else is refused rather
+  // than read as public, so a mistyped audience can never widen where a set may be drawn.
+  let audience = null;
+  if (Object.hasOwn(receipt, "audience")) {
+    if (receipt.audience !== "private") throw fail("boundary_set_mismatch");
+    audience = "private";
+  }
   return {
     id,
     title: receipt.title,
@@ -291,6 +307,7 @@ export function parseProvenance(bytes, id) {
     features: receipt.features,
     properties,
     precision,
+    audience,
   };
 }
 
@@ -437,7 +454,7 @@ export function parseGeoJson(bytes, receipt) {
  * @param {string} id the set id
  * @returns {{id: string, title: string, source: string, licence: string, retrieved: string,
  *   joinKey: string, featureCount: number, properties: string[]|null, precision: number|null,
- *   features: {key: string, properties: object, geometry: object}[]}}
+ *   audience: "private"|null, features: {key: string, properties: object, geometry: object}[]}}
  * @throws {Error} one of the code words this module's header lists
  */
 export function loadBoundarySet(dirPath, id) {
@@ -461,6 +478,8 @@ export function loadBoundarySet(dirPath, id) {
     featureCount: features.length,
     properties: receipt.properties,
     precision: receipt.precision,
+    // `"private"` or null: the map block and the report's seal are what act on it.
+    audience: receipt.audience,
     features,
   };
 }

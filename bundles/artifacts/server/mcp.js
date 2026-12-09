@@ -830,9 +830,13 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
           ? store.grantTitleSearchStatement(actor, like, 11)
           : { sql: "SELECT * FROM artifacts WHERE deleted_at IS NULL AND received=0 AND title_tainted=0 AND (created_by_bot=? OR id IN (SELECT artifact_id FROM artifact_bot_access WHERE bot_id=?)) AND lower(title) LIKE ? ESCAPE '\\' ORDER BY updated_at DESC LIMIT 11", args: [actor.id, actor.id, like] };
       const hits = visible ? (await db.execute(visible)).rows : [];
-      if (!hits.length) throw Object.assign(new Error("no such artifact"), { code: "not_found" });
-      if (hits.length === 1) return { artifact: row(hits[0]) };
-      return { candidates: hits.slice(0, 10).map(row) };
+      // A find never names a report artifact a private boundary set keeps out of the caller's hands: the same
+      // withholding `artifact_list`/`artifact_get` apply, for a bot exactly as for a connected session, so a
+      // find cannot name what a get would call not found. The owner's own search is untouched.
+      const shown = isOwner(actor) ? hits : await store.withholdPrivateLayerArtifacts(db, hits, store.privateLayerDestinationOf(actor));
+      if (!shown.length) throw Object.assign(new Error("no such artifact"), { code: "not_found" });
+      if (shown.length === 1) return { artifact: row(shown[0]) };
+      return { candidates: shown.slice(0, 10).map(row) };
     });
 
   return server;

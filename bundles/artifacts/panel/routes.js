@@ -118,12 +118,126 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     }
   }
   const OWNER = { kind: "session", id: null };
+  /**
+   * The reports side's own judgement of a private boundary layer (servers/gateway/reports/layer-privacy.js),
+   * loaded once. A report artifact that draws a private set never goes to a bot: the set's receipt allows it
+   * in the owner's own household reports and nowhere else.
+   */
+  let layerPrivacy = null;
+  const reportsPrivacy = async () => (layerPrivacy ??= await appImport("servers/gateway/reports/layer-privacy.js"));
+  const destinations = async () => appImport("servers/shared/private-layer-destinations.js");
+  const privateLayerCopy = async () => appImport("servers/gateway/reports/private-layer-api-copy.js");
+
+  /**
+   * Is this bot one the owner could hand ANYTHING to: a definition that verifies AND is enabled? A bot id a
+   * bot wrote (a link request row, `created_by_bot`) gets nothing from the release path unless this says yes.
+   */
+  async function enabledVerifiedBot(botId) {
+    const id = String(botId || "");
+    if (!id) return false;
+    try {
+      const { verifyBotDefSealed } = await appImport("servers/shared/bot-def-seal.js");
+      const row = (await S.db.execute({ sql: "SELECT * FROM pi_bot_defs WHERE bot_id=?", args: [id] })).rows[0];
+      if (!row) return false;
+      if (Number(row.enabled) !== 1) return false;
+      return verifyBotDefSealed(row).ok === true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * THE OWNER'S OWN ANSWER FOR ONE BOT — and NO PATH EVER WRITES ONE BY ITSELF (round 3, item 3).
+   *
+   * A report artifact whose sealed versions draw a private layer the owner has not allowed for `bot:<id>`
+   * answers 409 `private_layer_choice` carrying exactly what go-live's dialog carries (the layers from the
+   * VERIFIED seal, the destination `bot:<id>`, and a digest over that tuple) and performs NOTHING. The panel
+   * shows the approved warning and the owner's "Allow" re-posts the SAME action with
+   * `privateLayerChoice: {digest, destinations}`; that is re-derived HERE (a difference is 409
+   * `content_changed`, nothing written) and only then is the release sealed and the caller's action performed.
+   * "Not now" posts nothing at all.
+   *
+   * `botId` is the bot the OWNER named. For a round or an @mention there is no fallback to
+   * `created_by_bot` — that column is bot-writable — so an action that names no bot cannot get a release and
+   * is refused as needing one.
+   *
+   * @param {object} art the artifact row (owner already admitted on the route)
+   * @param {{botId?: string, posted?: object|null}} input
+   * @returns {Promise<void>} throws when the action may not go ahead yet
+   */
+  async function requireBotRelease(art, { botId = "", posted = null } = {}) {
+    const p = await reportsPrivacy();
+    const { botDestination, isReleaseDestination } = await destinations();
+    const destination = botDestination(String(botId || ""));
+    if (!destination) {
+      // No owner-named bot. Nothing private drawn: the caller's own checks decide, exactly as before. A
+      // private layer drawn: there is no bot to ask about, so nothing may be released and the action waits for
+      // the owner to name one.
+      const { artifactDrawsPrivateLayer } = await appImport("servers/gateway/reports/private-release.js");
+      if (!(await artifactDrawsPrivateLayer(S.db, { artifactId: art.id }))) return;
+      throw Object.assign(new Error("this artifact has no bot"), { code: "bad_request" });
+    }
+    const refused = await p.artifactPrivateLayerRefusal(S.db, art.id, { nonOwner: true, destination, quiet: true });
+    if (!refused) {
+      // The bot is already allowed this artifact (or nothing private is drawn): the gesture goes ahead.
+      if (posted != null) throw Object.assign(new Error((await privateLayerCopy()).CONTENT_CHANGED_TEXT), { code: "content_changed" });
+      return;
+    }
+    if (refused === p.PRIVATE_ONLY_PROJECT) {
+      throw Object.assign(new Error(p.PRIVATE_ONLY_PROJECT_TEXT), { code: p.PRIVATE_ONLY_PROJECT });
+    }
+    // A bot id that is unknown, disabled or unverified gets nothing recorded for it, ever.
+    if (!(await enabledVerifiedBot(botId))) {
+      throw Object.assign(new Error("that bot can't work on this artifact"), { code: "target_no_access" });
+    }
+    const { artifactReleaseChoice, writeReleaseForArtifact } = await appImport("servers/gateway/reports/private-release.js");
+    let choice = null;
+    try {
+      choice = await artifactReleaseChoice(S.db, { artifactId: art.id, destination });
+    } catch (e) {
+      if (e && e.code === p.PRIVATE_ONLY_PROJECT) throw Object.assign(new Error(p.PRIVATE_ONLY_PROJECT_TEXT), { code: p.PRIVATE_ONLY_PROJECT });
+      choice = null;
+    }
+    if (!choice || choice.unreleasable) {
+      // Nothing a verified seal names: the go-live hard refusal, and nothing written.
+      throw Object.assign(new Error("private_layer_public_link"), { code: "private_layer_public_link" });
+    }
+    if (posted == null || typeof posted !== "object" || Array.isArray(posted)) {
+      const err = Object.assign(new Error((await privateLayerCopy()).PRIVATE_LAYER_CHOICE_TEXT), { code: "private_layer_choice" });
+      err.choice = choice;
+      throw err;
+    }
+    const checked = Array.isArray(posted.destinations)
+      ? posted.destinations.map(String).filter(isReleaseDestination) : [];
+    if (String(posted.digest || "") !== choice.digest || !checked.includes(destination)) {
+      throw Object.assign(new Error((await privateLayerCopy()).CONTENT_CHANGED_TEXT), { code: "content_changed" });
+    }
+    // The release names exactly the sets THIS choice showed. The writer re-derives the choice inside the
+    // release ledger's own lock and answers `content_changed` (nothing written) when the tuple moved since —
+    // a sealed version that drew another private set meanwhile is never released unseen. The writer answers
+    // with a code; the owner reads the approved sentence for it (string 9), never the code.
+    try {
+      await writeReleaseForArtifact(S.db, {
+        artifactId: art.id, destination, actor: { kind: "owner" }, choice,
+      });
+    } catch (e) {
+      if (e && e.code === "content_changed") {
+        throw Object.assign(new Error((await privateLayerCopy()).CONTENT_CHANGED_TEXT), { code: "content_changed" });
+      }
+      throw e;
+    }
+  }
   const wrap = (fn) => async (req, res) => {
     try { await ensure(); await fn(req, res); }
     catch (e) {
       const map = { not_found: 404, forbidden: 403, round_running: 409, quota_full: 507, too_large: 413, bad_request: 400, bad_anchor: 400, too_long: 400, rate_limited: 429, too_many_threads: 429, bad_source: 400, flagged: 409, bad_origin: 403, comment_locked: 409,
+        private_layer: 409,
+        private_layer_choice: 409,
+        private_layer_public_link: 409,
+        private_only_project: 409,
+        content_changed: 409,
         target_unlinked: 400, target_other_bot: 400, target_no_access: 400, target_not_bots_chat: 400, bot_lacks_artifacts: 400, target_locked: 400, already_decided: 409, stale: 409 };
-      res.status(map[e.code] || 500).json({ error: e.code || "error", message: e.code ? e.message : "internal error", ...(e.holders ? { holders: e.holders } : {}) });
+      res.status(map[e.code] || 500).json({ error: e.code || "error", message: e.code ? e.message : "internal error", ...(e.holders ? { holders: e.holders } : {}), ...(e.choice ? { ...e.choice } : {}) });
     }
   };
   const csrfMw = async (req, res, next) => { try { await ensure(); } catch (e) { return res.status(500).json({ error: "init" }); } return S.csrf(req, res, next); };
@@ -284,6 +398,12 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     if (!r) throw Object.assign(new Error("no such request"), { code: "not_found" });
     const art = await M.store.requireAccess(S.db, OWNER, r.artifact_id);
     const accept = req.body?.accept === true;
+    // Fix round 3 / round 3 item 3: a Yes is what hands this artifact's versions to a bot's chat, so it stops
+    // here for a report artifact that draws a private boundary set. The bot id comes from the bot-written
+    // request row, so it is VERIFIED here; a private layer the owner has not allowed for THAT bot answers 409
+    // `private_layer_choice` and decides NOTHING. The owner's "Allow" re-posts with the digest, and only then
+    // is the release sealed and the request accepted.
+    if (accept) await requireBotRelease(art, { botId: String(r.bot_id || ""), posted: req.body?.privateLayerChoice ?? null });
     const claim = (status) => S.db.execute({ sql: "UPDATE artifact_link_requests SET status=?, decided_at=datetime('now') WHERE id=? AND status='pending'", args: [status, rid] });
     // A Yes for a bot that can no longer reach the artifact links nothing.
     if (accept && !(await M.store.canAccess(S.db, { kind: "bot", id: r.bot_id }, art))) {
@@ -418,6 +538,9 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     const botId = String(req.body?.botId || "");
     if (!botId || botId === art.created_by_bot) throw Object.assign(new Error("pick another bot"), { code: "bad_request" });
     if (!(await artifactBots()).some((b) => b.id === botId)) throw Object.assign(new Error("that bot has no Artifacts tools"), { code: "bad_request" });
+    // A report artifact that draws a private boundary set asks the OWNER first (round 3, item 3): the grant
+    // itself writes nothing until they allow it for THIS bot, with the digest of what they were shown.
+    await requireBotRelease(art, { botId, posted: req.body?.privateLayerChoice ?? null });
     await S.db.execute({ sql: "INSERT OR IGNORE INTO artifact_bot_access (artifact_id, bot_id) VALUES (?,?)", args: [art.id, botId] });
     await M.store.audit(S.db, { artifactId: art.id, actor: OWNER, action: "access-granted", target: botId });
     res.json({ granted: botId });
@@ -664,7 +787,22 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
    * untrusted round still gets its locked session: deliverRound decides).
    * Returns { round, delivery }.
    */
-  async function startOwnerRound(art, { include, choice, thread, kind, datasetsApproved, botId = null, source = null }) {
+  async function startOwnerRound(art, {
+    include, choice, thread, kind, datasetsApproved, botId = null, source = null, privateLayerChoice = null,
+  }) {
+    // The bot this action hands the artifact to, AS THE OWNER NAMED IT: the mention's bot, or the bot of the
+    // chat they picked. NEVER `created_by_bot` — that column is bot-writable (round 3, item 3).
+    let releaseBot = botId;
+    if (!releaseBot && thread != null && typeof thread === "string") {
+      try {
+        const link = await M.links.activeLink(S.db, art.id, thread);
+        if (link && link.botId) releaseBot = link.botId;
+      } catch { /* no link: nothing was named */ }
+    }
+    // A feedback round (or a Send) hands the artifact's text to a bot, so a report artifact that draws a
+    // private boundary set asks the OWNER first (409 `private_layer_choice`) and goes ahead only when they
+    // allow it for that bot, with the digest of what they were shown.
+    await requireBotRelease(art, { botId: releaseBot, posted: privateLayerChoice });
     if (!botId && !art.created_by_bot) throw Object.assign(new Error("this artifact has no bot"), { code: "bad_request" });
     choice = choiceOf(choice);
     let target = null;
@@ -677,7 +815,8 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     return { round: await M.rounds.getRound(S.db, round.id), delivery: out };
   }
 
-  const MENTION_ERRORS = new Set(["round_running", "not_found", "forbidden"]);
+  const MENTION_ERRORS = new Set(["round_running", "not_found", "forbidden", "private_layer",
+    "private_layer_choice", "content_changed", "private_layer_public_link", "private_only_project", "bad_request"]);
   /**
    * P6 (spec §10): the OWNER's `@bot` in a comment hands that ONE thread to
    * that bot as a mention round, reopening it if it was closed. Runs after
@@ -695,9 +834,11 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     const name = m.token;
     if (!m.bot) return { botId: null, name, error: "not_found" };
     const botId = m.bot.botId, botName = m.bot.displayName;
-    const refused = (error) => ({ botId, botName, name, error });
+    const refused = (error, choice = null) => ({ botId, botName, name, error, ...(choice ? { choice } : {}) });
     try {
-      if (!(await M.store.canAccess(S.db, { kind: "bot", id: botId }, art))) return refused("forbidden");
+      // The bot must be able to reach the document at all before the thread is touched; the PRIVATE LAYER is
+      // the next question, and `startOwnerRound` asks it (`requireBotRelease`) rather than refusing here.
+      if (!(await M.store.canAccessIgnoringPrivateLayer(S.db, { kind: "bot", id: botId }, art))) return refused("forbidden");
       // Any active round on the document refuses the mention BEFORE the thread
       // is touched, so a refused mention never leaves a thread reopened.
       if (await M.rounds.hasActiveRound(S.db, art.id)) return refused("round_running");
@@ -708,11 +849,35 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
       const reason = delivery && typeof delivery.error === "string" ? delivery.error : null;
       return { botId, botName, name, roundId: round.id, status: round.status, ...(reason ? { reason } : {}) };
     } catch (e) {
-      if (MENTION_ERRORS.has(e && e.code)) return refused(e.code);
+      if (MENTION_ERRORS.has(e && e.code)) return refused(e.code, e && e.choice ? { ...e.choice } : null);
       console.warn(`[artifacts] a mention round could not start (${(e && e.code) || "error"})`);
       return refused("failed");
     }
   }
+
+  /**
+   * The owner's @mention round, re-driven after they allowed the private layer. The comment is already saved
+   * (a mention is a side effect of posting it), so this asks for the ROUND only — and re-derives the release
+   * question from the digest it was shown (`requireBotRelease` inside `startOwnerRound`). Owner-only, like
+   * every other offer here; the bot comes from the request because it is the one the OWNER named.
+   */
+  router.post("/api/artifacts/:id/threads/:tid/mention", wrap(async (req, res) => {
+    const art = await M.store.requireAccess(S.db, OWNER, req.params.id);
+    const tid = Number(req.params.tid);
+    if (!Number.isInteger(tid) || tid < 1) throw Object.assign(new Error("bad_request"), { code: "bad_request" });
+    const t = (await S.db.execute({ sql: "SELECT artifact_id FROM artifact_threads WHERE id=?", args: [tid] })).rows[0];
+    if (!t || t.artifact_id !== art.id) throw Object.assign(new Error("no such thread"), { code: "not_found" });
+    const botId = String(req.body?.botId || "");
+    if (!botId) throw Object.assign(new Error("this artifact has no bot"), { code: "bad_request" });
+    if (!(await M.store.canAccessIgnoringPrivateLayer(S.db, { kind: "bot", id: botId }, art))) throw Object.assign(new Error("that bot can't work on this artifact"), { code: "forbidden" });
+    if (await M.rounds.hasActiveRound(S.db, art.id)) throw Object.assign(new Error("round_running"), { code: "round_running" });
+    const { round, delivery } = await startOwnerRound(art, {
+      include: [tid], choice: "chat", kind: "round", botId, source: "mention",
+      privateLayerChoice: req.body?.privateLayerChoice ?? null,
+    });
+    const reason = delivery && typeof delivery.error === "string" ? delivery.error : null;
+    res.status(201).json({ botId, roundId: round.id, status: round.status, ...(reason ? { reason } : {}) });
+  }));
 
   /** Send feedback (owner gesture). body: { include: [threadIds], choice: chat|new-session|board-card, thread?, datasetsApproved }
    *  "chat" (the default) goes ONLY to a verified chat: the viewer's thread=,
@@ -721,7 +886,14 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
    *  owner's choice (the send sheet). Never "any live chat" (round-2 B7). */
   router.post("/api/artifacts/:id/rounds", wrap(async (req, res) => {
     const art = await M.store.requireAccess(S.db, OWNER, req.params.id);
-    res.status(201).json(await startOwnerRound(art, { include: req.body?.include, choice: req.body?.choice, thread: req.body?.thread, kind: req.body?.kind === "ask" ? "ask" : "round", datasetsApproved: !!req.body?.datasetsApproved }));
+    res.status(201).json(await startOwnerRound(art, {
+      include: req.body?.include, choice: req.body?.choice, thread: req.body?.thread,
+      kind: req.body?.kind === "ask" ? "ask" : "round", datasetsApproved: !!req.body?.datasetsApproved,
+      // The bot the OWNER named for this round (the send sheet's "New chat with <bot>"), never one read from a
+      // bot-writable column: a private layer is released for a bot the owner's own request names.
+      botId: typeof req.body?.botId === "string" && req.body.botId ? req.body.botId : null,
+      privateLayerChoice: req.body?.privateLayerChoice ?? null,
+    }));
   }));
 
   /** The send sheet's second step: deliver a round still waiting for the

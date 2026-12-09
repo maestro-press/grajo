@@ -131,6 +131,14 @@ export const SEAL_INCONSISTENT_BODY =
   "This run's sealed copy names no project, but the report belongs to one, so no email was sent for it. Run the report again to send it.";
 
 /**
+ * The title of the ONE owner notice for a run whose private map layers are not allowed where its mail would
+ * take them (the approved warning title, which reads as a notice title too). The SENTENCE is the approved
+ * owner notice (string 5), rendered by `reports/private-layer-notices.js` with the destination names of plan
+ * list A; no part of it is written here.
+ */
+export const PRIVATE_LAYERS_NOTICE_TITLE = "This report shows private map layers";
+
+/**
  * The footer line a tier `c` recipient's mail carries in place of a dashboard link when this instance has
  * no dashboard address set (no `CROW_DASHBOARD_URL`, no `reports-dashboard-base.json` owner file). Fixed
  * words and no URL: report mail never guesses at an address (links.js `reportsDashboardBase`).

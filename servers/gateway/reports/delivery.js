@@ -61,6 +61,13 @@
  *      essential notice about it too: nothing was written anywhere else that says the mail did not go.
  *      That count is kept apart from the other skips: a recipient this run is already spoken for is not
  *      a miss and rings nothing.
+ *  10. A recipient whose mail would take a PRIVATE MAP LAYER outside Crow, for a destination the owner has
+ *      not released (`reports/private-release.js`; `email_full` when the mail carries the report body,
+ *      `share_link` when the tier mints a public `/r/<token>`), is refused before the probe and owns no send
+ *      row. The owner gets ONE notice: the approved sentence with the layer titles and those destinations,
+ *      carrying the report id and nothing else, so it opens the report page and can never allow anything by
+ *      itself. The judgement is made once per pass (`allowedDestinationsOf`) and only when the run's own
+ *      answer says it drew a map at all.
  *
  * THE LINK'S OWN ORDER, and why: a link is first PROBED (`sendId: null`, which mints nothing), then the
  * send row is CLAIMED, and only then is the token MINTED for that row id. A public token is minted per
@@ -136,10 +143,17 @@ import { emailImagesOf, mapImageEntries } from "./email/map-image.js";
 import {
   PRIVATE_FULL_EMAIL, PRIVATE_LIST_UNUSABLE, PRIVATE_PUBLIC_TIER, privateCodeFor, privateListFault, privateViolation, reportIsPrivate,
 } from "./private-only.js";
+import { PRIVATE_LAYER } from "./private-layers.js";
 import {
-  DASHBOARD_BASE_UNSET_TITLE, dashboardBaseUnsetBody, EMAILS_SKIPPED_BODY, RESEND_UNVERIFIED_BODY,
-  SEAL_FAILED_BODY, SEAL_FAILED_TITLE, SEAL_INCONSISTENT_BODY, emailsNotSentNotice, emailsSkippedNotice, runEmptyNotice, runFailedNotice,
-  runReadyNotice,
+  DEST_EMAIL_FULL, DEST_SHARE_LINK, privateLayerGap, runRecipeRevision, runReleaseRefusal,
+} from "./private-release.js";
+import {
+  noticeBudget, privateLayersNoticeText, recordPrivateLayerAsk,
+} from "./private-layer-notices.js";
+import {
+  DASHBOARD_BASE_UNSET_TITLE, dashboardBaseUnsetBody, EMAILS_SKIPPED_BODY, PRIVATE_LAYERS_NOTICE_TITLE,
+  RESEND_UNVERIFIED_BODY, SEAL_FAILED_BODY, SEAL_FAILED_TITLE, SEAL_INCONSISTENT_BODY, emailsNotSentNotice,
+  emailsSkippedNotice, runEmptyNotice, runFailedNotice, runReadyNotice,
 } from "./email/copy.js";
 import {
   DASHBOARD_TIER, commentTierOf, isAbsoluteHttpUrl, linkFor, reportPagePath, revokeLinkTokens,
@@ -417,6 +431,95 @@ const PRIVATE_REFUSAL_BODY = Object.freeze({
   private_project_public_tier: "This project allows private reports only, and a recipient is set to open the report outside Crow. Nothing was sent. Set every recipient to open it inside Crow.",
 });
 
+/**
+ * The destinations ONE recipient's mail reaches: the report body when the mail carries it (`email_full`,
+ * `both`), and the public page when the recipient's tier mints a `/r/<token>` link (`a` or `b`). A tier `c`
+ * recipient's link opens this instance's own dashboard, which mints nothing outside Crow.
+ *
+ * @param {object} report the report row the delivery judged (its mode is the verified live set's)
+ * @param {object} recipient one recipient row
+ * @returns {string[]}
+ */
+function privateDestinationsOf(report, recipient) {
+  const mode = text(report == null ? "" : report.delivery_mode).trim();
+  const reached = [];
+  // `crow_only` and `dashboard` mail nobody (`delivery-mode.js`), so nothing they carry leaves Crow.
+  if (mode !== "email_full" && mode !== "both" && mode !== "email_link") return reached;
+  if (mode === "email_full" || mode === "both") reached.push(DEST_EMAIL_FULL);
+  if (commentTierOf(report, recipient) !== DASHBOARD_TIER) reached.push(DEST_SHARE_LINK);
+  return reached;
+}
+
+/**
+ * The destinations one run may reach as it stands: `email_full` and/or `share_link`, each one INCLUDED only
+ * when `runReleaseRefusal` does not refuse it (the run drew no private layer, or the owner released exactly
+ * what it drew for that destination at its recipe revision). Asked once per delivery pass, so a run of two
+ * hundred recipients costs two judgements rather than four hundred.
+ *
+ * @param {object} db
+ * @param {{reportId: string, runId: string}} input
+ * @returns {Promise<Set<string>>}
+ */
+async function allowedDestinationsOf(db, { reportId, runId }) {
+  const allowed = new Set();
+  for (const destination of [DEST_EMAIL_FULL, DEST_SHARE_LINK]) {
+    const refused = await runReleaseRefusal(db, { reportId, runId, destination });
+    if (!refused) allowed.add(destination);
+  }
+  return allowed;
+}
+
+/**
+ * The owner's ONE notice for a run whose private map layers are not allowed where its mail would take them:
+ * the report id and nothing else, so it opens the report page (where the owner chooses) and never carries a
+ * button that would allow anything by itself. The body is the approved sentence (EN on the wire, translated
+ * by the page for its own language), with the layer titles the receipts give.
+ *
+ * @param {object} db
+ * @param {object} d the resolved deps
+ * @param {object} report
+ * @param {object} run
+ * @param {string} actionUrl the report's own page
+ * @param {string} title the report's title, as a notice may carry it
+ * @param {string[]} destinations the destinations that are not allowed
+ */
+async function ringPrivateLayersNotice(db, d, report, run, actionUrl, title, destinations) {
+  if (!Array.isArray(destinations) || !destinations.length) return;
+  let layers = [];
+  try {
+    const gap = await privateLayerGap(db, {
+      report, runId: text(run == null ? "" : run.id), destinations,
+    });
+    layers = gap.layers.map((layer) => ({ id: layer.id, title: oneLine(layer.title) || oneLine(layer.id) }))
+      .filter((layer) => layer.id);
+  } catch {
+    layers = [];
+  }
+  const runId = text(run == null ? "" : run.id) || null;
+  const recipeRev = await runRecipeRevision(db, { reportId: report.id, runId });
+  // ONE notice per destination, capped by the host ledger (at most once per (report, destination, recipe
+  // revision) per 24 h, never crow.db): a retried delivery cannot ring the bell in a loop. The ask itself is
+  // recorded either way, so the owner's page still offers the yes.
+  for (const destination of destinations) {
+    await recordPrivateLayerAsk({
+      reportId: text(report.id), destination, runId, recipeRev,
+      layerIds: layers.map((layer) => layer.id),
+    });
+    if (!(await noticeBudget({ reportId: text(report.id), destination, recipeRev }))) continue;
+    await ring(db, d, {
+      title: PRIVATE_LAYERS_NOTICE_TITLE,
+      body: privateLayersNoticeText({
+        title, layers: layers.map((layer) => layer.title), destinations: [destination], lang: "en",
+      }),
+      priority: "high",
+      essential: true,
+      action_url: actionUrl,
+      // ONLY the report: this notice may open the report, never allow anything by itself.
+      metadata: { reportId: text(report.id), reason: PRIVATE_LAYER },
+    });
+  }
+}
+
 /** The owner's failed-run notice for a refused private send. */
 async function ringPrivateRefusal(db, d, report, run, title, actionUrl, code) {
   await ring(db, d, {
@@ -634,14 +737,18 @@ async function sendOne(db, deps, {
  * recipient's mail is then built with no link and no token (see the module comment), so the row goes out
  * like any other.
  *
- * @returns {Promise<"sent"|"refused"|"failed"|"unknown"|"nolink"|"skipped">} the door's own outcome,
+ * @returns {Promise<"sent"|"refused"|"failed"|"unknown"|"nolink"|"skipped"|"private_refused"
+ *   |"private_layer_refused">} the door's own outcome,
  *   `failed` for a mail this module could not build, a door that threw, or a token that could not be
  *   minted for a claimed row, `nolink` for a recipient this instance cannot make an absolute link for
- *   (nothing was claimed), and `skipped` for a recipient the run is already spoken for
+ *   (nothing was claimed), `private_refused` for a recipient the private-reports-only rule refuses,
+ *   `private_layer_refused` for a destination a drawn private map layer is not released for (nothing was
+ *   claimed either), and `skipped` for a recipient the run is already spoken for
  */
 async function deliverToRecipient(db, d, {
   report, run, status, recipient, document, allowedLinks, override, artifactId, pinned, now, linkDays,
   sendId = null, privateMail: gatePrivateMail = null, wroteVersion = false, images = [],
+  privateDestinations = null,
 }) {
   // The private rule is judged again for THIS recipient, right before its mail: the project may have
   // become private since the gate ran, and one recipient's tier is its own.
@@ -652,6 +759,14 @@ async function deliverToRecipient(db, d, {
   }
   const tier = commentTierOf(report, recipient);
   const reportId = text(report == null ? "" : report.id);
+  // THE PRIVATE MAP LAYER: a run that draws one reaches a recipient only where the OWNER released that
+  // destination (`reports/private-release.js`): the report body when the mail carries it (`email_full`), and
+  // the public `/r/<token>` page when the tier mints one (`share_link`, anything but tier `c`). The answer is
+  // this delivery pass's (`privateDestinations`, asked once per run), and the check happens before the probe
+  // and before any row is claimed. The mint refuses an unreleased token too; this is the send's own check.
+  const blocked = privateDestinationsOf(report, recipient)
+    .filter((destination) => privateDestinations != null && !privateDestinations.has(destination));
+  if (blocked.length) return "private_layer_refused";
 
   // The probe: `sendId: null` asks only whether a link of this recipient's kind can be made, and writes
   // nothing. A tier `a` or `b` recipient has no link until this instance has a public origin configured
@@ -874,13 +989,23 @@ export async function deliver(db, deps, payload = {}) {
   // Skips kept apart: only a missing link is something the owner has to hear about.
   let linkSkips = 0;
   let privateSkips = 0;
+  let privateLayerSkips = 0;
+  const privateLayerDestinations = new Set();
+  // WHICH DESTINATIONS THIS RUN MAY REACH, asked once for the whole pass — and only when this run's own
+  // answer says it drew a map at all: a run that drew none reaches both (the judgement answers null for
+  // each), so asking would cost a database read for every ordinary report mail in the product.
+  const drewSomething = result != null && (result.privateLayers === true
+    || (Array.isArray(result.boundarySets) && result.boundarySets.length > 0));
+  const allowedDestinations = drewSomething
+    ? await allowedDestinationsOf(db, { reportId: text(report.id), runId: text(run == null ? "" : run.id) })
+    : null;
 
   for (const recipient of recipients) {
     if (recipient == null || recipient.state !== "approved" || recipient.verified !== true) continue;
 
     const outcome = await deliverToRecipient(db, d, {
       report, run, status, recipient, document, allowedLinks, override, artifactId, pinned,
-      now, linkDays, privateMail, images,
+      now, linkDays, privateMail, images, privateDestinations: allowedDestinations,
       wroteVersion: Number.isInteger(Number(given.artifactVersion)) && Number(given.artifactVersion) > 0,
     });
     // A recipient with no absolute link owns no row: the owner hears about it in its own notice below.
@@ -889,7 +1014,14 @@ export async function deliver(db, deps, payload = {}) {
       linkSkips += 1;
       continue;
     }
-    if (outcome === "skipped" || outcome === "private_refused") {
+    if (outcome === "private_layer_refused") {
+      counts.skipped += 1;
+      privateLayerSkips += 1;
+      for (const destination of privateDestinationsOf(report, recipient)) {
+        if (!allowedDestinations.has(destination)) privateLayerDestinations.add(destination);
+      }
+      continue;
+    }    if (outcome === "skipped" || outcome === "private_refused") {
       counts.skipped += 1;
       if (outcome === "private_refused") privateSkips += 1;
       continue;
@@ -899,6 +1031,12 @@ export async function deliver(db, deps, payload = {}) {
 
   if (privateSkips > 0) {
     await ringPrivateRefusal(db, d, report, run, title, actionUrl, privateCodeFor(PRIVATE_PUBLIC_TIER));
+  }
+
+  // A private map layer goes only where the owner released it: the owner hears it once, with the layers and
+  // the destinations that are not allowed, and the notice carries the report id alone.
+  if (privateLayerSkips > 0) {
+    await ringPrivateLayersNotice(db, d, report, run, actionUrl, title, [...privateLayerDestinations]);
   }
 
   if (counts.failed + counts.unknown + counts.refused > 0) {
@@ -1175,6 +1313,12 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
   // not something the owner has to act on).
   const tapped = await tappedRowIds(db, { reportId, runId });
   let linkSkips = 0;
+  let privateLayerSkips = 0;
+  const privateLayerDestinations = new Set();
+  // A resend goes only where the owner released the private map layers this run drew, judged NOW: a set that
+  // turned private after the run, a receipt replaced under it, or a release the owner withdrew since all
+  // close the destination here as well as at the mint (`reports/private-release.js`).
+  const allowedDestinations = await allowedDestinationsOf(db, { reportId, runId });
   for (const row of await pendingSendRows(db, reportId, runId)) {
     const rowId = text(row.id);
     // The row must be EXACTLY the one a tap entry names (its recipient and attempt) and the entry not yet
@@ -1227,6 +1371,8 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     const outcome = await deliverToRecipient(db, d, {
       report: mailReport, run: mailRun, status, recipient, document, allowedLinks, override: null,
       artifactId, pinned, now, linkDays, sendId: rowId, privateMail, images, wroteVersion: pinned != null,
+      // The destinations this run may reach, judged from the VERIFIED record and the owner's releases.
+      privateDestinations: allowedDestinations,
     });
     if (outcome === "nolink") {
       // Nothing was claimed and nothing was mailed: the row settles `failed` / `no_link`, so it stops
@@ -1239,6 +1385,17 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
     if (outcome === "private_refused") {
       await settlePendingRow(db, rowId, "refused", "private_project", now);
       counts.skipped += 1;
+      continue;
+    }
+    // A run that drew a private boundary layer refuses a destination the owner has not released, before
+    // anything was claimed: the row settles here, exactly the way the private-project refusal above does.
+    if (outcome === "private_layer_refused") {
+      await settlePendingRow(db, rowId, "refused", PRIVATE_LAYER, now);
+      counts.skipped += 1;
+      privateLayerSkips += 1;
+      for (const destination of privateDestinationsOf(mailReport, recipient)) {
+        if (!allowedDestinations.has(destination)) privateLayerDestinations.add(destination);
+      }
       continue;
     }
     if (outcome === "skipped") {
@@ -1261,6 +1418,12 @@ export async function deliverPending(db, deps, { reportId, runId } = {}) {
       action_url: actionUrl,
       metadata: { reportId: text(report.id), runId },
     });
+  }
+
+  // A private map layer a `pending` row would take out of Crow without a release: one notice, the report id
+  // only, so it opens the report page where the owner chooses.
+  if (privateLayerSkips > 0) {
+    await ringPrivateLayersNotice(db, d, mailReport, mailRun, actionUrl, mailTitle, [...privateLayerDestinations]);
   }
 
   // The same rule as `deliver`: a recipient this instance has no link for is a mail that did not go.

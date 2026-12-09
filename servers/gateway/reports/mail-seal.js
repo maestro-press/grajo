@@ -15,7 +15,8 @@
  * (`servers/shared/token-mac.js` `macToken`): an `h1.` value over the canonical JSON of the report id,
  * the run id, the run's trigger and requester, the title the run started with, the delivery mode and
  * default comment tier of the VERIFIED live set it ran under, its final status, error text and late
- * flag, the artifact version it wrote (`artifactId`, `n`), and the sha256 of that version's markdown, of
+ * flag, the boundary sets it DREW (`boundarySets`, below), the artifact version it wrote (`artifactId`, `n`),
+ * and the sha256 of that version's markdown, of
  * its exact `files_json` manifest text as the store INSERTED it (handed back by the write itself, never
  * read back from the row; the blob keys are content hashes, so the manifest pins the bytes the public
  * page serves), of its exact `allowed_links_json` text, and (when the run recorded any) of the canonical
@@ -27,7 +28,9 @@
  * are inside the MAC, so a record copied to another run or report never verifies.
  *
  * WHAT A READER USES. `verifyRunMail` answers the SEALED title, mode, tier, status, error text and late
- * flag, and the document, links and per-item anchors read from the sealed version only after every
+ * flag, whether the run drew a private boundary layer (`privateLayers`), which boundary sets it drew
+ * (`boundarySets`), and the document, links and
+ * per-item anchors read from the sealed version only after every
  * digest matches. A
  * version row a bot added for the run is never read: the sealed `(artifactId, n)` is. `readSealedRun`
  * is the MAC-only read the send door takes the requester from. Any mismatch, a missing record (a run from
@@ -40,7 +43,9 @@
  * re-inserted under a tapped id is never sent.
  *
  * HOST-ONLY. This module holds the MAC key through token-mac; no bot-reachable file may import it
- * (`tests/bot-seed-import-guard.test.js`).
+ * (`tests/bot-seed-import-guard.test.js`). A bot-reachable reader that must verify a seal anyway
+ * (`reports/layer-privacy.js`) reaches `readSealedRun` through the import-free seam
+ * `servers/shared/reports-seal-seam.js`, which this module installs when it is imported.
  */
 import { createHash } from "node:crypto";
 import { macToken, verifyMacValue } from "../../shared/token-mac.js";
@@ -48,6 +53,7 @@ import { ensureReportLinkKey } from "./link-token.js";
 import { readItemAnchors } from "./item-anchors.js";
 import { canonicalJson } from "./recipe-hash.js";
 import { generationAccepted, planGeneration, settleGeneration } from "../../shared/report-tap-generations.js";
+import { installReportsSealImpl } from "../../shared/reports-seal-seam.js";
 
 /** The token-mac family (MAC domain) of a run's mail seal. */
 export const REPORT_MAIL_FAMILY = "report:mail";
@@ -97,12 +103,38 @@ function sha256Hex(value) {
 
 const digestOrNull = (value) => (typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null);
 
+/**
+ * The boundary sets a run drew, canonicalised: unique, sorted, non-empty strings. Sorting and deduplicating
+ * HERE (never at the caller) is what makes the sealed list a stable fact: two runs that drew the same sets
+ * in another order seal the same text.
+ */
+function boundarySetsOf(value) {
+  const ids = new Set();
+  for (const entry of Array.isArray(value) ? value : []) {
+    if (typeof entry === "string" && entry) ids.add(entry);
+  }
+  return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * The version ONE record names. A caller sealing a NEW record names none, and the current version is used. A
+ * STORED record's own `v` is carried through into the signed text, so a rewritten version can never verify:
+ * the MAC was computed over the version this module wrote, and `v` is part of the canonical JSON it covers.
+ * It is carried through VERBATIM, so a re-typed value (the string "2") is a different record too.
+ */
+function sealVersionOf(input) {
+  if (input == null || input.v === undefined) return MAIL_SEAL_VERSION;
+  // The stored value VERBATIM (never re-typed): a record whose `v` is the string "2" is not the record this
+  // module wrote, and it must not canonicalise into the same signed text.
+  return input.v;
+}
+
 /** The sealed fields, in one shape, from whatever the caller handed in. */
-function fieldsOf(input) {
+function fieldsOf(input, { stored = false } = {}) {
   const n = Number(input.n);
   const hasVersion = Number.isInteger(n) && n > 0 && text(input.artifactId) !== "";
   const fields = {
-    v: MAIL_SEAL_VERSION,
+    v: stored ? sealVersionOf(input) : MAIL_SEAL_VERSION,
     reportId: text(input.reportId),
     runId: text(input.runId),
     trigger: text(input.trigger),
@@ -125,6 +157,20 @@ function fieldsOf(input) {
   // as `null`, which would change the canonical text every earlier record's MAC was computed over).
   const anchors = digestOrNull(input.anchorsSha256);
   if (anchors != null) fields.anchorsSha256 = anchors;
+  // `privateLayers` is OPTIONAL in the same way, and for the same reason: a run that drew a PRIVATE boundary
+  // layer (`blocks/present/layered-map.js`, `reports/private-layers.js`) says so, and no public `/r/<token>`
+  // is ever minted for it (`links.js`). The key is written ONLY when true, so every record sealed before it
+  // existed — and every ordinary run since — canonicalises byte for byte as it always did and its MAC still
+  // verifies. A stored `false` is dropped here, so a record that carries one does not verify at all.
+  if (input.privateLayers === true || Number(input.privateLayers) === 1) fields.privateLayers = true;
+  // `boundarySets` is OPTIONAL in exactly the same way, and for the same reason: a run that drew ANY
+  // boundary set (`blocks/present/layered-map.js`, `blocks/present/choropleth.js`) seals the ids it drew, so
+  // a surface that reads its artifact long after the run re-judges THOSE sets instead of trusting the
+  // bot-writable recipe rows. Written ONLY when the list is not empty, so every record sealed before the key
+  // existed — and every run that draws no map at all — canonicalises byte for byte as it always did and its
+  // MAC still verifies. A stored empty list is dropped here, so a record carrying one does not verify.
+  const boundarySets = boundarySetsOf(input.boundarySets);
+  if (boundarySets.length) fields.boundarySets = boundarySets;
   return fields;
 }
 
@@ -166,14 +212,17 @@ const clockOf = (now) => (Number.isFinite(Number(now)) ? Number(now) : Date.now(
  * this run's version. A version given without them is sealed with null digests, which every reader
  * refuses. `itemAnchors` is the run's own list, re-checked here the way the reader will re-check it; given
  * no list at all (a caller from before anchors were sealed), the record carries no anchors digest and a
- * resend lists no items.
+ * resend lists no items. `privateLayers` is the run's own answer that it drew a private boundary layer: the
+ * key is stored only when it is true, so every earlier record verifies exactly as it did. `boundarySets` is
+ * the same kind of key: the sorted, unique ids of every boundary set the run drew, stored only when the list
+ * is not empty.
  *
  * @param {object} db
  * @param {{reportId: string, runId: string, trigger: string, requestedBy: string, title: string,
  *   deliveryMode?: string, commentTierDefault?: string, status: string, errorText?: string|null,
  *   late?: number|boolean, artifactId?: string|null, n?: number|null, markdown?: string|null,
  *   filesJson?: string|null, allowedLinksJson?: string|null, itemAnchors?: object[]|null,
- *   now?: number}} input
+ *   privateLayers?: boolean, boundarySets?: string[]|null, now?: number}} input
  * @returns {Promise<boolean>} whether a seal was stored
  */
 export async function sealRunMail(db, input = {}) {
@@ -205,13 +254,21 @@ export async function readSealedRun(db, { reportId, runId } = {}) {
   const refuse = (reason) => ({ ok: false, reason });
   try {
     const record = await readState(db, reportId, mailSealKey(runId));
+    // A record that is NOT THERE is `unsealed` (a preview was never sealed, and a run from before the
+    // seal existed has nothing to say). A record that IS there in ANY OTHER SHAPE is tampering, never
+    // "no seal": `fieldsOf` keeps `v`, so a rewritten version changes the signed text and the MAC check
+    // below refuses it exactly as an edited title would. Nothing here trusts the stored `v` before that.
     if (!record) return refuse("unsealed");
-    if (record.v !== MAIL_SEAL_VERSION) return refuse("unsealed");
-    const fields = fieldsOf(record);
+    const fields = fieldsOf(record, { stored: true });
     // The ids the caller asked about are what is checked, never the ones the record names.
     if (fields.reportId !== text(reportId) || fields.runId !== text(runId)) return refuse("seal_mismatch");
     const verdict = verifyMacValue(REPORT_MAIL_FAMILY, canonicalJson(fields), record.mac);
     if (!verdict.ok) return refuse("seal_mismatch");
+    // The record's own VERSION, after the MAC (round 3, item 5): `fieldsOf` carries a stored `v` through
+    // verbatim, so a record an older (or a future) writer signed under ANOTHER version still verifies its own
+    // MAC. Only THIS version's shape is read, so a version bump fails closed on every old record instead of
+    // being taken at its word.
+    if (fields.v !== MAIL_SEAL_VERSION) return refuse("seal_mismatch");
     // A version and its digests come together or not at all.
     const digests = [fields.docSha256, fields.filesSha256, fields.linksSha256];
     if (fields.n == null && digests.some((d) => d != null)) return refuse("seal_mismatch");
@@ -308,11 +365,44 @@ export async function verifyRunMail(db, { reportId, runId, run, matchRun = true 
       itemAnchors,
       // The exact manifest text whose digest matched: a reader renders from THIS, never a re-read.
       filesJson: verifiedFiles,
+      // Did this run draw a private boundary layer? A record sealed before the field existed carries none
+      // and verifies exactly as it always did, which is `false`: an ENTRY that says yes always says so under
+      // the MAC, so a bot cannot add or clear it.
+      privateLayers: fields.privateLayers === true,
+      // WHICH boundary sets this run drew, under the same MAC (`[]` for a record sealed before the key
+      // existed and for a run that drew no map at all; those are re-judged from their recipe rows).
+      boundarySets: boundarySetsOf(fields.boundarySets),
     };
   } catch {
     return refuse("unreadable");
   }
 }
+
+/**
+ * Does this run's seal say it drew a private boundary layer? The public door's own check (`public-door.js`),
+ * so the door holds even if a caller's resolver is not this module's. Never throws: a seal that is missing,
+ * does not verify or cannot be read answers `false`, and every reader that acts on a link refuses such a run
+ * already.
+ *
+ * @param {object} db
+ * @param {{reportId: string, runId: string}} input
+ * @returns {Promise<boolean>}
+ */
+export async function runHasPrivateLayers(db, { reportId, runId } = {}) {
+  try {
+    const sealed = await readSealedRun(db, { reportId, runId });
+    return sealed.ok === true && sealed.fields.privateLayers === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The mail-seal verifier, installed for every other module that has to verify a seal but may not load this
+ * one (`servers/shared/reports-seal-seam.js`): `reports/layer-privacy.js` sits on the artifacts bundle's load
+ * path, so it asks through the seam rather than importing the MAC key.
+ */
+installReportsSealImpl({ readSealedRun });
 
 /* ------------------------------------------------------------------ the owner's tap */
 

@@ -64,6 +64,10 @@ import { validateRecipe } from "../reports/blocks/index.js";
 import { buildReportCardView, computeReportChanges } from "../reports/card-view.js";
 import { deleteReport } from "../reports/delete.js";
 import { revokeLinkTokens } from "../reports/links.js";
+import {
+  CONTENT_CHANGED_TEXT, PRIVATE_LAYER_CHOICE_TEXT, RELEASE_LEDGER_FULL_TEXT, RELEASE_LEDGER_UNUSABLE_TEXT,
+} from "../reports/private-layer-api-copy.js";
+import { PRIVATE_ONLY_PROJECT_TEXT } from "../reports/layer-privacy.js";
 import { clearReportSchedule } from "../reports/schedule-clear.js";
 import { setReportSchedule } from "../reports/schedule-set.js";
 import { listRuns } from "../reports/run.js";
@@ -119,8 +123,13 @@ const BLOCK_ID_PATH_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 const BODY_LIMIT_BYTES = 256 * 1024;
 const JSON_LIMIT = "256kb";
 
-/** The fixed sentence per code. Plain words, no dash. */
-const FIXED_TEXT = Object.freeze({
+/**
+ * The fixed sentence per code. Plain words, no dash. The report page words these in the owner's own
+ * language (`projectReports.error.*` in `dashboard/shared/i18n.js`), so a string here and the dashboard's EN
+ * column for the same code are the SAME sentence: `private_layer_public_link` is
+ * `projectReports.error.privateLayerPublicLink`, character for character.
+ */
+export const FIXED_TEXT = Object.freeze({
   owner_only: "Only the owner can see this.",
   not_found: "Not found.",
   bad_input: "That request is not valid.",
@@ -146,6 +155,14 @@ const FIXED_TEXT = Object.freeze({
   private_project_full_email: "This project allows private reports only, so a report email may carry a link but not the report.",
   private_project_public_tier: "This project allows private reports only, so nobody can open a report outside Crow.",
   private_list_unusable: "The private-reports list is unusable, so every project is treated as private. Fix it with the owner command, then try again.",
+  private_layer_public_link: "Nothing was allowed: a private layer this report draws has no readable record, so there is nothing to pin.",
+  // A private map layer the owner has not allowed for the destination this delivery reaches: the page shows
+  // the warning and one checkbox per destination (`projectReports.privateLayers.*`), and answers this again.
+  private_layer_choice: PRIVATE_LAYER_CHOICE_TEXT,
+  content_changed: CONTENT_CHANGED_TEXT,
+  release_ledger_unusable: RELEASE_LEDGER_UNUSABLE_TEXT,
+  release_ledger_full: RELEASE_LEDGER_FULL_TEXT,
+  private_only_project: PRIVATE_ONLY_PROJECT_TEXT,
   dashboard_no_schedule: "A dashboard can't have a schedule. Open it and refresh it when you need it.",
   dashboard_no_recipients: "A dashboard can't have recipients. Share it from Crow instead.",
   dashboard_has_schedule: "Remove this report's schedule first: a dashboard is never run on a schedule.",
@@ -184,6 +201,12 @@ const STATUS_BY_CODE = Object.freeze({
   private_project_full_email: 409,
   private_project_public_tier: 409,
   private_list_unusable: 409,
+  private_layer_public_link: 409,
+  private_layer_choice: 409,
+  content_changed: 409,
+  release_ledger_unusable: 409,
+  release_ledger_full: 409,
+  private_only_project: 409,
   dashboard_no_schedule: 409,
   dashboard_no_recipients: 409,
   dashboard_has_schedule: 409,
@@ -590,21 +613,42 @@ export function reportsApiRouter(dashboardAuth, deps = {}) {
   // or non-string one is 400 `bad_input`, because a tap nobody bound to a sender could seal a report
   // that would send from an account the owner never saw, and the row naming another account is 409
   // `conflict` and seals nothing.
+  //
+  // A recipe that draws a private map layer answers 409 `private_layer_choice` first, carrying the layer
+  // ids and titles, the destinations this delivery reaches, the recipe revision, the set ids and digests and
+  // a digest over exactly that tuple (`reports/private-release.js`). The page shows it and re-posts
+  // `privateLayerChoice: {digest, destinations: [checked]}`; anything that moved since is 409
+  // `content_changed` and nothing is written.
   router.post(`${REPORTS_API_PREFIX}/:id/go-live`, route("POST /:id/go-live", async (db, req, res) => {
     const id = idOf(req, res);
     if (!id) return;
     const body = req.body == null ? {} : req.body;
     if (typeof body !== "object" || Array.isArray(body)) return sendError(res, 400, "bad_input");
     if (typeof body.expectedSenderAccountId !== "string") return sendError(res, 400, "bad_input");
+    const posted = body.privateLayerChoice;
+    if (posted !== undefined && posted !== null && (typeof posted !== "object" || Array.isArray(posted))) {
+      return sendError(res, 400, "bad_input");
+    }
     const row = await getReport(db, id);
     if (!row) return sendError(res, 404, "not_found");
     const sender = row.sender_account_id == null ? "" : String(row.sender_account_id);
     if (body.expectedSenderAccountId !== sender) return sendError(res, 409, "conflict");
-    const result = await approveGoLive(db, approvalsDeps, {
-      reportId: id,
-      previewRunId: body.previewRunId,
-      actor: { kind: "owner" },
-    });
+    let result;
+    try {
+      result = await approveGoLive(db, approvalsDeps, {
+        reportId: id,
+        previewRunId: body.previewRunId,
+        actor: { kind: "owner" },
+        privateLayerChoice: posted === undefined ? null : posted,
+      });
+    } catch (err) {
+      // The choice is the one payload this router adds to a refusal: what the owner has to be shown, and the
+      // digest that binds their answer to it. Everything in it comes from the sealed record and the receipts.
+      if (err != null && err.code === "private_layer_choice" && err.choice) {
+        return res.status(409).json({ error: err.code, message: messageFor(err.code), ...err.choice });
+      }
+      throw err;
+    }
     res.json(result);
   }));
 

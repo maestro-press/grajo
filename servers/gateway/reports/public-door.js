@@ -64,6 +64,7 @@ import {
 } from "./recipient-comments.js";
 import { formNonceFor, verifyFormNonce } from "./seal.js";
 import { reportIsPrivate } from "./private-only.js";
+import { DEST_SHARE_LINK, runReleaseRefusal } from "./private-release.js";
 
 /**
  * The socket unit a later PR's systemd unit must use, and the name this process picks its inherited fd
@@ -282,6 +283,13 @@ async function viewReply(db, given, { token, lang }) {
   // Private-reports-only: answers exactly like a missing token (resolveLinkToken already refuses it; this
   // is the door's own check, so the door holds even if a caller's resolver does not).
   if (await reportIsPrivate(db, resolved.report)) return notice(404, "unknown", lang);
+  // A run that drew a PRIVATE boundary layer is no public page unless the OWNER released exactly those sets
+  // for the share link at this run's recipe revision (`reports/private-release.js`) — and that judgement is
+  // re-made here on every click, so a set that turns private later closes the page, and a withdrawn release
+  // closes it too. An uncovered one answers exactly like a missing token, in the same code path.
+  if (await runReleaseRefusal(db, {
+    reportId: resolved.report?.id, runId: resolved.token?.runId, destination: DEST_SHARE_LINK,
+  })) return notice(404, "unknown", lang);
   const page = await renderPage(db, given, { resolved, token, lang });
   if (page == null) return notice(503, "unavailable", lang);
   return { status: 200, html: page.html, form: page.form };
@@ -310,6 +318,11 @@ async function commentReply(db, given, {
   if (resolved.status === "expired") return notice(410, "expired", lang);
   if (resolved.status !== "ok") return notice(404, "unknown", lang);
   if (await reportIsPrivate(db, resolved.report)) return notice(404, "unknown", lang);
+  // The comment path holds the same private-layer judgement as the view path, made again here: a release the
+  // owner withdrew, or a set that became private after the page was opened, ends both.
+  if (await runReleaseRefusal(db, {
+    reportId: resolved.report?.id, runId: resolved.token?.runId, destination: DEST_SHARE_LINK,
+  })) return notice(404, "unknown", lang);
 
   const refused = async (code, line) => {
     const page = await renderPage(db, given, {

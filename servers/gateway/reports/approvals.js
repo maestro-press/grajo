@@ -93,6 +93,13 @@
  * approved recipient has no link kind, so its mail would point nowhere) and `recipient_changed`
  * for a recipient write whose row moved under the decision. A DASHBOARD adds four more, below.
  *
+ * A PRIVATE MAP LAYER adds three (`reports/private-release.js`): `private_layer_choice` (the owner has not
+ * answered yet, carrying `choice` — the layers, the destinations this delivery reaches, the revision, the set
+ * ids and digests, and a digest over that tuple), `content_changed` (a re-post after the recipe or a receipt
+ * moved, so nothing is written) and `private_layer_public_link` (a private set with no readable receipt, which
+ * has nothing to pin, and a private-reports-only project). A release that cannot be written answers its own
+ * store's codes (`release_ledger_unusable`, `release_ledger_full`) and leaves the report where it was.
+ *
  * THE DASHBOARD (`delivery_mode: "dashboard"`, delivery-mode.js): a report the owner opens and refreshes
  * by hand. It is exactly a report otherwise (the same recipe, blocks, source gate, go-live approval and
  * live seal), and three things about it differ here:
@@ -135,6 +142,10 @@ import { isLazyLoader } from "../../shared/lazy-loader.js";
 import { isDoorUrl } from "../models/door-resolve.js";
 import { readVerifiedBotDef } from "../../shared/bot-def-store.js";
 import { privateCodeFor, privateViolation, reportIsPrivate } from "./private-only.js";
+import { PRIVATE_LAYER_PUBLIC_LINK } from "./private-layers.js";
+import {
+  CONTENT_CHANGED, PRIVATE_LAYER_CHOICE, isReleaseDestination, privateLayerChoiceFor, writeRelease,
+} from "./private-release.js";
 
 /* ------------------------------------------------------------------------ the words */
 
@@ -243,6 +254,102 @@ async function requirePrivateAllowed(db, d, report, recipients = null) {
   }
   const code = privateViolation(report, list.filter((r) => r != null && (r.state === "approved" || r.state === "proposed")));
   if (code) throw fail(privateCodeFor(code));
+}
+
+/**
+ * THE PRIVATE MAP LAYER RAIL (go-live). A recipe that draws a PRIVATE boundary set (`reports/private-layers.js`:
+ * a set whose receipt says `audience: "private"`, or a tombstoned or unreadable one) may leave Crow only
+ * when the OWNER says so for the destination that run's delivery reaches
+ * (`reports/private-release.js`: a sealed release per destination, per recipe revision).
+ *
+ * The scan covers every block that reads a stored set — a `layered_map` layer or grouped frame set, and a
+ * `choropleth`'s own set — so neither block can be the one that slips through.
+ *
+ * Three outcomes, and no fourth:
+ *   - nothing private is drawn, or the delivery reaches no destination outside Crow (`crow_only`, `dashboard`,
+ *     every recipient inside Crow): go-live continues as it always did;
+ *   - otherwise, a first attempt answers `private_layer_choice` carrying exactly what the owner has to be
+ *     shown (the layer ids and titles, the destinations, the recipe revision, the set ids and digests, and a
+ *     digest over that tuple); the page renders it and the owner checks a box per destination;
+ *   - a re-post carrying `{digest, destinations}` is re-derived HERE and either matches (one release is
+ *     written per CHECKED destination, and only when every reached destination is checked) or answers
+ *     `content_changed` when what it shows no longer matches, and nothing is written.
+ *
+ * A private-reports-only project never gets the dialog: `requirePrivateAllowed` has already refused a delivery
+ * that would take it outside Crow, and a set with no readable receipt has nothing to pin, so that keeps the
+ * plain `private_layer_public_link` refusal.
+ *
+ * @param {object} db
+ * @param {object} d the resolved deps
+ * @param {object} report the report row as it will stand
+ * @param {{digest?: *, destinations?: *}|null} posted the owner's answer, or null on a first attempt
+ * @returns {Promise<{choice: object, destinations: string[]}|null>} what the owner allowed, for
+ *   `writeReleasesFor` to seal once every other go-live check has passed
+ * @throws {Error} `private_layer_choice` (with `choice` on the error), `content_changed`, or
+ *   `private_layer_public_link` (nothing to pin)
+ */
+async function requirePrivateLayerChoice(db, d, report, posted) {
+  let recipients = [];
+  try {
+    recipients = await listRecipients(db, report.id, d);
+  } catch {
+    recipients = [];
+  }
+  const choice = await privateLayerChoiceFor(db, {
+    report,
+    recipients: recipients.filter((row) => row != null && (row.state === "approved" || row.state === "proposed")),
+  });
+  if (!choice) return null; // nothing private is drawn, or the delivery reaches nobody outside Crow
+  // A set nothing can receipt cannot be released: the strict refusal stands, and nothing is written.
+  if (choice.unreleasable) throw fail(PRIVATE_LAYER_PUBLIC_LINK, choice.layers[0] ? choice.layers[0].id : null);
+  if (await reportIsPrivate(db, report)) throw fail(PRIVATE_LAYER_PUBLIC_LINK, choice.layers[0].id);
+
+  if (posted == null || typeof posted !== "object" || Array.isArray(posted)) {
+    const err = fail(PRIVATE_LAYER_CHOICE);
+    err.choice = choice;
+    throw err;
+  }
+  // The digest is the whole answer: it binds the layer list, the destinations, the revision and the digests
+  // the owner was shown, so a recipe or a receipt that moved under the page is `content_changed`.
+  if (text(posted.digest) !== choice.digest) throw fail(CONTENT_CHANGED);
+  const checked = Array.isArray(posted.destinations)
+    ? [...new Set(posted.destinations.filter(isReleaseDestination))]
+    : [];
+  if (choice.destinations.some((destination) => !checked.includes(destination))) {
+    // Every destination the delivery reaches has to be checked: the owner changes the delivery instead of
+    // sending to some readers and not others.
+    const err = fail(PRIVATE_LAYER_CHOICE);
+    err.choice = choice;
+    throw err;
+  }
+  return { choice, destinations: choice.destinations.filter((destination) => checked.includes(destination)) };
+}
+
+/**
+ * Seal the owner's answer: one release per CHECKED destination, over exactly the sets the choice showed.
+ * Called once every other go-live check has passed, so a refusal later in the sequence leaves no release
+ * behind. A release that cannot be written keeps the report where it is: nothing goes live until every
+ * destination the delivery reaches has its seal.
+ *
+ * @param {object} db
+ * @param {object} d the resolved deps
+ * @param {object} report the report row
+ * @param {{choice: object, destinations: string[]}|null} allowed what `requirePrivateLayerChoice` answered
+ * @returns {Promise<void>}
+ */
+async function writeReleasesFor(db, d, report, allowed) {
+  if (!allowed) return;
+  for (const destination of allowed.destinations) {
+    await writeRelease(db, {
+      report,
+      destination,
+      recipeRev: allowed.choice.recipeRev,
+      setIds: allowed.choice.setIds,
+      setDigests: allowed.choice.setDigests,
+      actor: OWNER_ACTOR,
+      now: d.now(),
+    });
+  }
 }
 
 /**
@@ -1046,15 +1153,22 @@ async function requireRecipientLinks(db, d, report, previewRun) {
  *
  * @param {object} db
  * @param {object} deps
- * @param {{reportId: string, previewRunId: string, actor: {kind: "owner"}}} input
+ * @param {{reportId: string, previewRunId: string, actor: {kind: "owner"},
+ *   privateLayerChoice?: {digest?: string, destinations?: string[]}|null}} input `privateLayerChoice` is the
+ *   owner's answer to the `private_layer_choice` refusal: the digest of the tuple the page showed and the
+ *   destinations they checked (`reports/private-release.js`)
  * @returns {Promise<{ok: true, liveRev: number}>}
  */
-export async function approveGoLive(db, deps, { reportId, previewRunId, actor } = {}) {
+export async function approveGoLive(db, deps, { reportId, previewRunId, actor, privateLayerChoice } = {}) {
   requireOwner(actor);
   const d = resolveDeps(deps);
   const report = await requireReport(db, reportId);
   // A private-reports-only project: no full email, no public tier, before any other go-live check.
   await requirePrivateAllowed(db, d, report);
+  // A recipe that draws a private map layer asks the OWNER before it may leave Crow, right after the
+  // private-project rule and before any other check. The answer is re-derived and compared here; the
+  // releases themselves are written at the end, once every other check has passed.
+  const privateLayers = await requirePrivateLayerChoice(db, d, report, privateLayerChoice ?? null);
 
   if (typeof previewRunId !== "string" || !previewRunId) throw fail("preview_missing");
   const run = await d.getRun(db, previewRunId);
@@ -1102,6 +1216,11 @@ export async function approveGoLive(db, deps, { reportId, previewRunId, actor } 
   const nonce = newApprovalNonce();
   const fields = await liveSetFor(db, d, report, { rev: liveRev, nonce, modelRef });
   const seal = approvalSeal("live", fields, seed);
+
+  // The owner's yes for the private map layers this revision draws, sealed per destination BEFORE the report
+  // is live: a release that cannot be written keeps everything as it was, and a report that goes live always
+  // has the release its own delivery needs.
+  await writeReleasesFor(db, d, report, privateLayers);
 
   await updateReportColumns(db, report.id, {
     status: REPORT_LIVE,

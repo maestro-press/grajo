@@ -40,7 +40,7 @@
   };
   function api(method, path, body) {
     return fetch(path, { method: method, credentials: "same-origin", headers: { "content-type": "application/json", "x-crow-csrf": csrf() }, body: body ? JSON.stringify(body) : undefined })
-      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok) { var e = new Error(j.message || j.error || String(r.status)); e.code = j.error; e.status = r.status; throw e; } return j; }); });
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (j) { if (!r.ok) { var e = new Error(j.message || j.error || String(r.status)); e.code = j.error; e.status = r.status; e.body = j; throw e; } return j; }); });
   }
   function el(tag, attrs, kids) {
     var n = document.createElement(tag);
@@ -119,6 +119,48 @@
   }
   function clearBanners(cls) { Array.prototype.slice.call(banners.querySelectorAll(cls ? "." + cls : ".cv-banner")).forEach(function (b) { b.remove(); }); }
   function button(text, onclick, cls) { return el("button", { type: "button", class: cls || "", text: text, onclick: onclick }); }
+
+  /**
+   * A private map layer the OWNER has not allowed for this bot yet (round 3, item 3). The server answered 409
+   * `private_layer_choice` carrying the layers (from the report's verified seal), the destination and a digest
+   * over exactly that tuple, and did NOTHING. "Allow" re-posts the SAME action with that digest; "Not now"
+   * closes the question and posts nothing — there is no implicit yes anywhere.
+   */
+  function privateLayerDialog(choice, botName, allowed) {
+    var dlg = el("dialog", { class: "cv-grants" });
+    var titles = (choice.layers || []).map(function (l) { return (l && (l.title || l.id)) || ""; }).filter(Boolean).join(", ");
+    var destinations = (choice.destinations || []).map(function (d) {
+      return String(d).indexOf("bot:") === 0 ? fmt(T.private_layer_bot, { bot: botName || String(d).slice(4) }) : String(d);
+    }).join(" ");
+    dlg.appendChild(el("h2", { text: T.private_layer_title }));
+    dlg.appendChild(el("p", { text: fmt(T.private_layer_body, { layers: titles, destinations: destinations }) }));
+    var close = function () { dlg.close(); dlg.remove(); };
+    dlg.appendChild(el("div", { class: "cv-row" }, [
+      button(T.private_layer_allow, function () { close(); allowed({ digest: choice.digest, destinations: choice.destinations }); }, "cv-primary"),
+      button(T.private_layer_not_now, close),
+    ]));
+    root.appendChild(dlg);
+    dlg.showModal();
+  }
+
+  /**
+   * The one way this page answers a private-layer refusal: the 409's own tuple is what the owner is shown, and
+   * `retry` re-posts the action they started with the digest. A refusal with nothing to pin, a private-only
+   * project and a changed tuple are said with their own approved lines, and nothing is re-posted.
+   */
+  function askPrivateLayer(e, botName, retry) {
+    var body = (e && e.body) || {};
+    if (!e || e.code !== "private_layer_choice" || !body.digest) {
+      if (e && e.code === "private_layer_public_link") { banner(T.private_layer_nothing, "warn"); return true; }
+      if (e && e.code === "private_only_project") { banner(T.private_layer_private_only, "warn"); return true; }
+      if (e && e.code === "content_changed") { banner(T.private_layer_changed, "warn"); return true; }
+      return false;
+    }
+    privateLayerDialog(body, botName, function (answer) {
+      retry(answer).then(null, function (e2) { if (!askPrivateLayer(e2, botName, retry)) banner((e2.code && T["why_" + e2.code]) || e2.message, "warn"); });
+    });
+    return true;
+  }
 
   function setSheet(open) {
     S.sheetOpen = !!open;
@@ -275,6 +317,14 @@
     if (threadId == null) return;
     var line = mentionLine(m);
     if (line) S.notes[Number(threadId)] = line; else delete S.notes[Number(threadId)];
+    // A private map layer the owner has not allowed for the bot they named: the comment is saved, the round
+    // has NOT started, and "Allow" re-posts the mention alone (with the digest) once they choose.
+    if (m && m.error === "private_layer_choice" && m.choice) {
+      askPrivateLayer({ code: "private_layer_choice", body: m.choice }, m.botName || m.botId, function (answer) {
+        return api("POST", BASE + "/threads/" + encodeURIComponent(threadId) + "/mention",
+          { botId: m.botId, privateLayerChoice: answer }).then(function () { delete S.notes[Number(threadId)]; return refresh(); });
+      });
+    }
   }
 
   /** One comment. The owner's OWN comments get Edit/Delete — hidden while a
@@ -642,12 +692,19 @@
           if (!w) return;
           var body = { choice: w.choice };
           if (w.thread) body.thread = w.thread;
+          // The bot the owner is naming with "New chat with <bot>" (the artifact's own), so a private layer is
+          // released for THAT bot and never for a `created_by_bot` a bot could have written.
+          if (w.choice === "new-session" && info.bot) body.botId = info.bot;
           if (roundId) { close(); api("POST", BASE + "/rounds/" + roundId + "/deliver", body).then(delivered, failed); return; }
           var ids = Array.prototype.map.call(dlg.querySelectorAll("input.cv-include:checked"), function (x) { return Number(x.value); });
           close();
           if (!ids.length) return;
           body.include = ids; body.kind = "round";
-          api("POST", BASE + "/rounds", body).then(delivered, failed);
+          var send = function (extra) { return api("POST", BASE + "/rounds", Object.assign({}, body, extra || {})); };
+          send().then(delivered, function (e) {
+            if (askPrivateLayer(e, info.bot || T.bot, function (answer) { return send({ privateLayerChoice: answer }); })) return;
+            failed(e);
+          });
         }, "cv-primary"),
         button(T.cancel, close),
       ]));
@@ -672,8 +729,15 @@
         cb.checked = !!granted[b.id];
         cb.addEventListener("change", function () {
           cb.disabled = true; msg.textContent = "";
-          var p = cb.checked ? api("POST", BASE + "/access", { botId: b.id }) : api("DELETE", BASE + "/access/" + encodeURIComponent(b.id));
-          p.then(function () { cb.disabled = false; }, function (e) { cb.checked = !cb.checked; cb.disabled = false; msg.textContent = e.message; });
+          var on = cb.checked;
+          var post = function (extra) { return api("POST", BASE + "/access", Object.assign({ botId: b.id }, extra || {})); };
+          var p = on ? post() : api("DELETE", BASE + "/access/" + encodeURIComponent(b.id));
+          p.then(function () { cb.disabled = false; }, function (e) {
+            cb.checked = !on; cb.disabled = false;
+            // A private map layer the owner has not allowed for THIS bot: the question, then their answer.
+            if (on && askPrivateLayer(e, b.name, function (answer) { return post({ privateLayerChoice: answer }); })) return;
+            msg.textContent = (e.code && T["why_" + e.code]) || e.message;
+          });
         });
         dlg.appendChild(el("label", { class: "cv-where-opt" }, [cb, el("span", { text: " " + b.name })]));
       });
