@@ -477,3 +477,21 @@ test("a type that is not a string, or too long, is the standard bad_input refusa
   const empty = payload(await call(client, "crow_report_blocks", { type: "" }));
   assert.deepEqual(empty.block, { ok: false, code: "unknown_block" });
 }, { timeout: TEST_TIMEOUT });
+
+/* ------------------------------------------------------------- the description */
+
+test("the tool's description names both block-level rules, oneOf and requiredUnless", async () => {
+  const s = await setup();
+  const client = await s.connect(s.signingHeaders());
+
+  // A block can carry `oneOf` (mail_alerts) AND `requiredUnless` (chart's `y`), so the description a bot
+  // reads must not read as a closed list of the one rule: it names both, under "any block-level rule".
+  const { tools } = await client.listTools();
+  const described = tools.find((tool) => tool.name === "crow_report_blocks");
+  assert.ok(described, "the block schema tool is listed");
+  assert.equal(typeof described.description, "string", "and it carries a description");
+  const text = described.description;
+  assert.ok(text.includes("any block-level rule"), "it points at any block-level rule, not one closed list");
+  assert.ok(text.includes("oneOf"), "naming oneOf");
+  assert.ok(text.includes("requiredUnless"), "and requiredUnless, the chart's own rule");
+}, { timeout: TEST_TIMEOUT });
