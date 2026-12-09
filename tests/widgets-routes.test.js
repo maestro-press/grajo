@@ -553,3 +553,136 @@ test("push: `on` must be a real boolean — a string is 400 bad_request and noth
   }
   assert.equal(setting("local", "widgets_push"), null);
 });
+
+// ---- the CSRF contract the Android widget must follow ------------------------
+//
+// The app's tap (NeedsMeActionReceiver) and its silent-push switch both POST to this router, and the
+// router is mounted AFTER the real csrfMiddleware. Since 2026-11-19 the token is SERVER-BOUND — the
+// HMAC of the session, delivered by GET /dashboard/csrf as { token } — and a crow_csrf cookie is no
+// longer set or read. So the app asks for the token first and echoes THAT; a POST carrying the value
+// of a stale crow_csrf cookie, or no header at all, is refused 403.
+//
+// These are the gateway's side of that contract. They are green against today's gateway on purpose:
+// they pin what the app must follow, and (a)/(b) being 403 IS the bug the widget had.
+//
+// dashboard/index.js mounts GET /dashboard/csrf right after csrfMiddleware; the app above is built
+// inside its own hook, so this installs a small second app with the same order — stubAuth (the same
+// signed-in session helper), the real csrfMiddleware, the same /dashboard/csrf route (isSameOriginRequest,
+// then csrfTokenForRequest) — and the real widgets router over the same scratch stores.
+let csrfServer, csrfBase;
+
+before(async () => {
+  const { default: expressApp } = await import("express");
+  const { csrfMiddleware, csrfTokenForRequest } = await import("../servers/gateway/dashboard/shared/csrf.js");
+  const { isSameOriginRequest } = await import("../servers/gateway/dashboard/same-origin.js");
+  const { widgetsRouter } = await import("../servers/gateway/routes/widgets.js");
+
+  const app = expressApp();
+  app.use(expressApp.json({ limit: "1mb" }));
+  app.use(expressApp.urlencoded({ extended: false }));
+  app.use("/dashboard", stubAuth);
+  app.use("/dashboard", csrfMiddleware);
+  app.get("/dashboard/csrf", (req, res) => {
+    res.set("Cache-Control", "no-store");
+    if (!isSameOriginRequest(req)) return res.status(403).json({ error: "cross-site" });
+    const token = csrfTokenForRequest(req);
+    if (!token) return res.status(403).json({ error: "no session" });
+    return res.json({ token });
+  });
+  app.use(widgetsRouter(stubAuth, { core: fakeCore, now: () => CLOCK.t }));
+  await new Promise((r) => { csrfServer = app.listen(0, "127.0.0.1", r); });
+  csrfBase = "http://127.0.0.1:" + csrfServer.address().port;
+});
+
+after(() => {
+  csrfServer?.closeAllConnections?.();
+  csrfServer?.close();
+});
+
+/**
+ * The app's own token request: the session cookie, `Accept: application/json`, and NO Origin and no
+ * Sec-Fetch-Site (HttpURLConnection sends neither), the way the phone sends it.
+ */
+async function fetchCsrfToken() {
+  const r = await fetch(csrfBase + "/dashboard/csrf", {
+    headers: { cookie: jar(OWN), accept: "application/json" },
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: r.status, cache: r.headers.get("cache-control"), text, json };
+}
+
+/** The same POST helper as `post`, against the contract app. */
+async function postThere(path, body, { session = OWN, csrf = csrfTokenForSession(session) } = {}) {
+  const r = await fetch(csrfBase + path, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      cookie: jar(session),
+      ...(csrf ? { "x-crow-csrf": csrf } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await r.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not JSON */ }
+  return { status: r.status, text, json };
+}
+
+const actThere = (body, opts) => postThere("/dashboard/widgets-api/needs-me/act", body, opts);
+const pushThere = (body, opts) => postThere("/dashboard/widgets-api/push", body, opts);
+
+/** What a stale `crow_csrf` cookie used to hold: not this session's HMAC, so never a token. */
+const STALE_COOKIE_TOKEN = "sBj3xQ9rPbA7-old-double-submit-value";
+
+test("csrf contract: the act refuses a POST with no x-crow-csrf, and a stale crow_csrf cookie value too", async () => {
+  const card = addCard({ title: "Choose a mulch", decision: decision(["Mulch", "Compost"]) });
+  const drawn = (await summary()).json.items[0];
+
+  // (a) The app found no crow_csrf cookie, so it sent no header at all.
+  const absent = await actThere({ key: drawn.key, action: "option:0", nonce: drawn.nonce }, { csrf: null });
+  assert.equal(absent.status, 403);
+  assert.match(absent.text, /CSRF/);
+
+  // (b) The app echoed an old-style double-submit value from a crow_csrf cookie.
+  const stale = await actThere({ key: drawn.key, action: "option:0", nonce: drawn.nonce }, { csrf: STALE_COOKIE_TOKEN });
+  assert.equal(stale.status, 403);
+  assert.match(stale.text, /CSRF/);
+
+  assert.equal(chosenOf(card), null, "neither refusal decided anything");
+  assert.equal(mutationCount("decision"), 0);
+});
+
+test("csrf contract: the push switch refuses a POST with no x-crow-csrf, and a stale crow_csrf cookie value too", async () => {
+  const absent = await pushThere({ on: true }, { csrf: null });
+  assert.equal(absent.status, 403);
+  assert.match(absent.text, /CSRF/);
+
+  const stale = await pushThere({ on: false }, { csrf: STALE_COOKIE_TOKEN });
+  assert.equal(stale.status, 403);
+  assert.match(stale.text, /CSRF/);
+
+  assert.equal(setting("local", "widgets_push"), null, "nothing written by either refusal");
+  assert.equal(await storedPush(), null);
+});
+
+test("csrf contract: GET /dashboard/csrf answers an app with no Origin, and both POSTs carrying that token reach their routes", async () => {
+  const card = addCard({ title: "Choose a mulch", decision: decision(["Mulch", "Compost"]) });
+  const drawn = (await summary()).json.items[0];
+
+  const r = await fetchCsrfToken();
+  assert.equal(r.status, 200, "a request with no Origin is not cross-site");
+  assert.match(String(r.cache), /no-store/);
+  assert.equal(r.json.token, csrfTokenForSession(OWN), "the token is this session's own HMAC");
+
+  const answered = await actThere({ key: drawn.key, action: "option:1", nonce: drawn.nonce }, { csrf: r.json.token });
+  assert.notEqual(answered.status, 403, "the fetched token is accepted on the act");
+  assert.equal(answered.status, 200);
+  assert.equal(chosenOf(card).index, 1);
+
+  const switched = await pushThere({ on: true }, { csrf: r.json.token });
+  assert.notEqual(switched.status, 403, "the fetched token is accepted on the push switch");
+  assert.equal(switched.status, 200);
+  assert.equal(setting("local", "widgets_push"), "on");
+});

@@ -28,11 +28,14 @@ import okhttp3.ResponseBody;
  * gateway's silent "crow-widgets" push. With no widget on a home screen and no pinned shortcut there
  * is nothing to draw, so no request is sent.
  *
- * Signed out (no crow_session cookie, 401/403, a login redirect, or the owner-check 404) is a STATE:
+ * Signed out (no cookie for this gateway, 401/403, a login redirect, or the owner-check 404) is a STATE:
  * it is cached as such and drawn as "Open Crow to sign in". The API's own 404 codes — no_ramble (Ramble
  * is not installed) and no_bird (nothing hatched yet) — are a STATE too, drawn as "No bird yet". Any
  * other failure — including an answer body bigger than MAX_BODY_BYTES, which is never read — leaves the
- * last cache alone and redraws from it.
+ * last cache alone and redraws from it. Whether a cookie exists is all this worker asks before the
+ * request ({@link NeedsMeRefreshWorker#signedIn}, which names no cookie: the session cookie's name is
+ * per instance once the gateway's per-instance cookie names land); the answers above are what
+ * decides.
  */
 public class BirdRefreshWorker extends Worker {
 

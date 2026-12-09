@@ -41,9 +41,11 @@ import okhttp3.ResponseBody;
  * No widget on any home screen means no request at all: the periodic work and the silent push both
  * land here, and neither may send anything on behalf of a widget that is no longer there.
  *
- * Signed out (no crow_session cookie, 401/403/404, a redirect to a login page) is a STATE, not a
+ * Signed out (no cookie for this gateway, 401/403/404, a redirect to a login page) is a STATE, not a
  * failure: it is cached as such and drawn as "Open Crow to sign in". Anything else that goes wrong
- * leaves the last cache alone and redraws from it.
+ * leaves the last cache alone and redraws from it. The session cookie's name is per instance
+ * (`__Host-crow_session_1a2b3c4d`, `crow_session_local`, …), so this class never looks one up by
+ * name: {@link SessionPresence} answers "did the browser send a cookie" and the server decides.
  */
 public class NeedsMeRefreshWorker extends Worker {
 
@@ -175,7 +177,12 @@ public class NeedsMeRefreshWorker extends Worker {
             body.put("on", on);
             Reply reply = postJson(join(gateway, PUSH_PATH), cookie, body.toString());
             if (reply.status == 200) rememberPush(context, on, gateway);
-            else Log.w(TAG, "push switch answered " + reply.status);
+            else if (isSignedOut(reply.status, null)) {
+                // The session is gone (or was renamed by the gateway): record nothing about the push
+                // and draw the sign-in state, exactly as an ordinary refresh would.
+                NeedsMeWidgetProvider.cacheSignIn(context);
+                NeedsMeWidgetProvider.drawAll(context);
+            } else Log.w(TAG, "push switch answered " + reply.status);
         } catch (Exception e) {
             Log.w(TAG, "push switch failed: " + e.getMessage());
         }
@@ -196,9 +203,14 @@ public class NeedsMeRefreshWorker extends Worker {
     }
 
     /**
-     * Whether a summary answer means "this app has no session for the owner": 401/403 (refused), 404
-     * (the owner check: a session that is not this instance's own password login), or any redirect
+     * Whether an answer means "this app has no session for the owner": 401/403 (refused), 404 (the
+     * owner check: a session that is not this instance's own password login), or any redirect
      * (towards the login page).
+     *
+     * This is what keeps {@link #signedIn} safe now that it only asks whether a cookie exists: a
+     * stale cookie — the old `crow_session` one a browser keeps after the gateway renamed it, or a
+     * session that ended — is answered here, not there. `location` is the answer's Location header
+     * as read; null (no header, or a caller that did not read one) counts as a login redirect.
      */
     private static boolean isSignedOut(int code, String location) {
         if (code == 401 || code == 403 || code == 404) return true;
@@ -269,25 +281,27 @@ public class NeedsMeRefreshWorker extends Worker {
         }
     }
 
-    /** A session is present only when the cookie header carries crow_session. */
+    /**
+     * Whether the browser holds any cookie for this gateway at all — and no more than that.
+     *
+     * The session cookie's NAME is per instance once the gateway's per-instance cookie names land
+     * (`__Host-crow_session_1a2b3c4d`, `crow_session_local`, …), so no name is ours to assume: looking
+     * for `crow_session=` would make both widgets read "signed out" and never ask the server. The
+     * SERVER decides the rest, and every caller treats its answer as signed out: 401/403/404 (see
+     * {@link #isSignedOut}) and a redirect towards the login page. {@link SessionPresence} holds the
+     * rule so it is JVM-tested.
+     */
     static boolean signedIn(String cookie) {
-        return cookie != null && cookie.contains("crow_session=");
+        return SessionPresence.present(cookie);
     }
 
     /**
-     * The raw crow_csrf double-submit token from the cookie header — sent exactly as the cookie holds
-     * it, because the gateway compares its header against the cookie raw (without decoding) — or null.
+     * The old `crow_csrf` cookie's value from the cookie header, or null. Kept as a thin delegation so
+     * nothing else changes shape: the cookie is only a FALLBACK now (a gateway from before
+     * 2026-11-19), and {@link CsrfToken} owns both halves of the choice.
      */
     static String csrfFrom(String cookie) {
-        if (cookie == null) return null;
-        for (String part : cookie.split(";")) {
-            String pair = part.trim();
-            if (pair.startsWith("crow_csrf=")) {
-                String value = pair.substring("crow_csrf=".length());
-                return value.isEmpty() ? null : value;
-            }
-        }
-        return null;
+        return CsrfToken.choose(null, cookie);
     }
 
     /** One JSON answer: the status (0 when the request never reached the gateway) and the body. */
@@ -302,12 +316,39 @@ public class NeedsMeRefreshWorker extends Worker {
     }
 
     /**
-     * POST a JSON body with the session cookie and the crow_csrf header, on a background thread with
-     * the same 5 s budget. Never throws: a failure is status 0.
+     * What the CSRF fetch found: whether the gateway ANSWERED at all (any HTTP status), and the token
+     * it delivered when it did. `answered == false` means the socket never spoke — a timeout, offline,
+     * a certificate the gateway has not earned, an exception — which is unreachable, not signed out.
+     */
+    static final class CsrfAnswer {
+        final boolean answered;
+        final String token;
+
+        CsrfAnswer(boolean answered, String token) {
+            this.answered = answered;
+            this.token = token;
+        }
+    }
+
+    /**
+     * POST a JSON body with the session cookie and the CSRF token, on a background thread with the same
+     * 5 s budget. Never throws: a failure is status 0.
+     *
+     * The token is ASKED FOR first (GET /dashboard/csrf) — since 2026-11-19 it is server-bound (an HMAC
+     * of the session) and no crow_csrf cookie exists to echo, which is why every tap and push-switch
+     * POST used to be refused 403. {@link CsrfToken#decide} answers what to do with that fetch's
+     * outcome: an ANSWERED fetch falls back to the old cookie only for a gateway old enough to still
+     * set one, and a fetch that got NO ANSWER sends no POST at all — it returns status 0, exactly what
+     * a failed POST returns, so a network blip stays "offline" instead of looking like a signed-out
+     * session. A 403 answer is returned as it is: never retried here.
      */
     static Reply postJson(String endpoint, String cookie, String json) {
         HttpURLConnection conn = null;
         try {
+            CsrfAnswer csrf = fetchCsrf(endpoint, cookie);
+            String token = CsrfToken.decide(csrf.answered, csrf.token, cookie);
+            // Nobody answered the token fetch: the gateway is unreachable, not this session gone.
+            if (CsrfToken.SKIP.equals(token)) return new Reply(0, null);
             byte[] bytes = json.getBytes("UTF-8");
             conn = (HttpURLConnection) new URL(endpoint).openConnection();
             conn.setRequestMethod("POST");
@@ -316,7 +357,6 @@ public class NeedsMeRefreshWorker extends Worker {
             conn.setRequestProperty("Cookie", cookie == null ? "" : cookie);
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
             conn.setRequestProperty("Accept", "application/json");
-            String token = csrfFrom(cookie);
             if (token != null) conn.setRequestProperty("x-crow-csrf", token);
             conn.setConnectTimeout((int) TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
             conn.setReadTimeout((int) TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
@@ -338,6 +378,56 @@ public class NeedsMeRefreshWorker extends Worker {
 
     static String join(String gatewayUrl, String path) {
         return gatewayUrl.replaceAll("/+$", "") + path;
+    }
+
+    /**
+     * The session's CSRF token from the gateway's own `GET /dashboard/csrf`, and whether the gateway
+     * answered at all.
+     *
+     * The URL comes from {@link CsrfToken#csrfUrlFor}: the endpoint's own gateway KEEPING any path
+     * prefix (`<gateway>/dashboard/csrf`), so a Crow served at `https://host/crow/` asks
+     * `https://host/crow/dashboard/csrf` rather than the host's root. An endpoint with no `/dashboard/`
+     * segment is not a widget endpoint of a Crow gateway, so there is nothing to ask and the answer is
+     * "no answer" (the POST is then not sent — see {@link #postJson}).
+     *
+     * The cookie is the same one the POST carries, and the request is a plain GET with
+     * `Accept: application/json` and no Origin header — the gateway answers a request with no Origin and
+     * no Sec-Fetch-Site (which is what HttpURLConnection sends), and refuses a cross-site one. Redirects
+     * are not followed and the budget is the POST's own. ANY HTTP status is an ANSWER (`answered`); the
+     * token is non-null only for a 200 whose body {@link CsrfToken#fromJson} reads. Never throws.
+     */
+    static CsrfAnswer fetchCsrf(String endpoint, String cookie) {
+        String url = CsrfToken.csrfUrlFor(endpoint);
+        // No /dashboard/ segment: not a widget endpoint of a Crow gateway, so no fetch and no POST.
+        if (url == null) return new CsrfAnswer(false, null);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            // A redirect is an answer to read, not a page to parse as a token.
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("Cookie", cookie == null ? "" : cookie);
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setConnectTimeout((int) TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+            conn.setReadTimeout((int) TimeUnit.SECONDS.toMillis(TIMEOUT_SECONDS));
+            // Any status here is an answer; only a throw means nobody spoke.
+            int status = conn.getResponseCode();
+            String token = null;
+            if (status == 200) {
+                try {
+                    token = CsrfToken.fromJson(readAll(conn.getInputStream()));
+                } catch (Exception e) {
+                    // A 200 whose body cannot be read is no token, NOT no answer: the gateway spoke.
+                    Log.w(TAG, "CSRF body unreadable: " + e.getMessage());
+                }
+            }
+            return new CsrfAnswer(true, token);
+        } catch (Exception e) {
+            Log.w(TAG, "CSRF token fetch failed: " + e.getMessage());
+            return new CsrfAnswer(false, null);
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     /** The action endpoint NeedsMeActionReceiver POSTs to. */

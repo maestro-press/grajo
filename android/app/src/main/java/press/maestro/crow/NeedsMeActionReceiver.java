@@ -11,15 +11,22 @@ import org.json.JSONObject;
  * A button tap on the "What needs me" widget: answer the item in place (widgets phase 1).
  *
  * The tap carries the key, the action and the nonce the widget drew — the worker hands them to
- * POST /dashboard/widgets-api/needs-me/act with the WebView's session cookie and the crow_csrf
- * double-submit header. The gateway re-reads the item and refuses a stale nonce with 409, so a widget
- * drawn before a change on another device can never decide twice.
+ * POST /dashboard/widgets-api/needs-me/act with the WebView's session cookie and the session-bound
+ * CSRF token (asked for first at GET /dashboard/csrf; see CsrfToken). The gateway re-reads the item
+ * and refuses a stale nonce with 409, so a widget drawn before a change on another device can never
+ * decide twice.
  *
  * A receiver runs on the main thread, so the POST goes to a background thread via goAsync(), and the
  * broadcast's life is stretched over it:
  *  - 200: the response carries the fresh summary — cache it and redraw;
  *  - 409: this drawing is stale — ask for a full refresh instead of retrying the tap;
- *  - anything else (offline, 500, a signed-out 404): redraw from the cache, changing nothing.
+ *  - 401/403/404 or a redirect (this app has no session for the owner; the tap is never retried):
+ *    cache the sign-in state and draw it, so the widget asks for a sign-in;
+ *  - anything else (offline, 500): redraw from the cache, changing nothing.
+ *
+ * Whether a cookie exists is all the app asks before the POST ({@link NeedsMeRefreshWorker#signedIn},
+ * which names no cookie: the session cookie's name is per instance once the gateway's per-instance
+ * cookie names land); the answers above are what decides a session.
  */
 public class NeedsMeActionReceiver extends BroadcastReceiver {
 
@@ -92,9 +99,28 @@ public class NeedsMeActionReceiver extends BroadcastReceiver {
         } else if (reply.status == 409) {
             // Stale: the item changed since this widget drew it. Never retry the tap.
             NeedsMeWidgetProvider.refreshAll(context);
+        } else if (isSignedOut(reply.status)) {
+            // The gateway no longer knows this app's session (401/403/404), or sent it to the login
+            // page: draw the sign-in state rather than the stale summary. postJson follows no
+            // redirect, so a 3xx arrives here as a status.
+            NeedsMeWidgetProvider.cacheSignIn(context);
+            NeedsMeWidgetProvider.drawAll(context);
         } else {
+            // Status 0 (the token fetch got no answer, or the POST never reached the gateway) lands
+            // here too: unreachable is not signed out, so the cache is kept and drawn as it was.
             Log.w(TAG, "act answered " + reply.status);
             NeedsMeWidgetProvider.drawAll(context);
         }
+    }
+
+    /**
+     * Whether an act answer means "this app has no session for the owner": 401/403 (refused), 404
+     * (the owner check: a session that is not this instance's own password login), or any redirect
+     * (towards the login page — the one a signed-out tap gets). The same three the refresh workers
+     * treat as signed out, which is what makes asking only "is there a cookie" enough.
+     */
+    private static boolean isSignedOut(int status) {
+        if (status == 401 || status == 403 || status == 404) return true;
+        return status >= 300 && status < 400;
     }
 }
