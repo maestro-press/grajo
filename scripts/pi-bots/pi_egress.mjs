@@ -796,12 +796,93 @@ function normalizeAddon(raw) {
   };
 }
 
+// ---- the cloud door's provider segment (backlog 140) ----------------------
+// This file refused ANY '%' in a door target. That made one real door
+// unreachable: the cloud door's path is
+// `/llm/c/<encodeURIComponent(providerId)>/...` (servers/gateway/models/
+// door.js cloudDoorUrl), and a real provider id can carry a space (`Qwen
+// Cloud`), so the only door path a contained bot has for that row is
+// `/llm/c/Qwen%20Cloud/v1/chat/completions` — refused as "not a door" and the
+// bot got no model at all.
+//
+// The allowance is ONE segment wide and stays inside the existing `/llm/c/`
+// door prefix, so it opens no new path family: exactly the provider segment of
+// a cloud door target may carry percent-escapes, it must be the CANONICAL
+// encoding of what it decodes to (so `%2F`, `%2e%2e`, `%2520`, a lower-case
+// escape or an escaped unreserved character cannot pass, while `%20` for a
+// space does), and every other '%' anywhere in the target is still refused.
+// The provider door (`/llm/p/`) is deliberately NOT part of this: its row ids
+// are slugs, so a '%' there stays refused until a real row needs one.
+// Every other door check — origin-form, no `//`, no `..`, no control/space/
+// backslash/'*', the door predicates, the method rules — applies to the WHOLE
+// target exactly as before.
+/** The longest provider id a cloud-door segment may decode to, in characters. */
+export const CLOUD_DOOR_SEGMENT_MAX = 200;
+/**
+ * Characters that must never survive into a decoded provider id: Unicode format
+ * characters (`\p{Cf}` — U+202E RLO, U+200B ZWSP, U+FEFF BOM, the bidi
+ * isolates, …), the line/paragraph separators (`\p{Zl}` U+2028, `\p{Zp}`
+ * U+2029) and every control character (`\p{Cc}`). They are all CANONICAL once
+ * encoded, so the canonical-encoding rule alone never saw them, and each one is
+ * invisible: a door target could carry an id a human reads as one row while the
+ * gateway looks up another, or a segment that breaks a log line in two. A plain
+ * space is not in any of these classes, so `"Qwen Cloud"` stays allowed.
+ */
+const CLOUD_DOOR_INVISIBLE = /[\p{Cf}\p{Zl}\p{Zp}\p{Cc}]/u;
+/**
+ * Is `seg` an acceptable cloud-door provider segment? A pure predicate over one
+ * path segment (no slash): the canonical encoding of a non-empty id of at most
+ * {@link CLOUD_DOOR_SEGMENT_MAX} characters that is not `.`/`..` and carries no
+ * `/`, `\`, `%`, `?`, `#`, NUL or other control character, and no Unicode
+ * format character or line/paragraph separator (see CLOUD_DOOR_INVISIBLE) once
+ * decoded.
+ */
+export function cloudDoorSegmentOk(seg) {
+  if (typeof seg !== "string" || seg === "") return false;
+  // Only a canonical encoding of a 200-character id can be this long (an
+  // astral character is two code units and 12 escape bytes); anything longer
+  // is refused before decodeURIComponent is handed an oversized string.
+  if (seg.length > CLOUD_DOOR_SEGMENT_MAX * 6) return false;
+  let decoded;
+  try { decoded = decodeURIComponent(seg); } catch { return false; }
+  if (decoded === "" || decoded.length > CLOUD_DOOR_SEGMENT_MAX) return false;
+  if (decoded === "." || decoded === "..") return false;
+  // eslint-disable-next-line no-control-regex
+  if (/[/\\%?#\u0000-\u001f\u007f-\u009f]/.test(decoded)) return false;
+  // Invisible characters encode canonically, so the rule above never saw them.
+  if (CLOUD_DOOR_INVISIBLE.test(decoded)) return false;
+  // Canonical: what the id would be encoded to on the way out is exactly what
+  // arrived, so no alternative spelling of the same id can reach the door.
+  return encodeURIComponent(decoded) === seg;
+}
+
+/**
+ * Is this whole request target the cloud door with an encoded provider segment?
+ * `/llm/c/<seg>/<rest>`, `<seg>` a {@link cloudDoorSegmentOk} segment and
+ * `<rest>` non-empty and free of '%' (the cloud door's own shape, which the
+ * door allowlist never inspected — it was only ever a `/llm/c/` prefix).
+ */
+export function cloudDoorTargetOk(rawTarget) {
+  if (typeof rawTarget !== "string" || rawTarget === "") return false;
+  if (rawTarget[0] !== "/" || rawTarget[1] === "/") return false;
+  if (ADDON_FORBIDDEN.test(rawTarget)) return false;
+  if (rawTarget.includes("//") || rawTarget.includes("..")) return false;
+  const m = /^\/llm\/c\/([^/]*)\/(.+)$/.exec(rawTarget);
+  if (!m) return false;
+  if (m[2].includes("%")) return false;
+  return cloudDoorSegmentOk(m[1]);
+}
+
 /** Origin-form and free of anything that could rewrite the path, before a door predicate sees it. */
 function safeDoorTarget(rawTarget) {
   if (typeof rawTarget !== "string" || rawTarget === "") return false;
   if (rawTarget[0] !== "/" || rawTarget[1] === "/") return false;
   if (ADDON_FORBIDDEN.test(rawTarget)) return false;
-  return !(rawTarget.includes("//") || rawTarget.includes("..") || rawTarget.includes("%"));
+  if (rawTarget.includes("//") || rawTarget.includes("..")) return false;
+  // A '%' is still refused, except in the one place a real door path needs one
+  // (the cloud door's provider segment — see cloudDoorTargetOk). The add-on
+  // door predicate is still asked afterwards, so this admits nothing on its own.
+  return !rawTarget.includes("%") || cloudDoorTargetOk(rawTarget);
 }
 
 // ---- inject mode: one credentialed upstream, for a reports custom step ------
@@ -2316,7 +2397,11 @@ export function createEgressRelay(o) {
         syncToken: syncOp ? cfg.syncDoor.token : null,
       });
     }
-    if (doorFilter && !isDoorPath(req.url)) return refuseDoor(req, res, "not a door");
+    // The doors are exact paths that never need a percent-escape, with the one
+    // exception of the cloud door's provider segment (backlog 140): isDoorPath
+    // refuses every '%', so a canonical encoded provider id is admitted by the
+    // same rule safeDoorTarget now uses, and nothing else is.
+    if (doorFilter && !isDoorPath(req.url) && !cloudDoorTargetOk(req.url)) return refuseDoor(req, res, "not a door");
     forwardDoor(req, res);
   }
 
