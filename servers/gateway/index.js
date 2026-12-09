@@ -697,6 +697,30 @@ try {
   console.error("[bot-schedule] boot failed:", err.message);
 }
 
+// Artifact TRUST (lane B hole 1): once, record every version and title the DB columns currently call
+// clean in the host record (`secrets/artifact-trust.json`) and write the era marker, so from then on a
+// version or a title is clean only when that record proves it — the columns can taint, never clean.
+// Importing the boot also installs the record's seam in this process, which is how the artifacts
+// bundle's store (bot-reachable, never holding the key) writes and reads the proof. Runs before
+// listen so no reader can see a home whose clean rows are still unrecorded. Never fatal: on a failure
+// the unrecorded rows read TAINTED (fail closed) until a boot succeeds.
+try {
+  const { runArtifactTrustEraBoot } = await import("./boot/artifact-trust-era.js");
+  // A record write blocks on its file lock synchronously and runs on an artifact SAVE (a request
+  // path): bound the wait in THIS process to 200 ms, so a contended lock leaves that version tainted
+  // instead of stalling the event loop.
+  (await import("../shared/artifact-trust-record.js")).setArtifactTrustLockBudget(200);
+  const _artifactTrustDb = createDbClient();
+  try {
+    const _trust = await runArtifactTrustEraBoot({ db: _artifactTrustDb });
+    if (_trust.state === "failed") console.error(`[artifact-trust] boot did not complete (${_trust.reason || _trust.state}); clean versions read tainted`);
+  } finally {
+    _artifactTrustDb.close();
+  }
+} catch (err) {
+  console.error("[artifact-trust] boot failed:", err.message);
+}
+
 // The OWNER SHARE LEDGER: create it empty (never adopting a share row), record the era and say how
 // many live rows are now waiting for the owner's approval. Importing the boot also installs the
 // ledger's seam in this process, so every share read and write in the gateway decides from the

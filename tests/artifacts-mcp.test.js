@@ -5,6 +5,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
+import { markPreEra } from "./helpers/artifact-trust-era.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express from "express";
@@ -34,6 +35,7 @@ const s = { frames: [], emitFail: false, roundsDone: [], notes: [], onVersionHoo
 before(async () => {
   s.home = mkdtempSync(join(tmpdir(), "artifacts-mcp-"));
   process.env.CROW_HOME = s.home; process.env.CROW_DATA_DIR = join(s.home, "data");
+  markPreEra(s.home);
   s.db = createDbClient(join(s.home, "crow.db"));
   await s.db.executeMultiple(`
     CREATE TABLE dashboard_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT DEFAULT (datetime('now')));

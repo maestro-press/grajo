@@ -157,6 +157,7 @@
 
     "servers/shared/browser-lease.js::normHolder": { "verdict": "scoped-actor", "reason": "normalises a lease holder kind", "grant": "a grant never holds a browser lease" },
     "servers/shared/browser-lease.js::takeOperatorIfIdle": { "verdict": "scoped-actor", "reason": "an idle bot lease may be taken by the operator", "grant": "a grant takes no lease" },
+    "servers/shared/artifact-trust-record.js::cleanPairEntry": { "verdict": "not-an-actor", "reason": "reads a bot_id field from a host ledger entry; no authority check — the entry is a stored pair label, never a caller" },
     "servers/shared/history/api.js::at": { "verdict": "not-an-actor", "reason": "a version/row kind inside the history reader" },
     "servers/shared/history/api.js::recordCardRestore": { "verdict": "scoped-actor", "reason": "the actor kind a restored board mutation records", "grant": "a grant restores nothing" },
     "servers/shared/history/erase.js::assertEraseActor": { "verdict": "owner-check", "reason": "an erase needs the operator's own actor; every other kind is refused" },

@@ -11,8 +11,12 @@ import { renderVersion } from "./render.js";
 import { appImport } from "./app-root.js";
 // R2-H2: the OS-released cross-process lock (servers/shared/sqlite-lock.js).
 const { withSqliteLock } = await appImport("servers/shared/sqlite-lock.js");
-// The trust rule, shared with core (Task 4.5).
-const { flagUntrusted, isTainted } = await appImport("servers/shared/artifact-trust.js");
+// The trust rule, shared with core (Task 4.5), plus lane B hole 1: `isTainted` / `isTitleTainted`
+// are where CLEAN is decided, and clean needs the host record (servers/shared/artifact-trust-record.js)
+// through this import-free seam. With no record installed in this process nothing can be proven, so
+// every version and title reads tainted.
+const { flagUntrusted, isTainted, isTitleTainted, filesDigest, sourceDigest } = await appImport("servers/shared/artifact-trust.js");
+const { recordCleanTitle, recordCleanVersion } = await appImport("servers/shared/artifact-trust-seam.js");
 // #95 R3: positive owner identification. `isOwner` refuses every kind it does not know, so a
 // connected session's `grant` actor (and every other non-owner kind) is never promoted to the
 // operator by a "not a bot" default. `isGrant` is the connected session's own kind: it is scoped by
@@ -468,6 +472,8 @@ export async function createArtifact(db, blobs, { title, type, source, actor, ch
   await assertQuota(db, blobs, plan.newBytes);
   const manifest = await writePlanned(blobs, plan, db);
   const { size, contentHash } = plan;
+  // The exact manifest text the row stores, and whose digest the host record binds (lane B hole 1).
+  const filesJson = JSON.stringify(manifest);
   const id = newArtifactId();
   // M3/B6 (plan PR-3 Task 3.2): the origin link rides the SAME batch as the
   // artifact row — bound to the signed actor's OWN thread (never
@@ -484,13 +490,21 @@ export async function createArtifact(db, blobs, { title, type, source, actor, ch
     ...linkOrigin,
     ...(grantProject == null ? [] : [ensureItemStatement("artifact", id, { projectId: grantProject, setBy: "origin" })]),
     { sql: "INSERT INTO artifact_versions (artifact_id,n,state,files_json,source_json,size,content_hash,made_by,made_by_bot,change_note,anchor_map_json,untrusted_input) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-      args: [id, 1, "current", JSON.stringify(manifest), sourceJson, size, contentHash, bot ? "bot" : "user", bot, changeNote ? String(changeNote).slice(0, LIMITS.changeNoteChars) : null, rendered.anchorMap ? JSON.stringify(rendered.anchorMap) : null, untrusted ? 1 : 0] },
+      args: [id, 1, "current", filesJson, sourceJson, size, contentHash, bot ? "bot" : "user", bot, changeNote ? String(changeNote).slice(0, LIMITS.changeNoteChars) : null, rendered.anchorMap ? JSON.stringify(rendered.anchorMap) : null, untrusted ? 1 : 0] },
   ];
   try {
     if (grantProject == null) await db.batch(statements);
     else await commitGrantCreate(db, statements, id, grantProject);
   } catch (e) { await gcKeys(db, blobs, manifest.map((m) => m.key)); throw e; }
   await audit(db, { artifactId: id, actor, action: "create", target: "v1" });
+  // Lane B hole 1: the host record is the POSITIVE proof that v1 (and a clean title) is clean. It is
+  // written after the commit, so a create that rolled back leaves no proof; if it cannot be written,
+  // this version simply reads tainted (fail closed).
+  if (!untrusted) {
+    // The stored SOURCE is part of the proof too (`sourceDigest`): History's restore replays it.
+    recordCleanVersion(id, 1, contentHash, "save", filesDigest(filesJson), sourceDigest(sourceJson));
+    recordCleanTitle(id, t);
+  }
   return { id, versionN: 1, design: rendered.design || null };
   }, blobs);
 }
@@ -522,20 +536,91 @@ async function commitGrantCreate(db, statements, id, grantProject) {
   }
 }
 
-// flagUntrusted (only an explicit 0 is clean) and isTainted (untrusted and not
-// approved by the owner) live in core, so Make's previews apply the same rule:
-// servers/shared/artifact-trust.js. Re-exported here for the bundle's modules.
-export { flagUntrusted, isTainted };
+// flagUntrusted (only an explicit 0 is clean), isTainted (a version: the columns may taint it, and
+// only the host record may make it clean) and isTitleTainted (the same, for a title) live in core, so
+// Make's previews apply the same rule: servers/shared/artifact-trust.js. Re-exported here for the
+// bundle's modules.
+export { flagUntrusted, isTainted, isTitleTainted };
 
-/** The owner's explicit approval (the Publish/approve action): the ONLY thing
- *  that clears taint. Audited. */
-export async function approveVersion(db, { artifactId, n, actor }) {
+/**
+ * The owner's explicit approval (the Publish/approve action): the ONLY thing
+ *  that clears taint. Audited. The host record is written here (cleared_by "approve"), which is
+ *  what makes the version read clean afterwards — the column alone proves nothing.
+ *
+ * REV 3: THE APPROVE BINDS WHAT THE OWNER SAW. The panel posts the version's `content_hash` and the
+ * digest of its file manifest as it displayed them (`contentHash` / `filesSha256`). When both match
+ * the live row, THOSE values are what the record proves (`cleared_by: "approve"`) and the row's own
+ * `untrusted_input`/`trust_cleared_at` are set to the approved state — whether or not the guarded
+ * UPDATE below changed a row, so a version a bot already forged clean can still be approved for real.
+ * An `n === 1` approve also carries the title's sha256 (`titleSha256`) and clears the title ONLY when
+ * it matches the live title; without it the version is approved and the title stays tainted.
+ * A caller that posts a binding which no longer matches the row is refused (`stale`: the panel's own
+ * existing "the bot changed meanwhile; reload and try again" — no new owner-facing words) and NOTHING
+ * is recorded — not the version, not the title. A caller that posts
+ * no binding at all (the owner's own tooling and tests) keeps the legacy behaviour: the live row is
+ * re-read after the UPDATE and that is what is recorded.
+ *
+ * REV 6: THE SOURCE IS PART OF THE BINDING. A version's `source_json` is what History's restore
+ * REPLAYS into a new clean version, so the record proves its digest too: `sourceSha256` is
+ * `sourceDigest(source_json)` as the page showed it. Supplied and different from the live row's → the
+ * same `stale` refusal, nothing recorded.
+ *
+ * REV 7: ALL THREE OR NONE. A caller that gives ANY binding field is giving a binding, so it must give
+ * all three: `contentHash`, `filesSha256` AND `sourceSha256` (a missing or non-string one is the same
+ * `stale` refusal). Only a direct store call with NO binding at all (the owner's own tooling and tests)
+ * keeps the legacy path, which re-reads the live row after the UPDATE and records that. The digest
+ * recorded is always the LIVE row's, so an approval proves the bytes the row holds at that moment.
+ */
+export async function approveVersion(db, { artifactId, n, actor, contentHash = null, filesSha256 = null, titleSha256 = null, sourceSha256 = null }) {
   if (!isOwner(actor)) throw err("forbidden", "only the owner approves a version");
-  const r = await db.execute({ sql: "UPDATE artifact_versions SET trust_cleared_at=datetime('now') WHERE artifact_id=? AND n=? AND (untrusted_input IS NULL OR untrusted_input<>0) AND trust_cleared_at IS NULL", args: [artifactId, Number(n)] });
-  if (Number(r.rowsAffected) === 1) await audit(db, { artifactId, actor, action: "approve", target: `v${n}` });
-  if (Number(n) === 1) await db.execute({ sql: "UPDATE artifacts SET title_tainted=0 WHERE id=?", args: [artifactId] });
-  return { approved: Number(r.rowsAffected) === 1 };
+  const nn = Number(n);
+  const live = (await db.execute({ sql: "SELECT content_hash, files_json, source_json FROM artifact_versions WHERE artifact_id=? AND n=?", args: [artifactId, nn] })).rows[0];
+  const bound = contentHash != null || filesSha256 != null || sourceSha256 != null;
+  const liveFiles = live ? filesDigest(live.files_json) : null;
+  const liveSource = live ? sourceDigest(live.source_json) : null;
+  if (bound) {
+    const sameHash = !!live && typeof contentHash === "string" && String(live.content_hash).toLowerCase() === contentHash.toLowerCase();
+    const sameFiles = !!live && typeof filesSha256 === "string" && liveFiles != null && liveFiles === filesSha256.toLowerCase();
+    // All three halves are required once ANY is given (rev 7): a source digest that is absent or not a
+    // string is no longer "the caller left it out", it is an incomplete binding and is refused.
+    const sameSource = !!live && typeof sourceSha256 === "string" && liveSource != null && liveSource === sourceSha256.toLowerCase();
+    if (!sameHash || !sameFiles || !sameSource) throw err("stale", "the bot changed meanwhile; reload and try again");
+  }
+  const r = await db.execute({ sql: "UPDATE artifact_versions SET trust_cleared_at=datetime('now') WHERE artifact_id=? AND n=? AND (untrusted_input IS NULL OR untrusted_input<>0) AND trust_cleared_at IS NULL", args: [artifactId, nn] });
+  let approved = Number(r.rowsAffected) === 1;
+  // Lane B hole 1: the approval is the proof, and it covers THIS version's bytes.
+  if (bound) {
+    // The columns are set to the approved state as well (this also clears a row a bot had already
+    // written as clean: the proof below is what makes it CLEAN, the columns only stop tainting it).
+    const clear = await db.execute({
+      sql: "UPDATE artifact_versions SET untrusted_input=0, trust_cleared_at=COALESCE(trust_cleared_at, datetime('now')) WHERE artifact_id=? AND n=?",
+      args: [artifactId, nn],
+    });
+    if (Number(clear.rowsAffected) === 1) approved = true;
+    recordCleanVersion(artifactId, nn, String(live.content_hash), "approve", liveFiles, liveSource);
+  } else if (live) {
+    recordCleanVersion(artifactId, nn, live.content_hash, "approve", liveFiles, liveSource);
+  }
+  if (approved) await audit(db, { artifactId, actor, action: "approve", target: `v${n}` });
+  // Rev 3b: v1 carries the title, so an approval of v1 may clear it — but only when the request also
+  // carries the title digest the page SHOWED and it still matches the live title. A missing or stale
+  // title digest records nothing: the title stays tainted (the version approval above stands, they are
+  // separate proofs). A DIRECT store call with no binding at all keeps the legacy behaviour (the
+  // owner's own tooling and tests), exactly like the no-binding version path above.
+  if (nn === 1) {
+    const art = (await db.execute({ sql: "SELECT title FROM artifacts WHERE id=?", args: [artifactId] })).rows[0];
+    const titleShown = !bound
+      || (!!art && typeof titleSha256 === "string" && titleDigestOf(art.title) === titleSha256.toLowerCase());
+    if (titleShown && art) {
+      await db.execute({ sql: "UPDATE artifacts SET title_tainted=0 WHERE id=?", args: [artifactId] });
+      recordCleanTitle(artifactId, art.title);
+    }
+  }
+  return { approved };
 }
+
+/** The title digest the owner's Approve binds (the same sha256 the host record stores). */
+const titleDigestOf = (title) => createHash("sha256").update(String(title), "utf8").digest("hex");
 
 /**
  * A new version (§4.2, §7.4). Compare-and-set: when `baseVersion` is given and
@@ -578,7 +663,7 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
   // never swallowed: that round's update must do its own bookkeeping.
   if (bot && actor.thread) {
     const cur = (await db.execute({
-      sql: `SELECT v.n, v.content_hash, v.made_by_bot, v.untrusted_input, v.trust_cleared_at, (v.created_at > datetime('now','-10 minutes')) AS recent
+      sql: `SELECT v.artifact_id, v.n, v.content_hash, v.files_json, v.source_json, v.made_by_bot, v.untrusted_input, v.trust_cleared_at, (v.created_at > datetime('now','-10 minutes')) AS recent
             FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id AND a.current_version=v.n
             WHERE v.artifact_id=? AND v.round_id IS ?`,
       args: [artifactId, roundId == null ? null : Number(roundId)],
@@ -601,7 +686,9 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
     // the owner approves it. Both the declared base and the current version
     // count, since the author may have read either.
     const derivedFrom = baseVersion != null ? Number(baseVersion) : cur;
-    const parents = (await db.execute({ sql: "SELECT untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=? AND n IN (?,?)", args: [artifactId, derivedFrom, cur] })).rows;
+    // Lane B hole 1: a parent is clean only if its columns say so AND the host record proves that
+    // exact version, so the identity columns ride this read (an unproven parent taints the child).
+    const parents = (await db.execute({ sql: "SELECT artifact_id, n, content_hash, files_json, source_json, untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=? AND n IN (?,?)", args: [artifactId, derivedFrom, cur] })).rows;
     const tainted = untrusted || parents.some(isTainted);
     // The exact manifest text the row stores, also handed back to the caller (the reports bridge seals
     // it), so nobody has to read the row back to learn what was written.
@@ -631,6 +718,9 @@ export async function addVersion(db, blobs, { artifactId, source, actor, baseVer
       const res = await db.batch(stmts);
       if (state === "current" && Number(res.at(-1).rowsAffected) !== 1) throw err("cas_lost");
       await audit(db, { artifactId, actor, action: state === "current" ? "version" : "version-proposed", target: `v${n}`, detail: { base: baseVersion, roundId, untrusted: tainted } });
+      // Lane B hole 1: a save this gateway judged clean is recorded in the host record (after the
+      // commit), and that record — never the column — is what proves it clean to every reader.
+      if (!tainted) recordCleanVersion(artifactId, n, contentHash, "save", filesDigest(filesJson), sourceDigest(sourceJson));
       const pruned = await prune(db, artifactId);
       if (pruned.keys.length) await gcKeys(db, blobs, pruned.keys);
       return { n, state, anchorMap: rendered.anchorMap, untrusted: tainted, design: rendered.design || null, filesJson };
@@ -843,13 +933,19 @@ function approvedAndDecided(v) {
  *  Returns the version n, or null when no version is eligible. */
 export async function newestApprovedVersion(db, artifactId) {
   const { rows } = await db.execute({
-    sql: `SELECT MAX(v.n) AS n FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id
-          WHERE v.artifact_id=? AND v.n<=COALESCE(a.current_version, v.n)
-            AND v.state<>'proposed' AND v.flagged_reason IS NULL
-            AND (v.untrusted_input=0 OR (v.trust_cleared_at IS NOT NULL AND v.trust_cleared_at<>''))`,
+    sql: `SELECT v.artifact_id, v.n, v.content_hash, v.files_json, v.source_json, v.untrusted_input, v.trust_cleared_at
+            FROM artifact_versions v JOIN artifacts a ON a.id=v.artifact_id
+           WHERE v.artifact_id=? AND v.n<=COALESCE(a.current_version, v.n)
+             AND v.state<>'proposed' AND v.flagged_reason IS NULL
+             AND (v.untrusted_input=0 OR (v.trust_cleared_at IS NOT NULL AND v.trust_cleared_at<>''))
+           ORDER BY v.n DESC`,
     args: [artifactId],
   });
-  return rows[0]?.n == null ? null : Number(rows[0].n);
+  // Lane B hole 1: that SQL is only the PRE-FILTER (it is also the index-friendly half). The DECISION
+  // is the shared predicate, newest first: a version whose clean-looking columns were forged, or whose
+  // bytes moved after it was recorded, is skipped instead of served.
+  for (const row of rows) if (!isTainted(row)) return Number(row.n);
+  return null;
 }
 
 /** The publish destination a target names in the private-layer release enum (#347), or "" for a target this
@@ -1044,7 +1140,8 @@ export async function publishArtifact(db, { artifactId, target, version, name, i
     if (!approvedAndDecided(v)) throw err("not_approved", "approve this version before publishing it");
   }
   // An app needs a name; the title serves when it is clean.
-  const label = name != null ? name.trim() : (target === "app" && Number(art.title_tainted) === 0 ? String(art.title).slice(0, 60) : null);
+  // Lane B hole 1: a clean title needs the host record too (a forged `title_tainted=0` names nothing).
+  const label = name != null ? name.trim() : (target === "app" && !isTitleTainted(art) ? String(art.title).slice(0, 60) : null);
   if (target === "app" && !label) throw err("invalid", "an app needs a name");
   // Pinned stores its version. Follow-latest stores none: the version shown is computed each time
   // (newestApprovedVersion, the one rule), and prune() spares exactly that one.

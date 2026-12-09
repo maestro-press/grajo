@@ -105,7 +105,9 @@ export async function loadPreviewRows(db, artifactId) {
   const art = rows[0] || null;
   if (!art) return { art: null, version: null };
   const v = await db.execute({
-    sql: "SELECT n, content_hash, untrusted_input, trust_cleared_at, flagged_reason FROM artifact_versions WHERE artifact_id = ? AND n = ?",
+    // Lane B hole 1: the predicate needs the version's identity (artifact id, n, content hash), so the
+    // row carries it and `previewEligible` decides through the shared rule.
+    sql: "SELECT artifact_id, n, content_hash, files_json, source_json, untrusted_input, trust_cleared_at, flagged_reason FROM artifact_versions WHERE artifact_id = ? AND n = ?",
     args: [art.id, Number(art.current_version)],
   });
   return { art, version: v.rows[0] || null };

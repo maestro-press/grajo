@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import http from "node:http";
 import Database from "better-sqlite3";
+import { markPreEra } from "./helpers/artifact-trust-era.js";
 import { startHeadlessChrome } from "./fixtures/headless-chrome.mjs";
 import { actAsServe, serveHeaders } from "./fixtures/serve-peer.mjs";
 actAsServe(); // this process's HTTP client stands in for tailscaled (the Serve socket owner)
@@ -24,6 +25,7 @@ actAsServe(); // this process's HTTP client stands in for tailscaled (the Serve 
 const dir = mkdtempSync(join(tmpdir(), "make-previews-live-"));
 process.env.CROW_DATA_DIR = dir;
 process.env.CROW_HOME = join(dir, "home");
+markPreEra(process.env.CROW_HOME);
 mkdirSync(join(process.env.CROW_HOME, "bundles", "artifacts"), { recursive: true });
 delete process.env.CROW_DB_PATH;
 process.env.CROW_TASKS_DB_PATH = join(dir, "tasks.db");

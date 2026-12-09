@@ -22,6 +22,7 @@ import Database from "better-sqlite3";
 import { createCanvas } from "@napi-rs/canvas";
 import { startHeadlessChrome } from "./fixtures/headless-chrome.mjs";
 import { actAsServe, serveHeaders } from "./fixtures/serve-peer.mjs";
+import { markPreEra } from "./helpers/artifact-trust-era.js";
 actAsServe(); // this process's HTTP client stands in for tailscaled (the Serve socket owner)
 
 const dir = mkdtempSync(join(tmpdir(), "make-live-"));
@@ -29,6 +30,7 @@ process.env.CROW_DATA_DIR = dir;
 const HOME = join(dir, "home");
 process.env.CROW_HOME = HOME;
 mkdirSync(HOME, { recursive: true });
+markPreEra(HOME);
 delete process.env.CROW_DB_PATH;
 process.env.CROW_TASKS_DB_PATH = join(dir, "tasks.db");
 writeFileSync(join(dir, "instance-id"), "instance-make-live");

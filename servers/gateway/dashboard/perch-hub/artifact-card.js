@@ -84,6 +84,10 @@ export function perchArtifactCardJs(lang = "en") {
   /* artifactId -> {node,key} for THIS transcript. Dies with the transcript at
      the same seams as fileSeen and phoneCards. */
   var artCards={};
+  /* artifactId -> {version n -> version row}: the identity the LAST :id payload SHOWED. The D20 Run
+     button posts the approve the route now requires (content hash + manifest digest + title digest);
+     it is taken from here, never invented by the card. */
+  var artShown={};
   /* artifact frames that arrived before the history settled; loadArtifactCards
      replays them once the by-thread batch lands, so a card never sits above
      the transcript it belongs under. */
@@ -103,7 +107,7 @@ export function perchArtifactCardJs(lang = "en") {
      (item 4), re-rendered in place only when status|resultVersion moves. */
   var artFbSt={};
 
-  function resetArtifactCards(){ artCards={}; artAsks={}; artFb={}; artFbSt={}; artBuf=[]; artGen++; closeArtifactPane(); }
+  function resetArtifactCards(){ artCards={}; artShown={}; artAsks={}; artFb={}; artFbSt={}; artBuf=[]; artGen++; closeArtifactPane(); }
 
   /* The viewer page's URL (same origin). The thread rides along only when it
      is a Perch thread id; the viewer validates it again server-side. from=chat
@@ -170,6 +174,18 @@ export function perchArtifactCardJs(lang = "en") {
   }
 
   function artApi(method,path,body){
+    /* The approve route binds what the page SHOWED (lane B hole 1 rev 3b; rev 6/7 adds the source
+       digest). The card's Run button passes {}; fill that binding from the last :id payload so the
+       owner approves exactly what the card displayed. With nothing shown it stays {}, and the route
+       refuses it honestly (an approve with no binding at all is the stale 409). */
+    if(method==='POST'&&body&&typeof body==='object'&&Object.keys(body).length===0){
+      var ap=/^\\/([^/]+)\\/versions\\/([^/]+)\\/approve$/.exec(path);
+      if(ap){
+        var aid=decodeURIComponent(ap[1]), vn=Number(decodeURIComponent(ap[2]));
+        var shown=artShown[aid]&&artShown[aid][vn];
+        if(shown) body={contentHash:shown.content_hash,filesSha256:shown.files_sha256,sourceSha256:shown.source_sha256,titleSha256:shown.title_sha256};
+      }
+    }
     var opts={method:method,headers:{'X-Crow-Csrf':csrf()}};
     if(body!==undefined){ opts.headers['Content-Type']='application/json'; opts.body=JSON.stringify(body); }
     return fetch('/api/artifacts'+path,opts).then(function(r){
@@ -442,9 +458,13 @@ export function perchArtifactCardJs(lang = "en") {
     else if(scriptsOff){ chip=ART_ST_SCRIPTS_OFF; pill='warn'; }
     else { chip=ART_ST_READY; pill='ok'; }
     var curN=cur?Number(cur.n):(a.current_version==null?null:Number(a.current_version));
+    /* The current version's hashes ride the key: the Run button posts the identity of the version the
+       card DREW, so a version rewritten in place (same title, same n, new bytes) must redraw — a card
+       that kept its old key would keep posting the binding the owner is no longer looking at. */
     var key=[String(a.title||''),type,String(curN),chip,String(scriptsOff),String(flagged),
       proposed?String(Number(proposed.n)):'',round?String(Number(round.id)):'',
-      String(open),String(contactOpen),who].join('|');
+      String(open),String(contactOpen),who,
+      cur?String(cur.content_hash||''):'',cur?String(cur.files_sha256||''):'',cur?String(cur.source_sha256||''):''].join('|');
     return { key:key, typeLabel:typeLabel, chip:chip, pill:pill, curN:curN,
       flagged:flagged, scriptsOff:scriptsOff, showRun:scriptsOff&&!flagged&&curN!=null,
       proposedN:proposed?Number(proposed.n):null, roundId:round?Number(round.id):null,
@@ -466,8 +486,13 @@ export function perchArtifactCardJs(lang = "en") {
     var a=(row&&row.artifact)||null;
     if(!a||typeof a.id!=='string'||!a.id) return;
     var st=artifactCardState(row);
+    var shownVs=(row&&Array.isArray(row.versions))?row.versions:[];
     var rec=artShell(a.id); if(!rec) return;
     if(rec.key===st.key) return;              /* unchanged: do not churn the DOM */
+    /* Pinned at the redraw, never at a refetch that changed nothing: the Approve button posts exactly
+       the version identity this card was drawn from, so a rewrite that happened after the draw is the
+       route's stale refusal, not a silent blessing of bytes the owner never saw. */
+    if(shownVs.length){ var shownMap={}; for(var si=0;si<shownVs.length;si++){ var sv=shownVs[si]; if(sv&&Number.isInteger(Number(sv.n))) shownMap[Number(sv.n)]=sv; } artShown[a.id]=shownMap; }
     rec.key=st.key;
     clearEl(rec.node);
     var head=document.createElement('div'); head.className='art-head';

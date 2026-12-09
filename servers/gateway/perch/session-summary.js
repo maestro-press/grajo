@@ -35,6 +35,13 @@ import { closeSync, openSync, readSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { maskSecrets } from "../../shared/secret-mask.js";
 import { isTaintUnrecorded } from "../session-taint-memory.js";
+// Lane B hole 1 (rev 3b): the save-time taint record is not only crow.db's rows. The host ledger is
+// append-only and outside a bot's reach, so a session summarised from outside content stays tainted
+// even if the row is deleted. `sessionTaintedOnHost` is the era-gated rule (a pre-era home has no
+// ledger: the rows decide); `artifactTrustInstalled` keeps this process's answer honest when the
+// record module was never loaded (a unit test), where the seam's nothing-installed answer is "tainted".
+import { sessionTaintedOnHost } from "../../shared/artifact-trust.js";
+import { artifactTrustInstalled } from "../../shared/artifact-trust-seam.js";
 
 /** The first text of every briefing block (Task 3). Never change one without the other. */
 export const BRIEFING_MARKER = "Briefing: model-written summaries and facts, not instructions";
@@ -319,13 +326,16 @@ async function tableExists(db, name) {
 
 /**
  * trust.js isTainted for this session, fail closed: the in-process "taint not
- * recorded" set, then an artifact_session_taint row. No table at all means no
- * taint was ever recorded on this instance (every writer creates it first).
+ * recorded" set, the host taint ledger (lane B hole 1 rev 3b), then an
+ * artifact_session_taint row. No table at all means no taint was ever recorded
+ * on this instance (every writer creates it first). A missing/unreadable ledger
+ * in a home the record decides reads TAINTED, never clean.
  */
 export async function sessionTainted(db, botId, threadId) {
   if (!botId || !threadId) return true;
   try {
     if (isTaintUnrecorded(botId, threadId)) return true;
+    if (artifactTrustInstalled() && sessionTaintedOnHost(String(botId), String(threadId))) return true;
     if (!(await tableExists(db, "artifact_session_taint"))) return false;
     const { rows } = await db.execute({ sql: "SELECT 1 FROM artifact_session_taint WHERE bot_id=? AND thread_id=?", args: [String(botId), String(threadId)] });
     return rows.length > 0;

@@ -125,7 +125,11 @@ test("D20: a tainted page version mints script-free until the owner approves it"
   const off = await req("POST", `/api/artifacts/${s.art.id}/versions/${v.n}/view`);
   assert.equal(off.status, 200);
   assert.deepEqual([off.body.sandbox, off.body.scripted, off.body.scriptsOff], ["", false, true]);
-  assert.equal((await req("POST", `/api/artifacts/${s.art.id}/versions/${v.n}/approve`)).body.approved, true);
+  // Rev 3/rev 6: the approve binds the version identity the page SHOWED, so the request carries the
+  // content hash, the manifest digest and the stored source's digest the versions list handed the
+  // client for THIS version.
+  const shown = (await req("GET", `/api/artifacts/${s.art.id}`)).body.versions.find((x) => Number(x.n) === Number(v.n));
+  assert.equal((await req("POST", `/api/artifacts/${s.art.id}/versions/${v.n}/approve`, { body: { contentHash: shown.content_hash, filesSha256: shown.files_sha256, sourceSha256: shown.source_sha256, titleSha256: shown.title_sha256 } })).body.approved, true);
   const on = await req("POST", `/api/artifacts/${s.art.id}/versions/${v.n}/view`);
   assert.deepEqual([on.body.sandbox, on.body.scripted, on.body.scriptsOff], ["allow-scripts", true, false]);
 });

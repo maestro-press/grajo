@@ -202,6 +202,13 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // remaining record still verifies. A third family keeps it from ever being replayed as a
   // record MAC or a token verifier.
   "session:grant-store",
+  // Lane B hole 1 — ARTIFACT TRUST (`servers/shared/artifact-trust-record.js`, host-only): one MAC per
+  // CLEAN artifact version over (artifact id, n, content hash, file-manifest digest, cleared_by, at)
+  // and one per clean title over (artifact id, title sha256), kept in a host file, never in crow.db.
+  // A version's or a title's own columns may TAINT and may never make it clean, so a contained bot
+  // that can write crow.db cannot forge an approval. The family domain keeps such a MAC from ever
+  // verifying as a credential verifier (and vice versa).
+  "artifact:trust",
   // §1c / §2.2 — the dashboard password (the `p2$` form below).
   "password",
 ]);

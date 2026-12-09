@@ -169,6 +169,12 @@ writeFileSync(join(scratch, "secrets", "bot-job-era.json"),
 // runs as one from before schedule sealing; bot-schedule-seal.test.js makes its own home.
 writeFileSync(join(scratch, "secrets", "bot-schedule-era.json"),
   JSON.stringify({ v: 1, state: "pre-era", at: new Date().toISOString() }) + "\n", { mode: 0o600 });
+// And artifact TRUST (lane B hole 1, servers/shared/artifact-trust-record.js): a test that seeds a
+// clean version with raw SQL runs in a home that predates the trust record, so the DB columns still
+// decide; a home the gateway booted records its clean rows once and is "converted". Tests ABOUT the
+// record (tests/artifact-trust-record.test.js) make their own home.
+writeFileSync(join(scratch, "secrets", "artifact-trust-era.json"),
+  JSON.stringify({ v: 1, state: "pre-era", at: new Date().toISOString() }) + "\n", { mode: 0o600 });
 // Belt and braces: these now resolve per instance (CROW_HOME / CROW_DATA_DIR,
 // servers/shared/crow-home.js), but a suite gateway must never touch a real
 // copy even if a resolver regresses — the same-machine instance registry

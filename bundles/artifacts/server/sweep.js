@@ -7,7 +7,14 @@
 // Injected: engine (Perch), notify(n), reserved() → bool, botDefOf(botId).
 import { sweepTimeouts, getRound } from "./rounds.js";
 import { deliverRound, stopRoundSession } from "./delivery.js";
-import { reconcileBlobs } from "./store.js";
+import { reconcileBlobs, flagUntrusted } from "./store.js";
+import { appImport } from "./app-root.js";
+// Lane B hole 1 rev 3: an untrusted round's session must stop even when the round ROW no longer says
+// so (a bot can delete or zero it): the host taint ledger holds the same (bot, session) pair. D23
+// (rev 5): the question is the ledger's ROUND kind, not its session one (`roundTaintedOnHost`, never
+// `sessionTaintedOnHost`): a chat that only READ outside text still receives trusted rounds, so a
+// trusted round's end must not stop it here.
+const { roundTaintedOnHost, hostRecordDecides } = await appImport("servers/shared/artifact-trust.js");
 
 let running = false;   // R3-M2: ticks never overlap (a tick can wait on the write lock)
 const HEALTH = { lastProblem: null, checkedAt: null };
@@ -53,7 +60,17 @@ async function sweepOnce(db, { engine = null, blobs = null, now = Date.now(), no
     try { await notify({ title: "An artifact round timed out", body: `Round ${id} ended without a result; its threads are open again.`, type: "attention", source: "artifacts" }); } catch {}
   }
   if (!engine) return out;   // stopping and retrying need the engine; timeouts did not
-  const ended = (await db.execute({ sql: "SELECT id, session_id FROM artifact_rounds WHERE untrusted_input=1 AND status IN ('done','failed','timed-out') AND session_id IS NOT NULL AND session_stopped_at IS NULL", args: [] })).rows;
+  // A round whose row says untrusted, OR whose (bot, session) pair the host ledger lists as the ROUND
+  // kind (D23: a session-only entry is the chat having read outside text, which must not stop a trusted
+  // round). Selecting every ended round and judging each one here keeps the ledger a real second source:
+  // a bot that zeroes `untrusted_input` no longer escapes the stop, and one that deletes the row
+  // altogether still loses the session its taint was recorded for.
+  const endedCandidates = (await db.execute({ sql: "SELECT id, session_id, bot_id, untrusted_input FROM artifact_rounds WHERE status IN ('done','failed','timed-out') AND session_id IS NOT NULL AND session_stopped_at IS NULL", args: [] })).rows;
+  const ended = (endedCandidates || []).filter((r) => {
+    if (flagUntrusted(r.untrusted_input)) return true;
+    if (r.bot_id == null || r.bot_id === "") return hostRecordDecides();
+    return roundTaintedOnHost(String(r.bot_id), String(r.session_id));
+  });
   for (const r of ended) {
     // Guarded per row (review C2-L1): a transient engine fault on ONE stop
     // must not skip the queued retries below; the row stays unstamped and

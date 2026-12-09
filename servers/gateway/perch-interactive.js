@@ -183,6 +183,12 @@ import { createTakeOver as createBrowserTakeOver, createAppTakeOvers } from "./b
 import { appTileInfo, desktopApp, takeOverOffered, appLeaseDir } from "./apps/app-tile.js";
 import { getSecretRequest, expireSessionRequests, forgetSession as forgetSecretSession } from "./secrets/request-store.js";
 import { isGatewayStopping } from "../shared/gateway-stopping.js";
+// Lane B hole 1 rev 3: the HOST taint ledger (`secrets/artifact-trust.json`, kind "session") sits
+// beside the bot-writable `artifact_session_taint` row this engine writes, so a bot that deletes its
+// row neither escapes the draft verdict nor gets its next artifact save recorded as clean.
+// `sessionTaintedOnHost` is the era-gated rule (a pre-era home has no ledger: the row decides).
+const { sessionTaintedOnHost } = await import("../shared/artifact-trust.js");
+const { artifactTrustInstalled, recordSessionTaint: recordSessionTaintOnHost } = await import("../shared/artifact-trust-seam.js");
 
 /** Lease file name under CROW_HOME. Consumed by C-14's reaper exemption. */
 export const LEASE_FILENAME = "perch-interactive-leases.json";
@@ -3177,6 +3183,10 @@ export function createInteractiveEngine({
    */
   function recordOutsideTaintSync(s, toolName) {
     let db = null;
+    // The host ledger FIRST, and independently of the row below: the row lives in crow.db, which a
+    // contained bot can edit. A failed ledger write leaves the row as the record (and the in-memory
+    // mark below is the fail-closed belt), so this never blocks the write it accompanies.
+    try { if (s.botId && s.threadId) recordSessionTaintOnHost(String(s.botId), String(s.threadId)); } catch { /* the row below still lands */ }
     try {
       db = new Database(process.env.CROW_DB_PATH || join(resolveDataDir(), "crow.db"));
       db.pragma("busy_timeout = 1000");
@@ -3338,16 +3348,26 @@ export function createInteractiveEngine({
 
   /**
    * Was this session tainted when the draft tool started (spec §12.3 item 7)? The D22 row is written
-   * with INSERT OR IGNORE at the START of any tainting tool and this check runs BEFORE this call's
-   * own write, so an existing row simply means "the session had a taint record when the tool
-   * started" — there is no timestamp to compare (a one-row-per-session record has no ordering to
-   * read, and both clocks would be the same wall clock anyway). An unreadable row fails CLOSED
-   * (tainted); a plain missing table is a session that never tainted anything, which is clean.
+   * with INSERT OR IGNORE at the START of any tainting tool and this snapshot is taken in the same
+   * `tool_execution_start` tick BEFORE the call's own write below, so an existing record simply means
+   * "the session was already tainted when the tool started" — there is no timestamp to compare (a
+   * one-row-per-session record has no ordering to read, and both clocks would be the same wall clock
+   * anyway). An unreadable row fails CLOSED (tainted); a plain missing table is a session that never
+   * tainted anything, which is clean.
+   *
+   * The host ledger counts too (the row below is deletable), but ONLY when this process holds the
+   * record (the gateway's pre-listen boot installs it; `artifactTrustInstalled()` is false in a child
+   * or a test harness that never did). With nothing installed the seam answers "tainted" for EVERY
+   * pair — including one nothing ever recorded — which would make a draft's own first call look
+   * tainted before it started. So the ledger question is asked the way `perch/session-summary.js` asks
+   * it: only where an installed record can actually prove a pair absent.
    */
   function taintedBeforeDraft(s) {
     let db = null;
     try {
       if (isTaintUnrecorded(s.botId, s.threadId)) return true;
+      // Rev 3: the host ledger's own record of this pair counts too (the row below is deletable).
+      if (artifactTrustInstalled() && sessionTaintedOnHost(String(s.botId), String(s.threadId))) return true;
       db = new Database(process.env.CROW_DB_PATH || join(resolveDataDir(), "crow.db"));
       db.pragma("busy_timeout = 1000");
       const row = db.prepare("SELECT 1 AS t FROM artifact_session_taint WHERE bot_id=? AND thread_id=?").get(s.botId, s.threadId);

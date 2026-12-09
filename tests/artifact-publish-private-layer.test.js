@@ -27,6 +27,7 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { markPreEra } from "./helpers/artifact-trust-era.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -40,6 +41,9 @@ mkdirSync(join(root, "master"), { recursive: true });
 mkdirSync(process.env.CROW_HOME, { recursive: true });
 mkdirSync(join(process.env.CROW_HOME, "secrets"), { recursive: true, mode: 0o700 });
 chmodSync(join(process.env.CROW_HOME, "secrets"), 0o700);
+// The fixtures below seed raw (unrecorded) clean artifact rows: this home predates the trust record, so the
+// DB columns still decide (the same additive setup tests/artifacts-publish.test.js uses).
+markPreEra(process.env.CROW_HOME);
 
 const REPO = new URL("..", import.meta.url).pathname;
 const MASTER = join(root, "master", "crow.db");

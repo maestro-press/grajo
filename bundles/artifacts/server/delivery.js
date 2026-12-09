@@ -6,7 +6,10 @@
 //    scripts/pi-bots/narrowing-lock.mjs). Never an existing session, never a
 //    board card in v1 (card jobs have no locked-narrowing path yet). This
 //    holds for a TARGETED round too (review M5(b)): trust is re-classified
-//    first, and a downgraded round never reaches its target chat.
+//    first, and a downgraded round never reaches its target chat. The chat it
+//    lands in is recorded on the HOST taint ledger as an untrusted ROUND
+//    before the text is sent (cross-review H1), so zeroing or deleting the
+//    round row cannot unlock it.
 //  - trusted round, choice "chat" (spec v1.6 D25, plan PR-3 Task 3.3): ONLY
 //    the round's persisted target_thread — re-verified now (active link, bot
 //    access, the chat is this bot's, tools), not LOCKED (D23: a tainted chat
@@ -22,7 +25,7 @@
 import { appImport } from "./app-root.js";
 import { roundMessage, setDelivery, UNTRUSTED_ALLOW, reclassifyAtDelivery, failRound, getRound } from "./rounds.js";
 import { audit } from "./store.js";
-import { isLocked, markSessionTainted } from "./trust.js";
+import { isLocked, markSessionTainted, markRoundLocked } from "./trust.js";
 import { verifyTarget } from "./links.js";
 
 // A report artifact drawn from a private boundary set never reaches a bot: the set's receipt allows it in the
@@ -120,8 +123,15 @@ async function deliverClaimed(db, round, { engine, botDef, choice = "chat", crea
   const spawnAndSend = async (narrowed) => {
     const s = await engine.spawn(narrowed ? { botId: round.bot_id, narrowedTools: UNTRUSTED_ALLOW, ...OTHER } : { botId: round.bot_id, ...OTHER });
     try {
-      // The taint record is written BEFORE the round text is sent.
-      if (narrowed) await markSessionTainted(db, round.bot_id, s.threadId, "untrusted-round");
+      // The taint record is written BEFORE the round text is sent. Cross-review H1: the untrusted
+      // round's own CHAT goes on the host ledger as the `round` kind (the one `isLocked` and the sweep
+      // read) — `startRound` can only name the artifact's comment-thread ids, and this narrowed
+      // session's id exists only now, so without this the lock lived only in the round row a bot can
+      // zero or delete.
+      if (narrowed) {
+        await markRoundLocked(round.bot_id, s.threadId);
+        await markSessionTainted(db, round.bot_id, s.threadId, "untrusted-round");
+      }
       // session_id holds the THREAD id: the bot's actor headers carry the
       // thread, and mcp.js scopes untrusted rounds by it.
       await setDelivery(db, round.id, { status: "working", delivery: "perch-session", sessionId: s.threadId });

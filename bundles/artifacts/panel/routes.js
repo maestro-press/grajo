@@ -10,6 +10,7 @@
  * refuses Funnel traffic.
  */
 import { Router, json } from "express";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve, dirname } from "node:path";
 import { homedir } from "node:os";
@@ -71,6 +72,8 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     if (!S.renderDeps) { const r = await appImport("servers/blog/renderer.js"); S.renderDeps = { markdownBlocks: r.markdownBlocks, design: S.design }; }
     if (!S.limits) S.limits = limits.LIMITS;
     if (!S.designShared) S.designShared = await appImport("servers/shared/design-kit.js");
+    // Lane B hole 1 rev 3: the shared trust rule (the host record + the session taint ledger).
+    if (!S.trustRule) S.trustRule = await appImport("servers/shared/artifact-trust.js");
     if (!S.csrf) S.csrf = (await appImport("servers/gateway/dashboard/shared/csrf.js")).csrfMiddleware;
     if (!S.policy) S.policy = await appImport("servers/gateway/artifact-origin/policy.js");
     S.runtime.setContentResolver(store.contentResolver(S.db, S.blobs));
@@ -341,18 +344,44 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
    * not exactly 0) is refused here outright, whatever its delivery says.
    * Only rounds that reached the chat count (perch-session to this thread,
    * working / done / timed-out; never failed, queued or pending).
+   *
+   * Lane B hole 1 rev 3: the ROW is not the only record of an untrusted round — a bot can delete it.
+   * The round's (bot, session) pair is also read against the host taint ledger's ROUND kind
+   * (`roundTaintedOnHost`), and a pair the ledger lists as a round is treated exactly like
+   * `untrusted_input=1`: its card is not served. The SQL filter stays the pre-filter; the ledger is
+   * the second veto. D23 (rev 5): the SESSION kind (`sessionTaintedOnHost`) is deliberately NOT the
+   * question here — a chat that only read outside text still receives trusted rounds and keeps their
+   * cards; only an untrusted ROUND locks it out.
    */
   const cardRound = (t) => `${t}kind='round' AND ${t}delivery='perch-session' AND ${t}status IN ('working','done','timed-out') AND ${t}untrusted_input=0`;
+  /** The manifest digest the owner's Approve binds (the same one the host record stores). */
+  const filesDigestOf = (filesJson) => S.trustRule.filesDigest(filesJson);
+  /** The SOURCE digest the owner's Approve binds: sha256 of the stored `source_json` text (or of "" when
+   *  the row's source is NULL) — the same value the host record stores, so History's replay of that
+   *  source is covered by the proof. */
+  const sourceDigestOf = (sourceJson) => S.trustRule.sourceDigest(sourceJson);
+  /** The title digest the owner's Approve binds when it clears a v1 title (the record's sha256). */
+  const titleDigestOf = (title) => createHash("sha256").update(String(title), "utf8").digest("hex");
+  /** Is this round's (bot, session) pair on the host taint ledger as an UNTRUSTED ROUND? D23: the
+   *  session kind does not count (a chat that only read outside text keeps its trusted-round cards). A
+   *  round with no pair is tainted in a home the record decides (pre-era: the row alone decides). */
+  const runsOnHostLedger = (botId, threadId) => (
+    botId == null || threadId == null || botId === "" || threadId === ""
+      ? S.trustRule.hostRecordDecides()
+      : S.trustRule.roundTaintedOnHost(String(botId), String(threadId))
+  );
+  const cardPairTainted = (r) => !r || runsOnHostLedger(r.bot_id, r.session_id);
   const anchorLabel = (j) => { let a = null; try { a = JSON.parse(j || "null"); } catch { a = null; } return String((a && (a.text || a.quote || a.selector || a.id || a.kind)) || "").slice(0, 200); };
   router.get("/api/artifacts/rounds-by-thread/:thread", wrap(async (req, res) => {
-    const rows = (await S.db.execute({ sql: `SELECT r.id, r.artifact_id, r.base_version, r.result_version, r.thread_ids_json, r.status, r.created_at, a.title FROM artifact_rounds r JOIN artifacts a ON a.id=r.artifact_id WHERE r.session_id=? AND a.deleted_at IS NULL AND ${cardRound("r.")} ORDER BY r.id LIMIT 50`, args: [String(req.params.thread)] })).rows;
+    const rows = (await S.db.execute({ sql: `SELECT r.id, r.artifact_id, r.base_version, r.result_version, r.thread_ids_json, r.status, r.created_at, r.bot_id, r.session_id, a.title FROM artifact_rounds r JOIN artifacts a ON a.id=r.artifact_id WHERE r.session_id=? AND a.deleted_at IS NULL AND ${cardRound("r.")} ORDER BY r.id LIMIT 50`, args: [String(req.params.thread)] })).rows
+      .filter((r) => !cardPairTainted(r));
     res.setHeader("cache-control", "no-store");
     res.json({ cards: rows.map((r) => { let n = 0; try { n = JSON.parse(r.thread_ids_json || "[]").length; } catch { n = 0; } return { roundId: Number(r.id), artifactId: r.artifact_id, title: r.title, version: Number(r.base_version), resultVersion: r.result_version == null ? null : Number(r.result_version), count: n, status: r.status, at: r.created_at }; }) });
   }));
   router.get("/api/artifacts/rounds/:rid/card", wrap(async (req, res) => {
     const rid = Number(req.params.rid);
     const r = Number.isInteger(rid) ? (await S.db.execute({ sql: `SELECT * FROM artifact_rounds WHERE id=? AND ${cardRound("")}`, args: [rid] })).rows[0] : null;
-    if (!r) throw Object.assign(new Error("no such card"), { code: "not_found" });
+    if (!r || cardPairTainted(r)) throw Object.assign(new Error("no such card"), { code: "not_found" });
     const art = await M.store.requireAccess(S.db, OWNER, r.artifact_id);
     let snap = {}; try { snap = JSON.parse(r.snapshot_json || "{}") || {}; } catch { snap = {}; }
     // Review L5: the words AS SENT (frozen at Send); a round frozen before
@@ -568,7 +597,7 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
   router.get("/api/artifacts/:id", wrap(async (req, res) => {
     const art = await M.store.requireAccess(S.db, OWNER, req.params.id);
     if (art.type === "document") await backfillDone();
-    const versions = (await S.db.execute({ sql: "SELECT n, state, made_by, made_by_bot, round_id, untrusted_input, trust_cleared_at, change_note, proposed_reason, flagged_reason, created_at, anchor_map_json FROM artifact_versions WHERE artifact_id=? ORDER BY n DESC", args: [art.id] })).rows;
+    const versions = (await S.db.execute({ sql: "SELECT artifact_id, n, content_hash, files_json, source_json, state, made_by, made_by_bot, round_id, untrusted_input, trust_cleared_at, change_note, proposed_reason, flagged_reason, created_at, anchor_map_json FROM artifact_versions WHERE artifact_id=? ORDER BY n DESC", args: [art.id] })).rows;
     // Chat-first card (plan PR-1 Task 1.4): the card's state chip reads the
     // active round and the scripted-type flag from THIS row — the client
     // never re-derives policy (one definition, server-side). scriptsOff is
@@ -582,7 +611,24 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     }
     const cur = versions.find((v) => Number(v.n) === Number(art.current_version)) || null;
     const scripted = S.policy.isScriptedType(art.type);
-    res.json({ artifact: art, versions: versions.map((v) => ({ ...v, anchor_map: v.anchor_map_json ? JSON.parse(v.anchor_map_json) : null, anchor_map_json: undefined })), threads: await M.comments.listThreads(S.db, art.id),
+    const titleSha256 = titleDigestOf(art.title);
+    res.json({ artifact: art, versions: versions.map((v) => ({ ...v, // Lane B hole 1: the client reads THIS server-computed trust answer (the shared predicate, which
+        // consults the host record); it never re-derives trust from the raw columns.
+        tainted: M.store.isTainted(v),
+        // Rev 3: the owner's Approve binds what the page SHOWED. The digest is computed here, beside
+        // the server's own trust answer, and the client posts it back with the approve — the manifest
+        // itself never travels.
+        files_sha256: filesDigestOf(v.files_json),
+        // Rev 6: the source digest too. History REPLAYS a version's source, so the approve that proves
+        // a version clean binds it: a client that posts a sourceSha256 the row no longer matches is
+        // refused. The source text itself never travels.
+        source_sha256: sourceDigestOf(v.source_json),
+        // Rev 3b: a v1 approve also binds the title it displayed, so a title edited after the page
+        // loaded stays tainted instead of being blessed unseen.
+        title_sha256: titleSha256,
+        anchor_map: v.anchor_map_json ? JSON.parse(v.anchor_map_json) : null, anchor_map_json: undefined,
+        // The manifest travelled only so the predicate could bind it; the client never needs it.
+        files_json: undefined, source_json: undefined })), threads: await M.comments.listThreads(S.db, art.id),
       activeRound, scripted, scriptsOff: !!(cur && scripted && M.store.isTainted(cur)),
       // The threads a round or ask holds right now: the viewer hides Edit/Delete on them.
       lockedThreads: await M.comments.lockedThreadIds(S.db, art.id),
@@ -921,10 +967,28 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
     res.json(out);
   }));
 
-  // The owner's explicit approval: the only action that clears taint (§7.3).
+  // The owner's explicit approval: the only action that clears taint (§7.3). Rev 3: the request
+  // carries the version identity the page DISPLAYED (its content hash and the digest of its file
+  // manifest), and the store records only what still matches the live row — a page the bot changed
+  // after the owner looked is refused as "the page changed; reload" instead of being approved unseen.
+  // Rev 3b/rev 7: a request with NO binding (or a non-string half) is refused the same way, so only a
+  // direct store call can use the legacy no-binding path — and rev 7 makes the SOURCE half required
+  // here too: an approve that does not say which source it showed approves nothing.
   router.post("/api/artifacts/:id/versions/:n/approve", wrap(async (req, res) => {
     await M.store.requireAccess(S.db, OWNER, req.params.id);
-    res.json(await M.store.approveVersion(S.db, { artifactId: req.params.id, n: Number(req.params.n), actor: OWNER }));
+    // Rev 6: the source digest the page showed is part of the binding, exactly like the content hash
+    // and the manifest digest: an absent (or non-string) one is the same stale refusal.
+    if (typeof req.body?.contentHash !== "string" || typeof req.body?.filesSha256 !== "string"
+      || typeof req.body?.sourceSha256 !== "string") {
+      throw Object.assign(new Error("the bot changed meanwhile; reload and try again"), { code: "stale" });
+    }
+    res.json(await M.store.approveVersion(S.db, {
+      artifactId: req.params.id, n: Number(req.params.n), actor: OWNER,
+      contentHash: typeof req.body?.contentHash === "string" ? req.body.contentHash : null,
+      filesSha256: typeof req.body?.filesSha256 === "string" ? req.body.filesSha256 : null,
+      sourceSha256: typeof req.body?.sourceSha256 === "string" ? req.body.sourceSha256 : null,
+      titleSha256: typeof req.body?.titleSha256 === "string" ? req.body.titleSha256 : null,
+    }));
   }));
 
   /**
@@ -964,7 +1028,11 @@ export default function artifactsRouter(dashboardAuth, seams = {}) {
       // refuses one over 64 KB), so it carries the upload path's own tighter
       // ceiling rather than the 4 MiB a page may import.
       const cur = await M.store.getVersion(S.db, art.id, art.current_version);
-      let prev = null; try { prev = cur && cur.source_json ? JSON.parse(cur.source_json) : null; } catch { prev = null; }
+      // The engine is DERIVED from the current version's source, so that source is read only when the
+      // record proves this version clean (source digest included): a bot-rewritten source chooses no
+      // engine here. Unproven → no previous engine → the file is imported as a finished SVG, which the
+      // renderer refuses as `bad_source` when it is not one.
+      let prev = null; try { prev = cur && !M.store.isTainted(cur) && cur.source_json ? JSON.parse(cur.source_json) : null; } catch { prev = null; }
       if (prev && typeof prev.engine === "string" && prev.engine) {
         if (bytes > S.limits.diagramSourceBytes) throw Object.assign(new Error(`a diagram's spec is limited to ${S.limits.diagramSourceBytes} bytes`), { code: "too_large" });
         source = { engine: prev.engine, source: text };

@@ -57,7 +57,7 @@
   function isDoc() { return !!(S.art && S.art.type === "document"); }
   function authorName(c) { return c.author_kind === "owner" ? T.you : c.author_kind === "bot" ? (((c.author_name || c.author_id) ? (c.author_name || c.author_id) + " \u00b7 " : "") + T.bot) : (c.author_id || c.author_kind); }
 
-  var S = { art: null, versions: [], threads: [], activeRound: null, n: null, viewer: null, poll: null, sheetOpen: false, commentOn: false, pending: null, lastRound: null, locked: [], editing: null, notes: {} };
+  var S = { art: null, versions: [], threads: [], activeRound: null, n: null, viewer: null, poll: null, sheetOpen: false, commentOn: false, pending: null, lastRound: null, locked: [], editing: null, notes: {}, mounted: null };
 
   // ── skeleton ────────────────────────────────────────────────────────────
   var title = el("h1", { class: "cv-title" });
@@ -520,9 +520,15 @@
     if (S.viewer) { S.viewer.destroy(); S.viewer = null; }
     frameBox.textContent = ""; pinLayer.textContent = "";
     runBtn.setAttribute("hidden", "");
+    // Rev 8 (cross-review M1): the approve is bound to the version this FRAME mounted, never to the
+    // row a later 5 s poll put in S.versions — a bot rewriting v n in place during a round would
+    // otherwise have its unseen bytes approved by a press on the old render.
+    S.mounted = null;
     var v = version(S.n), n = S.n;
     if (!v) return;
     if (v.flagged_reason) { showFlagged(); return; }
+    // The four digests, frozen HERE: that is exactly what the owner is looking at.
+    S.mounted = { n: n, content_hash: v.content_hash, files_sha256: v.files_sha256, source_sha256: v.source_sha256, title_sha256: v.title_sha256 };
     var viewer = S.viewer = window.CrowArtifactViewer.mount({
       container: frameBox,
       mint: function (fragment, x) { return api("POST", BASE + "/versions/" + n + "/view", { fragment: fragment || null, replaces: (x && x.replaces) || null }); },
@@ -569,7 +575,19 @@
     });
   }
   runBtn.addEventListener("click", function () {   // D20: the owner's press is the approve (audited)
-    api("POST", BASE + "/versions/" + S.n + "/approve", {}).then(function () { return refresh(); }).then(mountFrame, function (e) { banner(e.message, "warn"); });
+    // Rev 3: the approve binds the version as the viewer showed it (content hash + manifest digest);
+    // if the bot changed it since the page loaded, the server refuses rather than approving unseen.
+    // Rev 6: the source digest rides along too — History replays a version's source, so a rewrite of it
+    // between the page load and this press is the same refusal.
+    // Rev 8 (cross-review M1): the binding is the one mountFrame froze for the frame on screen, never
+    // S.versions — a poll may have replaced that list with a rewritten v n. A press with no mounted
+    // frame (or on another version) posts nothing: the server's refusal is better than a blind approve.
+    // The wording is the existing `cant_show` string for a press with nothing mounted (no new owner-visible
+    // text); a server refusal shows its own message exactly as a failed approve did before rev 8 — except the
+    // `stale` binding refusal, which now says what it means in the owner's own words (`approve_stale`).
+    var shown = S.mounted && Number(S.mounted.n) === Number(S.n) ? S.mounted : {};
+    if (!shown.content_hash) { banner(T.cant_show, "warn"); return; }
+    api("POST", BASE + "/versions/" + S.n + "/approve", { contentHash: shown.content_hash, filesSha256: shown.files_sha256, sourceSha256: shown.source_sha256, titleSha256: shown.title_sha256 }).then(function () { return refresh(); }).then(mountFrame, function (e) { banner(e.code === "stale" ? T.approve_stale : e.message, "warn"); });
   });
 
   // ── status, proposed versions, polling ──────────────────────────────────

@@ -34,6 +34,7 @@ export const ARTIFACTS_STRINGS = {
     hs_none: "No house style", hs_for: "House style for {name}", hs_missing: "This theme is no longer in the Design kit, so it is ignored.",
     hs_no_projects: "No projects yet.", hs_no_bots: "No bots use Artifacts yet.",
     hs_stale: "This bot was changed somewhere else. Reload the page and try again.",
+    approve_stale: "This version changed since it was shown. Reload the page and check it again.",
   },
   es: {
     title: "Artefactos", empty: "Aún no hay artefactos. Pídele a un bot que haga una página, un documento o un diagrama.",
@@ -54,6 +55,7 @@ export const ARTIFACTS_STRINGS = {
     hs_none: "Sin estilo de la casa", hs_for: "Estilo de la casa para {name}", hs_missing: "Este tema ya no está en el Design kit, así que se ignora.",
     hs_no_projects: "Aún no hay proyectos.", hs_no_bots: "Ningún bot usa Artefactos todavía.",
     hs_stale: "Este bot se cambió en otro lugar. Recarga la página e inténtalo de nuevo.",
+    approve_stale: "Esta versión cambió desde que se mostró. Recarga la página y vuelve a revisarla.",
   },
 };
 

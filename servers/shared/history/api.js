@@ -162,6 +162,8 @@ import { signBotDefSealed, verifyBotDefSealed } from "../bot-def-seal.js";
 // #95 R3: the frozen OWNER actor, for the writes this module makes as the owner (an artifact
 // restore). It is `{kind:"owner"}` — a kind that never means "session" and never a connected grant.
 import { OWNER } from "../../research/actor.js";
+// Lane B hole 1: a version is clean only when its columns AND the host record say so.
+import { isTainted } from "../artifact-trust.js";
 
 /** The item type project workspace FILES answer to (not a table — see listVersions). */
 export const WORKSPACE_FILE_ITEM_TYPE = "workspace_file";
@@ -535,7 +537,7 @@ async function listArtifactVersions(db, { itemId, limit, before }) {
   if (!artifact) throw historyError("not_found", `no artifact ${id}`);
   const args = [id];
   let sql =
-    "SELECT n, state, made_by, made_by_bot, change_note, content_hash, source_json, created_at, " +
+    "SELECT artifact_id, n, state, made_by, made_by_bot, change_note, content_hash, files_json, source_json, created_at, " +
     "untrusted_input, trust_cleared_at, flagged_reason FROM artifact_versions WHERE artifact_id = ?";
   if (cut !== null) {
     sql += " AND n < ?";
@@ -546,7 +548,8 @@ async function listArtifactVersions(db, { itemId, limit, before }) {
   const { rows } = await db.execute({ sql, args });
   return rows.map((row) => {
     const n = Number(row.n);
-    const untrusted = Number(row.untrusted_input) === 1 && !row.trust_cleared_at;
+    // Lane B hole 1: the shared predicate (columns + host record), never the columns alone.
+    const untrusted = isTainted(row);
     return {
       id: n,
       itemType: ARTIFACT_ITEM_TYPE,
@@ -585,6 +588,11 @@ async function listArtifactVersions(db, { itemId, limit, before }) {
  *   - a RECEIVED artifact (the store refuses it: it is not ours to edit),
  *   - an UNTRUSTED version (made from non-owner text) or a FLAGGED one — replaying
  *     one as a new current version would launder text the owner never approved,
+ *   - a version whose stored SOURCE the host record does not prove. The refusal above is the shared
+ *     predicate (`isTainted`), and since lane B hole 1's rev 6 that predicate binds the version's
+ *     `source_json` digest beside its content hash and file manifest: a bot that rewrites the source
+ *     of a recorded-clean version makes THIS restore refuse, instead of the owner's own restore
+ *     turning the bot's text into a new clean version,
  *   - a version whose source no longer parses.
  * The store's own errors are surfaced in the History API's shape (not_found,
  * untrusted, conflict, …) so a caller maps them exactly as it maps the rest.
@@ -601,7 +609,7 @@ async function restoreArtifactVersion(db, { itemId, versionId, artifacts }, ctx)
   if (n === null) throw historyError("invalid_request", "restoreVersion needs a version id");
 
   const { rows } = await db.execute({
-    sql: "SELECT n, source_json, untrusted_input, trust_cleared_at, flagged_reason FROM artifact_versions WHERE artifact_id = ? AND n = ?",
+    sql: "SELECT artifact_id, n, content_hash, files_json, source_json, untrusted_input, trust_cleared_at, flagged_reason FROM artifact_versions WHERE artifact_id = ? AND n = ?",
     args: [id, n],
   });
   const version = rows[0];
@@ -657,10 +665,13 @@ async function restoreArtifactVersion(db, { itemId, versionId, artifacts }, ctx)
   }
 }
 
-/** A stored artifact version the History API refuses to replay. */
+/** A stored artifact version the History API refuses to replay. Cheap and total: the flag, then the
+ *  shared predicate — which now also proves the stored SOURCE the replay would write, so a rewritten
+ *  `source_json` on an otherwise-clean version is refused here. */
 function artifactVersionRefused(version) {
   if (version.flagged_reason) return true;
-  return Number(version.untrusted_input) === 1 && !version.trust_cleared_at;
+  // Lane B hole 1: the shared predicate, so a forged clean column never becomes a replayable version.
+  return isTainted(version);
 }
 
 /** The artifacts store's error → a History API error (the code a page already maps). */

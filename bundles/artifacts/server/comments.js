@@ -444,9 +444,10 @@ async function botNames(db, comments) {
   return out;
 }
 
-/** n -> tainted? for every version of an artifact (one query). */
+/** n -> tainted? for every version of an artifact (one query). Lane B hole 1: each row carries its
+ *  identity (artifact id, n, content hash) because the shared predicate needs it to ask the host record. */
 export async function anchorTaintMap(db, artifactId) {
-  const rows = (await db.execute({ sql: "SELECT n, untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=?", args: [artifactId] })).rows;
+  const rows = (await db.execute({ sql: "SELECT artifact_id, n, content_hash, files_json, source_json, untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=?", args: [artifactId] })).rows;
   return new Map(rows.map((v) => [Number(v.n), isTainted(v)]));
 }
 

@@ -6,11 +6,16 @@
 // round UNTRUSTED (§7.3): narrowed session, no datasets unless approved,
 // its version is never shipped outward automatically.
 import { LIMITS } from "./limits.js";
-import { audit, flagUntrusted } from "./store.js";
+import { audit, flagUntrusted, isTainted, isTitleTainted } from "./store.js";
 import { anchorTaintMap, anchorTainted } from "./comments.js";
 import { appImport } from "./app-root.js";
 // #95 R3: positive owner identification (`grant` and every unknown kind are not the owner).
 const { isOwner } = await appImport("servers/research/actor.js");
+// Lane B hole 1 (rev 3b): an untrusted round also goes on the HOST taint ledger as its OWN kind
+// (`round`), so a bot that later deletes the round (or zeroes `untrusted_input`) cannot get its next
+// save recorded as clean — and a chat that only READ outside text (a `session` entry) is still not
+// locked out of trusted rounds.
+const { recordRoundTaint } = await appImport("servers/shared/artifact-trust-seam.js");
 
 const err = (code, message, extra) => Object.assign(new Error(message || code), { code }, extra || {});
 /** Round statuses that are still in flight (exported for mcp.js's F7 guards). */
@@ -80,9 +85,10 @@ function quotedThreads(threads, texts) {
   return hit;
 }
 async function baseTainted(db, artifactId, n) {
-  const v = (await db.execute({ sql: "SELECT untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=? AND n=?", args: [artifactId, n] })).rows[0];
-  // A missing base row reads as tainted: fail closed.
-  return !v || (flagUntrusted(v.untrusted_input) && !v.trust_cleared_at);
+  // Lane B hole 1: the predicate needs the identity (artifact id, n, content hash) to ask the host
+  // record, so the row carries it; a missing base row reads as tainted (fail closed).
+  const v = (await db.execute({ sql: "SELECT artifact_id, n, content_hash, files_json, source_json, untrusted_input, trust_cleared_at FROM artifact_versions WHERE artifact_id=? AND n=?", args: [artifactId, n] })).rows[0];
+  return !v || isTainted(v);
 }
 
 /** §7.2 step 1: the round preview — owner threads included by default; each
@@ -155,6 +161,7 @@ export async function startRound(db, { artifactId, actor, include, kind = "round
   // A string key, so the numeric-id readers never mistake it for a thread.
   if (source) snapshot.source = String(source).slice(0, 32);
   const deadline = now + (kind === "ask" ? LIMITS.askTimeoutMs : LIMITS.roundTimeoutMs);
+  const roundBot = botId || art.created_by_bot;
   let roundId;
   try {
     const r = await db.execute({
@@ -165,6 +172,15 @@ export async function startRound(db, { artifactId, actor, include, kind = "round
   } catch (e) {
     if (/UNIQUE/i.test(String(e.message))) throw err("round_running", "a round is already running");
     throw e;
+  }
+  // Lane B hole 1 rev 3: an untrusted round taints the round's bot on every thread it was sent to, in
+  // the host ledger as well as in the row above. Written after the insert succeeded (a refused round
+  // wrote nothing), and it can only ever make a session read TAINTED. The targeted chat (a mention's
+  // own thread, or the chat the owner picked) is included: that IS a session pair the readers ask
+  // about, while the artifact's own thread ids are the round's threads.
+  if (untrusted && roundBot) {
+    for (const id of ids) recordRoundTaint(String(roundBot), String(id));
+    if (targetThread != null && targetThread !== "") recordRoundTaint(String(roundBot), String(targetThread));
   }
   if (kind === "round") {
     for (const id of ids) await db.execute({ sql: "UPDATE artifact_threads SET sent_round_id=? WHERE id=? AND sent_round_id IS NULL", args: [roundId, id] });
@@ -201,8 +217,9 @@ function isMentionRound(round) {
  *  instructions — a courtesy, not the control (the control is the narrowing). */
 export async function roundMessage(db, round) {
   const art = (await db.execute({ sql: "SELECT id, title, type, title_tainted FROM artifacts WHERE id=?", args: [round.artifact_id] })).rows[0];
-  // R2-L4: a tainted title never rides a TRUSTED round.
-  if (flagUntrusted(art.title_tainted) && !round.untrusted) art.title = "(title withheld)";
+  // R2-L4: a tainted title never rides a TRUSTED round. Lane B hole 1: a clean title needs the host
+  // record too, so a forged `title_tainted=0` withholds it just the same.
+  if (isTitleTainted(art) && !round.untrusted) art.title = "(title withheld)";
   // R2-H1: exactly the snapshot frozen at Send. A round without one (older
   // row) sends no comments at all rather than whatever is there now.
   const threads = await threadsWithComments(db, round.artifact_id, round.thread_ids, round.snapshot || {});
@@ -360,6 +377,20 @@ export async function reclassifyAtDelivery(db, round) {
     threads.some((t) => nonOwner(t) || quoted.has(Number(t.id))) || (await baseTainted(db, round.artifact_id, Number(round.base_version)));
   if (untrusted) {
     await db.execute({ sql: "UPDATE artifact_rounds SET untrusted_input=1, updated_at=datetime('now') WHERE id=?", args: [round.id] });
+    // Rev 3: the ledger records the same pairs, so deleting this row later changes nothing. A raw row
+    // (no parsed `thread_ids`) falls back to its own `thread_ids_json`.
+    let threadIds = Array.isArray(round.thread_ids) ? round.thread_ids : [];
+    if (!threadIds.length && typeof round.thread_ids_json === "string") {
+      try { const parsed = JSON.parse(round.thread_ids_json); if (Array.isArray(parsed)) threadIds = parsed; } catch { threadIds = []; }
+    }
+    if (round.bot_id) {
+      for (const id of threadIds) recordRoundTaint(String(round.bot_id), String(id));
+      // The chat the round is bound to / targeted is a real session pair (the readers ask about it),
+      // so it is recorded too — the same rows `delivery.js` marks when it sends the text.
+      for (const chat of [round.session_id, round.target_thread]) {
+        if (chat != null && chat !== "") recordRoundTaint(String(round.bot_id), String(chat));
+      }
+    }
     await audit(db, { artifactId: round.artifact_id, actor: { kind: "system" }, action: "round-downgraded", target: String(round.id) });
     round.untrusted = true;
   }

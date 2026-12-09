@@ -644,8 +644,12 @@ export function reconcileBotDefPending(rows, { abandon = false, ...opts } = {}) 
 
 /** The host-side era record's name inside the secrets dir (beside the key). */
 export const BOT_DEF_ERA_FILENAME = "bot-def-era.json";
-/** Every state the record can hold. Only "pre-era" admits an unsealed row; nothing in production writes it. */
-export const BOT_DEF_ERA_STATES = Object.freeze(["converted", "failed", "skipped", "pre-era"]);
+/** Every state the record can hold. Only "pre-era" admits an unsealed row; nothing in production writes it.
+ *  "converting" is not a bot-definition state: it is what the ARTIFACT-TRUST conversion writes through this
+ *  same hardened writer (`servers/gateway/boot/artifact-trust-era.js`, its own marker path) to say "entries
+ *  may already be recorded". It is accepted here because this is the one writer, and it is fail-closed for
+ *  every family: only an explicit "pre-era" is looser than "converted". */
+export const BOT_DEF_ERA_STATES = Object.freeze(["converted", "failed", "skipped", "pre-era", "converting"]);
 const ERA_MAX_BYTES = 4096;
 
 /** `<secrets dir>/bot-def-era.json` — in the directory the KEY FILE lives in. */

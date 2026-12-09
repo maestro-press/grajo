@@ -111,13 +111,24 @@
       api("GET", base(a.id)).then(function (j) {
         var ul = el("ul", { class: "ca-sub" });
         (j.versions || []).forEach(function (v) {
-          var tainted = (v.untrusted_input == null || Number(v.untrusted_input) !== 0) && !v.trust_cleared_at;
+          // Lane B hole 1: trust is decided on the SERVER (the shared predicate, which checks the host
+          // record); this client only reads the answer it was handed.
+          var tainted = v.tainted !== false;
           var tags = [Number(v.n) === Number(j.artifact.current_version) ? T.v_current : v.state === "proposed" ? T.v_proposed : T.v_past];
           if (v.flagged_reason) tags.push(T.v_flagged);
           if (tainted) tags.push(T.v_tainted);
           var li = el("li", {}, [el("span", { text: "v" + v.n + " · " + tags.join(" · ") }), v.change_note ? el("span", { class: "ca-note", text: " — " + v.change_note }) : null]);
           if (tainted && !v.flagged_reason) li.appendChild(el("button", { type: "button", class: "btn btn-secondary btn-sm ca-approve", text: T.approve, onclick: function () {
-            api("POST", base(a.id) + "/versions/" + encodeURIComponent(v.n) + "/approve", {}).then(function () { fillDrawer(drawer, a, "versions"); }, fail);
+            // Rev 3: the approve binds THIS version as the drawer showed it (content hash + manifest
+            // digest, both computed server-side). A version the bot changed since the drawer loaded no
+            // longer matches, and the server refuses it instead of approving something unseen. Rev 6
+            // adds the source digest: History replays that source, so a rewrite of it is refused too.
+            // B32: a `stale` binding refusal is the version changing since the drawer showed it, said in the
+            // owner's own words; every other refusal keeps the drawer's existing fail line.
+            api("POST", base(a.id) + "/versions/" + encodeURIComponent(v.n) + "/approve", { contentHash: v.content_hash, filesSha256: v.files_sha256, sourceSha256: v.source_sha256, titleSha256: v.title_sha256 }).then(function () { fillDrawer(drawer, a, "versions"); }, function (e) {
+              if (e && e.code === "stale") { panel.appendChild(el("p", { class: "ca-err", role: "alert", text: T.approve_stale })); return; }
+              fail(e);
+            });
           } }));
           ul.appendChild(li);
         });
