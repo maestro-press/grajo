@@ -73,6 +73,12 @@ The Data Dashboard server exposes 10 tools:
 
 All tools follow the standard Crow server factory pattern — `createDataDashboardServer(dbPath?, options?)` returns an `McpServer` instance.
 
+### Who is calling (the actor contract)
+
+The server runs as an add-on child process, so it reads its caller the way every other Crow server does: `options.actor` is the app's actor helper module (`servers/research/actor.js`, injected by `server/index.js`), `options.env` is the environment it reads it from, and each call is narrowed with `resolveCallActor`. Only `CROW_ACTOR_KIND=owner` — which `servers/gateway/proxy.js` writes on the gateway's OWN spawn of an add-on — is the operator. A bot's copy carries the bot (and a bot's chat that reaches the gateway's own add-on child through the router narrows it to that bot), the add-on broker's child carries the bot and nothing else, and a copy with no actor name at all is `unknown` and refused every project-scoped tool.
+
+The caller's own project is the tie for a dataset backend: `datasetCallerScope` resolves it (the owner has none and keeps the owner rule; a bot's verified home, a connected session's grant project), the backend row must also be filed under it, and the checked file's device+inode is handed to the query child as a pin. A file with more than one hard link is refused for every non-owner read and every managed write. The owner's own panel reads (`datasetPathForBackend(row, {owner: true})`) are unchanged.
+
 ## Case Study to Blog Pipeline
 
 Publishing a case study converts it into a Crow blog post:

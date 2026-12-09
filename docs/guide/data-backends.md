@@ -52,6 +52,12 @@ The launcher is checked when you approve and again every time it starts, with th
 
 The file must live in your data folder's `datasets/` folder (for example `~/.crow/data/datasets/`) or in a project's `databases/` folder (where the Data Dashboard creates databases). Crow opens it read-only and never writes to it. Crow's own databases (`crow.db`, `tasks.db`) can never be registered, including through a link.
 
+**A bot's dataset belongs to the caller's own project.** When the caller is not you — a bot, or a connected session — the file must be in the `databases/` folder of the caller's own project, the backend must be filed under that same project, and the shared `datasets/` folder is not available to it: a new database can only be created in the caller's own project, and the list of databases shows only the backends filed under it (the absolute path is left out when the file is not in that project's folder). Every read re-checks a backend's stored file against the caller's project, so a backend pointed at another project's database — by any means, including a direct edit of the table — is refused rather than read. A caller with no project of its own (a copy of one of these add-ons started by hand, not by Crow) reads nothing at all. Your own registrations are unchanged.
+
+A dataset file may not be a hard link: for a bot or a connected session, and for every tool that writes to a dataset, a file with more than one link is refused, because a hard link planted in your own `databases/` folder would otherwise point at another project's data.
+
+**Published charts read only their own project's databases.** A chart on a published case study reads its data only while its backend is a database file in the `databases/` folder of that case study's own project. A chart whose backend is somewhere else — the shared `datasets/` folder included — stops drawing, exactly as it does when its backend has been removed, and the rest of the page is untouched. Move the file into the project's own `databases/` folder and register the backend again to bring the chart back.
+
 ## Managing Backends
 
 ### List registered backends

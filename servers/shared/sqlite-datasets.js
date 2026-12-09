@@ -7,9 +7,24 @@
  *     operator imports) or `projects/<id>/databases/` (files the Data
  *     Dashboard created). The check is on the realpath, segment by segment —
  *     never a string prefix, so `data-evil/` is not inside `data/`.
+ *   - A caller bound to a project (`projectId`) may only reach THAT project's
+ *     own `projects/<id>/databases/` folder, and the shared `datasets/` folder
+ *     only when it is also allowed the shared folder (`sharedAllowed: true`,
+ *     which is the owner's rule). `datasetPathForBackendRow` is where a stored
+ *     `data_backends` row is judged, and its tie is the CALLER's project — never
+ *     the row's own `project_id`: the row is in bot-writable crow.db, so a
+ *     caller that can write it can move a row's project and its path together.
+ *     `datasetCallerScope` resolves that caller project (the owner, a bot's
+ *     verified home, a connected session's grant; anything else has none and is
+ *     refused), and `datasetPathForBackendRow` additionally requires the row to
+ *     be filed under it. A non-owner with no resolvable project reads nothing.
  *   - It must not BE a core database: crow.db, tasks.db, CROW_DB_PATH, or any
  *     *.db directly in the data dir. Compared by realpath AND by device+inode,
  *     so a symlink or a hard link to crow.db placed under datasets/ is refused.
+ *   - A tied caller and every managed WRITE also refuse a file with more than one
+ *     link (`nlink > 1`): `realpath` cannot tell a hard link planted in your own
+ *     `databases/` folder from a file of your own, and it points at another
+ *     project's data. The owner's own reads keep the rule they always had.
  *
  * Read paths open the file read-only (better-sqlite3 `readonly`, plus
  * `PRAGMA query_only` — the `denyPragma` path does the same on `node:sqlite`),
@@ -28,6 +43,14 @@
  * columns is refused without being stepped at all (`VACUUM` and `REINDEX`
  * report no authorizer action of any kind, so that rule is what catches them).
  *
+ * The check is followed by an OPEN, and the file that was checked must be the file
+ * that is opened: `datasetPathForBackendRow` answers `{path, dev, ino}` — the
+ * device+inode of the file it judged — and every reader hands that back as the
+ * `expect` pin (`runReadOnlyQueryAsync`, `readDatasetSchemaAsync`,
+ * `executeReadQuery`, `getSchema`) or opens it through `openDatasetReadOnly` /
+ * `openManagedDatasetWritable`, which hold it with `O_NOFOLLOW` while SQLite opens
+ * it by name and then re-check the path and the device+inode.
+ *
  * The off-process path can also be PINNED to the file the caller checked:
  * `runReadOnlyQueryAsync(p, sql, { expect: { dev, ino } })` hands that
  * device+inode to the child, and the child re-checks it AFTER its read-only
@@ -35,8 +58,9 @@
  * still be itself, its stat must still be that inode, and — where /proc can
  * show it — the open handle's own inode must be that one too). A mismatch
  * throws `DATASET_FILE_CHANGED`, so a file swapped between the caller's check
- * and the query is refused instead of read. Callers that pass no `expect`
- * behave exactly as before.
+ * and the query is refused instead of read. The job also carries the caller's
+ * tie (`projectId`/`sharedAllowed`), so the child re-applies the path rules to
+ * the path it is about to open rather than trusting the parent's decision.
  *
  * Limit: better-sqlite3 runs a statement synchronously and cannot be
  * interrupted, so a pathological query (a huge cross join with an aggregate)
@@ -127,6 +151,24 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import Database from "better-sqlite3";
 import { resolveDataDir } from "../db.js";
+import { isOwner } from "../research/actor.js";
+import { botReadScope, boundByBotRules } from "./project-share-scope.js";
+
+/**
+ * The refusal a non-owner with no project of its own reads: a bot whose definition names none, a
+ * connected session whose grant does not resolve, an unidentified caller (no actor at all). Fail
+ * closed — there is no project to tie the file to, so nothing is opened. Model-facing, verbatim.
+ */
+export const DATASET_NO_HOME = "that dataset is not available here: the caller has no project of its own";
+
+/** The refusal a backend row filed under another project gets (the CALLER's project is the tie). */
+export const DATASET_OTHER_PROJECT = "that dataset belongs to another project";
+
+/** The refusal a file with more than one link gets for a tied caller and for every managed write. */
+export const DATASET_HARD_LINK = "that dataset file is a hard link to another file";
+
+/** The refusal a caller naming another project when CREATING a database gets. */
+export const DATASET_OWN_PROJECT_ONLY = "a database can only be created in the caller's own project";
 
 export const DEFAULT_MAX_ROWS = 5000;
 /** Result size cap (serialized rows). */
@@ -327,8 +369,17 @@ function segmentsBelow(parent, child) {
 /**
  * Decide whether `p` may be opened as a dataset.
  * @param {string} p
- * @param {{ managedOnly?: boolean }} [opts] managedOnly: only
- *   projects/<id>/databases/ (files the bundle created) — for writers.
+ * @param {{ managedOnly?: boolean, projectId?: number|string|null, sharedAllowed?: boolean }} [opts]
+ *   managedOnly: only projects/<id>/databases/ (files the bundle created) — for writers.
+ *   projectId: tie the file to ONE project — a managed file must be
+ *     `projects/<that id>/databases/…`, the second segment being the id as
+ *     digits, so a caller bound to a project cannot reach another project's
+ *     database even when it names the path itself.
+ *   sharedAllowed: also allow the shared `datasets/` folder. It is never true
+ *     for a caller that is not the owner, so a bot or a public reader reaches
+ *     its own project's databases folder and nothing else.
+ *   A caller that passes neither `projectId` nor `sharedAllowed` keeps exactly
+ *   the behaviour this module always had (see the header).
  * @returns {{ ok: true, path: string } | { ok: false, reason: string }}
  */
 export function resolveDatasetPath(p, opts = {}) {
@@ -348,17 +399,126 @@ export function resolveDatasetPath(p, opts = {}) {
   }
 
   const segs = segmentsBelow(dir, r);
+  // The project a file is TIED to, as the digits a folder name carries (a numeric id reads as its
+  // digits; anything else cannot equal a folder name and matches nothing).
+  const tied = opts.projectId !== undefined && opts.projectId !== null && opts.projectId !== "";
+  const projectIdText = tied ? String(opts.projectId) : null;
   const inDatasets = !opts.managedOnly && segs && segs[0] === "datasets" && segs.length >= 2;
   const inManaged = segs && segs[0] === "projects" && segs[2] === "databases" && segs.length >= 4;
-  if (!inDatasets && !inManaged) {
-    return {
-      ok: false,
-      reason: opts.managedOnly
-        ? "only databases the Data Dashboard created (projects/<id>/databases/) can be written"
-        : "datasets must live in the data directory's datasets/ or projects/<id>/databases/ folder",
-    };
+  if (inDatasets) {
+    // The shared folder is the operator's own cupboard: only a caller allowed it (the owner) reaches it.
+    if (tied && opts.sharedAllowed !== true) {
+      return {
+        ok: false,
+        reason: "the shared datasets/ folder is not available here; only the project's own databases folder can be read",
+      };
+    }
+    return { ok: true, path: r };
   }
-  return { ok: true, path: r };
+  if (inManaged) {
+    if (tied && !(/^\d+$/.test(segs[1]) && segs[1] === projectIdText)) {
+      return { ok: false, reason: DATASET_OTHER_PROJECT };
+    }
+    // A hard link in the folder the caller may read is still another project's file: both names are
+    // real paths, so `realpath` cannot tell. Refused for a tied caller and for every managed write.
+    if ((tied || opts.managedOnly === true) && Number(st.nlink) > 1) {
+      return { ok: false, reason: DATASET_HARD_LINK };
+    }
+    return { ok: true, path: r };
+  }
+  return {
+    ok: false,
+    reason: opts.managedOnly
+      ? "only databases the Data Dashboard created (projects/<id>/databases/) can be written"
+      : "datasets must live in the data directory's datasets/ or projects/<id>/databases/ folder",
+  };
+}
+
+/**
+ * The file a stored `data_backends` row names, judged against the CALLER — the ONE place a reader of
+ * a backend's `connection_ref` decides what it may open.
+ *
+ * `data_backends` lives in bot-writable crow.db, so neither a row's `project_id` nor its stored path
+ * proves anything: a caller that can write the table can move both together. The tie is therefore the
+ * caller's own project, resolved by `datasetCallerScope`.
+ *   - The OWNER (`owner: true`) keeps the rule this module always had — the shared `datasets/` folder
+ *     or any project's `databases/` folder — because the owner is who files those rows (and the
+ *     register tool leaves an owner's own path alone).
+ *   - Every other caller must pass ITS project as `projectId` (`projectId: home`, never the row's
+ *     value) and the row must ALSO be filed under it: `projects/<that project>/databases/…` and
+ *     nothing else. The shared `datasets/` folder and another project's databases folder are refused
+ *     even though the row exists and names them, and a caller with no project of its own is refused
+ *     before anything is opened.
+ *
+ * The answer carries the device+inode of the file that was checked (`{path, dev, ino}`), so a reader
+ * can pin the open to THAT file (see the module header).
+ *
+ * @param {{connection_ref?: string, project_id?: number|string|null}} row the `data_backends` row itself
+ * @param {{owner?: boolean, managedOnly?: boolean, projectId?: number|string|null}} [opts] `projectId`
+ *   is the CALLER's project for a non-owner (a bot's verified home, a grant's project); `managedOnly`
+ *   is the writers' rule (nominatim's batch geocoder ALTERs and UPDATEs the file, so it may only
+ *   touch a managed database)
+ * @returns {{ ok: true, path: string, dev: number, ino: number } | { ok: false, reason: string }}
+ */
+export function datasetPathForBackendRow(row, { owner = false, managedOnly = false, projectId = null } = {}) {
+  let ref;
+  try {
+    ref = JSON.parse(String(row?.connection_ref ?? ""));
+  } catch {
+    return { ok: false, reason: "the backend's connection_ref is not valid JSON" };
+  }
+  if (!ref || typeof ref !== "object" || Array.isArray(ref)) {
+    return { ok: false, reason: "the backend's connection_ref is not a JSON object" };
+  }
+  if (owner === true) {
+    const own = resolveDatasetPath(ref.path, { managedOnly });
+    return own.ok ? withPin(own.path) : own;
+  }
+  const home = projectIdOf(projectId);
+  if (home == null) return { ok: false, reason: DATASET_NO_HOME };
+  const filed = projectIdOf(row?.project_id);
+  if (filed == null) return { ok: false, reason: "that backend is not filed under a project" };
+  if (filed !== home) return { ok: false, reason: DATASET_OTHER_PROJECT };
+  const check = resolveDatasetPath(ref.path, { managedOnly, projectId: home, sharedAllowed: false });
+  return check.ok ? withPin(check.path) : check;
+}
+
+/**
+ * The caller's dataset scope, from an actor resolved by `resolveCallActor`:
+ *
+ *   - `{ owner: true, projectId: null }` — the operator (`isOwner`: the `owner` kind, and the legacy
+ *     `session` spelling). Nothing else is ever the owner: an actor with no kind, a bot, the
+ *     unverified bot, a peer, a grant — all of them take the rule below.
+ *   - `{ owner: false, projectId }` — a caller bound by the bot rules: a bot's home project (its
+ *     verified definition's `project_id`, which is why this goes through the project-share gate
+ *     rather than reading `pi_bot_defs` here) or a connected session's grant project. `projectId` is
+ *     null when there is none, and every caller of this module must then refuse.
+ *
+ * @param {{execute: Function}} db a Crow database client (as `createDbClient` returns)
+ * @param {object|null|undefined} actor the call's actor, already narrowed by `resolveCallActor`
+ * @returns {Promise<{owner: boolean, projectId: number|null}>}
+ */
+export async function datasetCallerScope(db, actor) {
+  if (isOwner(actor)) return { owner: true, projectId: null };
+  const scope = boundByBotRules(actor) && db && typeof db.execute === "function"
+    ? await botReadScope(db, actor)
+    : null;
+  return { owner: false, projectId: projectIdOf(scope && scope.homeProjectId) };
+}
+
+/** A project id as a positive integer, or null for anything else (never the digits of a path). */
+function projectIdOf(value) {
+  if (value === undefined || value === null || value === "") return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? n : null;
+}
+
+/** The checked file's real path plus the device+inode it had when it was checked (a reader's pin). */
+function withPin(path) {
+  let st;
+  // The file was stat'ed a moment ago; if it is gone NOW, nothing is read (fail closed, same shape).
+  try { st = statSync(path); } catch { return { ok: false, reason: "dataset file not found" }; }
+  return { ok: true, path, dev: st.dev, ino: st.ino };
 }
 
 function assertDataset(p, opts) {
@@ -376,9 +536,13 @@ function assertDataset(p, opts) {
  * (SQLite opens by name; it takes no fd). Residual window: a swap-and-restore
  * that completes entirely inside SQLite's open, which needs write access to
  * the datasets folder and still yields only a read-only connection.
+ *
+ * `opts` are `resolveDatasetPath`'s (`projectId`, `sharedAllowed`, `managedOnly`), so a caller can
+ * re-apply the tie at the moment of opening; `expect: {dev, ino}` pins the open to the file the
+ * caller already checked (a mismatch is `DATASET_FILE_CHANGED`).
  */
-export function openDatasetReadOnly(p) {
-  const path = assertDataset(p);
+export function openDatasetReadOnly(p, opts = {}) {
+  const path = assertDataset(p, opts);
   let fd;
   try {
     fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
@@ -388,6 +552,8 @@ export function openDatasetReadOnly(p) {
   try {
     const held = fstatSync(fd);
     if (!held.isFile()) throw new Error("dataset path is not a file");
+    const pin = normalizeExpect(opts.expect) ?? { dev: held.dev, ino: held.ino };
+    if (held.dev !== pin.dev || held.ino !== pin.ino) throw new Error(DATASET_FILE_CHANGED);
     const db = new Database(path, { readonly: true, fileMustExist: true });
     let after;
     try { after = { real: realpathSync(path), st: statSync(path) }; } catch { after = null; }
@@ -402,12 +568,51 @@ export function openDatasetReadOnly(p) {
   }
 }
 
-/** Open a bundle-created database for a fixed-shape writer. Caller closes. */
-export function openManagedDatasetWritable(p) {
-  const path = assertDataset(p, { managedOnly: true });
-  const db = new Database(path, { fileMustExist: true });
-  db.pragma("busy_timeout = 10000");
-  return db;
+/**
+ * Open a bundle-created database for a fixed-shape writer. Caller closes.
+ *
+ * A WRITE opens the file it is about to change, so every rule of the read path is here plus three:
+ *   - `projectId` ties it to `projects/<that project>/databases/` (and, with the managed rule, refuses
+ *     a file with more than one link);
+ *   - `expect: {dev, ino}` pins it to the file the caller checked, and the device+inode is confirmed
+ *     AGAIN after SQLite has opened it;
+ *   - the checked path is held with O_NOFOLLOW for the whole open and must still resolve to itself.
+ * A mismatch throws `DATASET_FILE_CHANGED`; nothing is written through a handle that changed.
+ *
+ * @param {string} p the checked file's real path
+ * @param {{projectId?: number|string|null, expect?: {dev: number, ino: number}|null}} [opts]
+ */
+export function openManagedDatasetWritable(p, { projectId = null, expect = null } = {}) {
+  const home = projectIdOf(projectId);
+  const path = assertDataset(p, home == null ? { managedOnly: true } : { managedOnly: true, projectId: home });
+  let fd;
+  try {
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  } catch {
+    throw new Error("dataset file could not be opened safely");
+  }
+  try {
+    const held = fstatSync(fd);
+    if (!held.isFile()) throw new Error("dataset path is not a file");
+    if (Number(held.nlink) > 1) throw new Error(DATASET_HARD_LINK);
+    const pin = normalizeExpect(expect) ?? { dev: held.dev, ino: held.ino };
+    if (held.dev !== pin.dev || held.ino !== pin.ino) throw new Error(DATASET_FILE_CHANGED);
+    const db = new Database(path, { fileMustExist: true });
+    let after;
+    try { after = { real: realpathSync(path), st: statSync(path) }; } catch { after = null; }
+    if (!after || after.real !== path || after.st.dev !== pin.dev || after.st.ino !== pin.ino) {
+      db.close();
+      throw new Error(DATASET_FILE_CHANGED);
+    }
+    if (Number(after.st.nlink) > 1) {
+      db.close();
+      throw new Error(DATASET_HARD_LINK);
+    }
+    db.pragma("busy_timeout = 10000");
+    return db;
+  } finally {
+    closeSync(fd);
+  }
 }
 
 function firstKeyword(sql) {
@@ -895,18 +1100,22 @@ export function _setFirstKeywordGateForTest(open) {
  *
  * @returns {{ columns: string[], rows: object[], rowCount: number, truncated: boolean, executionMs: number }}
  */
-export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes = DEFAULT_MAX_BYTES, expect, denyPragma = false } = {}) {
+export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes = DEFAULT_MAX_BYTES, expect, denyPragma = false, projectId = null, sharedAllowed = false } = {}) {
   if (!firstKeywordGateOpenForTest && !READ_KEYWORDS.has(firstKeyword(sql))) {
     throw new Error("Only read-only queries (SELECT, WITH, EXPLAIN, PRAGMA, VALUES) are allowed.");
   }
   const { maxRows: cap, maxBytes: byteCap } = effectiveLimits({ maxRows, maxBytes });
+  // The path rules this call is judged by: a caller can re-apply its tie at the moment of opening
+  // (`projectId`, and `sharedAllowed` only ever true for the owner), so the child of an
+  // off-process query re-checks what the parent decided.
+  const pathOpts = { ...(projectIdOf(projectId) == null ? {} : { projectId: projectIdOf(projectId) }), sharedAllowed: sharedAllowed === true };
   // The pin a caller passed wins; otherwise the one this process received as a
   // query job (the child forwards the job's `expect` this way, since the job is
   // the only thing that crosses the process boundary).
   const pin = normalizeExpect(expect);
   // `denyPragma` runs on the judge's own connection; there is no second engine.
-  if (denyPragma === true) return runJudgedQuery(p, String(sql), { cap, byteCap, pin });
-  const db = openDatasetReadOnly(p);
+  if (denyPragma === true) return runJudgedQuery(p, String(sql), { cap, byteCap, pin, pathOpts });
+  const db = openDatasetReadOnly(p, { ...pathOpts, ...(pin ? { expect: pin } : {}) });
   const start = Date.now();
   try {
     // The connection is open on the file that was checked; that file must still be the pinned one.
@@ -938,8 +1147,8 @@ export function runReadOnlyQuery(p, sql, { maxRows = DEFAULT_MAX_ROWS, maxBytes 
  * so is the `O_NOFOLLOW` descriptor this path holds while the connection opens — the same hold
  * `openDatasetReadOnly` takes, so the file cannot be swapped by a symlink underneath either path.
  */
-function runJudgedQuery(p, sql, { cap, byteCap, pin }) {
-  const path = assertDataset(p);
+function runJudgedQuery(p, sql, { cap, byteCap, pin, pathOpts = {} }) {
+  const path = assertDataset(p, { ...pathOpts, ...(pin ? { expect: pin } : {}) });
   const started = Date.now();
   let held = null;
   let conn = null;
@@ -1045,8 +1254,8 @@ function rowBytes(row) {
 const quoteIdent = (name) => `"${String(name).replace(/"/g, '""')}"`;
 
 /** Tables, columns, row counts and indexes, on a read-only connection. */
-export function readDatasetSchema(p) {
-  const db = openDatasetReadOnly(p);
+export function readDatasetSchema(p, opts = {}) {
+  const db = openDatasetReadOnly(p, opts);
   try {
     const names = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all();
     return {
@@ -1181,13 +1390,17 @@ function runInChild(job, timeoutMs) {
  * checked. It travels with the job and the child refuses with
  * `DATASET_FILE_CHANGED` when the file it opened is not that one.
  *
+ * `projectId`/`sharedAllowed` (optional) travel with the job too, so the child re-applies the path
+ * rules to the path it is about to open (tied to that project, and the shared `datasets/` folder only
+ * when it is allowed) instead of trusting the parent's decision.
+ *
  * `denyPragma: true` (optional) travels with the job the same way (only when it
  * is exactly `true`), and makes the child refuse a statement that uses a
  * PRAGMA. Callers that do not set it behave exactly as before.
  */
 export function runReadOnlyQueryAsync(p, sql, opts = {}) {
   const { maxRows, maxBytes, timeoutMs } = effectiveLimits(opts);
-  const job = { op: "query", path: p, sql: String(sql), maxRows, maxBytes };
+  const job = { op: "query", path: p, sql: String(sql), maxRows, maxBytes, ...pathOptsForJob(opts) };
   const pin = normalizeExpect(opts.expect);
   if (pin) job.expect = pin;
   if (opts.denyPragma === true) job.denyPragma = true;
@@ -1195,6 +1408,18 @@ export function runReadOnlyQueryAsync(p, sql, opts = {}) {
 }
 
 /** readDatasetSchema off-process (COUNT(*) on a large table can be slow). */
-export function readDatasetSchemaAsync(p, { timeoutMs } = {}) {
-  return runInChild({ op: "schema", path: p }, timeoutMs);
+export function readDatasetSchemaAsync(p, { timeoutMs, ...opts } = {}) {
+  const job = { op: "schema", path: p, ...pathOptsForJob(opts) };
+  const pin = normalizeExpect(opts.expect);
+  if (pin) job.expect = pin;
+  return runInChild(job, timeoutMs);
+}
+
+/** A job's share of the path rules: the caller's tie, and the shared folder only when it is allowed. */
+function pathOptsForJob(opts = {}) {
+  const home = projectIdOf(opts.projectId);
+  return {
+    ...(home == null ? {} : { projectId: home }),
+    ...(opts.sharedAllowed === true ? { sharedAllowed: true } : {}),
+  };
 }

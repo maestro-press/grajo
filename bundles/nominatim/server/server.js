@@ -13,10 +13,48 @@ import { geocode, reverseGeocode, searchPlaces, checkStatus } from "./geocoder.j
 // App code is reached through the app root: from the installed copy
 // (<CROW_HOME>/bundles/nominatim/) a repo-relative path does not exist.
 const { createDbClient } = await appImport("servers/db.js");
-const { openManagedDatasetWritable, quoteIdent } = await appImport("servers/shared/sqlite-datasets.js");
+const {
+  openManagedDatasetWritable,
+  quoteIdent,
+  datasetPathForBackendRow,
+  datasetCallerScope,
+  DATASET_NO_HOME,
+} = await appImport("servers/shared/sqlite-datasets.js");
 
 export function createNominatimServer(dbPath, options = {}) {
   const db = createDbClient(dbPath);
+  const env = options.env || process.env;
+  const actorHelpers = options.actor || null;
+
+  // --- Who is calling ---
+  // This server runs as an add-on child, so its caller comes from the process environment and the
+  // call, through the app's actor helpers (injected by `server/index.js`, the way Studio's server
+  // takes them). Only the gateway's own spawn is marked `CROW_ACTOR_KIND=owner`; a bot's spawn carries
+  // the bot; a copy started by hand is unidentified, which is NOT the owner.
+  function callerActor(extra) {
+    const helpers = actorHelpers;
+    if (!helpers || typeof helpers.actorFromEnv !== "function" || typeof helpers.resolveCallActor !== "function") {
+      return { kind: "unknown" };
+    }
+    try {
+      return helpers.resolveCallActor(helpers.actorFromEnv(env), extra) ?? { kind: "unknown" };
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+
+  /** The caller's dataset scope for one call: `{owner}` or `{owner: false, projectId}`. */
+  async function scopeFor(extra) {
+    return datasetCallerScope(db, callerActor(extra));
+  }
+
+  /** The engine options a read passes down: the checked file's pin, and the caller's tie. */
+  function readOpts(scope, checked) {
+    return {
+      expect: { dev: checked.dev, ino: checked.ino },
+      ...(scope.owner ? { sharedAllowed: true } : { projectId: scope.projectId }),
+    };
+  }
 
   const server = new McpServer(
     { name: "crow-nominatim", version: "1.0.0" },
@@ -124,10 +162,17 @@ export function createNominatimServer(dbPath, options = {}) {
       lon_column: z.string().max(200).default("lon").describe("Output column name for longitude"),
       limit: z.number().max(10000).default(100).describe("Max rows to geocode"),
     },
-    async ({ backend_id, table, address_column, lat_column, lon_column, limit }) => {
-      // Resolve backend path
+    async ({ backend_id, table, address_column, lat_column, lon_column, limit }, extra) => {
+      // THE CALLER'S OWN PROJECT is the tie, never the row's `project_id`: `data_backends` is in
+      // bot-writable crow.db, so a caller that can write it can move a row's project and its path
+      // together. The owner keeps the rule this tool always had; every other caller is bound to its
+      // own project's databases folder, and the row must be filed there too.
+      const scope = await scopeFor(extra);
+      if (!scope.owner && scope.projectId == null) {
+        return { content: [{ type: "text", text: `Cannot geocode backend #${backend_id}: ${DATASET_NO_HOME}` }], isError: true };
+      }
       const { rows: backends } = await db.execute({
-        sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
+        sql: "SELECT connection_ref, project_id FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
         args: [backend_id],
       });
       if (backends.length === 0) {
@@ -136,10 +181,19 @@ export function createNominatimServer(dbPath, options = {}) {
 
       let userDb;
       try {
-        const ref = JSON.parse(backends[0].connection_ref);
-        // Only a database the Data Dashboard created (projects/<id>/databases/),
-        // never one of Crow's own: this tool ALTERs and UPDATEs the table.
-        userDb = openManagedDatasetWritable(ref.path);
+        // Only a database the Data Dashboard created (projects/<id>/databases/), never one of Crow's
+        // own, never another project's file and — for a tied caller and for every managed write —
+        // never a file with more than one link: this tool ALTERs and UPDATEs the table.
+        const check = datasetPathForBackendRow(backends[0], {
+          owner: scope.owner === true,
+          managedOnly: true,
+          ...(scope.owner ? {} : { projectId: scope.projectId }),
+        });
+        if (!check.ok) throw new Error(check.reason);
+        userDb = openManagedDatasetWritable(check.path, {
+          projectId: scope.owner ? backends[0].project_id : scope.projectId,
+          expect: { dev: check.dev, ino: check.ino },
+        });
       } catch (err) {
         return { content: [{ type: "text", text: `Cannot geocode backend #${backend_id}: ${err.message}` }], isError: true };
       }
@@ -206,22 +260,31 @@ export function createNominatimServer(dbPath, options = {}) {
       lon_column: z.string().max(200).default("lon").describe("Column name for longitude"),
       properties: z.array(z.string().max(200)).optional().describe("Additional columns to include as GeoJSON properties"),
     },
-    async ({ backend_id, sql: query, lat_column, lon_column, properties }) => {
+    async ({ backend_id, sql: query, lat_column, lon_column, properties }, extra) => {
+      const scope = await scopeFor(extra);
       const { rows: backends } = await db.execute({
-        sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
+        sql: "SELECT connection_ref, project_id FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
         args: [backend_id],
       });
       if (backends.length === 0) {
         return { content: [{ type: "text", text: `Backend #${backend_id} not found.` }], isError: true };
       }
 
-      const ref = JSON.parse(backends[0].connection_ref);
+      // The CALLER's project is the tie (see the batch geocoder above); the answer also carries the
+      // checked file's device+inode, so the read is pinned to the file this tool just judged.
+      const check = datasetPathForBackendRow(backends[0], {
+        owner: scope.owner === true,
+        ...(scope.owner ? {} : { projectId: scope.projectId }),
+      });
+      if (!check.ok) {
+        return { content: [{ type: "text", text: `Cannot read backend #${backend_id}: ${check.reason}` }], isError: true };
+      }
 
       // Use the query engine for safe read-only execution
       // The Data Dashboard's query engine, from the app (always shipped) rather than
       // a sibling installed copy this instance may not have.
       const { executeReadQuery } = await appImport("bundles/data-dashboard/server/query-engine.js");
-      const result = await executeReadQuery(ref.path, query, 5000);
+      const result = await executeReadQuery(check.path, query, 5000, readOpts(scope, check));
 
       const features = [];
       for (const row of result.rows) {

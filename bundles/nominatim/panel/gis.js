@@ -29,20 +29,26 @@ export default {
     let hasGeoData = false;
     try {
       const { rows } = await db.execute({
-        sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
+        sql: "SELECT connection_ref, project_id FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
         args: [backendId],
       });
       if (rows.length > 0) {
-        const ref = JSON.parse(rows[0].connection_ref);
         const { join } = await import("node:path");
         const { pathToFileURL } = await import("node:url");
-        const { getSchema } = await import(pathToFileURL(
+        const { getSchema, datasetPathForBackend } = await import(pathToFileURL(
           join(process.env.CROW_APP_ROOT || "", "bundles", "data-dashboard", "server", "query-engine.js")).href);
-        const schema = await getSchema(ref.path);
-        hasGeoData = schema.tables.some(t =>
-          t.columns.some(c => c.name === "lat" || c.name === "latitude") &&
-          t.columns.some(c => c.name === "lon" || c.name === "lng" || c.name === "longitude")
-        );
+        // This panel renders inside the OWNER's dashboard, so the row is read with the owner's rule
+        // (unchanged: datasets/ or a project's databases/). The decision is stated here so no reader of
+        // a stored `connection_ref` is one that skips it.
+        let path = null;
+        try { path = datasetPathForBackend(rows[0], { owner: true }); } catch { path = null; }
+        if (path) {
+          const schema = await getSchema(path);
+          hasGeoData = schema.tables.some(t =>
+            t.columns.some(c => c.name === "lat" || c.name === "latitude") &&
+            t.columns.some(c => c.name === "lon" || c.name === "lng" || c.name === "longitude")
+          );
+        }
       }
     } catch {}
 

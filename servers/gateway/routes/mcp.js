@@ -17,6 +17,7 @@ import { verifyRemoteActor, noteRemoteActorResult } from "../../shared/remote-ac
 import { defaultPairKey } from "../../shared/sync-pair-binding.js";
 import { getOrCreateLocalInstanceId } from "../instance-registry.js";
 import { withCallerContext } from "../caller-context.js";
+import { DOOR_CREDENTIAL, OWNER_CREDENTIAL, PEER_CREDENTIAL, markCallCredential } from "../call-credential.js";
 
 /**
  * The caller context every handler on this mount runs inside (spec §9.2). Read back by
@@ -356,6 +357,9 @@ export function mountMcpServer(router, prefix, createServer, sessionManager, aut
           // Handlers see this as extra.authInfo.extra; peerActorMeta (shared/peer-label.js) forwards it.
           extra: { peerName: req.instanceAuth.peerName ?? null },
         };
+        // The credential class travels with the call: a tool handler behind this mount can only see
+        // `extra.authInfo`, and a peer must never be mistaken for the operator (call-credential.js).
+        markCallCredential(req.auth, PEER_CREDENTIAL);
         // A peer gateway's signed bot actor upgrades the label to "<bot> (bot from <name>)"; never refuses.
         const remoteActor = verifiedRemoteActor(req, prefix);
         if (remoteActor) req.auth.extra.remoteActor = remoteActor;
@@ -365,8 +369,21 @@ export function mountMcpServer(router, prefix, createServer, sessionManager, aut
       // (same access surface as an OAuth client). It is NOT a paired peer, so
       // applyLocalTokenAuth deliberately does NOT run peerGate. Sits after the
       // instance branch (instance auth wins) and before the OAuth fallback.
-      if (applyLocalTokenAuth(req)) return next();
-      return authMiddleware(req, res, next);
+      if (applyLocalTokenAuth(req)) {
+        // ONE token family is the operator's: the full local token, which carries no `scope`. Every
+        // path-scoped door token carries one and is never the operator — so this says which it was,
+        // and a tool handler that would otherwise hand the caller an owner-marked child's base actor
+        // reads it (call-credential.js, addon-call-actor.js).
+        markCallCredential(req.auth, req.localTokenAuth?.scope ? DOOR_CREDENTIAL : OWNER_CREDENTIAL);
+        return next();
+      }
+      // The OAuth fallback: the operator's own registered client (a relayed socket is refused
+      // inside bearer-auth.js, never here). An answer that sets no req.auth (a stand-in middleware,
+      // the reader of a request no verifier claimed) is left UNMARKED, which reads as non-owner.
+      return authMiddleware(req, res, (err) => {
+        if (!err) markCallCredential(req.auth, OWNER_CREDENTIAL);
+        next(err);
+      });
     };
     router.post(mcpPath, skipAuthForInstance, toolTrackMiddleware, withCaller(handlers.postHandler));
     router.get(mcpPath, skipAuthForInstance, withCaller(handlers.getHandler));
@@ -374,6 +391,8 @@ export function mountMcpServer(router, prefix, createServer, sessionManager, aut
     router.get(ssePath, skipAuthForInstance, withCaller(sseHandlers.sseHandler));
     router.post(messagesPath, skipAuthForInstance, withCaller(sseHandlers.messagesHandler));
   } else {
+    // No authMiddleware (a `--no-auth` mount): there is no credential to classify, so nothing is
+    // marked, and every reader of call-credential.js answers non-owner for these calls.
     router.post(mcpPath, toolTrackMiddleware, withCaller(handlers.postHandler));
     router.get(mcpPath, withCaller(handlers.getHandler));
     router.delete(mcpPath, withCaller(handlers.deleteHandler));

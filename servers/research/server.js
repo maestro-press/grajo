@@ -36,7 +36,7 @@ import { clearApprovalNonce } from "../shared/data-backend-approval-key.js";
 import { resolveDatasetPath } from "../shared/sqlite-datasets.js";
 import { SOURCE_TYPES } from "./source-types.js";
 import { statusLabel, UNFETCHED_LABEL } from "./fetch-labels.js";
-import { UNKNOWN, resolveCallActor, auditActor, actorLabel, isPeerCall, isGrant } from "./actor.js";
+import { UNKNOWN, resolveCallActor, auditActor, actorLabel, isPeerCall, isGrant, isOwner } from "./actor.js";
 import { makeShareGate, notFoundResult, refusalResult, scopePredicate, boundByBotRules } from "../shared/project-share-scope.js";
 import { createProjectFileStore, ProjectFileError, projectFileDataDir } from "../shared/project-files.js";
 import { listSharesForBot, resolveBotAccess } from "../shared/project-bot-shares.js";
@@ -1878,7 +1878,7 @@ export function createProjectServer(dbPath, options = {}) {
 
   server.tool(
     "crow_register_backend",
-    "Register a data backend for a project. Two kinds: 'mcp_server' (an external MCP server Crow will start: connection_ref {\"command\",\"args\",\"envVars\"} and optionally \"command_sha256\"; nothing else) — it stays PENDING and is never started until the dashboard owner approves it on the Projects page; 'sqlite' (a SQLite dataset Crow reads read-only: connection_ref {\"path\"}, an absolute path inside the data folder's datasets/ or a project's databases/ folder, never one of Crow's own databases). Creates a data_connector project if project_id is not provided. Credentials are never stored — only env var names.",
+    "Register a data backend for a project. Two kinds: 'mcp_server' (an external MCP server Crow will start: connection_ref {\"command\",\"args\",\"envVars\"} and optionally \"command_sha256\"; nothing else) — it stays PENDING and is never started until the dashboard owner approves it on the Projects page; 'sqlite' (a SQLite dataset Crow reads read-only: connection_ref {\"path\"}, an absolute path inside the data folder's datasets/ or a project's databases/ folder, never one of Crow's own databases; unless you are the owner, the file must be in the databases folder of the project the backend is registered on — projects/<that project>/databases/ — and the shared datasets/ folder is not available). Creates a data_connector project if project_id is not provided. Credentials are never stored — only env var names.",
     {
       name: z.string().max(500).describe("Display name for this backend (e.g., 'Production Postgres')"),
       backend_type: z.enum(["mcp_server", "sqlite"]).default("mcp_server").describe("'mcp_server' (needs owner approval before it runs) or 'sqlite' (read-only dataset file)"),
@@ -1887,8 +1887,11 @@ export function createProjectServer(dbPath, options = {}) {
       tags: z.string().max(500).optional().describe("Comma-separated tags"),
     },
     async ({ name, backend_type, project_id, connection_ref, tags }, extra) => {
-      const pass = await shareGate("crow_register_backend", extra).check(project_id, { name, backend_type, connection_ref });
+      const gate = shareGate("crow_register_backend", extra);
+      const pass = await gate.check(project_id, { name, backend_type, connection_ref });
       if (pass.isError) return pass;
+      // The owner files datasets; every other caller is bound to the project the backend is stored on.
+      const owner = isOwner(gate.actor);
       const fail = (text) => ({ content: [{ type: "text", text }], isError: true });
       let connRef;
       try {
@@ -1909,11 +1912,22 @@ export function createProjectServer(dbPath, options = {}) {
         status = PENDING_STATUS;
         // Store the one canonical text every reader parses (see canonicalSpecText).
         storedRef = canonicalSpecText(connRef);
-      } else {
+      }
+
+      // A dataset is filed under ONE project, and the file must be that project's own. A caller that
+      // is not the owner never has a project created for it here: the gate has already resolved the
+      // project it may write to (a bot's home, a connected session's project), so an unowned dataset
+      // is refused BEFORE anything is written instead of being refused after a project was created.
+      if (backend_type === "sqlite" && !owner && (pass.projectId == null || pass.projectId === "")) {
+        return fail("Error: a SQLite dataset must be registered on a project; name the project it belongs to.");
+      }
+      // The owner's own check stays where it always was — before the project is created, so a refusal
+      // writes nothing (the rule is unchanged for the owner: datasets/ or a project's databases/).
+      let checkedPath = null;
+      if (backend_type === "sqlite" && owner) {
         const check = resolveDatasetPath(connRef.path);
         if (!check.ok) return fail(`Error: ${check.reason}.`);
-        status = "connected";
-        storedRef = JSON.stringify({ path: check.path });
+        checkedPath = check.path;
       }
 
       // Auto-create project if not provided
@@ -1926,6 +1940,19 @@ export function createProjectServer(dbPath, options = {}) {
           tags: tags ?? null,
         });
         actualProjectId = newProjectId;
+      }
+
+      if (backend_type === "sqlite") {
+        // The non-owner check runs AFTER the project the row is stored on is known and BEFORE the
+        // INSERT: only THAT project's databases folder may be named — never another project's file,
+        // never the shared datasets/ folder.
+        if (!owner) {
+          const check = resolveDatasetPath(connRef.path, { projectId: actualProjectId, sharedAllowed: false });
+          if (!check.ok) return fail(`Error: ${check.reason}.`);
+          checkedPath = check.path;
+        }
+        status = "connected";
+        storedRef = JSON.stringify({ path: checkedPath });
       }
 
       const result = await db.execute({

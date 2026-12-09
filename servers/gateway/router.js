@@ -34,7 +34,7 @@ import { connectedServers } from "./proxy.js";
 import { localFirst, satelliteVisible } from "./satellites/tool-entry.js";
 import { createDbClient } from "../db.js";
 import { generateCrowContext } from "../memory/crow-context.js";
-import { peerActorMeta } from "../shared/peer-label.js";
+import { addonCallActor } from "./addon-call-actor.js";
 
 /**
  * Server factory map — maps category names to their factory functions.
@@ -255,9 +255,12 @@ export function createRouterServer(options = {}) {
             const result = await entry.client.callTool({
               name: action,
               arguments: params || {},
-              // A paired instance's call says so ({kind:"peer", from}, or its gateway's verified bot for an
-              // add-on that opted in); nothing the caller sent is forwarded.
-              ...peerActorMeta(extra, { allowRemoteBot: !!entry.remoteBotActor }),
+              // The add-on's own entry decides: a peer in the peer form ({kind:"peer", from}, or its
+              // gateway's verified bot for an add-on that opted in), and for the OWNER-spawned child
+              // the caller's own narrowing — with an explicit non-owner marker when the gateway
+              // cannot vouch that the call came in on the operator's credential. Nothing the caller
+              // sent is forwarded except that narrowing (addon-call-actor.js).
+              ...addonCallActor(extra, entry),
             });
             return result;
           } catch (error) {

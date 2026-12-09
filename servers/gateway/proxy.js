@@ -46,7 +46,8 @@ import { livenessStatusSql } from "../shared/instance-status.js";
 import { recordPeerProbe } from "./peer-probe-health.js";
 import bus from "../shared/event-bus.js";
 import { rowIsTrusted } from "../shared/peer-trust.js";
-import { peerActorMeta, remoteBotActorAllowed } from "../shared/peer-label.js";
+import { remoteBotActorAllowed } from "../shared/peer-label.js";
+import { addonCallActor } from "./addon-call-actor.js";
 import { bindSatelliteServers, refreshSatelliteEntries, satelliteVisible } from "./satellites/tool-entry.js";
 
 /** GET <gatewayUrl>/health with a 5 s cap; throws on non-2xx or timeout. */
@@ -562,10 +563,38 @@ function addonRunConfig(id, config) {
   return { ...runConfig, env: { ...(runConfig.env || {}), ...shared } };
 }
 
-/** A walled add-on's own env: its entry env, its derived keys, and the gateway host mark. */
-export function addonOwnEnv(config = {}, base = process.env, id = null, { addonHost = "gateway" } = {}) {
+/**
+ * The owner actor marker. ONLY the gateway's own spawn of an add-on sets it: the add-on server
+ * resolves its caller from it (`actorFromEnv` → the `owner` kind), so an owner-side read of a user's
+ * data stays exactly what it was, while a bot's copy (scripts/pi-bots/mcp_writer.mjs, the add-on
+ * broker) never carries it. A stored value is never trusted — it is written on the spawn, never into
+ * mcp-addons.json — and the bot layers both strip it and overwrite it with the bot's own actor.
+ */
+const OWNER_ACTOR_ENV = Object.freeze({ CROW_ACTOR_KIND: "owner" });
+
+/**
+ * A walled add-on's own env: its entry env, its derived keys, and the gateway host mark.
+ * `ownerActor` adds the owner marker, and is passed ONLY by the gateway's own (owner) spawn; a broker
+ * child's own env is stripped of every actor name before the bot's are applied.
+ */
+export function addonOwnEnv(config = {}, base = process.env, id = null, { addonHost = "gateway", ownerActor = false } = {}) {
   const derived = id ? addonDerivedEnv(id, config.env, undefined, withoutCredentialKeys(base)) : {};
-  return withLocalInstanceId({ ...withoutLoaderEnv(config.env), ...withoutLoaderEnv(derived), CROW_ADDON_HOST: addonHost });
+  const env = withLocalInstanceId({
+    ...withoutLoaderEnv(config.env),
+    ...withoutLoaderEnv(derived),
+    CROW_ADDON_HOST: addonHost,
+  });
+  return spawnActorEnv(env, ownerActor);
+}
+
+/**
+ * The actor identity a spawn ends with: every actor name the add-on's own env carried is dropped (a
+ * stored value must never decide who the caller is), and the owner marker is added only for the
+ * gateway's own spawn. A broker child's bot actor is applied after this, by `brokerOwnEnv`.
+ */
+function spawnActorEnv(env, ownerActor) {
+  for (const k of Object.keys(env)) if (k.startsWith("CROW_ACTOR_") || k === "CROW_BOT_SESSION") delete env[k];
+  return ownerActor === true ? { ...env, ...OWNER_ACTOR_ENV } : env;
 }
 
 /**
@@ -608,18 +637,23 @@ function withLocalInstanceId(env) {
  * so it is deliberately not given one.
  * The passthrough reads from a base without the names this process applied from systemd
  * credentials: those values are the gateway's own, not part of the environment it was given.
+ *
+ * The child is the OWNER's copy, so the caller passes `ownerActor: true` and it carries the owner
+ * actor marker (`CROW_ACTOR_KIND=owner`) — an add-on server resolves its caller from it. This
+ * function has exactly one caller, the gateway's own unwalled spawn of an add-on; every other spawn
+ * of these servers (a bot's pi config, the add-on broker) is built elsewhere and never carries it.
  */
 export function addonStdioEnv(config = {}, base = process.env, id = null, opts = {}) {
   const gate = withoutCredentialKeys(base);
   const derived = id ? addonDerivedEnv(id, config.env, undefined, gate) : {};
-  return withLocalInstanceId({
+  return spawnActorEnv(withLocalInstanceId({
     ...addonBaseEnv(base),
     ...declaredPassthrough(id, gate, opts),
     ...storagePassthrough(id, gate),
     ...withoutLoaderEnv(config.env),
     ...withoutLoaderEnv(derived),
     CROW_ADDON_HOST: opts.addonHost || "gateway",
-  });
+  }), opts.ownerActor === true);
 }
 
 /**
@@ -651,6 +685,9 @@ export async function connectAddonServer(id, config) {
   let client = null;
   let tools = null;
   let remoteBotActor = false;
+  // Whether this child was spawned as the OWNER's copy (see spawnWalledAddonChild's `ownerActor`). An
+  // HTTP add-on has no child of ours at all, so it stays false.
+  let ownerActor = false;
 
   try {
     // Only a stdio add-on whose own manifest opts in gets the remote bot form; HTTP add-ons never do.
@@ -691,7 +728,7 @@ export async function connectAddonServer(id, config) {
           if (w && w.walled) reportWallFailure(id, { wall: w, transport: t, cwd: installDir });
         },
       });
-      ({ wall, client, tools, wallInfo, remoteBotActor } = spawned);
+      ({ wall, client, tools, wallInfo, remoteBotActor, ownerActor } = spawned);
       transport = spawned.transport;
     }
 
@@ -703,6 +740,12 @@ export async function connectAddonServer(id, config) {
       status: "connected",
       isAddon: true,
       remoteBotActor,
+      // The spawn decided whether this child is the OWNER's copy (`spawnWalledAddonChild`: only the
+      // gateway's own spawn carries the owner actor marker), so its caller is the owner unless a call
+      // narrows it. Recorded on the entry because the two call paths (router.js `crow_tools`,
+      // createProxyServer below) must state an actor on EVERY call into it — the child would otherwise
+      // inherit the owner base for a bot. See addon-call-actor.js.
+      ...(ownerActor === true ? { ownerActor: true } : {}),
       ...(wallInfo ? { wall: wallInfo } : {}),
     }, wall));
 
@@ -860,6 +903,11 @@ export async function spawnWalledAddonChild(id, config, {
 } = {}) {
   const installDir = config.cwd || join(resolveCrowHome(), "bundles", id);
   const cwd = installDir;
+  // THE ONE DECISION about who this child is: the gateway's own (owner) spawn carries the owner actor
+  // marker in its env, every other spawn (the add-on broker's bot copies) carries none. Both env
+  // builders below take it from here, and the return hands it to the connection entry so the call
+  // paths can state a per-call actor (addon-call-actor.js) instead of letting the child inherit it.
+  const ownerActor = ownerMode === true;
   // The owner copy's owner-only state folders exist BEFORE the wall is planned (a missing one gets
   // no bind) and before an unwalled copy starts: the add-on never creates them itself.
   if (ownerMode) ensureOwnerStateDirs(id, resolveCrowHome());
@@ -946,7 +994,7 @@ export async function spawnWalledAddonChild(id, config, {
         // a secret reaches a walled child. In broker mode the add-on's own actor names are
         // stripped and the caller's (validated) actor keys are applied LAST (brokerOwnEnv); the
         // host mark and the instance id stay the gateway's because extraEnv cannot name them.
-        ownEnv: brokerOwnEnv(addonOwnEnv(runConfig, process.env, id, { addonHost }), extraEnv, ownerMode),
+        ownEnv: brokerOwnEnv(addonOwnEnv(runConfig, process.env, id, { addonHost, ownerActor }), extraEnv, ownerMode),
         kind: "addon",
         ...(purpose ? { purpose } : {}),
         ...(noDb ? { noDb: true } : {}),
@@ -989,14 +1037,14 @@ export async function spawnWalledAddonChild(id, config, {
     } else {
       // Seam only (a test proves an unreadable key list creates no transport at all).
       transport = dep("createStdioTransport", (o) => new StdioClientTransport(o))({
-        command: rc.command, args: config.args || [], env: addonStdioEnv(runConfig, process.env, id, { addonHost }), cwd, stderr: "pipe",
+        command: rc.command, args: config.args || [], env: addonStdioEnv(runConfig, process.env, id, { addonHost, ownerActor }), cwd, stderr: "pipe",
       });
       attachStderrPrefixer(transport, id);
     }
     const wallInfo = wallInfoFor(wall, wm);
     const client = new Client({ name: `crow-addon-${id}`, version: "0.1.0" });
     const tools = await connectAndList(client, transport);
-    return { client, transport, wall, tools, wallInfo, remoteBotActor };
+    return { client, transport, wall, tools, wallInfo, remoteBotActor, ownerActor };
   } catch (err) {
     return fail(err);
   }
@@ -1544,9 +1592,12 @@ export function createProxyServer(filter) {
             const result = await entry.client.callTool({
               name: tool.name,
               arguments: args,
-              // A paired instance's call says so ({kind:"peer", from}, or its gateway's verified bot for an
-              // add-on that opted in); nothing the caller sent is forwarded.
-              ...peerActorMeta(extra, { allowRemoteBot: !!entry.remoteBotActor }),
+              // The add-on's own entry decides: a peer in the peer form ({kind:"peer", from}, or its
+              // gateway's verified bot for an add-on that opted in), and for the OWNER-spawned child
+              // the caller's own narrowing — with an explicit non-owner marker when the gateway
+              // cannot vouch that the call came in on the operator's credential. Nothing the caller
+              // sent is forwarded except that narrowing (addon-call-actor.js).
+              ...addonCallActor(extra, entry),
             });
             return result;
           } catch (error) {

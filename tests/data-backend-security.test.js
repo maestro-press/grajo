@@ -1110,7 +1110,7 @@ test("the GIS geocoder still writes to a database the dashboard created", async 
   d.close();
   const id = insertSqliteBackend(p);
   const { createNominatimServer } = await import("../bundles/nominatim/server/server.js");
-  const client = await connect(createNominatimServer(CORE));
+  const client = await connect(createNominatimServer(CORE, { actor: await import("../servers/research/actor.js"), env: { CROW_ACTOR_KIND: "owner" } }));
   const r = await client.callTool({ name: "crow_gis_batch_geocode", arguments: { backend_id: id, table: 'a"b', address_column: "addr", limit: 1 } });
   assert.ok(!r.isError, text(r));
   const d2 = new Database(p, { readonly: true });

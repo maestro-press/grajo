@@ -13,11 +13,11 @@ Guides connecting external data systems (Postgres, APIs, SaaS) through MCP serve
 There are two kinds of backend (`backend_type`):
 
 - **`mcp_server`** (default) — an external MCP server Crow starts as a command. `connection_ref`: `{"command":"npx","args":["-y","mcp-server-postgres"],"envVars":["POSTGRES_URL"]}`.
-- **`sqlite`** — a SQLite dataset Crow reads read-only. `connection_ref`: `{"path":"<absolute path>"}`; the file must be in the data folder's `datasets/` or a project's `databases/` folder, never one of Crow's own databases.
+- **`sqlite`** — a SQLite dataset Crow reads read-only. `connection_ref`: `{"path":"<absolute path>"}`; the file must be in the data folder's `datasets/` or a project's `databases/` folder, never one of Crow's own databases. A bot (or a connected session) may only name a file in the `databases/` folder of the project the backend is registered on — not another project's database, and not the shared `datasets/` folder.
 
 1. **Ask what they want to connect**
    - For `mcp_server`: the MCP server package and the credential env var NAMES (never values)
-   - For `sqlite`: where the file is (it must be moved into `datasets/` first if it is elsewhere)
+   - For `sqlite`: where the file is (an owner's file must be moved into `datasets/` first if it is elsewhere; a bot may only name a file in the project's `databases/` folder)
 
 2. **Register the backend**
    ```

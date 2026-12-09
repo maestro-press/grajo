@@ -73,6 +73,12 @@ El servidor del Panel de Datos expone 10 herramientas:
 
 Todas las herramientas siguen el patrón estándar de fábrica de servidores de Crow — `createDataDashboardServer(dbPath?, options?)` devuelve una instancia de `McpServer`.
 
+### Quién llama (el contrato de actor)
+
+El servidor se ejecuta como proceso hijo de un add-on, así que lee a quien llama igual que cualquier otro servidor de Crow: `options.actor` es el módulo de ayuda de actores de la app (`servers/research/actor.js`, inyectado por `server/index.js`), `options.env` es el entorno del que lo lee, y cada llamada se acota con `resolveCallActor`. Solo `CROW_ACTOR_KIND=owner` — que `servers/gateway/proxy.js` escribe en el arranque PROPIO del gateway — es el operador. La copia de un bot lleva al bot (y el chat de un bot que llega al hijo propio del gateway a través del router se acota a ese bot), el hijo del broker de add-ons lleva al bot y nada más, y una copia sin ningún nombre de actor es `unknown` y tiene rechazada toda herramienta de proyecto.
+
+El proyecto propio de quien llama es el vínculo de un backend de datos: `datasetCallerScope` lo resuelve (el operador no tiene y conserva la regla de operador; un bot su proyecto verificado, una sesión conectada el proyecto de su grant), la fila del backend también debe estar registrada en ese proyecto, y el dispositivo+inodo del archivo comprobado viaja al proceso hijo de consulta como anclaje. Un archivo con más de un enlace duro se rechaza para toda lectura de no-operador y toda escritura gestionada. Las lecturas del panel del operador (`datasetPathForBackend(row, {owner: true})`) no cambian.
+
 ## Pipeline de estudio de caso a blog
 
 Publicar un estudio de caso lo convierte en una entrada del blog de Crow:

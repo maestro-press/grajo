@@ -793,6 +793,19 @@ function datasetFileName(row) {
   return path ? path.split("/").pop() : "";
 }
 
+/**
+ * The file an OWNER's dashboard may read from a dataset row, or "" — the owner's rule, unchanged (the
+ * shared datasets/ folder or a project's databases/ folder). Every read of a stored `connection_ref`
+ * inside this panel goes through here, so none of them skips the decision.
+ */
+function ownerDatasetPath(engine, row) {
+  try {
+    return engine.datasetPathForBackend(row, { owner: true });
+  } catch {
+    return "";
+  }
+}
+
 /** The live projects a dashboard may belong to. */
 async function readProjects(db) {
   try {
@@ -873,7 +886,16 @@ async function loadDataTab(db, engine, query) {
     errorKey: "",
   };
   if (!selected) return model;
-  const path = datasetPath(selected);
+  // This panel renders inside the OWNER's dashboard, so the stored `connection_ref` is read with the
+  // owner's rule — unchanged (the shared datasets/ folder or a project's databases/ folder). The
+  // decision is stated here so no reader of a backend row skips it, and a row whose path cannot be
+  // read is `data.failed` exactly as an unreadable file already was.
+  let path;
+  try {
+    path = engine.datasetPathForBackend(selected, { owner: true });
+  } catch {
+    path = "";
+  }
   model.tables = await readSchema(engine, path);
   if (model.sql.trim() && model.tables !== null) {
     try {
@@ -1453,7 +1475,7 @@ async function loadNewTab(db, app, engine, query, body) {
   state.dataset = selectedDataset ? text(selectedDataset.id) : "";
   // The source block's file name comes from the chosen dataset ROW, never from the posted body.
   if (selectedDataset) state.database = datasetFileName(selectedDataset);
-  const schema = selectedDataset ? await readSchema(engine, datasetPath(selectedDataset)) : [];
+  const schema = selectedDataset ? await readSchema(engine, ownerDatasetPath(engine, selectedDataset)) : [];
   const tables = schema ?? [];
   if (schema !== null && state.table && !tables.some((table) => text(table.name) === state.table)) {
     state.table = "";

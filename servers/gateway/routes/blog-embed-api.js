@@ -33,7 +33,7 @@ import { ipKeyGenerator } from "express-rate-limit";
 import { tieredRateLimit } from "../middleware/rate-limit.js";
 import { join, resolve } from "node:path";
 import { createDbClient } from "../../db.js";
-import { runReadOnlyQueryAsync } from "../../shared/sqlite-datasets.js";
+import { runReadOnlyQueryAsync, datasetPathForBackendRow } from "../../shared/sqlite-datasets.js";
 import { getObject } from "../../storage/s3-client.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { figuresBucket, figureGatewayUrl } from "../../blog/figures-bucket.js";
@@ -79,7 +79,8 @@ const embedLimiter = tieredRateLimit({
 
 async function loadPublishedSection(db, sectionId) {
   const { rows } = await db.execute({
-    sql: `SELECT s.*, cs.blog_post_id, bp.status AS bp_status, bp.visibility AS bp_visibility
+    sql: `SELECT s.*, cs.blog_post_id, cs.project_id AS case_study_project_id,
+                 bp.status AS bp_status, bp.visibility AS bp_visibility
             FROM data_case_study_sections s
             JOIN data_case_studies cs ON cs.id = s.case_study_id
             LEFT JOIN blog_posts bp ON bp.id = cs.blog_post_id
@@ -119,16 +120,44 @@ async function loadPublishedPostNamingFigure(db, postId, filename) {
   return rows.length > 0;
 }
 
-async function resolveBackendPath(db, backendId) {
+/**
+ * The dataset file a published section may read, and the device+inode it had when it was judged — or
+ * null.
+ *
+ * THE CALLER IS A PUBLIC VISITOR, so this is a non-owner read with no caller project of its own: the
+ * only project it may be tied to is the one the SECTION's own case study is filed under. Both rows
+ * live in bot-writable crow.db, so neither is trusted on its own: the backend must be filed under the
+ * case study's project (`data_backends.project_id = data_case_studies.project_id`), it is then judged
+ * with that project as the tie and the shared `datasets/` folder out of reach, and the answer carries
+ * the checked file's device+inode so the query is pinned to THAT file.
+ *
+ * RESIDUAL, stated and not built here: every column this tie compares is bot-writable
+ * (`data_case_studies.project_id`, `data_backends.project_id` and the stored path). A contained bot
+ * can point its own case study at another project, mark the post published, and add a backend row
+ * filed under that project that points at that project's `databases/` file; this route then serves
+ * that project's rows publicly. That is no worse than before the tie, and the tie does not close it.
+ * The fix is sealing the section's binding at the owner's publish, with a host-only MAC (a follow-up).
+ */
+async function resolveBackendPath(db, backendId, sectionId) {
   const { rows } = await db.execute({
-    sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
-    args: [backendId],
+    sql: `SELECT b.connection_ref, b.project_id, cs.project_id AS case_study_project_id
+            FROM data_backends b
+            JOIN data_case_study_sections s ON s.id = ?
+            JOIN data_case_studies cs ON cs.id = s.case_study_id
+           WHERE b.id = ? AND b.backend_type = 'sqlite'
+             AND b.project_id = cs.project_id`,
+    args: [sectionId, backendId],
   });
   if (rows.length === 0) return null;
+  const row = rows[0];
+  const caseStudyProjectId = Number(row.case_study_project_id);
+  if (!Number.isSafeInteger(caseStudyProjectId) || caseStudyProjectId <= 0) return null;
+  if (Number(row.project_id) !== caseStudyProjectId) return null;
   try {
-    const ref = JSON.parse(rows[0].connection_ref);
-    return ref.path || null;
+    const check = datasetPathForBackendRow(row, { projectId: caseStudyProjectId });
+    return check.ok ? check : null;
   } catch {
+    // A file that vanished between the check and the stat is not available either.
     return null;
   }
 }
@@ -137,8 +166,11 @@ async function resolveBackendPath(db, backendId) {
 // be a dataset (never one of Crow's own databases), the connection is
 // read-only, one statement, row and byte caps, in a child process with a
 // time limit — this endpoint is public, so it must never block the gateway.
-async function runSectionSql(dbPath, sql) {
-  const { columns, rows } = await runReadOnlyQueryAsync(dbPath, sql, { maxRows: MAX_ROWS });
+// The `expect` pin is the file the resolver above judged, and the query child
+// re-applies the same project tie where it opens the path, so a file swapped in
+// between is refused instead of read.
+async function runSectionSql(dbPath, sql, expect, projectId) {
+  const { columns, rows } = await runReadOnlyQueryAsync(dbPath, sql, { maxRows: MAX_ROWS, expect, projectId });
   return { columns, rows };
 }
 
@@ -210,13 +242,23 @@ export function blogEmbedApiRouter({ storage = {} } = {}) {
       const section = await loadPublishedSection(db, sectionId);
       if (!section || section.section_type !== "chart") return res.status(404).json({ error: "not_found" });
       if (!section.sql) return res.status(400).json({ error: "section_has_no_sql" });
+      // A section is readable only while the case study it belongs to still exists: without that
+      // project there is no tie to judge its backend against.
+      if (!Number.isSafeInteger(Number(section.case_study_project_id))) {
+        return res.status(500).json({ error: "backend_unavailable" });
+      }
 
       const config = parseConfig(section.config);
       if (!config.backend_id) return res.status(400).json({ error: "section_missing_backend_id" });
-      const dbPath = await resolveBackendPath(db, config.backend_id);
-      if (!dbPath) return res.status(500).json({ error: "backend_unavailable" });
+      const backend = await resolveBackendPath(db, config.backend_id, sectionId);
+      if (!backend) return res.status(500).json({ error: "backend_unavailable" });
 
-      const { columns, rows } = await runSectionSql(dbPath, section.sql);
+      const { columns, rows } = await runSectionSql(
+        backend.path,
+        section.sql,
+        { dev: backend.dev, ino: backend.ino },
+        Number(section.case_study_project_id),
+      );
       res.set("Cache-Control", "public, max-age=60");
       res.json({ section_id: sectionId, columns, rows, row_count: rows.length });
     } catch (err) {

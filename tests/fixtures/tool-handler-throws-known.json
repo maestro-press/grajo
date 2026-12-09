@@ -15,6 +15,13 @@
       "reason": "names the id that does not exist; the next step (a valid id) is plain"
     },
     {
+      "file": "bundles/nominatim/server/server.js",
+      "tool": "crow_gis_batch_geocode",
+      "message": "check.reason",
+      "kind": "input",
+      "reason": "one of datasetPathForBackendRow's fixed reasons naming why the dataset file is refused; the next step (a dataset filed in this project) is plain"
+    },
+    {
       "file": "bundles/paperless/server/server.js",
       "tool": "crow_paperless_correspondents",
       "message": "Correspondent name is required for create action",

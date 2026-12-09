@@ -246,7 +246,7 @@ test("an unwalled add-on's child env is addonStdioEnv plus the SDK's own default
     .filter(Boolean)
     .map((pair) => pair.slice(0, pair.indexOf("=")))
     .sort();
-  const expected = new Set(Object.keys(addonStdioEnv(ENTRY, process.env, ID)));
+  const expected = new Set(Object.keys(addonStdioEnv(ENTRY, process.env, ID, { ownerActor: true })));
   for (const key of SDK_DEFAULT_ENV_KEYS) if (typeof process.env[key] === "string") expected.add(key);
   assert.deepEqual(actual, [...expected].sort());
   assert.ok(actual.includes("CROW_ADDON_HOST"), "the gateway-supervised marker");

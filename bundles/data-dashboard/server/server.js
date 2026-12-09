@@ -19,6 +19,9 @@ import {
   executeReadQuery,
   getSchema,
   createProjectDatabase,
+  callerScope,
+  resolveBackendDataset,
+  REFUSALS,
 } from "./query-engine.js";
 
 // App code is reached through the app root, never a repo-relative path: this
@@ -113,6 +116,8 @@ const CASE_STUDY_MOVED = "Case studies moved to dashboards: use crow_dashboard_c
 
 export async function createDataDashboardServer(dbPath, options = {}) {
   const db = createDbClient(dbPath);
+  const env = options.env || process.env;
+  const actorHelpers = options.actor || null;
 
   // Initialize bundle tables on first use — awaited+fatal (spec C5).
   // rebuildDashboardFKsToProjectSpaces runs inside initDataDashboardTables;
@@ -128,15 +133,60 @@ export async function createDataDashboardServer(dbPath, options = {}) {
     options.instructions ? { instructions: options.instructions } : undefined
   );
 
+  // --- Who is calling ---
+  // This server runs as an add-on child (spawned by the gateway, by a bot, or by the add-on broker),
+  // so its caller is read from the process environment and the call itself, with the app's own actor
+  // helpers — injected by the entry point (`server/index.js`), the way Studio's server takes them.
+  // ONLY `CROW_ACTOR_KIND=owner` from the gateway's own spawn is the operator. No helpers at all (a
+  // hand-started copy, a test) is not the owner either: an unidentified caller is `unknown`, and an
+  // unknown caller has no project of its own, so it is refused anything project-scoped.
+  function callerActor(extra) {
+    const helpers = actorHelpers;
+    if (!helpers || typeof helpers.actorFromEnv !== "function" || typeof helpers.resolveCallActor !== "function") {
+      return { kind: "unknown" };
+    }
+    try {
+      return helpers.resolveCallActor(helpers.actorFromEnv(env), extra) ?? { kind: "unknown" };
+    } catch {
+      return { kind: "unknown" };
+    }
+  }
+
+  /** The caller's dataset scope for one call: `{owner}` or `{owner: false, projectId}`. */
+  async function scopeFor(extra) {
+    return callerScope(db, callerActor(extra));
+  }
+
+  /**
+   * The engine options a read passes down, from the caller's scope: the checked file's device+inode
+   * (the pin), and the caller's tie so the query child re-applies it to the path it opens.
+   */
+  function readOpts(scope, checked) {
+    return {
+      expect: checked.expect,
+      ...(scope.owner ? { sharedAllowed: true } : { projectId: scope.projectId }),
+    };
+  }
+
   // --- Helper: resolve database path from backend_id ---
-  async function resolveDbPath(backendId) {
+  // THE CALLER'S OWN PROJECT is the tie, never the row's `project_id`: `data_backends` is in
+  // bot-writable crow.db, so a caller that can write it can move a row's project and its path
+  // together. The owner keeps the rule the panels always had; every other caller reaches only its
+  // own `projects/<its project>/databases/` folder, and the row must be filed there too.
+  async function resolveDbPath(backendId, scope) {
     const { rows } = await db.execute({
-      sql: "SELECT connection_ref FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
+      sql: "SELECT connection_ref, project_id FROM data_backends WHERE id = ? AND backend_type = 'sqlite'",
       args: [backendId],
     });
-    if (rows.length === 0) throw new Error(`Backend #${backendId} not found or not a SQLite backend.`);
-    const ref = JSON.parse(rows[0].connection_ref);
-    return ref.path;
+    if (rows.length === 0) {
+      return { ok: false, reason: `Backend #${backendId} not found or not a SQLite backend.` };
+    }
+    try {
+      const checked = resolveBackendDataset(rows[0], { owner: scope.owner, projectId: scope.projectId });
+      return { ok: true, ...checked };
+    } catch (err) {
+      return { ok: false, reason: `Backend #${backendId} cannot be read: ${err.message}` };
+    }
   }
 
   // --- Tool: crow_data_list_databases ---
@@ -146,9 +196,16 @@ export async function createDataDashboardServer(dbPath, options = {}) {
     {
       project_id: z.number().optional().describe("Filter by project ID"),
     },
-    async ({ project_id }) => {
+    async ({ project_id }, extra) => {
+      const scope = await scopeFor(extra);
       let sql = "SELECT db.*, p.name as project_name FROM data_backends db LEFT JOIN project_spaces p ON db.project_id = p.id AND p.archived_at IS NULL WHERE db.backend_type = 'sqlite'";
       const args = [];
+      if (!scope.owner) {
+        // A non-owner sees only the rows filed under its OWN project, and `-1` matches nothing when it
+        // has no project of its own (fail closed, no unfiltered listing).
+        sql += " AND db.project_id = ?";
+        args.push(scope.projectId == null ? -1 : Number(scope.projectId));
+      }
       if (project_id) {
         sql += " AND db.project_id = ?";
         args.push(project_id);
@@ -163,7 +220,17 @@ export async function createDataDashboardServer(dbPath, options = {}) {
 
       const formatted = rows.map(r => {
         const ref = JSON.parse(r.connection_ref || "{}");
-        return `• ${r.name} (backend #${r.id})\n  Project: ${r.project_name || "none"} | Status: ${r.status}\n  Path: ${ref.path || "unknown"}`;
+        // A non-owner sees the absolute path only when the row really is a file in ITS project's
+        // databases folder; anything else is left out rather than printed.
+        let shownPath = ref.path || "unknown";
+        if (!scope.owner) {
+          try {
+            shownPath = resolveBackendDataset(r, { projectId: scope.projectId }).path;
+          } catch {
+            shownPath = null;
+          }
+        }
+        return `• ${r.name} (backend #${r.id})\n  Project: ${r.project_name || "none"} | Status: ${r.status}${shownPath ? `\n  Path: ${shownPath}` : ""}`;
       }).join("\n\n");
 
       return { content: [{ type: "text", text: `SQLite databases (${rows.length}):\n\n${formatted}` }] };
@@ -177,9 +244,11 @@ export async function createDataDashboardServer(dbPath, options = {}) {
     {
       backend_id: z.number().describe("Data backend ID"),
     },
-    async ({ backend_id }) => {
-      const dbPath = await resolveDbPath(backend_id);
-      const schema = await getSchema(dbPath);
+    async ({ backend_id }, extra) => {
+      const scope = await scopeFor(extra);
+      const resolved = await resolveDbPath(backend_id, scope);
+      if (!resolved.ok) return { content: [{ type: "text", text: resolved.reason }], isError: true };
+      const schema = await getSchema(resolved.path, readOpts(scope, resolved));
 
       const formatted = schema.tables.map(t => {
         const cols = t.columns.map(c =>
@@ -201,9 +270,11 @@ export async function createDataDashboardServer(dbPath, options = {}) {
       sql: z.string().max(10000).describe("SQL query (SELECT/EXPLAIN/PRAGMA/WITH only)"),
       limit: z.number().max(5000).default(100).describe("Max rows to return"),
     },
-    async ({ backend_id, sql: query, limit }) => {
-      const dbPath = await resolveDbPath(backend_id);
-      const result = await executeReadQuery(dbPath, query, limit);
+    async ({ backend_id, sql: query, limit }, extra) => {
+      const scope = await scopeFor(extra);
+      const resolved = await resolveDbPath(backend_id, scope);
+      if (!resolved.ok) return { content: [{ type: "text", text: resolved.reason }], isError: true };
+      const result = await executeReadQuery(resolved.path, query, limit, readOpts(scope, resolved));
 
       if (result.rowCount === 0) {
         return { content: [{ type: "text", text: `Query returned 0 rows (${result.executionMs}ms)` }] };
@@ -235,11 +306,13 @@ export async function createDataDashboardServer(dbPath, options = {}) {
       table: z.string().max(200).describe("Table name"),
       limit: z.number().max(100).default(10).describe("Number of rows"),
     },
-    async ({ backend_id, table, limit }) => {
-      const dbPath = await resolveDbPath(backend_id);
+    async ({ backend_id, table, limit }, extra) => {
+      const scope = await scopeFor(extra);
+      const resolved = await resolveDbPath(backend_id, scope);
+      if (!resolved.ok) return { content: [{ type: "text", text: resolved.reason }], isError: true };
       // Sanitize table name (alphanumeric + underscore only)
       const safeTable = table.replace(/[^a-zA-Z0-9_]/g, "");
-      const result = await executeReadQuery(dbPath, `SELECT * FROM "${safeTable}"`, limit);
+      const result = await executeReadQuery(resolved.path, `SELECT * FROM "${safeTable}"`, limit, readOpts(scope, resolved));
 
       if (result.rowCount === 0) {
         return { content: [{ type: "text", text: `Table "${safeTable}" is empty.` }] };
@@ -270,10 +343,24 @@ export async function createDataDashboardServer(dbPath, options = {}) {
       project_id: z.number().int().positive().describe("Project ID to associate with"),
       name: z.string().max(200).describe("Database name (e.g., 'survey-results')"),
     },
-    async ({ project_id, name }) => {
+    async ({ project_id, name }, extra) => {
+      // A non-owner creates databases in ITS OWN project and nowhere else: the project it names must
+      // be the one the caller is bound to (a bot's verified home, a grant's project), and a caller
+      // with no project of its own creates nothing. The owner is unchanged.
+      const scope = await scopeFor(extra);
+      let projectId = project_id;
+      if (!scope.owner) {
+        if (scope.projectId == null) {
+          return { content: [{ type: "text", text: REFUSALS.noHome }], isError: true };
+        }
+        if (Number(project_id) !== Number(scope.projectId)) {
+          return { content: [{ type: "text", text: REFUSALS.ownProjectOnly }], isError: true };
+        }
+        projectId = scope.projectId;
+      }
       let dbPath;
       try {
-        dbPath = createProjectDatabase(project_id, name);
+        dbPath = createProjectDatabase(projectId, name);
       } catch (err) {
         return { content: [{ type: "text", text: err.message }], isError: true };
       }
@@ -281,7 +368,7 @@ export async function createDataDashboardServer(dbPath, options = {}) {
       const connRef = JSON.stringify({ path: dbPath });
       const result = await db.execute({
         sql: "INSERT INTO data_backends (project_id, name, backend_type, connection_ref, status) VALUES (?, ?, 'sqlite', ?, 'connected')",
-        args: [project_id, name, connRef],
+        args: [projectId, name, connRef],
       });
 
       const backendId = Number(result.lastInsertRowid);

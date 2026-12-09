@@ -42,6 +42,12 @@ El lanzador se comprueba al aprobar y cada vez que se inicia, con las mismas reg
 
 El archivo debe estar en la carpeta `datasets/` de tu carpeta de datos (por ejemplo `~/.crow/data/datasets/`) o en la carpeta `databases/` de un proyecto. Crow lo abre en solo lectura y nunca escribe en él. Las bases de datos propias de Crow (`crow.db`, `tasks.db`) nunca se pueden registrar, ni siquiera mediante un enlace.
 
+**El conjunto de datos de un bot pertenece al proyecto de quien llama.** Cuando quien llama no eres tú — un bot o una sesión conectada — el archivo debe estar en la carpeta `databases/` del proyecto propio de quien llama, el backend debe estar registrado en ese mismo proyecto, y la carpeta compartida `datasets/` no está a su alcance: una base de datos nueva solo se puede crear en el proyecto propio de quien llama, y la lista de bases de datos muestra solo los backends registrados en él (la ruta absoluta se omite cuando el archivo no está en la carpeta de ese proyecto). Cada lectura vuelve a comprobar el archivo guardado de un backend contra el proyecto de quien llama, así que un backend apuntado a la base de datos de otro proyecto (por cualquier medio, incluida una edición directa de la tabla) se rechaza en lugar de leerse. Quien llama sin proyecto propio (una copia de uno de estos add-ons iniciada a mano, no por Crow) no lee nada. Tus propios registros no cambian.
+
+Un archivo de datos no puede ser un enlace duro: para un bot o una sesión conectada, y para toda herramienta que escriba en un conjunto de datos, se rechaza un archivo con más de un enlace, porque un enlace duro colocado en tu propia carpeta `databases/` apuntaría de otro modo a los datos de otro proyecto.
+
+**Los gráficos publicados leen solo las bases de datos de su propio proyecto.** Un gráfico de un estudio de caso publicado lee sus datos solo mientras su backend sea un archivo de base de datos en la carpeta `databases/` del proyecto propio de ese estudio de caso. Un gráfico cuyo backend está en otro sitio — incluida la carpeta compartida `datasets/` — deja de dibujarse, exactamente igual que cuando su backend se ha eliminado, y el resto de la página no cambia. Mueve el archivo a la carpeta `databases/` del proyecto propio y vuelve a registrar el backend para recuperar el gráfico.
+
 ## Gestionar backends
 
 ### Listar los backends registrados
