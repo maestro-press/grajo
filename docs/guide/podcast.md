@@ -144,7 +144,7 @@ The feed includes:
 
 ### File size in enclosures
 
-The RSS feed automatically detects the file size of each audio URL by sending a quick check to the server hosting the file. This populates the `length` attribute in the `<enclosure>` tag, which some podcast apps use to show download size. If the size can't be determined (e.g., the host doesn't report it), it defaults to 0 — this is harmless and won't prevent playback.
+The file size in the `length` attribute of the `<enclosure>` tag, which some podcast apps use to show download size, comes from an optional `**Size:**` line in the episode: the audio file's size in bytes. If an episode has no such line, the feed lists the size as 0, which most podcast apps accept. Crow never contacts the audio address itself.
 
 ## Making your podcast public
 

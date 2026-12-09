@@ -33,12 +33,14 @@ When creating a podcast episode, include a metadata block at the top of the post
 **Duration:** <duration>
 **Episode:** <episode_number>
 **Season:** <season_number>
+**Size:** <bytes>
 ```
 
 - `audio_url` — URL to the audio file (uploaded via `crow_upload_file`)
 - `duration` — Episode length in HH:MM:SS or MM:SS format (e.g., "45:32" or "1:02:15")
 - `episode_number` — Sequential episode number (e.g., 1, 2, 3)
 - `season` — Optional season number (omit the line if not using seasons)
+- `bytes` — Optional size of the audio file in bytes, used by podcast apps; leave the line out if unknown
 
 ## Workflow
 
@@ -57,6 +59,7 @@ When creating a podcast episode, include a metadata block at the top of the post
        **Duration:** 45:32
        **Episode:** 12
        **Season:** 2
+       **Size:** 41943040
 
        ## Show Notes
 

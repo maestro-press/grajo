@@ -144,7 +144,7 @@ El feed incluye:
 
 ### Tamaño de archivo en los enclosures
 
-El feed RSS detecta automáticamente el tamaño de archivo de cada URL de audio enviando una verificación rápida al servidor que aloja el archivo. Esto rellena el atributo `length` de la etiqueta `<enclosure>`, que algunas apps de podcast usan para mostrar el tamaño de descarga. Si el tamaño no se puede determinar (p. ej., el host no lo reporta), el valor predeterminado es 0 — esto es inofensivo y no impedirá la reproducción.
+El tamaño de archivo del atributo `length` de la etiqueta `<enclosure>`, que algunas apps de podcast usan para mostrar el tamaño de descarga, viene de una línea `**Size:**` opcional en el episodio: el tamaño del archivo de audio en bytes. Si un episodio no tiene esa línea, el feed lista el tamaño como 0, que la mayoría de las apps de podcast aceptan. Crow nunca contacta la dirección del audio.
 
 ## Hacer público tu podcast
 

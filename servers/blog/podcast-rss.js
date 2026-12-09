@@ -5,8 +5,6 @@
  * directory submission (Apple Podcasts, Spotify, etc.).
  */
 
-import https from "https";
-import http from "http";
 import { safePublicUrl, safePublicEmail } from "./public-setting-values.js";
 
 /**
@@ -31,18 +29,24 @@ function escapeXml(str) {
  *   **Episode:** 12
  *   **Season:** 2
  *   **Artwork:** https://example.com/ep1-cover.jpg
+ *   **Size:** 41943040
+ *
+ * `**Size:**` is the audio file's size in bytes: digits only, 1 to 15 of them.
  *
  * @param {string} content - Post markdown content
- * @returns {{ audioUrl: string|null, duration: string|null, episodeNumber: number|null, season: number|null, artworkUrl: string|null, showNotes: string|null }}
+ * @returns {{ audioUrl: string|null, duration: string|null, episodeNumber: number|null, season: number|null, artworkUrl: string|null, sizeBytes: number|null, showNotes: string|null }}
  */
 export function parsePodcastMeta(content) {
-  if (!content) return { audioUrl: null, duration: null, episodeNumber: null, season: null, artworkUrl: null, showNotes: null };
+  if (!content) return { audioUrl: null, duration: null, episodeNumber: null, season: null, artworkUrl: null, sizeBytes: null, showNotes: null };
 
   const audioMatch = content.match(/\*\*Audio:\*\*\s*(.+)/i);
   const durationMatch = content.match(/\*\*Duration:\*\*\s*(.+)/i);
   const episodeMatch = content.match(/\*\*Episode:\*\*\s*(\d+)/i);
   const seasonMatch = content.match(/\*\*Season:\*\*\s*(\d+)/i);
   const artworkMatch = content.match(/\*\*Artwork:\*\*\s*(.+)/i);
+  // The whole line must be the digits: a sign, a separator, or a trailing
+  // non-digit makes the line unusable, and it reads as absent.
+  const sizeMatch = content.match(/\*\*Size:\*\*[ \t]*(\d{1,15})[ \t\r]*$/im);
 
   // Show notes = everything after the metadata block (lines not starting with **)
   const lines = content.split("\n");
@@ -69,6 +73,7 @@ export function parsePodcastMeta(content) {
     episodeNumber: episodeMatch ? parseInt(episodeMatch[1], 10) : null,
     season: seasonMatch ? parseInt(seasonMatch[1], 10) : null,
     artworkUrl: artworkMatch ? artworkMatch[1].trim() : null,
+    sizeBytes: sizeMatch ? parseInt(sizeMatch[1], 10) : null,
     showNotes,
   };
 }
@@ -83,29 +88,6 @@ function audioMimeType(url) {
   if (lower.endsWith(".ogg")) return "audio/ogg";
   if (lower.endsWith(".wav")) return "audio/wav";
   return "audio/mpeg";
-}
-
-/**
- * Fetch Content-Length of a URL via HEAD request.
- * Returns the size in bytes, or 0 if unavailable.
- * Timeout after 5 seconds per request.
- */
-function fetchContentLength(url) {
-  return new Promise((resolve) => {
-    if (!url) { resolve(0); return; }
-    try {
-      const mod = url.startsWith("https") ? https : http;
-      const req = mod.request(url, { method: "HEAD", timeout: 5000 }, (res) => {
-        const len = parseInt(res.headers["content-length"], 10);
-        resolve(isNaN(len) ? 0 : len);
-      });
-      req.on("error", () => resolve(0));
-      req.on("timeout", () => { req.destroy(); resolve(0); });
-      req.end();
-    } catch {
-      resolve(0);
-    }
-  });
 }
 
 /**
@@ -156,13 +138,14 @@ export async function generatePodcastFeed(posts, settings) {
   const blogUrl = `${siteUrl}/blog`;
   const feedUrl = `${siteUrl}/blog/podcast.xml`;
 
-  // Fetch content lengths for all audio URLs in parallel. The enclosure is the
-  // post's own `**Audio:**` line (bot-written content), so only an `http:` or
-  // `https:` URL is printed or probed: a feed is read off this origin, where a
-  // relative path is not a target either, so this site's paths print nothing.
+  // The enclosure is the post's own `**Audio:**` line (bot-written content), so
+  // only an `http:` or `https:` URL is printed: a feed is read off this origin,
+  // where a relative path is not a target either, so this site's paths print
+  // nothing. Nothing here contacts the audio URL — a feed request must not let a
+  // post name an address for this server to fetch — so the size is the post's own
+  // `**Size:**` line, or 0 when it carries none.
   const metas = posts.map((post) => parsePodcastMeta(post.content));
   const audioUrls = metas.map((m) => safePublicUrl(m.audioUrl));
-  const contentLengths = await Promise.all(audioUrls.map(fetchContentLength));
 
   const items = posts.map((post, i) => {
     const meta = metas[i];
@@ -180,7 +163,7 @@ export async function generatePodcastFeed(posts, settings) {
     let enclosure = "";
     if (audioUrls[i]) {
       const mime = audioMimeType(audioUrls[i]);
-      const fileSize = contentLengths[i] || 0;
+      const fileSize = meta.sizeBytes || 0;
       enclosure = `      <enclosure url="${escapeXml(audioUrls[i])}" type="${mime}" length="${fileSize}"/>`;
     }
 

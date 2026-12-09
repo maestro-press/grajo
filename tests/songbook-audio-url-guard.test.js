@@ -16,12 +16,12 @@
  * this origin, where a relative path is not a target either, so the podcast feed
  * prints an absolute `http:`/`https:` enclosure only.
  *
- * No database and no network: the renderers are called directly, and the one
- * feed case that probes a size points at a throwaway HEAD server on loopback.
+ * No database and no network: the renderers are called directly, and the feed
+ * prints an episode's size from its own `**Size:**` line (it never contacts the
+ * audio URL).
  */
-import { test, before, after } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
 import { renderSongPage } from "../servers/blog/songbook-renderer.js";
 import { generatePodcastFeed } from "../servers/blog/podcast-rss.js";
 import { safePublicUrlOrPath } from "../servers/blog/public-setting-values.js";
@@ -60,24 +60,6 @@ const GOOD_AUDIO = [
   "http://example.invalid/a.mp3?v=2#t",
   "/blog/media/songs/a.mp3",
 ];
-
-let headServer = null;
-let headBase = null;
-
-before(async () => {
-  // A local HEAD endpoint so the podcast feed's size probe is deterministic and
-  // never leaves the box.
-  headServer = http.createServer((req, res) => {
-    res.writeHead(200, { "content-length": "1234", "content-type": "audio/mpeg" });
-    res.end();
-  });
-  await new Promise((r) => headServer.listen(0, "127.0.0.1", r));
-  headBase = `http://127.0.0.1:${headServer.address().port}`;
-});
-
-after(() => {
-  try { headServer?.close(); } catch { /* gone */ }
-});
 
 function songPost(audioLine) {
   return {
@@ -195,8 +177,8 @@ test("the podcast feed prints no enclosure for a value that is not an address", 
 });
 
 test("the podcast feed still prints an address, with its type and size", async () => {
-  const url = `${headBase}/episode-one.mp3`;
-  const xml = await feed(`**Audio:** ${url}`);
+  const url = "https://cdn.example.invalid/episode-one.mp3";
+  const xml = await feed(`**Audio:** ${url}\n**Size:** 1234`);
   assert.match(xml, new RegExp(`<enclosure url="${url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}" type="audio/mpeg" length="1234"/>`));
 });
 
