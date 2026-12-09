@@ -816,8 +816,11 @@ export async function mountMcpServers(app, deps) {
   try {
     const { boxFilesMountAuth, createBoxFilesServer } = await import("../box-files/mcp.js");
     const { startBoxFilesKeepAlive } = await import("../box-files/client.js");
+    // `writeTools: true` publishes the four phase-2a STAGING tools beside the three readers. They never
+    // call Box: each seals a request in `<CROW_HOME>/secrets/box-files-pending/`, which only the OWNER
+    // approves (`/dashboard/box-files/pending`, routes/box-files-pending.js).
     app.use("/box-files", boxFilesMountAuth());
-    mountMcpServer(app, "/box-files", () => createBoxFilesServer(), sessionManager, authMiddleware, peerExposureGate);
+    mountMcpServer(app, "/box-files", () => createBoxFilesServer({ writeTools: true }), sessionManager, authMiddleware, peerExposureGate);
     if (!noAuth) startBoxFilesKeepAlive();
     console.log("[gateway] box files MCP mounted at /box-files/mcp");
   } catch (err) {

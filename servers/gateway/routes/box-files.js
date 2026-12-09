@@ -1,11 +1,17 @@
 /**
- * Box files, phase 1: the Dashboard → Services → Box setup page and its four writes.
+ * Box files: the Dashboard → Services → Box setup page and its four writes.
  *
- *   GET  /dashboard/box-files                       the page (steps, redirect URI, Connect/Disconnect)
+ *   GET  /dashboard/box-files                       the page (guided steps, redirect URI, Connect/Disconnect)
  *   POST /dashboard/box-files/credentials           save the app's client id and secret
  *   POST /dashboard/box-files/connect               start the sign-in (PKCE, same-host rule)
  *   GET  /dashboard/box-files/oauth/callback        Box sends the browser back here
  *   POST /dashboard/box-files/disconnect            delete the credential, then ask Box to revoke it
+ *
+ * THE PAGE IS A GUIDE (phase 2c): five numbered steps through Box's own Developer Console, each
+ * with a "What you should see:" line, the two values the owner must hand to Box (the redirect URI,
+ * and afterwards the saved Client ID for a managed organisation) beside a Copy button, and the
+ * phase-1 credentials form and Connect button where the guide says they belong. Its copy is the
+ * approved `boxFiles.guide.*` table (the i18n file), `**bold**` markers rendered as <strong>.
  *
  * THE RAILS ARE CROW MAIL'S, copied in the same order: this router is mounted inside the dashboard
  * router, after `dashboardAuth` and after the dashboard's CSRF middleware, and it re-applies the
@@ -88,9 +94,34 @@ export const BOX_FILES_ERROR_KEYS = Object.freeze(["no_address", "wrong_address"
 export const BOX_FILES_KEYS = Object.freeze({
   title: "boxFiles.title",
   intro: "boxFiles.intro",
-  step1: "boxFiles.step1",
-  step2: "boxFiles.step2",
-  step3: "boxFiles.step3",
+  // Phase 1's three short step sentences are no longer printed: the guided page's five numbered
+  // steps replaced them. These three names stay in the page's vocabulary and now name the guide's
+  // step TITLES (the phase-1 tests read the page's copy through BOX_FILES_COPY).
+  step1: "boxFiles.guide.step1.title",
+  step2: "boxFiles.guide.step2.title",
+  step3: "boxFiles.guide.step3.title",
+  // The guided setup page (phase 2c): five numbered steps, each with its own title, body and
+  // "What you should see:" line, plus the Copy word and the managed-organisation box.
+  guideStep1Title: "boxFiles.guide.step1.title",
+  guideStep1Body: "boxFiles.guide.step1.body",
+  guideStep1See: "boxFiles.guide.step1.see",
+  guideStep2Title: "boxFiles.guide.step2.title",
+  guideStep2Body: "boxFiles.guide.step2.body",
+  guideStep2See: "boxFiles.guide.step2.see",
+  guideStep3Title: "boxFiles.guide.step3.title",
+  guideStep3Body: "boxFiles.guide.step3.body",
+  guideStep3See: "boxFiles.guide.step3.see",
+  guideStep4Title: "boxFiles.guide.step4.title",
+  guideStep4Body: "boxFiles.guide.step4.body",
+  guideStep4See: "boxFiles.guide.step4.see",
+  guideStep5Title: "boxFiles.guide.step5.title",
+  guideStep5Body: "boxFiles.guide.step5.body",
+  guideStep5See: "boxFiles.guide.step5.see",
+  guideSeeLabel: "boxFiles.guide.seeLabel",
+  guideCopy: "boxFiles.guide.copy",
+  guideCopied: "boxFiles.guide.copied",
+  guideAdminTitle: "boxFiles.guide.admin.title",
+  guideAdminBody: "boxFiles.guide.admin.body",
   connect: "boxFiles.connect",
   connected: "boxFiles.connected",
   disconnect: "boxFiles.disconnect",
@@ -216,6 +247,16 @@ button.primary { background:var(--teal); border-color:var(--teal); color:#fff; }
 .status.bad { background:var(--warn-soft); color:var(--warn); }
 @media (prefers-color-scheme: dark) { .status.ok { background:#12312d; color:#8fe0d3; } }
 .connected { font-weight:600; }
+.guide-step { display:grid; gap:6px; }
+.step-title { font-size:1.02rem; margin:0; }
+.see { margin:0; font-size:.92rem; color:var(--dim); }
+.see-label { color:var(--ink); }
+.field-copy { display:flex; gap:8px; align-items:start; flex-wrap:wrap; }
+.field-copy code.uri { flex:1 1 16rem; }
+button.copy { display:inline-flex; align-items:center; gap:6px; }
+button.copy[hidden] { display:none; }
+button.copy.copied { background:var(--teal); border-color:var(--teal); color:#fff; }
+.ico { font-size:1rem; line-height:1; }
 `;
 
 /** The page's own language: the dashboard setting, else the login pages' cookie, else English. */
@@ -253,14 +294,42 @@ function noticeOf({ lang, status, error, address }) {
 function renderPage({ lang, status, error, address, redirectUri, savedClientId, account, connected, csrf }) {
   const c = (name) => boxFilesText(name, lang);
   const hidden = `<input type="hidden" name="_csrf" value="${e(csrf)}">`;
+  const copyWord = c("guideCopy");
+  const seeLabel = c("guideSeeLabel");
+  // Step 3's value: the URI the app must be told leastways. It is selectable TEXT, so the page still
+  // works with JavaScript off; the Copy button stays hidden until the page's own script can act.
   const redirect = redirectUri
-    ? `<code class="uri">${e(redirectUri)}</code>`
+    ? `<div class="field-copy"><code class="uri" id="box-redirect-uri">${e(redirectUri)}</code>${copyButton(redirectUri, copyWord)}</div>`
     : `<div class="status bad">${e(c("noAddress"))}</div>`;
+  // Step 4's form: phase 1's, unchanged in shape — its two labels and its Save button.
+  const credentialsForm = `<form method="post" action="${e(BOX_FILES_PATH)}/credentials">
+    ${hidden}
+    <div class="field"><label for="box-client-id">${e(c("clientIdLabel"))}</label>
+      <input id="box-client-id" name="client_id" autocomplete="off" spellcheck="false" value="${e(savedClientId || "")}"></div>
+    <div class="field"><label for="box-client-secret">${e(c("clientSecretLabel"))}</label>
+      <input id="box-client-secret" name="client_secret" type="password" autocomplete="new-password" spellcheck="false" value=""></div>
+    <button type="submit">${e(c("save"))}</button>
+  </form>`;
+  // Step 5's: phase 1's Connect Box button, unchanged.
+  const connectForm = `<form method="post" action="${e(BOX_FILES_PATH)}/connect">${hidden}<button class="primary" type="submit">${e(c("connect"))}</button></form>`;
   const connectedLine = connected && account?.name
     ? `<div class="connected">${e(fill(c("connected"), { name: String(account.name) }))}</div>`
     : "";
   const disconnectForm = connected
     ? `<form method="post" action="${e(BOX_FILES_PATH)}/disconnect">${hidden}<button type="submit">${e(c("disconnect"))}</button></form>`
+    : "";
+  // What the owner should see in step 5 names the Box account, the same name `boxFiles.connected`
+  // shows. Before a sign-in there IS no name, so an ellipsis stands in for it and the sentence's own
+  // words are untouched.
+  const accountName = account?.name ? String(account.name) : "…";
+  // The managed-organisation box: it carries the SAVED CLIENT ID only — never the secret — and only
+  // once there is a Client ID to show.
+  const admin = savedClientId
+    ? `<section class="card" id="box-admin">
+  <h2 class="step-title">${e(c("guideAdminTitle"))}</h2>
+  <p class="intro">${guideHtml(c("guideAdminBody"))}</p>
+  <div class="field-copy"><code class="uri" id="box-admin-client-id">${e(savedClientId)}</code>${copyButton(savedClientId, copyWord)}</div>
+</section>`
     : "";
   return `<!doctype html>
 <html lang="${lang === "es" ? "es" : "en"}">
@@ -276,25 +345,116 @@ function renderPage({ lang, status, error, address, redirectUri, savedClientId, 
 ${noticeOf({ lang, status, error, address })}
 <p class="intro">${e(c("intro"))}</p>
 <section class="card">
-  <div class="step">1</div>
-  <p class="intro">${e(c("step1"))}</p>
-  <div class="step">2</div>
-  <p class="intro">${e(c("step2"))}</p>
-  <form method="post" action="${e(BOX_FILES_PATH)}/credentials">
-    ${hidden}
-    <div class="field"><label for="box-client-id">${e(c("clientIdLabel"))}</label>
-      <input id="box-client-id" name="client_id" autocomplete="off" spellcheck="false" value="${e(savedClientId || "")}"></div>
-    <div class="field"><label for="box-client-secret">${e(c("clientSecretLabel"))}</label>
-      <input id="box-client-secret" name="client_secret" type="password" autocomplete="new-password" spellcheck="false" value=""></div>
-    <button type="submit">${e(c("save"))}</button>
-  </form>
-  <div class="step">3</div>
-  <p class="intro">${e(c("step3"))}</p>
-  ${redirect}
-  <form method="post" action="${e(BOX_FILES_PATH)}/connect">${hidden}<button class="primary" type="submit">${e(c("connect"))}</button></form>
+${guideStep({ number: 1, title: c("guideStep1Title"), body: c("guideStep1Body"), label: seeLabel, see: c("guideStep1See") })}
+${guideStep({ number: 2, title: c("guideStep2Title"), body: c("guideStep2Body"), label: seeLabel, see: c("guideStep2See") })}
+${guideStep({ number: 3, title: c("guideStep3Title"), body: c("guideStep3Body"), label: seeLabel, see: c("guideStep3See"), extra: redirect })}
+${guideStep({ number: 4, title: c("guideStep4Title"), body: c("guideStep4Body"), label: seeLabel, see: c("guideStep4See"), extra: credentialsForm })}
+${guideStep({ number: 5, title: c("guideStep5Title"), body: c("guideStep5Body"), label: seeLabel, see: fill(c("guideStep5See"), { name: accountName }), extra: connectForm })}
 </section>
+${admin}
 ${connectedLine ? `<section class="card">${connectedLine}${disconnectForm}</section>` : ""}
-</main></body></html>`;
+</main>
+${copyScript(lang)}
+</body></html>`;
+}
+
+/**
+ * The approved guide text: escaped FIRST, then its `**bold**` markers become real emphasis. The
+ * markers never reach the page as asterisks, and no approved word is changed.
+ * @param {string} text an approved `boxFiles.guide.*` sentence
+ * @returns {string} HTML
+ */
+function guideHtml(text) {
+  return e(text).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+}
+
+/**
+ * One Copy button: an icon AND the word (never an icon alone, never colour alone), the exact value it
+ * copies in `data-copy`, and `hidden` until the page's own script can act on it — so a reader with
+ * JavaScript off sees no dead button, only the selectable value beside it.
+ * @param {string} value the exact value to copy
+ * @param {string} label the approved word (Copy/Copiar)
+ * @returns {string} HTML
+ */
+function copyButton(value, label) {
+  return `<button type="button" class="copy" data-copy="${e(value)}" hidden><span class="ico" aria-hidden="true">⧉</span> <span class="copy-word" aria-live="polite">${e(label)}</span></button>`;
+}
+
+/**
+ * One numbered guided step: its number, title, body (with the approval's bold markers as <strong>),
+ * an optional control of its own, and its "What you should see:" line.
+ * @param {{number: number, title: string, body: string, label: string, see: string, extra?: string}} step
+ * @returns {string} HTML
+ */
+function guideStep({ number, title, body, label, see, extra = "" }) {
+  return `<div class="guide-step">
+  <div class="step">${number}</div>
+  <h2 class="step-title">${e(title)}</h2>
+  <p class="intro">${guideHtml(body)}</p>${extra}
+  <p class="see"><strong class="see-label">${e(label)}</strong> ${guideHtml(see)}</p>
+</div>`;
+}
+
+/**
+ * The page's own script — inline, never external (the gateway's CSP allows inline script and the page
+ * loads nothing else). A Copy button writes its `data-copy` value through the clipboard API and swaps
+ * its word to "Copied" for two seconds; when the clipboard cannot be used it SELECTS the value beside
+ * the button instead, so the person can copy it by hand. The strings are embedded as JSON with `<`
+ * escaped, so no approved text can close the tag.
+ * @param {string} lang a SUPPORTED_LANGS code
+ * @returns {string} HTML
+ */
+function copyScript(lang) {
+  const strings = JSON.stringify({ copy: boxFilesText("guideCopy", lang), copied: boxFilesText("guideCopied", lang) })
+    .replace(/</g, "\\u003c");
+  return `<script>
+(function(){
+  var S = ${strings};
+  var buttons = document.querySelectorAll('button[data-copy]');
+  for (var i = 0; i < buttons.length; i++) {
+    (function(btn){
+      // With no script the button stays hidden and the value beside it is plain selectable text.
+      btn.hidden = false;
+      var word = btn.querySelector('.copy-word');
+      var icon = btn.querySelector('.ico');
+      var timer = null;
+      function restore(){
+        btn.classList.remove('copied');
+        if (word) word.textContent = S.copy;
+        if (icon) icon.textContent = '⧉';
+      }
+      function done(){
+        btn.classList.add('copied');
+        if (word) word.textContent = S.copied;
+        if (icon) icon.textContent = '✓';
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(restore, 2000);
+      }
+      function selectValue(){
+        var holder = btn.parentNode ? btn.parentNode.querySelector('.uri') : null;
+        if (!holder) return;
+        try {
+          var range = document.createRange();
+          range.selectNodeContents(holder);
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(range);
+        } catch (e) {}
+      }
+      btn.addEventListener('click', function(){
+        var value = btn.getAttribute('data-copy') || '';
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(value).then(done, selectValue);
+            return;
+          }
+        } catch (e) {}
+        selectValue();
+      });
+    })(buttons[i]);
+  }
+})();
+</script>`;
 }
 
 /* ----------------------------------------------------------------------- router */
@@ -359,7 +519,12 @@ export function boxFilesRouter(dashboardAuth, deps = {}) {
     try {
       let owner = false;
       try { owner = (await ownerCheck(db, req)) === true; } catch { owner = false; }
-      if (!owner) return res.status(403).type("text/plain").send("Only the owner, signed in on this Crow, can do that.");
+      if (!owner) {
+        // The approved owner-only line, in the owner's language (Crow's existing `fixit.flash` key).
+        let lang = "en";
+        try { lang = await pageLang(db, req); } catch { /* the cookie decides, or English */ }
+        return res.status(403).type("text/plain").send(t("fixit.flash.ownerOnly", lang));
+      }
       return next();
     } finally {
       try { db.close(); } catch { /* already closed */ }

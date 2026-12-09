@@ -169,6 +169,11 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   // the fields that decide what and whom it dials, its generation and the ledger epoch. See
   // `servers/shared/phone-approval-seal.js` (host-only); the dispatcher dials nothing else.
   "phone:approval",
+  // Box files, phase 2a — a STAGED Box write (`servers/gateway/box-files/pending-store.js`, host-only):
+  // one MAC over the canonical request (operation, target, the bytes' sha256 and size, who asked) that
+  // lives in `secrets/box-files-pending/<id>.json`, never in crow.db. The approval acts on exactly what
+  // this MAC covers, so a bot that can write crow.db cannot rewrite what the owner is approving.
+  "box:pending",
   // #95 — SESSION GRANTS (`servers/shared/session-grants.js`, host-only): the raw-token verifier a
   // connected Claude session presents on `/session/*` (a verifier, so the store can find the grant by
   // the token it was handed), and the whole-record MAC over that grant's authority fields. The store

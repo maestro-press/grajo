@@ -139,6 +139,7 @@ import remindersRouter from "../routes/reminders.js";
 import stagedPageRouter from "../routes/staged-page.js";
 import mailApiRouter from "../routes/mail-api.js";
 import boxFilesRouter from "../routes/box-files.js";
+import boxFilesPendingRouter from "../routes/box-files-pending.js";
 import { forgetTokenProviderForAccount, tokenProviderForAccount } from "../boot/mail-boot.js";
 import messagesDraftsRouter from "../routes/messages-drafts-api.js";
 import sharingBotAclRouter from "../routes/sharing-bot-acl-api.js";
@@ -1068,6 +1069,13 @@ export default function dashboardRouter(mcpAuthMiddleware, { renderLayout: rende
   // as the mail API above (session + CSRF, Funnel refused upstream and again inside the router),
   // owner-only on its own prefix, no-store on every answer — see routes/box-files.js's header.
   router.use(boxFilesRouter(dashboardAuth));
+
+  // Box files (phase 2a): the owner's approval page for a staged Box write — `/dashboard/box-files/pending`
+  // (list and one card) with `POST .../approve` and `POST .../discard`. Same slot and rails as the setup
+  // page above (session + CSRF, Funnel refused upstream and again inside the router, owner-only on its
+  // prefix, no-store on every answer). Nothing is written to Box until the owner approves it here — see
+  // routes/box-files-pending.js's header and box-files/approve.js.
+  router.use(boxFilesPendingRouter(dashboardAuth));
 
   // Crow Messages' draft API (bot-door plan, PR A): the owner's own surface for a draft of a message
   // to a conversation — read, autosave (compare-and-set on the version), send and discard. The same

@@ -6799,6 +6799,70 @@ export const translations = {
   "boxFiles.clientIdLabel": { en: "Client ID", es: "ID de cliente" },
   "boxFiles.clientSecretLabel": { en: "Client secret", es: "Secreto de cliente" },
   "boxFiles.save": { en: "Save", es: "Guardar" },
+  // Box files (phase 2c), the OPERATOR-APPROVED copy for the GUIDED setup page: five numbered steps,
+  // a "What you should see:" line each, the Copy word for the two values the owner hands to Box,
+  // and the managed-organisation box. Verbatim from the approval, its `**bold**` markers included
+  // (the page renders them as <strong>, never literal asterisks). Box's own console labels stay in
+  // English in both languages, because that is what the person sees on Box's screen. `{name}` is
+  // the Box account name (`boxFiles.connected` shows the same one).
+  "boxFiles.guide.step1.title": { en: "A Box developer account", es: "Una cuenta de desarrollador de Box" },
+  "boxFiles.guide.step1.body": { en: "Sign in to the Box Developer Console with your usual Box account. If Box says you can't create apps, sign up for a free Box developer account with the same email.", es: "Inicia sesión en la Box Developer Console con tu cuenta de Box de siempre. Si Box dice que no puedes crear apps, regístrate gratis como desarrollador de Box con el mismo correo." },
+  "boxFiles.guide.step1.see": { en: "The Developer Console, with a My Apps list.", es: "La Developer Console, con una lista My Apps." },
+  "boxFiles.guide.step2.title": { en: "Create the app", es: "Crea la app" },
+  "boxFiles.guide.step2.body": { en: "Click **New App**, choose the app type for signing in as a user (OAuth 2.0), name it \"Crow\", and create it.", es: "Haz clic en **New App**, elige el tipo de app para iniciar sesión como usuario (OAuth 2.0), ponle el nombre \"Crow\" y créala." },
+  "boxFiles.guide.step2.see": { en: "Your new app's page, with tabs along the top.", es: "La página de tu nueva app, con pestañas arriba." },
+  "boxFiles.guide.step3.title": { en: "The redirect address", es: "La dirección de redirección" },
+  "boxFiles.guide.step3.body": { en: "Open the app's **Configuration** tab. Paste the address below into **OAuth 2.0 Redirect URI**. Under **Application Scopes**, tick \"Read all files and folders\" and \"Write all files and folders\", and leave the rest off. Save.", es: "Abre la pestaña **Configuration** de la app. Pega la dirección de abajo en **OAuth 2.0 Redirect URI**. En **Application Scopes**, marca \"Read all files and folders\" y \"Write all files and folders\", y deja lo demás sin marcar. Guarda." },
+  "boxFiles.guide.step3.see": { en: "\"Changes saved\" from Box.", es: "\"Changes saved\" de Box." },
+  "boxFiles.guide.step4.title": { en: "The two codes", es: "Los dos códigos" },
+  "boxFiles.guide.step4.body": { en: "On the same tab, copy the **Client ID** and the **Client Secret** into the boxes below and press Save. They are the app's name tag and its password; Crow keeps them only on this machine.", es: "En la misma pestaña, copia el **Client ID** y el **Client Secret** en los recuadros de abajo y pulsa Guardar. Son la etiqueta con el nombre de la app y su contraseña; Crow los guarda solo en esta máquina." },
+  "boxFiles.guide.step4.see": { en: "\"The client ID and secret are saved.\" on this page.", es: "\"El ID de cliente y el secreto están guardados.\" en esta página." },
+  "boxFiles.guide.step5.title": { en: "Connect", es: "Conecta" },
+  "boxFiles.guide.step5.body": { en: "Press Connect Box and allow access on Box's page.", es: "Pulsa Conectar Box y permite el acceso en la página de Box." },
+  "boxFiles.guide.step5.see": { en: "\"Connected as {name}.\" on this page.", es: "\"Conectado como {name}.\" en esta página." },
+  "boxFiles.guide.seeLabel": { en: "What you should see:", es: "Lo que deberías ver:" },
+  "boxFiles.guide.copy": { en: "Copy", es: "Copiar" },
+  "boxFiles.guide.copied": { en: "Copied", es: "Copiado" },
+  "boxFiles.guide.admin.title": { en: "If your Box is managed by your organisation", es: "Si tu Box lo administra tu organización" },
+  "boxFiles.guide.admin.body": { en: "It usually works right away. If Box says the app is disabled by your administrator, send your Box admin this Client ID and ask them to enable the app under Admin Console > Apps > Custom Apps Manager (in newer consoles: Platform > Platform Apps > User Authentication Apps).", es: "Normalmente funciona enseguida. Si Box dice que el administrador desactivó la app, envía este Client ID al administrador de Box y pídele que active la app en Admin Console > Apps > Custom Apps Manager (en consolas más nuevas: Platform > Platform Apps > User Authentication Apps)." },
+  // Box files (phase 2a), the OPERATOR-APPROVED copy for the approval card (/dashboard/box-files/pending,
+  // servers/gateway/routes/box-files-pending.js), verbatim from the approved plan. Every sentence the
+  // card shows is read from here, in the owner's language — the failure reasons included
+  // (`boxFiles.failure.*`, approved in round 5), never a translation written here on the fly.
+  // `{file}`, `{folder}` and `{name}` are always filled with the values the card SHOWED (Box's own names,
+  // or the escaped staged name), so the words and the values cannot disagree.
+  "boxFiles.cardUpload": { en: "Save {file} to the Box folder {folder}.", es: "Guardar {file} en la carpeta de Box {folder}." },
+  "boxFiles.cardNewVersion": { en: "Replace {file} in Box with a new version.", es: "Reemplazar {file} en Box con una versión nueva." },
+  "boxFiles.unrecordedChange": { en: "Someone changed {file} in Box since Crow last saw it. Replacing it keeps their version in the history.", es: "Alguien cambió {file} en Box desde la última vez que Crow lo vio. Al reemplazarlo, su versión queda en el historial." },
+  "boxFiles.replaceAnyway": { en: "Replace anyway", es: "Reemplazar de todos modos" },
+  "boxFiles.locked": { en: "{file} is locked in Box by {name}. Crow did not save it.", es: "{name} tiene bloqueado {file} en Box. Crow no lo guardó." },
+  "boxFiles.cardFolder": { en: "Create the folder {name} in the Box folder {folder}.", es: "Crear la carpeta {name} en la carpeta de Box {folder}." },
+  "boxFiles.cardCopy": { en: "Copy {file} to the Box folder {folder}.", es: "Copiar {file} a la carpeta de Box {folder}." },
+  "boxFiles.approve": { en: "Approve", es: "Aprobar" },
+  "boxFiles.notNow": { en: "Not now", es: "Ahora no" },
+  "boxFiles.done": { en: "Done. Crow checked it in Box.", es: "Listo. Crow lo comprobó en Box." },
+  "boxFiles.checkInBox": { en: "Box answered, but what Crow read back is different. Check it in Box.", es: "Box respondió, pero lo que Crow leyó después es distinto. Revísalo en Box." },
+  // "no change": the approved phrase for a new version whose bytes Box already has.
+  "boxFiles.noChange": { en: "No change.", es: "Sin cambios." },
+  // The owner approved these in round 5 too (EN and ES verbatim): the failure reasons a settled
+  // request can carry, the word a lock line uses when Box names no one, and the refusal a second
+  // click gets. `BOX_PENDING_FAILURE_TEXT` (approve.js) and `BOX_PENDING_CLAIM_REFUSED_TEXT`
+  // (pending-store.js) are the ENGLISH of these keys, so every existing caller and log line still
+  // reads what it read before; the card renders them in the owner's language.
+  "boxFiles.failure.refused": { en: "Box refused the save. Crow did not retry.", es: "Box rechazó el guardado. Crow no lo volvió a intentar." },
+  "boxFiles.failure.request_failed": { en: "Box did not answer. Check it in Box.", es: "Box no respondió. Revísalo en Box." },
+  "boxFiles.failure.not_connected": { en: "Box is not connected. Crow did not save it.", es: "Box no está conectado. Crow no lo guardó." },
+  "boxFiles.failure.seal": { en: "That request could not be verified. Crow did not save it.", es: "No se pudo verificar esa solicitud. Crow no lo guardó." },
+  "boxFiles.failure.bytes": { en: "The staged copy of that file is not the one that was approved. Crow did not save it.", es: "La copia preparada de ese archivo no es la que se aprobó. Crow no lo guardó." },
+  "boxFiles.failure.missing": { en: "The staged copy of that file is gone. Crow did not save it.", es: "La copia preparada de ese archivo ya no está. Crow no lo guardó." },
+  "boxFiles.failure.invalid": { en: "That request could not be read. Crow did not save it.", es: "No se pudo leer esa solicitud. Crow no lo guardó." },
+  "boxFiles.failure.expired": { en: "That request expired. Crow did not save it.", es: "Esa solicitud venció. Crow no lo guardó." },
+  "boxFiles.failure.root": { en: "Crow does not write to the root folder. Nothing was saved.", es: "Crow no escribe en la carpeta raíz. No se guardó nada." },
+  "boxFiles.failure.not_found": { en: "Crow could not find that in Box. Nothing was saved.", es: "Crow no encontró eso en Box. No se guardó nada." },
+  "boxFiles.failure.store": { en: "Crow could not record what happened. Check it in Box.", es: "Crow no pudo registrar lo que pasó. Revísalo en Box." },
+  "boxFiles.failure.read_back": { en: "Box answered, but what Crow read back is different. Check it in Box.", es: "Box respondió, pero lo que Crow leyó después es distinto. Revísalo en Box." },
+  "boxFiles.unknownPerson": { en: "someone", es: "alguien" },
+  "boxFiles.claimRefused": { en: "Crow is already handling that request. Nothing was sent.", es: "Crow ya está atendiendo esa solicitud. No se envió nada." },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];

@@ -1,7 +1,7 @@
 /**
- * Box files, phase 1: the owner's read tools at `/box-files/mcp`.
+ * Box files: the owner's Box tools at `/box-files/mcp`.
  *
- * Three read-only tools over the account the owner connected on the setup page:
+ * Phase 1 published three READ tools over the account the owner connected on the setup page:
  *
  *   - `box_list(folder_id)` — one folder's entries (the root folder is "0", Box's own id for it);
  *   - `box_search(query, limit)` — Box's own search;
@@ -9,8 +9,17 @@
  *     most 10 MB. The cap is enforced WHILE the body streams, so a file that turns out to be bigger
  *     than its listing said is abandoned mid-flight rather than buffered.
  *
- * Nothing here writes to Box: this phase has no upload, move, copy, delete or share verb, and the
- * module imports nothing that could add one.
+ * Phase 2a adds four WRITE tools — `box_upload`, `box_new_version`, `box_create_folder`, `box_copy` —
+ * and they are published only when the caller asks for them (`writeTools: true`, which boot passes;
+ * the phase-1 door's published surface is a pinned list, so a mount that does not ask keeps exactly its
+ * three read tools).
+ *
+ * NOTHING THAT WRITES DOES SO FROM HERE. Every write tool STAGES a request in
+ * `./pending-store.js` — a sealed record under `<CROW_HOME>/secrets/box-files-pending/` — and answers
+ * `{staged: true, id, review_url}` plus the sentence that says the owner must approve it. The write
+ * happens only when the owner approves it on `/dashboard/box-files/pending`; the tool's text never
+ * claims it happened. One thing that cannot happen at all is the root folder: id "0" is refused here
+ * AND again at approve time.
  *
  * THE DOOR IS THE OWNER'S, AND `/box-files` IS AN OWNER MOUNT. `boxFilesMountAuth` admits exactly
  * one credential — a request the local token middleware authenticated with the owner's OWN, unscoped
@@ -31,11 +40,16 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { isRelayedSocket } from "../../shared/bot-doors.js";
+import { resolveCrowHome } from "../../shared/crow-home.js";
 import { localOperatorAuth } from "../local-token.js";
 import { mountMcpServer } from "../routes/mcp.js";
 import {
   BOX_ERROR_TEXT, BoxFilesError, gatewayBoxFilesClient, startBoxFilesKeepAlive,
 } from "./client.js";
+import {
+  BOX_PENDING_MAX_ITEM_BYTES, BOX_PENDING_REVIEW_PATH, stagePendingWrite,
+} from "./pending-store.js";
+import { noteSeenVersion } from "./seen.js";
 
 /** The mount prefix. The door itself answers on `<prefix>/mcp`, `<prefix>/sse`, `<prefix>/messages`. */
 export const BOX_FILES_MOUNT_PATH = "/box-files";
@@ -49,8 +63,38 @@ export const BOX_DOWNLOAD_MAX_BYTES = 10 * 1024 * 1024;
 /** The tools this mount publishes, and the whole surface of it. */
 export const BOX_FILES_TOOL_NAMES = Object.freeze(["box_list", "box_search", "box_download"]);
 
+/**
+ * The phase-2a WRITE tools. They are published only when the caller asks for them (`writeTools: true`,
+ * which boot passes): they stage a request and never write to Box themselves.
+ */
+export const BOX_FILES_WRITE_TOOL_NAMES = Object.freeze([
+  "box_upload", "box_new_version", "box_create_folder", "box_copy",
+]);
+
+/**
+ * Every sentence the write tools can answer with, as fixed English (`tool texts are English`). None of
+ * them ever says the write happened: `staged` names the page where the OWNER approves it.
+ */
+export const BOX_PENDING_TOOL_TEXT = Object.freeze({
+  staged: (reviewUrl) => `Nothing has been written to Box. The owner approves this at ${reviewUrl}.`,
+  root: "Crow does not write to the root folder. Choose a folder inside it.",
+  base64: "The content must be base64: send the file's bytes as content_base64.",
+  too_large: "That file is too large for one upload. Split it, or upload it in Box itself.",
+  workspace_path: "Reading a file from the workspace is not available yet. Send its bytes as content_base64.",
+  caps: "Too many Box changes are waiting for the owner's approval. Nothing was staged.",
+  caps_bytes: "Too many Box changes are waiting for the owner's approval. Nothing was staged.",
+  target: "That request is not one Crow can stage. Check the folder or file id and the name.",
+  store: "Crow could not stage that change. Nothing was written to Box.",
+  seal: "Crow could not stage that change securely. Nothing was written to Box.",
+});
+
 /** The fields asked of every listing/search entry (size and modified time included). */
 const ENTRY_FIELDS = "id,type,name,size,modified_at";
+/**
+ * The fields a DOWNLOAD's metadata read asks for: `file_version` is the version Crow records in the seen
+ * ledger, so a later new version is approved against something Crow actually saw.
+ */
+const DOWNLOAD_FIELDS = `${ENTRY_FIELDS},file_version`;
 
 function unauthorized(res) {
   res.status(401).json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "unauthorized" } });
@@ -95,6 +139,11 @@ function notConnected() {
 function failed(code) {
   const known = Object.hasOwn(BOX_ERROR_TEXT, code) ? code : "request_failed";
   return { content: [{ type: "text", text: JSON.stringify({ error: known, message: BOX_ERROR_TEXT[known] }) }], isError: true };
+}
+
+/** A refusal carrying one fixed sentence, never Box's. `code` is a fixed word the AI can act on. */
+function refused(text, code = "refused") {
+  return { content: [{ type: "text", text: JSON.stringify({ error: code, message: text }) }], isError: true };
 }
 
 const NOT_CONNECTED_CODES = new Set(["not_connected", "secrets_unreadable"]);
@@ -168,11 +217,16 @@ async function readCapped(response) {
 /**
  * Build the `crow-box-files` MCP server.
  *
- * @param {{client?: object}} [options] `client` is the Box client (tests inject one; the gateway
- *   passes the process-wide client)
+ * @param {object} [options]
+ * @param {object} [options.client] the Box client (tests inject one; the gateway passes the process-wide client)
+ * @param {boolean} [options.writeTools] publish the four phase-2a STAGING tools as well as the readers
+ * @param {string|(() => string)} [options.crowHome] this instance's home (the pending records' directory)
+ * @param {Function} [options.notify] the bell seam (`({id, op, groupKey, actionUrl}) => Promise`)
+ * @param {number} [options.maxUploadBytes] the decoded content cap (a test seam; 50 MB in production)
  */
 export function createBoxFilesServer(options = {}) {
   const client = options.client || gatewayBoxFilesClient();
+  const homeOf = () => (typeof options.crowHome === "function" ? options.crowHome() : options.crowHome) || resolveCrowHome();
   const server = new McpServer({ name: "crow-box-files", version: "0.1.0" });
 
   /** Every handler runs the same way: a missing credential is the fixed sentence, one fixed code. */
@@ -231,7 +285,7 @@ export function createBoxFilesServer(options = {}) {
     async (args) => {
       const fileId = args.file_id === undefined || args.file_id === null ? "" : String(args.file_id);
       if (!ID_RE.test(fileId)) return failed("not_found");
-      const metaResponse = await client.boxFetch(`/files/${fileId}?fields=${encodeURIComponent(ENTRY_FIELDS)}`, { method: "GET", headers: { accept: "application/json" } });
+      const metaResponse = await client.boxFetch(`/files/${fileId}?fields=${encodeURIComponent(DOWNLOAD_FIELDS)}`, { method: "GET", headers: { accept: "application/json" } });
       if (metaResponse && metaResponse.status === 404) return failed("not_found");
       const meta = await jsonOf(metaResponse);
       const size = Number(meta?.size);
@@ -239,6 +293,22 @@ export function createBoxFilesServer(options = {}) {
       const contentResponse = await client.boxFetch(`/files/${fileId}/content`, { method: "GET" });
       if (contentResponse && contentResponse.status === 404) return failed("not_found");
       const buffer = await readCapped(contentResponse);
+      // WHAT CROW SAW. The version recorded here is what a later `box_new_version` is sealed against, so
+      // a colleague's edit between this download and the approval is an "unrecorded change" the owner is
+      // told about — not a silent overwrite. A ledger that cannot be written never fails the download.
+      const versionId = meta?.file_version?.id;
+      if (versionId !== undefined && versionId !== null && String(versionId) !== "") {
+        try {
+          await noteSeenVersion({
+            crowHome: homeOf(),
+            fileId,
+            versionId: String(versionId),
+            sha1: typeof meta?.sha1 === "string" ? meta.sha1 : null,
+          });
+        } catch {
+          // The download itself succeeded; the ledger is the next approval's problem, not this call's.
+        }
+      }
       return ok({
         id: fileId,
         name: typeof meta?.name === "string" ? meta.name : null,
@@ -247,6 +317,112 @@ export function createBoxFilesServer(options = {}) {
       });
     },
   );
+
+  /* ------------------------------------------------------------------ write tools */
+
+  /**
+   * Register the four STAGING tools. Not one of them calls Box: each seals a request in the owner's
+   * pending directory and hands back the page where the owner approves it.
+   */
+  if (options.writeTools === true) {
+    const maxUploadBytes = Number(options.maxUploadBytes) > 0 ? Number(options.maxUploadBytes) : BOX_PENDING_MAX_ITEM_BYTES;
+
+    /** The bytes a caller handed over, or the fixed sentence that says why they cannot be used. */
+    const decodeContent = (value) => {
+      const raw = typeof value === "string" ? value.replace(/\s+/g, "") : "";
+      if (!raw || raw.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(raw)) return { error: "base64" };
+      const bytes = Buffer.from(raw, "base64");
+      // A round trip is the strictness that matters: `Buffer.from` silently drops what it cannot read.
+      if (bytes.length === 0 || bytes.toString("base64") !== raw) return { error: "base64" };
+      if (bytes.length > maxUploadBytes) return { error: "too_large" };
+      return { bytes };
+    };
+
+    /** Root is never a write target (Box refuses it, and so does this). */
+    const isRoot = (id) => String(id ?? "").trim() === "0";
+
+    const stagedAnswer = (staged) => {
+      const reviewUrl = `${BOX_PENDING_REVIEW_PATH}/${staged.id}`;
+      return ok({
+        staged: true,
+        id: staged.id,
+        review_url: reviewUrl,
+        message: BOX_PENDING_TOOL_TEXT.staged(reviewUrl),
+      });
+    };
+
+    const stageFailure = (code) => refused(BOX_PENDING_TOOL_TEXT[code] || BOX_PENDING_TOOL_TEXT.store, code);
+
+    /** Stage one request; the store owns the seals, the caps and the idempotency. */
+    const stage = async (op, target, bytes) => {
+      const staged = await stagePendingWrite({
+        crowHome: homeOf(),
+        op,
+        target,
+        bytes,
+        requestedBy: { kind: "owner", label: "Box tools" },
+        ...(options.notify === undefined ? {} : { notify: options.notify }),
+      });
+      if (!staged.ok) return stageFailure(staged.code);
+      return stagedAnswer(staged);
+    };
+
+    tool(
+      "box_upload",
+      "Save a NEW file into a Box folder. Nothing is written to Box by this call: it stages the request and the owner approves it. `content_base64` is the file's bytes (at most 50 MB).",
+      z.object({
+        parent_id: z.string(),
+        name: z.string(),
+        content_base64: z.string().optional(),
+        workspace_path: z.string().optional(),
+      }).strict(),
+      async (args) => {
+        if (isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        if (args.workspace_path !== undefined && args.content_base64 === undefined) {
+          return refused(BOX_PENDING_TOOL_TEXT.workspace_path, "workspace_path");
+        }
+        const decoded = decodeContent(args.content_base64);
+        if (!decoded.bytes) return refused(BOX_PENDING_TOOL_TEXT[decoded.error], decoded.error);
+        return stage("upload", { parent_id: String(args.parent_id), name: args.name }, decoded.bytes);
+      },
+    );
+
+    tool(
+      "box_new_version",
+      "Replace an EXISTING Box file with a new version. Nothing is written to Box by this call: it stages the request and the owner approves it. `content_base64` is the new bytes (at most 50 MB).",
+      z.object({ file_id: z.string(), content_base64: z.string() }).strict(),
+      async (args) => {
+        if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        const decoded = decodeContent(args.content_base64);
+        if (!decoded.bytes) return refused(BOX_PENDING_TOOL_TEXT[decoded.error], decoded.error);
+        return stage("new_version", { file_id: String(args.file_id) }, decoded.bytes);
+      },
+    );
+
+    tool(
+      "box_create_folder",
+      "Create a folder in Box. Nothing is written to Box by this call: it stages the request and the owner approves it.",
+      z.object({ parent_id: z.string(), name: z.string() }).strict(),
+      async (args) => {
+        if (isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        return stage("create_folder", { parent_id: String(args.parent_id), name: args.name }, null);
+      },
+    );
+
+    tool(
+      "box_copy",
+      "Copy a Box file into another folder. Nothing is written to Box by this call: it stages the request and the owner approves it.",
+      z.object({ file_id: z.string(), parent_id: z.string(), name: z.string().optional() }).strict(),
+      async (args) => {
+        if (isRoot(args.file_id) || isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        return stage("copy", {
+          file_id: String(args.file_id),
+          parent_id: String(args.parent_id),
+          ...(args.name === undefined ? {} : { name: args.name }),
+        }, null);
+      },
+    );
+  }
 
   return server;
 }
@@ -264,14 +440,17 @@ export function createBoxFilesServer(options = {}) {
  *
  * @param {object} app
  * @param {{sessionManager: object, authMiddleware: Function|null, peerExposureGate?: Function,
- *   client?: object, startKeepAlive?: boolean, mount?: Function}} deps
+ *   client?: object, writeTools?: boolean, startKeepAlive?: boolean, mount?: Function}} deps
  * @returns {{path: string}}
  */
 export function installBoxFilesDoor(app, deps = {}) {
   const mount = typeof deps.mount === "function" ? deps.mount : mountMcpServer;
   const client = deps.client || gatewayBoxFilesClient();
   app.use(BOX_FILES_MOUNT_PATH, boxFilesMountAuth());
-  mount(app, BOX_FILES_MOUNT_PATH, () => createBoxFilesServer({ client }), deps.sessionManager, deps.authMiddleware ?? null, deps.peerExposureGate);
+  mount(app, BOX_FILES_MOUNT_PATH, () => createBoxFilesServer({
+    client,
+    ...(deps.writeTools === true ? { writeTools: true, crowHome: deps.crowHome, notify: deps.notify } : {}),
+  }), deps.sessionManager, deps.authMiddleware ?? null, deps.peerExposureGate);
   if (deps.startKeepAlive !== false) {
     try {
       if (deps.client) client.startKeepAlive();

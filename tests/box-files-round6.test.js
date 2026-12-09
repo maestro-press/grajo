@@ -611,3 +611,34 @@ test("LOW-b: missing_credentials is in BOX_FILES_ERROR_KEYS and answers 400 with
   assert.equal(page.status, 200);
   assert.ok(page.text.includes(BOX_FILES_COPY.en.credentials));
 });
+
+/* =====================================================================
+ * Round 5 — the setup page's plain-text 403 body is the approved owner-only line, in the owner's
+ * language (`fixit.flash.ownerOnly`), not a hard-coded English sentence.
+ * ===================================================================== */
+
+test("R5: the setup page's 403 body is the approved owner-only line, English and Spanish", async () => {
+  const { t } = await import("../servers/gateway/dashboard/shared/i18n.js");
+  const home = await makeHome(SAVED());
+  const world = await startWorld({ home, routeDeps: { ownerCheck: async () => false } });
+
+  const english = await get(world, BOX_FILES_PATH);
+  assert.equal(english.status, 403);
+  assert.equal(
+    english.text,
+    "Only the owner, signed in on this Crow, can do that.",
+    "the approved owner-only line, verbatim",
+  );
+  assert.equal(english.text, t("fixit.flash.ownerOnly", "en"), "the body is the i18n key's line");
+
+  const spanish = await get(world, BOX_FILES_PATH, {
+    token: null, headers: { cookie: "crow_session=session-a; crow_lang=es" },
+  });
+  assert.equal(spanish.status, 403);
+  assert.equal(
+    spanish.text,
+    "Solo el propietario, con la sesión iniciada en este Crow, puede hacer eso.",
+    "the approved Spanish line, verbatim",
+  );
+  assert.equal(spanish.text, t("fixit.flash.ownerOnly", "es"));
+});
