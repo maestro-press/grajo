@@ -283,8 +283,8 @@ export async function reportRecipeRefusal(db, reportId) {
 /**
  * STEP 3, the residual one: the report's current recipe AND every stored revision of it, plus the run's own
  * revision having to exist. Used for a run whose seal carries no `boundarySets` (sealed before the key
- * existed, or a run that drew no map), and for a run with no sealed record at all — a preview is never sealed,
- * and an older run may predate the seal.
+ * existed, or a run that drew no map), and for a run with no sealed record at all — a preview run sealed
+ * before a preview's seal carried its version, and an older run that may predate the seal.
  *
  * The rows this reads are bot-writable — that is the known limit, written down in this module's header. The
  * direction is still fail closed: an unreadable recipe, a missing revision row and a missing report are all
@@ -385,8 +385,8 @@ export async function runRecipeRefusal(db, { reportId, runId } = {}) {
 /**
  * DOES THIS RUN'S SEALED RECORD SAY IT DREW A PRIVATE LAYER? Answered from the VERIFIED record: a record
  * that is there and does not verify is `SEAL_UNREADABLE` (never "no"), and a record that is simply not there
- * says nothing (a preview run is never sealed, and a version written before the seal existed has nothing to
- * say — the run judgement above is the check that covers those).
+ * says nothing (a preview run sealed before a preview's seal carried its version, and a version written before
+ * the seal existed, have nothing to say — the run judgement above is the check that covers those).
  *
  * @param {object} db a libsql-shaped client
  * @param {{reportId: string, runId: string}} input
@@ -548,9 +548,9 @@ async function nonOwnerReleaseRefusal(db, { reportId, runId, destination, quiet 
  * reports migration is on file (`reportsHalfPresent`). A database that never had a reports half answers the
  * same `no such table`, and its own ordinary artifacts must keep showing. The OWNER's own reads keep the old
  * rule in every case, so their own ordinary artifacts keep showing in a database with no reports half at all.
- * A version the run's own record names is judged by that record (sealed `privateLayers`, then its
- * sealed `boundarySets`), whatever its row's `trigger` says; a genuine preview — never mailed, never sealed —
- * is judged by its report's current recipe.
+ * A version the run's own record names is judged by that record (sealed `privateLayers`, then its sealed
+ * `boundarySets`), whatever its row's `trigger` says; a genuine preview — never mailed, and never one a
+ * recipient or a bot may be handed — is judged by its report's current recipe.
  *
  * With `nonOwner: true` (a bot's access, a connected session, a list, a find, a round, a delivery) every
  * non-preview version must also be ACCOUNTED FOR by a seal that verifies and NAMES it: a run with no seal, a
@@ -604,6 +604,18 @@ export async function artifactPrivateLayerRefusal(db, artifactId, {
     // change what the seal said), and only a version no record names is judged as the preview it claims to be.
     // The one check is `sealOfVersion` (the same one the owner's release write uses).
     const { sealed, names: sealedThisVersion } = await sealOfVersion(db, { reportId, runId, artifactId: id, n: row.n });
+    if (sealedThisVersion && sealed.ok === true && text(sealed.fields.trigger) === "preview") {
+      // A PREVIEW'S OWN RECORD names what the preview DREW (that is what the owner's run page reads to inline
+      // its maps), but it still makes no version one a bot or a session may be handed: a preview is
+      // unapproved text by definition. So the judgement stays exactly the one a preview version always got —
+      // the report's current recipe for the OWNER (never locking them out of their own artifact), and
+      // PRIVATE_LAYER for every non-owner reader. A row a bot FLIPS to `preview` is not this case: its seal
+      // says `manual`, so the seal still decides (the test above pins that).
+      if (nonOwner) return PRIVATE_LAYER;
+      const refused = await reportRecipeRefusal(db, reportId);
+      if (refused) return refused;
+      continue;
+    }
     if (sealedThisVersion) {
       const refused = nonOwner
         ? await nonOwnerReleaseRefusal(db, { reportId, runId, destination, quiet })

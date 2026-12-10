@@ -810,11 +810,14 @@ async function runClaimed(db, d, runId, processRunId, expected) {
     }
   } else if (run.trigger === "preview") {
     // A PREVIEW SEALS WHAT IT DREW, and nothing else: the same record family with `trigger: "preview"`, which
-    // never authorises a send or a link (`reports/private-release.js` refuses a preview record by trigger).
-    // Its purpose is the map layers: a preview version whose rows say nothing can then be judged by what the
-    // preview actually read, and a version no verified record names counts as private for every reader but
-    // the owner (`layer-privacy.js`). A seal that cannot be made changes nothing: the preview is judged by
-    // its recipe rows, as it always was.
+    // never authorises a send or a link (`reports/private-release.js` refuses a preview record by trigger,
+    // `links.js` refuses to mint one, the send door refuses the trigger). Its purpose is the map layers: a
+    // preview version whose rows say nothing can then be judged by what the preview actually read, and a
+    // version no verified record names counts as private for every reader but the owner
+    // (`layer-privacy.js`). The record also names the artifact id, the version and the manifest digest of
+    // the version the bridge just wrote — a preview writes into ONE artifact too — so the owner's run page
+    // can verify that version and inline its drawings. A seal that cannot be made changes nothing: the
+    // preview is judged by its recipe rows, as it always was.
     try {
       await d.sealRunMail(db, {
         reportId: run.reportId,

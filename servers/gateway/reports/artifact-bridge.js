@@ -622,7 +622,10 @@ export async function writeRunVersion(db, deps, input = {}) {
  * @param {{report: object, run: object, source: object, allowedLinks?: string[], live?: object}} input
  *   `live` names the delivery mode when the run has a verified live set (the draft's own row decides
  *   otherwise); the preview branch replaces `report` with the fresh row and reads the mode from that
- * @returns {Promise<{n: number, chartFallback: boolean, filesJson: string|null}>}
+ * @returns {Promise<{n: number, chartFallback: boolean, filesJson: string|null, artifactId: string}>}
+ *   `artifactId` is the artifact THIS write resolved and wrote into: the live set's for an approved run,
+ *   and for a preview whichever artifact its own write chose (`ensurePreviewArtifact` for a sealed report,
+ *   else the report's primary one). The caller seals it, so a preview's seal names its version too.
  */
 async function writeRunVersionWithNote(db, deps, { report, run, source, allowedLinks = [], live = null } = {}) {
   if (!report || typeof report !== "object" || !report.id) throw fail("bad_input", "report");
@@ -741,6 +744,7 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
     n,
     chartFallback,
     filesJson: typeof written.filesJson === "string" ? written.filesJson : null,
+    artifactId,
   };
 }
 
@@ -774,7 +778,9 @@ function sourceFromResult(report, result) {
  * version belongs to the approved artifact. A live set with no artifact id is `artifact_unsealed`, never
  * a fresh artifact. A PREVIEW never takes the live set's artifact, even when a caller hands one in: the
  * bridge routes it to the report's preview artifact (`ensurePreviewArtifact`), and the row's own
- * primary artifact when nothing is sealed.
+ * primary artifact when nothing is sealed. Whichever artifact the write chose, its id rides back in the
+ * answer, because the run engine seals it: a preview seal names the version it wrote exactly as a real
+ * run's does, so the owner's run page can verify that version's manifest and inline its drawings.
  *
  * `warnings` is what the run engine records beside the blocks' own advisory notes (it fails no run and is
  * recorded as `blockLog.warnings` on the run row): one `{source, message}` entry carrying
@@ -784,7 +790,8 @@ function sourceFromResult(report, result) {
  * @param {object} [deps] the bridge deps (`artifacts` in a test, `db` for the loader's own client)
  * @returns {Function} `(db, {report, run, live, result}) => Promise<{artifactVersion: number,
  *   artifactId: string|null, markdown: string, itemAnchors: {anchor: string, label: string}[],
- *   allowedLinksJson: string, warnings: {source: string, message: string}[]}>`
+ *   allowedLinksJson: string, warnings: {source: string, message: string}[]}>` (`artifactId` is the
+ *   artifact the version was written into, for a preview too)
  */
 export function makeWriteVersion(deps = {}) {
   return async function writeVersion(db, { report, run, live, result } = {}) {
@@ -802,11 +809,16 @@ export function makeWriteVersion(deps = {}) {
     // The live set rides down with the write because the version's chart cap is decided from it
     // (`writeRunVersion`: `documentLimitsFor`'s own subject). A preview has no approved mode to read, so it
     // names none and the row it writes for decides.
-    const { n, chartFallback, filesJson: writtenFiles } = await writeRunVersionWithNote(db, deps, {
+    const {
+      n, chartFallback, filesJson: writtenFiles, artifactId: wroteTo,
+    } = await writeRunVersionWithNote(db, deps, {
       report: target, run, source, allowedLinks, live: preview ? null : live,
     });
-    // The artifact id is the live set's for an approved run; a preview is never sealed, so it answers none.
-    const artifactId = live && !preview ? text(target.artifact_id).trim() : null;
+    // The artifact id is the live set's for an approved run (never a fresh read of the row). A PREVIEW is
+    // never sealed, but its version still lives in ONE artifact — the report's own preview artifact when
+    // the report carries a go-live seal, else its primary one — and the write answered which: the seal
+    // names it, so the owner's run page can verify the version's manifest and inline its drawings.
+    const artifactId = live && !preview ? text(target.artifact_id).trim() : text(wroteTo).trim();
     // What was written, as the run engine seals it for a later resend (`mail-seal.js`): the version's
     // markdown, its per-item anchors (`source.itemAnchors`, the list `sourceFromResult` already re-checked)
     // and the exact `allowed_links_json` text the map row stored. `warnings` rides along so the

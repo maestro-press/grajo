@@ -254,10 +254,11 @@ export async function readSealedRun(db, { reportId, runId } = {}) {
   const refuse = (reason) => ({ ok: false, reason });
   try {
     const record = await readState(db, reportId, mailSealKey(runId));
-    // A record that is NOT THERE is `unsealed` (a preview was never sealed, and a run from before the
-    // seal existed has nothing to say). A record that IS there in ANY OTHER SHAPE is tampering, never
-    // "no seal": `fieldsOf` keeps `v`, so a rewritten version changes the signed text and the MAC check
-    // below refuses it exactly as an edited title would. Nothing here trusts the stored `v` before that.
+    // A record that is NOT THERE is `unsealed` (a preview run from before a preview's seal carried its
+    // version, and a run from before the seal existed, have nothing to say). A record that IS there in ANY
+    // OTHER SHAPE is tampering, never "no seal": `fieldsOf` keeps `v`, so a rewritten version changes the
+    // signed text and the MAC check below refuses it exactly as an edited title would. Nothing here trusts
+    // the stored `v` before that.
     if (!record) return refuse("unsealed");
     const fields = fieldsOf(record, { stored: true });
     // The ids the caller asked about are what is checked, never the ones the record names.

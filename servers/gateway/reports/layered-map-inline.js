@@ -46,7 +46,7 @@ export const LAYERED_MAP_SVG_ASSET_RE = /^layered-map-([A-Za-z0-9_-]+)\.svg$/;
 export const MAX_INLINE_SVG_BYTES = 400 * 1024;
 
 /** The most layer-switch sets one page inlines, so a version that somehow carries many is still bounded. */
-export const MAX_INLINE_MAPS = 8;
+export const MAX_INLINE_MAPS = 12;
 
 /** The approved heading, exactly: EN and ES. */
 export const LAYER_SWITCHES_HEADING = Object.freeze({

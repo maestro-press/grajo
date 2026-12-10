@@ -25,9 +25,10 @@
  * against the version's own manifest key and the WHOLE manifest is checked against the digest this run's
  * mail seal signed (`reports/mail-seal.js` `readSealedRun`): `artifact_versions.files_json` is bot-writable,
  * so a manifest no seal names is never followed. Nothing is read when the Artifacts bundle is not installed,
- * when the version has no such asset, when the run has no seal (a preview run) or when any check fails:
- * `layeredMaps` is then null and the page renders exactly as it did before. Asset bytes are read from the
- * store's own content addresses, never from a path a row names.
+ * when the version has no such asset, when the run has no seal naming this version (a run from before the
+ * seal existed, or a preview run sealed before a preview's seal carried its version) or when any check
+ * fails: `layeredMaps` is then null and the page renders exactly as it did before. Asset bytes are read
+ * from the store's own content addresses, never from a path a row names.
  */
 import { createHash } from "node:crypto";
 import { ACTIVE_PROJECT_WHERE } from "../../../../shared/shell-items.js";
