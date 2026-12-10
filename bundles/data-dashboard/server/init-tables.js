@@ -213,6 +213,9 @@ export async function initDataDashboardTables(db) {
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       case_study_id INTEGER NOT NULL REFERENCES data_case_studies(id) ON DELETE CASCADE,
       section_type TEXT NOT NULL CHECK(section_type IN ('text', 'chart', 'map')),
+      -- Fractional values are allowed and in use (a section inserted between
+      -- two others gets e.g. 19.5). Readers sort numerically (ORDER BY
+      -- sort_order, id / Number(sort_order)) and never assume integers.
       sort_order INTEGER DEFAULT 0,
       title TEXT,
       content TEXT,

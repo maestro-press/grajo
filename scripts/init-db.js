@@ -816,6 +816,11 @@ await initTable("storage_files table", `
     bucket TEXT DEFAULT 'crow-files',
     uploaded_by TEXT,
     reference_type TEXT,
+    -- POLYMORPHIC key, interpreted by reference_type: an integer row id for
+    -- research_source / research_note / blog_post / message, and a UUID TEXT
+    -- for Studio's studio_song / studio_sample (both carry the song's id, a
+    -- randomUUID(), which SQLite keeps as TEXT despite the INTEGER affinity).
+    -- Compare by equality with the stored value; never coerce with Number().
     reference_id INTEGER,
     created_at TEXT DEFAULT (datetime('now'))
   );

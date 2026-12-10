@@ -36,11 +36,13 @@
  * each MCP mount exactly as the sharing and reports doors' guards are):
  *
  *   1. a bearer of the door's OWN path-scoped family (`MEMORY_BOT_TOKEN` / `PROJECTS_BOT_TOKEN` /
- *      `STORAGE_BOT_TOKEN`, servers/gateway/local-token.js), minted at boot (the same
- *      `rotateFamilyTokensAtBoot` step as the sync-bot and addon-bot tokens) and accepted on
- *      that door's `(mcp|sse|messages)` paths only. The guard validates it itself, so no other
- *      family — not the operator's full local token, not another door's token, not a peer's bearer —
- *      opens a door;
+ *      `STORAGE_BOT_TOKEN`, servers/gateway/local-token.js), rotated at every boot while
+ *      `CROW_BOT_CORE_DOORS` is on (`rotateFamilyTokensAtBoot`, servers/gateway/boot/mcp-mounts.js) and
+ *      also minted once, flag or not, in the token-hmac conversion on the first boot after upgrade
+ *      (servers/gateway/boot/token-hmac-settings.js, `BOOT_ROTATORS`), like the sync-bot and addon-bot
+ *      tokens, and accepted on that door's `(mcp|sse|messages)` paths only. The guard validates it
+ *      itself, so no other family — not the operator's full local token, not another door's token,
+ *      not a peer's bearer — opens a door;
  *   2. a signed actor of the door's own kind (`memory` / `projects` / `storage`,
  *      scripts/pi-bots/actor-sig.mjs) over (bot, thread, gateway), with its own MAC domain so no
  *      other door's signature replays here, nor this one there;
