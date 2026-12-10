@@ -129,6 +129,7 @@ export const TOKEN_MAC_FAMILIES = Object.freeze([
   "mcp_projects_bot_token_hash",
   "mcp_sync_bot_token_hash",
   "mcp_addon_bot_token_hash",
+  "mcp_box_files_bot_token_hash",
   "mcp_mail_hook_token_hash",
   "kiosk_announce_token_hash",
   // §1b — table-backed hashes, looked up BY the stored value.

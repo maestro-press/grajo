@@ -144,3 +144,17 @@ test("box-files is an owner mount, on loopback and on a tailnet name", () => {
     assert.equal(isOwnerProjectUrl(`https://crow.example.ts.net/box-files/${suffix}`), true, `tailnet ${suffix}`);
   }
 });
+
+// Box for bots (phase 3) adds a SECOND Box mount, and it is the opposite kind: /box-files-bot is the
+// bot door (its own path-scoped token, a signed `box-files` actor and a verified definition carrying
+// the owner's grant), derived above as a signed mount from the boot source. It is never an owner mount,
+// so a bot handed a url block to it is NOT refused by this rule — the door's own guard is what decides.
+test("the Box bot door is a signed bot mount, never an owner mount", () => {
+  for (const suffix of SUFFIXES) {
+    assert.equal(isOwnerProjectUrl(`http://127.0.0.1:3001/box-files-bot/${suffix}`), false, `loopback ${suffix}`);
+    assert.equal(isOwnerProjectUrl(`https://crow.example.ts.net/box-files-bot/${suffix}`), false, `tailnet ${suffix}`);
+  }
+  const mounts = bootMounts();
+  assert.ok(mounts.some((m) => m.prefix === "/box-files-bot" && m.signed), "boot mounts it behind a signed-actor guard");
+  assert.ok(mounts.some((m) => m.prefix === "/box-files" && !m.signed), "/box-files itself stays the unsigned owner mount");
+});

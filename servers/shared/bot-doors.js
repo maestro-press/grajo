@@ -87,6 +87,7 @@ export const BOT_DOOR_PREFIXES = Object.freeze([
   "/mail-draft/mcp",  // Crow Mail's drafting mount: a per-turn `mdt_` token and a `mail-draft` actor signature
   "/report-pickup/mcp",  // a report pickup's mount: a per-turn `rpk_` token and a `report-pickup` actor signature
   "/sync-bot/enqueue",  // the bot sync door (F1 §3.1): `SYNC_BOT_TOKEN`, a signed `sync` actor and a verified, enabled, pinned definition
+  "/box-files-bot/mcp",  // Box for bots (phase 3): the owner's Box tools, under the box-files-bot token, a signed `box-files` actor and a verified definition carrying the owner's grant
   "/peer-relay/",  // the relay to paired peers, under the relay token
 ]);
 

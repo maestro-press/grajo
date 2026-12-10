@@ -153,6 +153,16 @@ export const BOX_ERROR_TEXT = Object.freeze({
   request_failed: "Box did not answer.",
   file_too_large: "That file is too large to read.",
   not_found: "Crow could not find that in Box.",
+  // Box for bots (phase 3): the scope refusals and the read cap. Fixed English, one sentence each, and
+  // never anything Box said.
+  no_folders: "The owner has not picked any Box folders for this bot.",
+  out_of_scope: "That is outside the Box folders the owner picked for this bot.",
+  trashed: "That item is in the Box trash.",
+  shared_link: "Crow does not open Box shared links for a bot.",
+  unverified: "Crow could not check this bot's Box folders, so it read nothing.",
+  read_too_large: "That Box answer is too large for Crow to read.",
+  caps_bot: "This bot already has 5 Box changes waiting for the owner's approval. Nothing was staged.",
+  too_many_calls: "Crow is handling too many Box calls for this bot right now. Nothing was read.",
 });
 
 /** An error carrying one of the fixed codes above and never anything from the wire. */

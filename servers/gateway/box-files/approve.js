@@ -62,8 +62,11 @@
  * Box's own error bodies are never read, never kept and never shown: every sentence here is fixed.
  */
 import { createHash } from "node:crypto";
+import { boxFilesFolders, boxFilesGranted } from "../../shared/box-files-bot-flag.js";
 import { t } from "../dashboard/shared/i18n.js";
 import { BoxFilesError } from "./client.js";
+import { readJsonCapped } from "./read-json.js";
+import { judgeFolderInScope, judgeItemInScope } from "./scope.js";
 import { noteSeenVersion } from "./seen.js";
 import { matchPerson, peopleForMatching, mentionName, peopleNameOf } from "./people.js";
 import {
@@ -179,17 +182,13 @@ export function cardPersonName(value) {
 /** A name that may go into a multipart header: no quote, no backslash, no CR/LF. */
 const headerSafeName = (name) => String(name || "file").replace(/["\\\r\n]/g, "_").slice(0, 255) || "file";
 
-/** One Box read, as JSON. A 404 is `not_found`; anything else is `request_failed`. */
+/** One Box read, as JSON. A 404 is `not_found`; anything else is `request_failed` (byte-capped). */
 async function readJson(client, path) {
   const response = await client.boxFetch(path, { method: "GET", headers: { accept: "application/json" } });
   if (!response || !response.ok) {
     throw new BoxFilesError(response && response.status === 404 ? "not_found" : "request_failed");
   }
-  try {
-    return await response.json();
-  } catch {
-    throw new BoxFilesError("request_failed");
-  }
+  return readJsonCapped(response);
 }
 
 /** One Box write. A 403 is `refused` (never retried), a 412 is `precondition` (the file moved between
@@ -601,7 +600,14 @@ async function approveComment({ record, client, crowHome, displayFile }) {
     const tokenLogins = tokens.map((token) => loginOfToken(token.inner));
     const unknown = tokens.find((_token, i) => !tokenLogins[i]);
     if (unknown) return failed(record, "not_in_address_book", { file: displayFile, name: unknown.inner });
-    if (!sameLoginSet(tokenLogins, mentions)) return failed(record, "invalid", { file: displayFile });
+    // #361 L1: the sealed mention list is the ORDER the message names, so the check is the ordered one —
+    // a record whose mentions were reordered already fails its seal, and this is the second half of the
+    // same rule (the tagged message Box receives carries the tags in exactly this order).
+    const orderedTokens = [...new Set(tokenLogins)];
+    const orderedSealed = [...new Set(mentions)];
+    if (orderedTokens.length !== orderedSealed.length || orderedTokens.some((login, i) => login !== orderedSealed[i])) {
+      return failed(record, "invalid", { file: displayFile });
+    }
 
     let missing = null;
     const built = buildTaggedMessage({
@@ -657,6 +663,88 @@ async function approveComment({ record, client, crowHome, displayFile }) {
     : readBack?.message === target.message;
   if (!matches) return checkInBox(record, "read_back", { file: displayFile });
   return done(record, { file: displayFile });
+}
+
+/**
+ * The folder-scope re-check an approval makes for a BOT's request (phase 3, §4 + Rev 1).
+ *
+ * Staging judged the request when it was made; the owner can remove a folder (or the whole grant)
+ * before the yes. So the approval re-reads the VERIFIED definition and judges every box id the sealed
+ * request names against the folders it grants NOW — a request whose folder left the grant is refused,
+ * and nothing is written. The gap between this check and the write is the accepted race the docs state.
+ *
+ * Answers `{ok: true}` for the owner's own request (nothing to re-check), and `{ok: false, code}`
+ * (fail closed) when the definition cannot be verified, the grant is gone, no folder is left, an id is
+ * out of scope, or a Box read that would prove the ancestry cannot be made.
+ *
+ * @param {{record: object, client: object, readDef?: Function, createDb?: Function}} args
+ */
+export async function botRequestScopeVerdict({ record, client, readDef, createDb } = {}) {
+  const requester = record && typeof record === "object" ? record.requested_by : null;
+  if (!requester || requester.kind !== "bot") return { ok: true };
+  const botId = typeof requester.id === "string" ? requester.id : "";
+  if (!botId) return { ok: false, code: "seal" };
+  const effectiveRead = typeof readDef === "function"
+    ? readDef
+    : (await import("../../shared/bot-def-store.js")).readVerifiedBotDef;
+  const openDb = typeof createDb === "function"
+    ? createDb
+    : (await import("../../db.js")).createDbClient;
+  let read = null;
+  let db = null;
+  try {
+    db = openDb();
+    read = await effectiveRead(db, botId);
+  } catch {
+    read = null;
+  } finally {
+    if (db) { try { db.close(); } catch { /* already closed */ } }
+  }
+  if (!read || read.ok !== true) return { ok: false, code: "seal" };
+  if (Number(read.row?.enabled) !== 1) return { ok: false, code: "seal" };
+  // ONE spelling of the grant: the same rule the door and the tools read (`boxFilesGranted` /
+  // `boxFilesFolders`). A grant stored with numeric folder ids (`folders: [500]`) is the same grant as
+  // `["500"]`, so a hand-rolled copy of the rule here could disagree with what staging accepted.
+  if (!boxFilesGranted(read.def)) return { ok: false, code: "seal" };
+  const folders = boxFilesFolders(read.def);
+  if (folders.length === 0) return { ok: false, code: "seal" };
+
+  const target = record.target || {};
+  const folderIds = [];
+  const fileIds = [];
+  if (record.op === "upload" || record.op === "create_folder") folderIds.push(String(target.parent_id ?? ""));
+  if (record.op === "copy") { fileIds.push(String(target.file_id ?? "")); folderIds.push(String(target.parent_id ?? "")); }
+  if (record.op === "new_version" || record.op === "task" || record.op === "comment") fileIds.push(String(target.file_id ?? ""));
+
+  try {
+    for (const id of folderIds) {
+      if (!/^[1-9][0-9]{0,19}$/.test(id)) return { ok: false, code: "seal" };
+      // eslint-disable-next-line no-await-in-loop -- one judged folder at a time, by design
+      const response = await client.boxFetch(
+        `/folders/${id}?fields=${encodeURIComponent("id,type,name,item_status,path_collection,parent")}`,
+        { method: "GET", headers: { accept: "application/json" } },
+      );
+      if (!response || !response.ok) return { ok: false, code: "seal" };
+      // eslint-disable-next-line no-await-in-loop -- the same read, just parsed
+      const folder = await readJsonCapped(response);
+      if (!judgeFolderInScope({ folders, folder }).ok) return { ok: false, code: "seal" };
+    }
+    for (const id of fileIds) {
+      if (!/^[1-9][0-9]{0,19}$/.test(id)) return { ok: false, code: "seal" };
+      // eslint-disable-next-line no-await-in-loop -- one judged file at a time, by design
+      const response = await client.boxFetch(
+        `/files/${id}?fields=${encodeURIComponent("id,type,name,item_status,path_collection,parent")}`,
+        { method: "GET", headers: { accept: "application/json" } },
+      );
+      if (!response || !response.ok) return { ok: false, code: "seal" };
+      // eslint-disable-next-line no-await-in-loop -- the same read, just parsed
+      const item = await readJsonCapped(response);
+      if (!judgeItemInScope({ folders, item }).ok) return { ok: false, code: "seal" };
+    }
+  } catch {
+    return { ok: false, code: "seal" };
+  }
+  return { ok: true };
 }
 
 /**

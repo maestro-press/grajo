@@ -134,6 +134,12 @@ const GUARDED_MODULES = [
   // (servers/gateway/boot/sync-outbox-key.js, which imports token-mac). The host-only seal
   // (servers/shared/sync-outbox-seal.js) reads the derived key through this module.
   "servers/shared/sync-outbox-key.js",
+  // Box for bots (phase 3): the Box CLIENT holds the owner's Box credential (the app's client secret
+  // and the rotating refresh token), and the secrets reader is the one module that opens
+  // <CROW_HOME>/secrets/box-files.json. A bot's Box tools are served by the GATEWAY's door
+  // (servers/gateway/box-files/bot-door.js, mounted at boot); no bot-reachable file may import either.
+  "servers/gateway/box-files/client.js",
+  "servers/gateway/box-files/secrets.js",
 ].map((p) => resolve(ROOT, p));
 
 /** Where those modules live: not a ROOT of the walk, see the header. */

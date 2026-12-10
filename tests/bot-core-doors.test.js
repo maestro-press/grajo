@@ -840,3 +840,24 @@ test("L3: inert blocks are non-enumerable on every carrier, survive Object.assig
   const { cloneSpawnOpts } = await import("../scripts/lib/eval-guard.mjs");
   assert.ok(!JSON.stringify(cloneSpawnOpts(opts)).includes("command"), "the eval clone carries none");
 });
+
+// Box for bots (phase 3): the Box door is on the reviewed door table too, so a bot that opted into the
+// core doors AND was granted Box keeps its database-free tier (the Box block is its own door, and only
+// as ITS own door — the owner's /box-files mount under the same name is not one).
+test("the Box door keeps a core-doors bot database-free, and only its own path counts", async () => {
+  const { decideCoreDoors, DOOR_SERVED_SERVERS, BOX_FILES_SERVER } = await import("../scripts/pi-bots/crow-server-catalog.mjs");
+  const PORT = process.env.CROW_GATEWAY_PORT || 3001;
+  const door = { url: `http://127.0.0.1:${PORT}/memory-bot/mcp`, headers: {} };
+  const boxBlock = { url: `http://127.0.0.1:${PORT}/box-files-bot/mcp`, headers: {} };
+  assert.equal(BOX_FILES_SERVER, "box-files");
+  assert.ok(DOOR_SERVED_SERVERS.includes(BOX_FILES_SERVER), "the Box door is a door-served server");
+  assert.equal(decideCoreDoors({ requested: true, mcpServers: { "crow-memory": door, [BOX_FILES_SERVER]: boxBlock } }).noDb, true,
+    "core doors AND Box: still no database");
+  const notTheDoor = decideCoreDoors({
+    requested: true,
+    botLabel: "b",
+    mcpServers: { [BOX_FILES_SERVER]: { url: `http://127.0.0.1:${PORT}/box-files/mcp` } },
+  });
+  assert.equal(notTheDoor.noDb, false, "the OWNER's mount under that name is not the door");
+  assert.deepEqual(notTheDoor.blockers, [BOX_FILES_SERVER]);
+});

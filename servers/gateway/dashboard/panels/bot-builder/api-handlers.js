@@ -31,7 +31,7 @@ import { worldRootFor, planCarryOver, applyCarryOver, undoCarryOver } from "../.
 import { rowRev } from "./def-adapter.js";
 import { changeTracker } from "./ui.js";
 import { applyTrackerChoice, applyShowCards, trackerIsCustom } from "./tracker-choice.js";
-import { saveBasics, saveAbilities, saveSafety, saveAdvanced, applySatelliteOptin } from "./save-handlers.js";
+import { saveBasics, saveAbilities, saveSafety, saveAdvanced, applySatelliteOptin, applyBoxFilesGrant } from "./save-handlers.js";
 import { guardPolicyForSave } from "./policy-guard.js";
 import { writeBotDef, setBotEnabled } from "../../../../shared/bot-def-store.js";
 import { applyHomePin, discardHomePinQuestion, homePinNoticeCode } from "./home-pin.js";
@@ -464,7 +464,17 @@ export async function handleBotBuilderPost(req, res, { db, lookup } = {}) {
       const sctx = { db, lang, botId, row, remoteInvocationOn, changed: changeTracker(b) };
       let r;
       if (tab === "basics") r = await saveBasics(def, b, sctx);
-      else if (tab === "abilities") r = await saveAbilities(def, b, sctx);
+      else if (tab === "abilities") {
+        // The Box grant (`box_files`) is owner-session only, like the satellite grants: a page saved
+        // from a peer-SSO session or any other writer keeps the stored value. The grant is read from
+        // the row this save read, never re-read, so a concurrent writer is a stale-form refusal.
+        let ownerLocal = false;
+        try { ownerLocal = (await isLocalPasswordSessionOn(db, req)) === true; } catch { ownerLocal = false; }
+        let storedBox;
+        try { storedBox = (JSON.parse(row.definition || "{}") || {}).box_files; } catch { storedBox = undefined; }
+        r = await saveAbilities(def, b, sctx);
+        if (!r.error) applyBoxFilesGrant(def, b, { ownerLocal, stored: storedBox });
+      }
       else if (tab === "safety") r = await saveSafety(def, b, sctx);
       else r = await saveAdvanced(def, b, sctx);
       if (r.error) {

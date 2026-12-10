@@ -30,9 +30,11 @@ import {
 } from "../server-registry.js";
 import { botsDbPath, resolveSqlitePath } from "./instance-paths.mjs";
 import { BRAVE_PIN_DIR, BRAVE_PIN_ENTRY, BRAVE_PIN_ENTRY_REL, isBlankedEnvName, PINNED_CHILD_BLANKED_ENV, PINNED_KEEP_INHERITED, PINNED_PROXY_ENV, verifyPinnedInstall } from "./brave-pin.mjs";
-import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor, signStorageActor } from "./actor-sig.mjs";
+import { signAddonActor, signActor, signBoardActor, signArtifactsActor, signBoardThreadActor, signSecretsActor, signSharingActor, signReportsActor, signMemoryActor, signProjectsActor, signStorageActor, signBoxFilesActor } from "./actor-sig.mjs";
 // Leaf module (no imports): the core bot doors' rollout rule, shared with the gateway's door guard.
 import { coreDoorsRequested } from "../../servers/shared/core-doors-flag.js";
+// Box for bots (phase 3): the flag AND the bot's grant, one leaf rule (no imports there).
+import { boxFilesRequested } from "../../servers/shared/box-files-bot-flag.js";
 import { addonBrokerRequested, defGrantsAddon, encodeAddonThread, ADDON_ID_RE } from "../../servers/shared/addon-broker-flag.js";
 import { carriesCredentials } from "../../servers/gateway/addon-broker/policy.js";
 // Leaf module (registry read only): no path back to ext_registry.mjs or mcp_writer.mjs.
@@ -342,6 +344,67 @@ function sharingBotBlock(crowHome, { botId, threadId, gatewayType, port } = {}) 
 /** The catalog name of the reports door (the bot tools for building reports). */
 export const REPORTS_SERVER = "reports";
 
+/**
+ * The catalog name of the Box door (Box for bots, phase 3): the owner's own Box tools, served to a bot
+ * the owner GRANTED Box. Emitted only when the caller says `opts.boxFiles` (the flag AND the bot's
+ * grant, `boxFilesRequested`), as an http `{url, headers}` block at this instance's
+ * `/box-files-bot/mcp`, under the door's own path-scoped token and a signed `box-files` actor.
+ *
+ * It is NOT a Crow server name, so nothing in the registry can collide with it and no stdio shape
+ * exists to keep away from a bot.
+ */
+export const BOX_FILES_SERVER = "box-files";
+
+/** The path the bot's Box block points at. */
+export const BOX_FILES_BOT_DOOR_PATH = "/box-files-bot/mcp";
+
+/** The Box door's token file: <crowHome>/secrets, the 0700 dir the pi sandbox masks for bots. */
+function boxFilesBotTokenPath(crowHome) { return join(crowHome, "secrets", "box-files-bot-token"); }
+
+/**
+ * One Box door block: `{url, headers}` for /box-files-bot/mcp, signed with kind "box-files"
+ * (actor-sig.mjs) so the mount can attribute every call and refuse an unsigned one. The bot's folders
+ * are NOT here — the door re-reads the verified definition on every call, so narrowing the grant
+ * applies at once instead of at the next spawn.
+ *
+ * Returned only when this build can mint a COMPLETE block (the token file exists, a bot was named, and
+ * this process holds the actor key or a presigned tuple), exactly like every other door block here.
+ *
+ * @returns {{block: object|null, reason: string|null}}
+ */
+export function boxFilesBotBlock(crowHome, { botId, threadId, gatewayType, port } = {}) {
+  if (botId == null || String(botId).trim() === "") return { block: null, reason: "no bot was named for its door" };
+  let token;
+  try {
+    token = readFileSync(boxFilesBotTokenPath(crowHome), "utf8").trim();
+  } catch {
+    return { block: null, reason: "its door has no token on this instance yet" };
+  }
+  if (!token) return { block: null, reason: "its door has no token on this instance yet" };
+  const sig = signBoxFilesActor({ botId, threadId, gatewayType });
+  if (!sig) return { block: null, reason: "this build holds no signed actor for its door" };
+  const gatewayPort = port || process.env.CROW_GATEWAY_PORT || 3001;
+  const headers = {
+    Authorization: "Bearer " + token,
+    "X-Crow-Actor-Kind": "box-files",
+    "X-Crow-Actor-Id": String(botId),
+    "X-Crow-Actor-Sig": sig,
+  };
+  if (threadId) headers["X-Crow-Actor-Thread"] = String(threadId);
+  if (gatewayType) headers["X-Crow-Actor-Gateway"] = String(gatewayType);
+  return { block: { url: `http://127.0.0.1:${gatewayPort}${BOX_FILES_BOT_DOOR_PATH}`, headers }, reason: null };
+}
+
+/**
+ * Should THIS bot's catalog serve Box through the door? The instance flag (`CROW_BOT_BOX_FILES`) AND
+ * the definition's own `box_files.grant` (box-files-bot-flag.js). The definition handed here may be a
+ * raw read: a grant a bot forged into its own row only routes it to a door that re-reads the VERIFIED
+ * definition and refuses it, and a grant it removed only removes the block.
+ */
+export function boxFilesBotWanted(def, env = process.env) {
+  return boxFilesRequested(def, env);
+}
+
 /** The reports door's token file: <crowHome>/secrets, the 0700 dir the pi sandbox masks for bots. */
 function reportsTokenPath(crowHome) { return join(crowHome, "secrets", "reports-token"); }
 
@@ -411,6 +474,7 @@ const DOOR_PATHS = Object.freeze({
   "crow-storage": CORE_DOOR_SERVERS["crow-storage"].path,   // the storage door (backlog 129)
   [BOT_SHARING_SERVER]: SHARING_BOT_DOOR_PATH,              // /sharing-bot/mcp
   [REPORTS_SERVER]: "/reports/mcp",
+  [BOX_FILES_SERVER]: BOX_FILES_BOT_DOOR_PATH,              // the Box door (phase 3)
   board: "/board/mcp",
   phone: "/phone/mcp",
   artifacts: "/artifacts/mcp",                              // the Phone and Artifacts bundle doors
@@ -1058,6 +1122,15 @@ export function crowServerCatalog(crowHome = process.env.CROW_HOME || join(homed
   // it with no door available just has no reports tools.
   const reports = reportsBlock(crowHome, { botId: opts.botId, threadId: opts.threadId, gatewayType: opts.gatewayType, port: opts.gatewayPort });
   if (reports) { servers[REPORTS_SERVER] = reports; coreNames.push(REPORTS_SERVER); }
+
+  // The Box door (Box for bots, phase 3): emitted only when the caller decided the flag AND the bot's
+  // grant (`boxFilesBotWanted`, or an explicit `opts.boxFiles`). A door block that cannot be complete
+  // emits nothing (the bot simply has no Box tools) and says why in `unconfigured`.
+  if (opts.boxFiles === true) {
+    const { block, reason } = boxFilesBotBlock(crowHome, { botId: opts.botId, threadId: opts.threadId, gatewayType: opts.gatewayType, port: opts.gatewayPort });
+    if (block) { servers[BOX_FILES_SERVER] = block; coreNames.push(BOX_FILES_SERVER); }
+    else unconfigured[BOX_FILES_SERVER] = `is not available to bots yet: ${reason}`;
+  }
 
   // The core bot doors (design D2): with `opts.coreDoors` (the caller decided the flag AND the
   // bot's opt-in, coreDoorsWanted), `crow-memory` and `crow-projects` are emitted as HTTP door

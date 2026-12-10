@@ -45,14 +45,18 @@ import { readSetting } from "../dashboard/settings/registry.js";
 import { isRelayedSocket } from "../../shared/bot-doors.js";
 import { gatewayBoxFilesClient } from "../box-files/client.js";
 import {
-  BOX_PENDING_CLAIM_REFUSED_KEY, BOX_PENDING_REVIEW_PATH, claimPendingRecord, discardPendingRecord,
-  listPendingRecords, readPendingRecord, readPendingWrite, recoverPendingClaim, releasePendingClaim,
-  settlePendingRecord,
+  BOX_PENDING_CLAIM_REFUSED_KEY, BOX_PENDING_MAX_OPEN_PER_BOT, BOX_PENDING_REVIEW_PATH, claimPendingRecord,
+  discardPendingRecord, listPendingRecords, readPendingRecord, readPendingWrite, recoverPendingClaim,
+  releasePendingClaim, settlePendingRecord,
 } from "../box-files/pending-store.js";
 import {
-  BOX_PENDING_FAILURE_CODES, approvePendingWrite, boxPendingFailureText, cardPersonName, cleanDisplayMessage,
-  cleanDisplayName, describePendingRecord,
+  BOX_PENDING_FAILURE_CODES, approvePendingWrite, botRequestScopeVerdict, boxPendingFailureText, cardPersonName,
+  cleanDisplayMessage, cleanDisplayName, describePendingRecord,
 } from "../box-files/approve.js";
+// The ONE display rule for bot-written text (the same escaper the Fix-it card and the CLI use): a bot's
+// name reaches this page from its definition, so it is a value to show, never markup.
+import { safeText } from "../../shared/sync-outbox-review.js";
+import { readVerifiedBotDef } from "../../shared/bot-def-store.js";
 import { matchPerson, peopleForMatching, peopleNameOf } from "../box-files/people.js";
 import { BOX_COMMENT_MESSAGE_MAX, BOX_TASK_MESSAGE_MAX, mentionTokens } from "../box-files/tasks.js";
 
@@ -84,6 +88,11 @@ export const BOX_FILES_PENDING_KEYS = Object.freeze({
   // the refusals that are sentences to the owner, not tool text
   duplicateTask: "boxFiles.duplicateTask",
   halfAssigned: "boxFiles.halfAssigned",
+  // Box for bots (phase 3, §6 + Rev 1): who asked (every card), the taint line, and the cap note.
+  askedBy: "boxFiles.askedBy",
+  askedByOwner: "boxFiles.askedByOwner",
+  tainted: "boxFiles.tainted",
+  botCap: "boxFiles.botCap",
   // round 3: what fills the half-assigned line's `{diff}` — words per side, joined with "; "
   diffAdds: "boxFiles.diffAdds",
   diffMissing: "boxFiles.diffMissing",
@@ -103,6 +112,64 @@ export const BOX_FILES_PENDING_KEYS = Object.freeze({
 export function boxPendingText(name, lang) {
   const key = BOX_FILES_PENDING_KEYS[name];
   return key ? t(key, lang) : "";
+}
+
+/**
+ * WHO ASKED, in the owner's language (§6): "Asked by {bot} ({id})." for a bot's request, "Asked in your
+ * own chat or tools." for the owner's. The bot's NAME is read from its VERIFIED definition when the card
+ * is drawn — never stored text, never the sealed record — and goes through `safeText`, with the id
+ * beside it so a name can never stand for a different bot. A definition that does not verify shows the
+ * id alone, which is still the truth about who asked.
+ *
+ * @param {object} record the staged record (a bot's carries `requested_by: {kind:"bot", id}`)
+ * @param {{lang: string, readDef?: Function, createDb?: Function, log?: object}} args
+ * @returns {Promise<string>}
+ */
+/**
+ * A bot's displayed NAME, read from its VERIFIED definition (`display_name`), through `safeText`, capped.
+ * An unverified definition (or an unreadable store) answers the id: the card still says who asked, it
+ * just cannot say the friendly name — and it never shows a name nothing vouched for.
+ *
+ * @returns {Promise<string>}
+ */
+export async function botDisplayName(botId, { readDef, createDb, log = console } = {}) {
+  const id = typeof botId === "string" ? botId : "";
+  if (!id) return "";
+  const effectiveRead = typeof readDef === "function" ? readDef : readVerifiedBotDef;
+  const openDb = typeof createDb === "function" ? createDb : () => createDbClient();
+  let db = null;
+  try {
+    db = openDb();
+    const read = await effectiveRead(db, id);
+    if (read && read.ok === true) {
+      const display = read.row && typeof read.row.display_name === "string" ? read.row.display_name : "";
+      const shown = safeText(display).trim().slice(0, 120);
+      if (shown) return shown;
+    }
+  } catch (err) {
+    log.warn(`[box-files] the asking bot's name could not be read (${(err && err.code) || "error"})`);
+  } finally {
+    if (db) { try { db.close(); } catch { /* already closed */ } }
+  }
+  return safeText(id);
+}
+
+/**
+ * WHO ASKED, in the owner's language (§6): "Asked by {bot} ({id})." for a bot's request, "Asked in your
+ * own chat or tools." for the owner's. The bot's NAME comes from its VERIFIED definition when the card
+ * is drawn (`botDisplayName`: `safeText`, never stored text, never the sealed record), with the id
+ * beside it so a name can never stand for a different bot.
+ *
+ * @param {object} record the staged record (a bot's carries `requested_by: {kind:"bot", id}`)
+ * @param {{lang: string, readDef?: Function, createDb?: Function, log?: object}} args
+ * @returns {Promise<string>}
+ */
+export async function askedByLine(record, { lang = "en", readDef, createDb, log = console } = {}) {
+  const requester = record && typeof record === "object" ? record.requested_by : null;
+  if (!requester || requester.kind !== "bot") return t("boxFiles.askedByOwner", lang);
+  const botId = typeof requester.id === "string" ? requester.id : "";
+  const name = await botDisplayName(botId, { readDef, createDb, log });
+  return fill(t("boxFiles.askedBy", lang), { bot: name || safeText(botId), id: safeText(botId) });
 }
 
 /** The whole table, per supported language, read through the same lookup. */
@@ -333,7 +400,7 @@ function metaOf(record, desc) {
 }
 
 /** One request's card markup: the sentence, the Box-derived detail, the state, and the buttons. */
-function cardHtml(record, { desc, lang, csrf, blocked = false, showActions = true, crowHome }) {
+function cardHtml(record, { desc, lang, csrf, blocked = false, showActions = true, crowHome, askedBy = null }) {
   const c = (name) => boxPendingText(name, lang);
   const action = `${BOX_FILES_PENDING_PATH}/${record.id}`;
   const hidden = `<input type="hidden" name="_csrf" value="${e(csrf)}">`;
@@ -358,6 +425,8 @@ ${blocked ? `<form method="post" action="${e(action)}/approve" style="display:in
 </div>`;
   }
   return `<section class="card">
+${askedBy ? `<div class="meta" data-testid="asked-by">${e(askedBy)}</div>` : ""}
+${record.tainted === true ? `<p class="warn" data-testid="tainted">${e(c("tainted"))}</p>` : ""}
 ${sentence ? `<div class="sentence">${e(sentence)}</div>` : ""}
 ${detail}
 ${metaOf(record, desc)}
@@ -461,7 +530,8 @@ export function boxFilesPendingRouter(dashboardAuth, deps = {}) {
       ? await describePendingRecord({ record, client, crowHome: homeOf(), now: nowOf() })
       : null;
     const isBlocked = blocked || Boolean(desc?.ok && desc.unrecorded);
-    return cardHtml(record, { desc: desc?.ok ? desc : null, lang, csrf, blocked: isBlocked, crowHome: homeOf() });
+    const askedBy = await askedByLine(record, { lang, readDef: deps.readDef, createDb: openDb, log });
+    return cardHtml(record, { desc: desc?.ok ? desc : null, lang, csrf, blocked: isBlocked, crowHome: homeOf(), askedBy });
   }
 
   /* --------------------------------------------------------------------- the list */
@@ -476,7 +546,23 @@ export function boxFilesPendingRouter(dashboardAuth, deps = {}) {
       const csrf = csrfTokenForRequest(req);
       const cards = [];
       for (const record of listed.records) cards.push(await cardFor(record, { lang, csrf }));
-      return send(res, 200, lang, cards.join("\n"));
+      // §6: a bot that already has five requests waiting gets ONE note at the top of the list, so the
+      // owner knows why that bot's next change was refused. Read from the SAME listing (no second read).
+      const waitingByBot = new Map();
+      for (const record of listed.records) {
+        if (record.state !== "open") continue;
+        const who = record.requested_by;
+        if (!who || who.kind !== "bot" || typeof who.id !== "string" || !who.id) continue;
+        waitingByBot.set(who.id, (waitingByBot.get(who.id) || 0) + 1);
+      }
+      const capNotes = [];
+      for (const [botId, count] of waitingByBot) {
+        if (count < BOX_PENDING_MAX_OPEN_PER_BOT) continue;
+        // eslint-disable-next-line no-await-in-loop -- one bot at a time, and only at its cap
+        const name = await botDisplayName(botId, { readDef: deps.readDef, createDb: openDb, log });
+        capNotes.push(`<p class="warn" data-testid="bot-cap">${e(fill(t("boxFiles.botCap", lang), { bot: name || botId }))}</p>`);
+      }
+      return send(res, 200, lang, capNotes.join("\n") + (capNotes.length ? "\n" : "") + cards.join("\n"));
     } catch (err) {
       log.warn(`[box-files] the approval list could not be drawn (${(err && err.code) || "error"})`);
       if (!res.headersSent) return send(res, 500, lang, `<div class="status bad">${e(boxPendingFailureText("store", lang))}</div>`);
@@ -566,15 +652,48 @@ export function boxFilesPendingRouter(dashboardAuth, deps = {}) {
 
     const replaceAnyway = String(req.body?.replace_anyway ?? "") === "1";
     const shownVersionId = typeof req.body?.shown_version_id === "string" ? req.body.shown_version_id : null;
-    const outcome = await approvePendingWrite({
-      record,
-      bytes: read.bytes,
-      client,
-      crowHome: homeOf(),
-      replaceAnyway,
-      shownVersionId,
-      now: nowOf(),
-    });
+
+    // THE FOLDER SCOPE, AGAIN (phase 3, §4 + Rev 1): the owner may have removed a folder (or the whole
+    // grant) between staging and this yes. A request whose ids are no longer in the bot's folders is
+    // refused and SETTLED as failed — nothing is sent. Its sentence is the approved "could not be
+    // verified" one (no new owner copy): the request no longer matches the bot's current grant.
+    // The gap between this check and the write is the accepted race the docs state.
+    let scopeVerdict = { ok: true };
+    try {
+      scopeVerdict = await botRequestScopeVerdict({ record, client, readDef: deps.readDef });
+    } catch {
+      scopeVerdict = { ok: false, code: "seal" };
+    }
+    if (!scopeVerdict.ok) {
+      const settled = await settlePendingRecord({
+        crowHome: homeOf(), id, state: "failed", code: "seal", now: nowOf(), claim: claim.token,
+      });
+      if (!settled.ok) log.warn(`[box-files] the outcome could not be recorded (${settled.reason || "error"}); the request stays claimed`);
+      return res.redirect(303, cardUrl);
+    }
+
+    // THE WRITE CANNOT THROW PAST THIS ROUTE (#360's catch-all). An unexpected failure here is a
+    // request that did not write (or may have): it is settled `request_failed`, the claim is released,
+    // and the owner gets the card back rather than a 500 with a claim held forever.
+    let outcome;
+    try {
+      outcome = await approvePendingWrite({
+        record,
+        bytes: read.bytes,
+        client,
+        crowHome: homeOf(),
+        replaceAnyway,
+        shownVersionId,
+        now: nowOf(),
+      });
+    } catch (err) {
+      log.warn(`[box-files] the approved write failed unexpectedly (${(err && err.code) || "error"}); the request is settled failed`);
+      const settled = await settlePendingRecord({
+        crowHome: homeOf(), id, state: "failed", code: "request_failed", now: nowOf(), claim: claim.token,
+      });
+      if (!settled.ok) log.warn(`[box-files] the outcome could not be recorded (${settled.reason || "error"}); the request stays claimed`);
+      return res.redirect(303, cardUrl);
+    }
 
     if (outcome.state === "open") {
       // Nothing was written: the claim goes back, and the card comes back with the reason and the

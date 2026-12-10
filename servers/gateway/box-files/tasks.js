@@ -29,6 +29,8 @@
  * Box's own error text never leaves this file: a failure is a fixed `BoxFilesError` code.
  */
 import { BoxFilesError } from "./client.js";
+import { readJsonCapped } from "./read-json.js";
+import { boxIdOf } from "./scope.js";
 
 /** The longest task message, and the longest comment message (Box's own limits are generous). */
 export const BOX_TASK_MESSAGE_MAX = 1000;
@@ -130,17 +132,31 @@ export function boxDueAt(value) {
   return checked.ok && checked.value ? `${checked.value}T23:59:59Z` : null;
 }
 
-/** One Box read, as JSON. A 404 is `not_found`; anything else is `request_failed`. */
+/** One Box read, as JSON. A 404 is `not_found`; anything else is `request_failed`, and the page is
+ *  byte-capped while it streams (`./read-json.js`), exactly like the mounts' own reads. */
 async function readJson(client, path) {
   const response = await client.boxFetch(path, { method: "GET", headers: { accept: "application/json" } });
   if (!response || !response.ok) {
     throw new BoxFilesError(response && response.status === 404 ? "not_found" : "request_failed");
   }
-  try {
-    return await response.json();
-  } catch {
-    throw new BoxFilesError("request_failed");
-  }
+  return readJsonCapped(response);
+}
+
+/**
+ * One task's ITEM (its file) by id: `{ok: true, id, type}` or `{ok: false, code}`. Box answers a task
+ * with the item it belongs to, and that answer is a MINI object (`id, type, etag, name, sha1,
+ * file_version`) with NO `parent` and NO `path_collection` — so it can only NAME the file. The task's
+ * own ancestry is therefore never judged here: the caller reads THAT file and judges it like every
+ * other file-scoped tool (`judgeFile` in `./mcp.js`), which is also what keeps the trashed check
+ * (`item_status` is part of that read). A task id says nothing about which folder its file lives in
+ * (phase 3, lane B's Rev 1).
+ */
+export async function readTaskItem({ client, taskId } = {}) {
+  const data = await readJson(client, `/tasks/${taskId}?fields=${encodeURIComponent("id,item")}`);
+  const item = data && typeof data === "object" ? data.item : null;
+  const itemId = item && typeof item === "object" ? boxIdOf(item.id) : "";
+  if (!itemId) return { ok: false, code: "not_found" };
+  return { ok: true, id: itemId, type: item.type === "folder" ? "folder" : "file" };
 }
 
 /** One person as Box describes them (`{id, login, name}`), or null when there is no usable id. */

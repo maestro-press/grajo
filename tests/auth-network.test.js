@@ -419,6 +419,30 @@ test("rejectFunneled middleware: the draft MCP mount is never funnel-exposed", a
   assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => "/mail-draft".startsWith(p)), "/mail-draft is not public");
 });
 
+// Box for bots (phase 3): `/box-files-bot/mcp` serves the owner's own Box tools to a bot the owner
+// granted Box. It is a private door like every other bot door: Funnel refuses it, and it is not a
+// public prefix by any spelling.
+test("rejectFunneled middleware: the Box bot door is never funnel-exposed", async () => {
+  const server = await startTestApp();
+  const paths = ["/box-files-bot/mcp", "/box-files-bot/sse", "/box-files-bot/messages"];
+  try {
+    const port = server.address().port;
+    for (const path of paths) {
+      // eslint-disable-next-line no-await-in-loop -- one request per path, by design
+      const r = await request(port, path, { "tailscale-funnel-request": "?1" });
+      assert.equal(r.status, 403, `expected 403 on ${path}, got ${r.status}`);
+    }
+  } finally {
+    server.close();
+  }
+  const { isFunnelPublicPath, PUBLIC_FUNNEL_PREFIXES } = await import("../servers/gateway/funnel.js");
+  for (const path of [...paths, "/box-files-bot"]) {
+    assert.equal(isFunnelPublicPath(path), false, path);
+    assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => path.startsWith(p)), path);
+  }
+  assert.ok(!PUBLIC_FUNNEL_PREFIXES.some((p) => "/box-files-bot".startsWith(p)), "/box-files-bot is not public");
+});
+
 // Crow Recurring Reports' pickup turn takes the same shape of credential (a per-turn token scoped to one
 // pickup of one report), so its mount is never reachable from Funnel and is never a public prefix either.
 test("rejectFunneled middleware: the pickup MCP mount is never funnel-exposed", async () => {

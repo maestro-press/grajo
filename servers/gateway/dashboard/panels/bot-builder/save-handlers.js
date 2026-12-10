@@ -30,6 +30,9 @@ import { isVoiceBotDef } from "../../../../shared/voice-bot.js";
 import { resolveCrowHome } from "../../../../shared/crow-home.js";
 import { ADDON_BROKER_DEF_KEY, ADDON_GRANTS_DEF_KEY, ADDON_ID_RE, addonBrokerFlagOn, defOptsIntoAddonBroker } from "../../../../shared/addon-broker-flag.js";
 import { selectedAddonIds } from "./addon-broker-ui.js";
+import {
+  BOX_FILES_DEF_KEY, BOX_FILES_MAX_FOLDERS, BOX_FOLDER_ID_RE, normalizeBoxFilesGrant,
+} from "../../../../shared/box-files-bot-flag.js";
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const arr = (v) => (v == null ? [] : [].concat(v)).filter((x) => typeof x === "string");
@@ -208,6 +211,45 @@ export async function saveAbilities(def, b, { lang, changed, companionBudget = n
   }
   applyAddonGrants(def, b);
   return out;
+}
+
+/**
+ * The per-bot Box grant (`box_files`, MAC'd with the definition). Written ONLY by a password owner
+ * session — the same rule the satellite grants follow — and only by a form that rendered the
+ * control (`box_files_rendered`), so an older page or a peer's save can never widen it.
+ *
+ *   - the box unticked (or absent) un-grants: `{grant: false, folders: []}`, which CLEARS the
+ *     folders; re-granting starts again with none;
+ *   - ticked: the folders the page showed and the owner left ticked, plus any stored folder the page
+ *     did not show (so a picker that failed to load a level never silently drops one), capped and
+ *     validated by `normalizeBoxFilesGrant`;
+ *   - a save from any other session, or one that did not render the control, leaves the stored
+ *     value exactly as it is.
+ *
+ * `stored` is the grant as it stands in the row this save read (never a re-read).
+ */
+export function applyBoxFilesGrant(def, b, { ownerLocal = false, stored = undefined } = {}) {
+  if (b.box_files_rendered === undefined || b.box_files_rendered === "") return;
+  if (ownerLocal !== true) {
+    // Nothing widens: the stored value goes back exactly as it was (and stays absent when it was).
+    if (stored === undefined) delete def[BOX_FILES_DEF_KEY];
+    else def[BOX_FILES_DEF_KEY] = stored;
+    return;
+  }
+  const previous = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : null;
+  if (b.box_files_grant !== "on" && b.box_files_grant !== "true") {
+    def[BOX_FILES_DEF_KEY] = { grant: false, folders: [] };
+    return;
+  }
+  const rendered = typeof b.box_folders_rendered === "string"
+    ? b.box_folders_rendered.split(",").map((s) => s.trim()).filter(Boolean)
+    : [];
+  const previousFolders = previous && previous.grant === true && Array.isArray(previous.folders)
+    ? previous.folders.filter((id) => typeof id === "string" && BOX_FOLDER_ID_RE.test(id))
+    : [];
+  const kept = new Set(previousFolders.filter((id) => !rendered.includes(id)));
+  for (const id of rendered) if (b[`box_folder_${id}`]) kept.add(id);
+  def[BOX_FILES_DEF_KEY] = normalizeBoxFilesGrant({ grant: true, folders: [...kept].slice(0, BOX_FILES_MAX_FOLDERS) });
 }
 
 /**

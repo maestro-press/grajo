@@ -785,6 +785,18 @@ export const SYNC_BOT_PATH_RE = /^\/sync-bot\/enqueue$/;
 export const ADDON_BOT_TOKEN = pathScopedToken({ name: "addon-bot", hashKey: "mcp_addon_bot_token_hash", createdKey: "mcp_addon_bot_token_created" });
 export const ADDON_BOT_PATH_RE = /^\/addon-bot\/[a-z0-9-]{1,64}\/(?:mcp|sse|messages)$/;
 
+// Box for bots (phase 3): the bots' token for the narrow /box-files-bot/(mcp|sse|messages) mount ONLY
+// (servers/gateway/box-files/bot-door.js). Same family shape as the door tokens above: the raw value
+// at <crowHome>/secrets/box-files-bot-token (0600, in the 0700 dir the pi sandbox masks), only its
+// keyed verifier in a local-scope setting, rotated at every boot WHILE THE FLAG IS ON (boot's family
+// list decides; a flag-off boot mints nothing, because the mount does not exist either). On that
+// mount the token proves only "a bot's config", never who: the guard also requires a signed
+// `box-files` actor and a VERIFIED definition carrying the owner's `box_files.grant`, so a token
+// alone reads nothing. The raw value is read by the bot catalog
+// (scripts/pi-bots/crow-server-catalog.mjs) when it mints the door block.
+export const BOX_FILES_BOT_TOKEN = pathScopedToken({ name: "box-files-bot", hashKey: "mcp_box_files_bot_token_hash", createdKey: "mcp_box_files_bot_token_created" });
+export const BOX_FILES_BOT_PATH_RE = /^\/box-files-bot\/(?:mcp|sse|messages)$/;
+
 // Mail sync hook (Crow Mail, CLI add): the token the terminal's `crow mail add` presents to the
 // running gateway so its sync supervisor starts the account it just stored, instead of waiting for a
 // restart. Raw at <crowHome>/secrets/mail-hook-token (0600) in the 0700 secrets dir the pi sandbox
@@ -948,6 +960,14 @@ export function localTokenAuthMiddleware(db) {
       }
       if (!req.localTokenAuth && ADDON_BOT_PATH_RE.test(req.path) && await ADDON_BOT_TOKEN.validate(db, token)) {
         req.localTokenAuth = { token: "local-mcp", scope: "addon-bot" };
+      }
+      // Box for bots (phase 3): the same path-scoped rule once more, so the family authenticates on
+      // /box-files-bot/(mcp|sse|messages) and nowhere else. The mount's own guard re-validates it AND
+      // requires a signed `box-files` actor plus a verified definition carrying the owner's grant, so
+      // this is the transport half only — and a relayed socket is expected (that is how a contained
+      // bot arrives), so no relayed-socket refusal applies to this family.
+      if (!req.localTokenAuth && BOX_FILES_BOT_PATH_RE.test(req.path) && await BOX_FILES_BOT_TOKEN.validate(db, token)) {
+        req.localTokenAuth = { token: "local-mcp", scope: "box-files-bot" };
       }
     } catch (err) {
       // Treat a DB/read error as non-fatal: log and fall through to the other

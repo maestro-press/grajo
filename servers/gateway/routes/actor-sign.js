@@ -80,6 +80,7 @@ import { resolveSignedSession, sessionMatchesTuple, resolveRunningJob, jobMatche
 import { readVerifiedBotDef } from "../../shared/bot-def-store.js";
 import { createBotHostCallerResolver } from "../bot-host-caller.js";
 import { SESSION_ACTOR_KINDS, SCOPE_ACTOR_KINDS, hasActorKey, signKindForTuple } from "../../../scripts/pi-bots/actor-sig.mjs";
+import { boxFilesRequested } from "../../shared/box-files-bot-flag.js";
 import { BOT_ID_RE } from "../../../scripts/pi-bots/bot-workspace-env.mjs";
 import { resolveDbPath } from "../../db.js";
 import { realpathSync } from "node:fs";
@@ -136,8 +137,37 @@ export const ACTOR_SIGN_PATH = "/internal/actor-sign";
  * "addon" (the add-on broker door, /addon-bot/:id/mcp, design D3b) is NOT here: its actor is
  * signed in-process only (crow-server-catalog.mjs, in a process holding the key), so a key-less
  * bot host leaves add-ons out rather than asking this relay. Naming it is an unknown kind (400).
+ *
+ * "box-files" (the Box door, /box-files-bot/mcp, Box for bots phase 3) IS here, but only for a bot
+ * whose VERIFIED definition carries the owner's `box_files.grant` and only while `CROW_BOT_BOX_FILES`
+ * is on (`RELAY_GRANTED_KINDS`/`relayKindAllowed`): a bot that was never granted gets no signature,
+ * and the door itself re-reads the same grant before it admits a call.
  */
-export const ACTOR_SIGN_KINDS = Object.freeze(["bot", "board", "artifacts", "board-thread", "sharing", "reports", "memory", "projects", "storage", "sync", ...SESSION_ACTOR_KINDS, ...SCOPE_ACTOR_KINDS]);
+export const ACTOR_SIGN_KINDS = Object.freeze(["bot", "board", "artifacts", "board-thread", "sharing", "reports", "memory", "projects", "storage", "sync", "box-files", ...SESSION_ACTOR_KINDS, ...SCOPE_ACTOR_KINDS]);
+
+/**
+ * Kinds the relay signs ONLY for a bot whose VERIFIED definition carries the owner's grant for them.
+ *
+ * "box-files" (Box for bots, phase 3) is here: the door admits a signed `box-files` actor, and a
+ * key-less bot host needs the relay to sign one — but only for a bot the OWNER granted Box (and only
+ * while the instance flag is on), so a bot that was never granted gets no signature to replay. The
+ * door re-reads the same grant itself, so this is the second half of one rule, never the only check.
+ */
+export const RELAY_GRANTED_KINDS = Object.freeze(["box-files"]);
+
+/**
+ * May this relay sign `kind` for this bot? Every kind but a granted one is unaffected; a granted kind
+ * needs the instance flag AND the verified definition's grant (`boxFilesRequested`).
+ *
+ * @param {string} kind
+ * @param {object|undefined} def the bot's VERIFIED definition
+ * @param {object} [env]
+ */
+export function relayKindAllowed(kind, def, env = process.env) {
+  if (!RELAY_GRANTED_KINDS.includes(kind)) return true;
+  if (kind === "box-files") return boxFilesRequested(def, env);
+  return false;
+}
 
 /**
  * Kinds a caller may name that this relay must never sign, whatever tuple it presents: 403 for the
@@ -236,6 +266,7 @@ export function actorSignRouter({ createDbClient, deps = {} } = {}) {
     // off-process for it, so the honest answer is 403 rather than "unknown kind".
     if (kinds.some((k) => RELAY_REFUSED_KINDS.includes(k))) return fail(403, "the signing relay never signs this kind");
     if (!kinds.every((k) => ACTOR_SIGN_KINDS.includes(k))) return fail(400, "kinds must be a non-empty list of known kinds");
+    const wantsGranted = kinds.some((k) => RELAY_GRANTED_KINDS.includes(k));
     const wantsSession = kinds.some((k) => SESSION_ACTOR_KINDS.includes(k));
     const wantsScope = kinds.some((k) => SCOPE_ACTOR_KINDS.includes(k));
     if (sessionId !== undefined && sessionId !== "" && !/^[1-9][0-9]{0,15}$/.test(sessionId.trim())) return fail(400, "malformed sessionId");
@@ -262,6 +293,13 @@ export function actorSignRouter({ createDbClient, deps = {} } = {}) {
       if (Number(row.enabled) !== 1) return fail(403, "the bot is not enabled");
       let def = null;
       try { def = row.definition ? JSON.parse(row.definition) : null; } catch { def = null; }
+      // A GRANTED KIND needs the owner's grant (and the instance flag), from the VERIFIED definition:
+      // the relay signs no Box signature for a bot the owner never granted.
+      if (wantsGranted) {
+        for (const kind of kinds) {
+          if (!relayKindAllowed(kind, def, process.env)) return fail(403, `this bot is not granted ${kind}`);
+        }
+      }
       if (!(await hostsTurn(who.template, def, gatewayType))) return fail(403, `this bot host does not host the bot on gateway '${gatewayType ?? ""}'`);
       // A job turn (card execution, a generic job) is any bot's: only the job
       // this host claimed binds it to this host, session or not (step 6).

@@ -6973,6 +6973,26 @@ export const translations = {
   // the one line an invalid name or login gets (it was the generic "a field was invalid" one).
   "boxFiles.people.add": { en: "Add person", es: "Agregar persona" },
   "boxFiles.people.invalid": { en: "Check the name and the Box login (an email address), then try again. Nothing was saved.", es: "Revisa el nombre y el usuario de Box (un correo), y vuelve a intentarlo. No se guardó nada." },
+
+  // ---- Box for bots (phase 3, §6 + Rev 1: the owner approved these EN and ES verbatim) ----
+  // The Bot Builder's checkbox. The plan lists this label as already approved and reused; its
+  // Spanish is the one line this build had to translate.
+  "botbuilder.abBoxFiles": { en: "Use Box (find, read and propose files)", es: "Usar Box (buscar, leer y proponer archivos)" },
+  "boxFiles.folders.title": { en: "Box folders this bot may use", es: "Carpetas de Box que este bot puede usar" },
+  "boxFiles.folders.help": { en: "The bot sees nothing in Box until you pick a folder. It can see everything inside the folders you pick.", es: "El bot no ve nada en Box hasta que elijas una carpeta. Puede ver todo lo que hay dentro de las carpetas que elijas." },
+  "boxFiles.folders.none": { en: "No folders picked yet.", es: "Todavía no elegiste ninguna carpeta." },
+  "boxFiles.folders.open": { en: "Open", es: "Abrir" },
+  "boxFiles.folders.backTop": { en: "Back to the top", es: "Volver al inicio" },
+  "boxFiles.folders.notConnected": { en: "Connect Box first, on the Box page.", es: "Primero conecta Box en la página de Box." },
+  // Every card says who asked (§6). The bot's name is read from its verified definition when the card
+  // is drawn, never stored text; the id is always beside it.
+  "boxFiles.askedBy": { en: "Asked by {bot} ({id}).", es: "Lo pidió {bot} ({id})." },
+  "boxFiles.askedByOwner": { en: "Asked in your own chat or tools.", es: "Lo pediste en tu propio chat o herramientas." },
+  // Rev 1: always on a bot's request, and never absent from the card (the staged-mail line's shape,
+  // ending in "approve" because a Box card approves rather than sends).
+  "boxFiles.tainted": { en: "Written from outside content: read it before you approve.", es: "Escrito a partir de contenido externo: léelo antes de aprobarlo." },
+  // §6, the card-list note when a bot is at its own cap of five waiting requests.
+  "boxFiles.botCap": { en: "{bot} already has 5 requests waiting. Approve or discard some first.", es: "{bot} ya tiene 5 solicitudes esperando. Aprueba o descarta algunas primero." },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];

@@ -68,9 +68,15 @@ import { matchPerson, peopleForMatching, peopleNameOf } from "./people.js";
 import {
   BOX_COMMENT_MENTIONS_MAX, BOX_COMMENT_MESSAGE_MAX, BOX_MENTION_OPEN, BOX_TASK_ASSIGNEES_MAX,
   BOX_TASK_MESSAGE_MAX, diffText, dueDateOf, fileAccess, mentionTokens, messageOf, readFileComments,
-  readFileTasks, readTaskAssignments, taskDryRun,
+  readFileTasks, readTaskAssignments, readTaskItem, taskDryRun,
 } from "./tasks.js";
 import { noteSeenVersion } from "./seen.js";
+import { readJsonCapped } from "./read-json.js";
+import { botBoxCapFor } from "./bot-caps.js";
+import {
+  BOT_ITEM_FIELDS, BOX_SCOPE_TEXT, boxIdOf, judgeFolderInScope, judgeItemInScope, judgeListingEntries,
+  judgeSearchHits, searchScopeParam, withoutSharedLink,
+} from "./scope.js";
 
 /** The mount prefix. The door itself answers on `<prefix>/mcp`, `<prefix>/sse`, `<prefix>/messages`. */
 export const BOX_FILES_MOUNT_PATH = "/box-files";
@@ -80,6 +86,12 @@ export const BOX_NOT_CONNECTED_TEXT = "Box is not connected.";
 
 /** The download cap: 10 MB of content, then the stream is abandoned. */
 export const BOX_DOWNLOAD_MAX_BYTES = 10 * 1024 * 1024;
+
+/**
+ * A BOT's download cap (phase 3, lane B's Rev 1: down from 20 MB to 5): the owner's mount keeps the
+ * phase-1 cap above, and a bot — whose turn's whole context carries what it reads — gets less.
+ */
+export const BOX_BOT_DOWNLOAD_MAX_BYTES = 5 * 1024 * 1024;
 
 /** The tools this mount publishes, and the whole surface of it. */
 export const BOX_FILES_TOOL_NAMES = Object.freeze(["box_list", "box_search", "box_download"]);
@@ -136,6 +148,7 @@ export const BOX_PENDING_TOOL_TEXT = Object.freeze({
   too_large: "That file is too large for one upload. Split it, or upload it in Box itself.",
   workspace_path: "Reading a file from the workspace is not available yet. Send its bytes as content_base64.",
   caps: "Too many Box changes are waiting for the owner's approval. Nothing was staged.",
+  caps_bot: "This bot already has 5 Box changes waiting for the owner's approval. Nothing was staged.",
   caps_bytes: "Too many Box changes are waiting for the owner's approval. Nothing was staged.",
   target: "That request is not one Crow can stage. Check the folder or file id and the name.",
   store: "Crow could not stage that change. Nothing was written to Box.",
@@ -224,14 +237,12 @@ function entryOf(item) {
   };
 }
 
-/** A Box API answer as JSON, or the fixed error for it. Never keeps the body. */
+/** A Box API answer as JSON, or the fixed error for it. Never keeps the body, and never over the cap. */
 async function jsonOf(response, code = "request_failed") {
   if (!response || !response.ok) throw new BoxFilesError(code);
-  try {
-    return await response.json();
-  } catch {
-    throw new BoxFilesError("request_failed");
-  }
+  // EVERY Box JSON page goes through the one byte cap (`./read-json.js`), owner and bot alike: the
+  // body is somebody else's data and is abandoned at the chunk that crosses the cap, not buffered.
+  return readJsonCapped(response);
 }
 
 /** Box ids are numeric strings; anything else never reaches a URL path. */
@@ -251,13 +262,13 @@ function idOf(value) {
  * Read a file's content under the cap, WHILE it streams: a body larger than the cap is abandoned at
  * the chunk that crosses it, so a mis-sized file can never be buffered into memory.
  */
-async function readCapped(response) {
+async function readCapped(response, maxBytes = BOX_DOWNLOAD_MAX_BYTES) {
   if (!response || !response.ok) throw new BoxFilesError("request_failed");
   const body = response.body;
   if (!body || typeof body.getReader !== "function") {
     // A response with no stream (an injected fake in a test): the buffer is all there is.
     const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.byteLength > BOX_DOWNLOAD_MAX_BYTES) throw new BoxFilesError("file_too_large");
+    if (buffer.byteLength > maxBytes) throw new BoxFilesError("file_too_large");
     return buffer;
   }
   const reader = body.getReader();
@@ -269,7 +280,7 @@ async function readCapped(response) {
       if (done) break;
       const chunk = Buffer.from(value);
       total += chunk.byteLength;
-      if (total > BOX_DOWNLOAD_MAX_BYTES) {
+      if (total > maxBytes) {
         try { await reader.cancel(); } catch { /* already gone */ }
         throw new BoxFilesError("file_too_large");
       }
@@ -298,16 +309,82 @@ export function createBoxFilesServer(options = {}) {
   const client = options.client || gatewayBoxFilesClient();
   const homeOf = () => (typeof options.crowHome === "function" ? options.crowHome() : options.crowHome) || resolveCrowHome();
   const server = new McpServer({ name: "crow-box-files", version: "0.1.0" });
+  // BOX FOR BOTS (phase 3). `bot` is set only by the door (`./bot-door.js`): the verified bot's frozen
+  // actor and its per-call scope reader. With no `bot` this is the owner's mount and nothing below
+  // changes (no scope, the owner's caps, `requested_by` = owner).
+  const bot = options.bot && typeof options.bot === "object" ? options.bot : null;
+  const botId = bot && bot.actor && typeof bot.actor.id === "string" ? bot.actor.id : "";
+  // The per-bot call cap. The door passes one; without a seam the process-wide cap for this bot id is
+  // used (so two sessions of the same bot share it).
+  let limits = bot && options.limiter && typeof options.limiter.enter === "function" ? options.limiter : null;
+
+  /**
+   * The bot's granted folders FOR THIS CALL, re-read from the verified definition (never cached: a
+   * grant the owner narrows applies to the very next call). `null` for the owner's mount.
+   */
+  const botScope = async () => {
+    if (!bot) return null;
+    let read = null;
+    try { read = await bot.readScope(); } catch { read = null; }
+    if (!read || read.ok !== true) return { answer: refused(BOX_SCOPE_TEXT.unverified, "unverified") };
+    const folders = Array.isArray(read.folders) ? read.folders : [];
+    if (folders.length === 0) return { answer: refused(BOX_SCOPE_TEXT.no_folders, "no_folders") };
+    return { folders };
+  };
+
+  /** A scope refusal as the tool answer it is (a trashed item and a missing one keep their own codes). */
+  const scopeRefusal = (code) => (BOX_SCOPE_TEXT[code] ? refused(BOX_SCOPE_TEXT[code], code) : failed(code));
+
+  /** One Box read of a folder, judged against the scope. A 404 is `not_found`; no answer is a refusal. */
+  const judgeFolder = async (scope, folderId) => {
+    const response = await client.boxFetch(
+      `/folders/${folderId}?fields=${encodeURIComponent("id,type,name,item_status,path_collection,parent")}`,
+      { method: "GET", headers: { accept: "application/json" } },
+    );
+    if (response && response.status === 404) return { ok: false, code: "not_found" };
+    const folder = await jsonOf(response);
+    return judgeFolderInScope({ folders: scope.folders, folder });
+  };
+
+  /** One Box read of a file (with whatever fields the caller needs), judged against the scope. */
+  const judgeFile = async (scope, fileId, fields) => {
+    const response = await client.boxFetch(
+      `/files/${fileId}?fields=${encodeURIComponent(fields)}`,
+      { method: "GET", headers: { accept: "application/json" } },
+    );
+    if (response && response.status === 404) return { ok: false, code: "not_found" };
+    const meta = await jsonOf(response);
+    const verdict = judgeItemInScope({ folders: scope.folders, item: meta });
+    return verdict.ok ? { ok: true, meta } : verdict;
+  };
+
+  /**
+   * A bot's Box request with any shared-link argument stripped (a bot never opens one). The check runs
+   * on EVERY bot call, so no future tool (or a caller-chosen header) can hand Box a shared link for a
+   * bot; the owner's mount passes straight through.
+   */
+  const request = (init) => {
+    if (!bot) return init;
+    const { init: clean } = withoutSharedLink(init);
+    return clean;
+  };
 
   /** Every handler runs the same way: a missing credential is the fixed sentence, one fixed code. */
   const tool = (name, description, inputSchema, handler) => {
     server.registerTool(name, { description, inputSchema }, async (args) => {
+      // A BOT's calls are capped (§5: 60 per 10 minutes, 4 in flight, per bot id — never per session).
+      // A refused call reads nothing: the check happens before any handler runs, and the slot is always
+      // released (a failed call never leaks one).
+      const admitted = bot ? (limits || (limits = botBoxCapFor(botId))).enter() : { ok: true };
+      if (!admitted.ok) return refused(BOX_ERROR_TEXT.too_many_calls, admitted.code);
       try {
         return await handler(args || {});
       } catch (err) {
         const code = err instanceof BoxFilesError ? err.code : (err && typeof err.code === "string" ? err.code : "request_failed");
         if (NOT_CONNECTED_CODES.has(code)) return notConnected();
         return failed(code);
+      } finally {
+        if (bot) (limits || (limits = botBoxCapFor(botId))).leave();
       }
     });
   };
@@ -317,15 +394,29 @@ export function createBoxFilesServer(options = {}) {
     "List one Box folder's files and subfolders. `folder_id` defaults to \"0\", the root folder of the account. Read-only.",
     z.object({ folder_id: z.string().optional() }).strict(),
     async (args) => {
+      const scope = await botScope();
+      if (scope?.answer) return scope.answer;
       const folderId = args.folder_id === undefined || args.folder_id === "" ? "0" : String(args.folder_id);
       if (!ID_RE.test(folderId)) return failed("not_found");
+      if (scope) {
+        // The folder the call names must be one the bot may use. The account ROOT ("0") never is: the
+        // owner can only pick real folders, so an omitted `folder_id` is a refusal, not the root.
+        if (folderId === "0") return scopeRefusal("out_of_scope");
+        const verdict = await judgeFolder(scope, folderId);
+        if (!verdict.ok) return scopeRefusal(verdict.code);
+      }
+      const fields = scope ? `${BOT_ITEM_FIELDS}` : ENTRY_FIELDS;
       const response = await client.boxFetch(
-        `/folders/${folderId}/items?limit=100&fields=${encodeURIComponent(ENTRY_FIELDS)}`,
-        { method: "GET", headers: { accept: "application/json" } },
+        `/folders/${folderId}/items?limit=100&fields=${encodeURIComponent(fields)}`,
+        request({ method: "GET", headers: { accept: "application/json" } }),
       );
       if (response && response.status === 404) return failed("not_found");
       const data = await jsonOf(response);
-      const entries = Array.isArray(data?.entries) ? data.entries.map(entryOf).filter(Boolean) : [];
+      const raw = Array.isArray(data?.entries) ? data.entries : [];
+      // Rev 1.1: a listing is a scope decision for EVERY entry it returns. Nothing passes because the
+      // folder that was asked for was allowed — each child is judged on its own by the same id rule.
+      const judged = scope ? judgeListingEntries({ folders: scope.folders, parentId: folderId, entries: raw }) : raw;
+      const entries = judged.map(entryOf).filter(Boolean);
       return ok({ folder_id: folderId, entries });
     },
   );
@@ -335,15 +426,23 @@ export function createBoxFilesServer(options = {}) {
     "Search the whole Box account for files and folders by name and content. `limit` defaults to 20 (at most 100). Read-only.",
     z.object({ query: z.string(), limit: z.number().int().positive().max(100).optional() }).strict(),
     async (args) => {
+      const scope = await botScope();
+      if (scope?.answer) return scope.answer;
       const query = typeof args.query === "string" ? args.query.trim() : "";
       if (!query) return failed("request_failed");
       const limit = args.limit === undefined ? 20 : Math.min(100, Math.max(1, Number(args.limit) || 20));
+      // A bot's search is RESTRICTED to its folders (`ancestor_folder_ids`), and every hit is judged
+      // again on its own ancestry: Box's own filter is an optimisation, never the decision.
+      const restriction = scope ? `&ancestor_folder_ids=${encodeURIComponent(searchScopeParam(scope.folders))}` : "";
+      const fields = scope ? BOT_ITEM_FIELDS : ENTRY_FIELDS;
       const response = await client.boxFetch(
-        `/search?query=${encodeURIComponent(query.slice(0, 500))}&limit=${limit}&type=file,folder&fields=${encodeURIComponent(ENTRY_FIELDS)}`,
-        { method: "GET", headers: { accept: "application/json" } },
+        `/search?query=${encodeURIComponent(query.slice(0, 500))}&limit=${limit}&type=file,folder${restriction}&fields=${encodeURIComponent(fields)}`,
+        request({ method: "GET", headers: { accept: "application/json" } }),
       );
       const data = await jsonOf(response);
-      const entries = Array.isArray(data?.entries) ? data.entries.map(entryOf).filter(Boolean) : [];
+      const raw = Array.isArray(data?.entries) ? data.entries : [];
+      const judged = scope ? judgeSearchHits({ folders: scope.folders, entries: raw }) : raw;
+      const entries = judged.map(entryOf).filter(Boolean);
       return ok({ query, limit, entries });
     },
   );
@@ -353,16 +452,24 @@ export function createBoxFilesServer(options = {}) {
     `Read one Box file: its name, its size and its content as base64. Files larger than ${Math.floor(BOX_DOWNLOAD_MAX_BYTES / (1024 * 1024))} MB are refused (the size cap is enforced while the content streams). Read-only.`,
     z.object({ file_id: z.string() }).strict(),
     async (args) => {
+      const scope = await botScope();
+      if (scope?.answer) return scope.answer;
       const fileId = args.file_id === undefined || args.file_id === null ? "" : String(args.file_id);
       if (!ID_RE.test(fileId)) return failed("not_found");
-      const metaResponse = await client.boxFetch(`/files/${fileId}?fields=${encodeURIComponent(DOWNLOAD_FIELDS)}`, { method: "GET", headers: { accept: "application/json" } });
+      const cap = scope ? BOX_BOT_DOWNLOAD_MAX_BYTES : BOX_DOWNLOAD_MAX_BYTES;
+      const fields = [...new Set((scope ? `${DOWNLOAD_FIELDS},${BOT_ITEM_FIELDS}` : DOWNLOAD_FIELDS).split(","))].join(",");
+      const metaResponse = await client.boxFetch(`/files/${fileId}?fields=${encodeURIComponent(fields)}`, request({ method: "GET", headers: { accept: "application/json" } }));
       if (metaResponse && metaResponse.status === 404) return failed("not_found");
       const meta = await jsonOf(metaResponse);
+      if (scope) {
+        const verdict = judgeItemInScope({ folders: scope.folders, item: meta });
+        if (!verdict.ok) return scopeRefusal(verdict.code);
+      }
       const size = Number(meta?.size);
-      if (Number.isFinite(size) && size > BOX_DOWNLOAD_MAX_BYTES) return failed("file_too_large");
-      const contentResponse = await client.boxFetch(`/files/${fileId}/content`, { method: "GET" });
+      if (Number.isFinite(size) && size > cap) return failed("file_too_large");
+      const contentResponse = await client.boxFetch(`/files/${fileId}/content`, request({ method: "GET" }));
       if (contentResponse && contentResponse.status === 404) return failed("not_found");
-      const buffer = await readCapped(contentResponse);
+      const buffer = await readCapped(contentResponse, cap);
       // WHAT CROW SAW. The version recorded here is what a later `box_new_version` is sealed against, so
       // a colleague's edit between this download and the approval is an "unrecorded change" the owner is
       // told about — not a silent overwrite. A ledger that cannot be written never fails the download.
@@ -412,7 +519,11 @@ export function createBoxFilesServer(options = {}) {
       op,
       target,
       bytes,
-      requestedBy: { kind: "owner", label: "Box tools" },
+      // WHO ASKED (phase 3, §4 + Rev 1): a bot's request names the bot, inside the seal, and is always
+      // tainted (its words came from a turn that read outside content). The owner's own request stays
+      // the owner's. The NAME is never stored — the card reads it from the verified definition.
+      requestedBy: bot ? { kind: "bot", id: botId } : { kind: "owner", label: "Box tools" },
+      tainted: bot ? true : false,
       ...(options.notify === undefined ? {} : { notify: options.notify }),
     });
     if (!staged.ok) return stageFailure(staged.code);
@@ -449,9 +560,17 @@ export function createBoxFilesServer(options = {}) {
         workspace_path: z.string().optional(),
       }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
         if (args.workspace_path !== undefined && args.content_base64 === undefined) {
           return refused(BOX_PENDING_TOOL_TEXT.workspace_path, "workspace_path");
+        }
+        if (scope) {
+          const parent = boxIdOf(args.parent_id);
+          if (!parent) return failed("not_found");
+          const verdict = await judgeFolder(scope, parent);
+          if (!verdict.ok) return scopeRefusal(verdict.code);
         }
         const decoded = decodeContent(args.content_base64);
         if (!decoded.bytes) return refused(BOX_PENDING_TOOL_TEXT[decoded.error], decoded.error);
@@ -464,7 +583,15 @@ export function createBoxFilesServer(options = {}) {
       "Replace an EXISTING Box file with a new version. Nothing is written to Box by this call: it stages the request and the owner approves it. `content_base64` is the new bytes (at most 50 MB).",
       z.object({ file_id: z.string(), content_base64: z.string() }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        if (scope) {
+          const fileId = boxIdOf(args.file_id);
+          if (!fileId) return failed("not_found");
+          const verdict = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         const decoded = decodeContent(args.content_base64);
         if (!decoded.bytes) return refused(BOX_PENDING_TOOL_TEXT[decoded.error], decoded.error);
         return stage("new_version", { file_id: String(args.file_id) }, decoded.bytes);
@@ -476,7 +603,15 @@ export function createBoxFilesServer(options = {}) {
       "Create a folder in Box. Nothing is written to Box by this call: it stages the request and the owner approves it.",
       z.object({ parent_id: z.string(), name: z.string() }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        if (scope) {
+          const parent = boxIdOf(args.parent_id);
+          if (!parent) return failed("not_found");
+          const verdict = await judgeFolder(scope, parent);
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         return stage("create_folder", { parent_id: String(args.parent_id), name: args.name }, null);
       },
     );
@@ -486,7 +621,19 @@ export function createBoxFilesServer(options = {}) {
       "Copy a Box file into another folder. Nothing is written to Box by this call: it stages the request and the owner approves it.",
       z.object({ file_id: z.string(), parent_id: z.string(), name: z.string().optional() }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.file_id) || isRoot(args.parent_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
+        if (scope) {
+          // BOTH ends are judged: the source file the bot may read, and the folder it may write into.
+          const fileId = boxIdOf(args.file_id);
+          const parent = boxIdOf(args.parent_id);
+          if (!fileId || !parent) return failed("not_found");
+          const from = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!from.ok) return scopeRefusal(from.code);
+          const to = await judgeFolder(scope, parent);
+          if (!to.ok) return scopeRefusal(to.code);
+        }
         return stage("copy", {
           file_id: String(args.file_id),
           parent_id: String(args.parent_id),
@@ -533,8 +680,14 @@ export function createBoxFilesServer(options = {}) {
       "List the tasks on one Box file: each task's id, action, message, completion rule and due date. Read-only.",
       z.object({ file_id: BOX_ID_INPUT }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         const fileId = idOf(args.file_id);
         if (!fileId) return failed("not_found");
+        if (scope) {
+          const verdict = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         const tasks = await readFileTasks({ client, fileId });
         return compact({ file_id: fileId, tasks });
       },
@@ -545,8 +698,21 @@ export function createBoxFilesServer(options = {}) {
       "List who is assigned to one Box task, and whether each person has completed it. Read-only.",
       z.object({ task_id: BOX_ID_INPUT }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         const taskId = idOf(args.task_id);
         if (!taskId) return failed("not_found");
+        if (scope) {
+          // A task id RESOLVES TO ITS FILE first, and that file is judged (Rev 1). Box's answer to the
+          // task names its item as a MINI object — no parent, no path_collection — so it can never prove
+          // a folder itself: the file is read and judged like every other file-scoped tool.
+          const detail = await readTaskItem({ client, taskId });
+          if (!detail.ok) return failed(detail.code);
+          const verdict = detail.type === "folder"
+            ? await judgeFolder(scope, detail.id)
+            : await judgeFile(scope, detail.id, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         // EVERY page of the assignments, not just Box's first one of a hundred.
         const assignments = await readTaskAssignments({ client, taskId });
         return compact({ task_id: taskId, assignments });
@@ -558,8 +724,14 @@ export function createBoxFilesServer(options = {}) {
       "List the comments on one Box file: the message, the message with its mentions, who wrote it and when. Read-only.",
       z.object({ file_id: BOX_ID_INPUT }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         const fileId = idOf(args.file_id);
         if (!fileId) return failed("not_found");
+        if (scope) {
+          const verdict = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         const comments = await readFileComments({ client, fileId });
         return compact({ file_id: fileId, comments });
       },
@@ -579,9 +751,15 @@ export function createBoxFilesServer(options = {}) {
         assignees: z.array(z.string()).min(1).max(BOX_TASK_ASSIGNEES_MAX),
       }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
         const fileId = idOf(args.file_id);
         if (!fileId) return failed("not_found");
+        if (scope) {
+          const verdict = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         const message = messageOf(args.message, BOX_TASK_MESSAGE_MAX);
         if (!message) return refused(BOX_TASK_TOOL_TEXT.bad_message, "message");
         const due = dueDateOf(args.due_at);
@@ -644,9 +822,15 @@ export function createBoxFilesServer(options = {}) {
         mentions: z.array(z.string()).max(BOX_COMMENT_MENTIONS_MAX).optional(),
       }).strict(),
       async (args) => {
+        const scope = await botScope();
+        if (scope?.answer) return scope.answer;
         if (isRoot(args.file_id)) return refused(BOX_PENDING_TOOL_TEXT.root, "root");
         const fileId = idOf(args.file_id);
         if (!fileId) return failed("not_found");
+        if (scope) {
+          const verdict = await judgeFile(scope, fileId, "id,type,name,item_status,path_collection,parent");
+          if (!verdict.ok) return scopeRefusal(verdict.code);
+        }
         const message = messageOf(args.message, BOX_COMMENT_MESSAGE_MAX);
         if (!message) return refused(BOX_TASK_TOOL_TEXT.bad_message, "message");
         const named = Array.isArray(args.mentions) ? args.mentions : [];

@@ -572,3 +572,33 @@ test("an invalid name or login gets its own approved sentence, EN and ES, never 
   assert.deepEqual(P.readPeople({ crowHome: home }).people, [], "nothing was saved");
   assert.deepEqual(world.box.calls, [], "and Box was never asked about an entry that is not one");
 });
+
+/* ------------------------- the owner-only refusal is Crow's own approved line, in the owner's language */
+
+test("a non-owner gets the approved owner-only line, EN and ES, never a hand-written one", async () => {
+  const { t } = await import("../servers/gateway/dashboard/shared/i18n.js");
+  const home = makeHome();
+  writeBook(home, [ALEX]);
+  const notOwner = await startWorld({ home, ownerCheck: async () => false });
+
+  const english = await get(notOwner, BOX_FILES_PEOPLE_PATH);
+  assert.equal(english.status, 403);
+  assert.equal(english.text, t("fixit.flash.ownerOnly", "en"));
+  assert.equal(english.text, "Only the owner, signed in on this Crow, can do that.");
+  assert.match(String(english.headers["content-type"]), /^text\/plain/);
+
+  const spanish = await get(notOwner, BOX_FILES_PEOPLE_PATH, SPANISH_GET);
+  assert.equal(spanish.status, 403);
+  assert.equal(spanish.text, t("fixit.flash.ownerOnly", "es"));
+  assert.equal(spanish.text, "Solo el propietario, con la sesión iniciada en este Crow, puede hacer eso.");
+  assert.equal(spanish.text.includes("Only the owner"), false, "not the English line under a Spanish cookie");
+
+  // The two POSTs answer with the same approved line, and nothing on the list changed.
+  const add = await post(notOwner, `${BOX_FILES_PEOPLE_PATH}/add`, { name: "Sam", login: SAM.login });
+  assert.equal(add.status, 403);
+  assert.equal(add.text, t("fixit.flash.ownerOnly", "en"));
+  const remove = await post(notOwner, `${BOX_FILES_PEOPLE_PATH}/remove`, { login: ALEX.login });
+  assert.equal(remove.status, 403);
+  assert.equal(remove.text, t("fixit.flash.ownerOnly", "en"));
+  assert.deepEqual(P.readPeople({ crowHome: home }).people, [ALEX], "nothing was saved or removed");
+});

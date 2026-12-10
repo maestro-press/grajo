@@ -42,7 +42,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { botsDbPath } from "./instance-paths.mjs";
 import { mintRemoteBlocks } from "./remote-blocks.mjs";
-import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, addonBrokerWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks, pinNoDbIntegrations } from "./crow-server-catalog.mjs";
+import { crowServerCatalog, instanceBinding, rebindBlock, SECRETS_SERVER, addonKeychainNeeds, manifestNeeds, SHARED_STORAGE_NEED, withoutKeychainValues, isBotExcludedServer, isSharingDoorBlock, coreDoorsWanted, addonBrokerWanted, boxFilesBotWanted, decideCoreDoors, CORE_DOOR_SERVERS, sealInertBlocks, pinNoDbIntegrations } from "./crow-server-catalog.mjs";
 // The reviewed, code-held storage-consumer table (STORAGE_ENV_CONSUMERS): a bundle manifest's
 // `needs` only ASKS — the grant also needs the id on this list, so a store add-on can never
 // take this instance's storage credentials by declaring a need in its (operator-writable)
@@ -1018,11 +1018,75 @@ export function buildBotMcp(def, canonical, opts = {}) {
   // carries (another bot's id, the engine's bot-session marker). Stripped BEFORE applyActorEnv
   // below, which then writes this turn's actor onto every stdio block.
   stripActorEnv(out.mcpServers);
+  // THE BOX DOOR'S CREDENTIAL LIVES ON ITS OWN BLOCK (Box for bots, phase 3): the catalog's `box-files`
+  // block carries this instance's door bearer and the signed `box-files` actor headers, and no other
+  // block may carry them (nor point at the door's path under another name). Stripped here, BEFORE the
+  // actor env, so a hand-written canonical block can never borrow the door's credential.
+  for (const name of stripBoxDoorCredentials(out.mcpServers)) {
+    if (!out.mcpServers[name] || out.mcpServers[name].disabled !== true) continue;
+    const i = active.indexOf(name);
+    if (i >= 0) active.splice(i, 1);
+    for (const list of [journalGuarded, minted]) {
+      const j = list.indexOf(name);
+      if (j >= 0) list.splice(j, 1);
+    }
+    if (!disabled.includes(name)) disabled.push(name);
+  }
 
   const actor = actorOf(opts);
   if (actor) applyActorEnv(out.mcpServers, actorEnvFor(actor));
 
   return { json: out, servers: active, warnings, journalGuarded, minted, rebound, disabled };
+}
+
+export const BOX_DOOR_PATH_PREFIX = "/box-files-bot/";
+/** The ONE block name that may carry the Box door's credential (crow-server-catalog.mjs's name). */
+export const BOX_DOOR_SERVER = "box-files";
+
+/**
+ * Keep the Box door's credential on the Box door's block, and nowhere else.
+ *
+ * The catalog emits ONE block for the bot's Box door (`box-files`: an http `{url, headers}` block at
+ * `/box-files-bot/mcp`, under the door's own path-scoped token and a signed `box-files` actor). A
+ * different block that carries those same headers — a canonical `~/.pi/agent/mcp.json` entry, an
+ * add-on's block — would hand the door's bearer to whatever host it names, so every other block loses
+ * exactly the values the door's block carries (its bearer, its `box-files` actor signature); and a
+ * second block pointing at the door's path is dropped for the same reason. Another door's own headers
+ * (`memory`, `board`, …) are untouched: only the values on THIS door's block are searched for.
+ * Mutates the map in place; returns the names it cleaned, so the caller can move a dropped block out
+ * of its active list.
+ */
+export function stripBoxDoorCredentials(mcpServers) {
+  const cleaned = [];
+  if (!mcpServers || typeof mcpServers !== "object") return cleaned;
+  const isDoorBlock = (block) => !!block && typeof block.url === "string" && block.url.includes(BOX_DOOR_PATH_PREFIX);
+  const doorBlock = isDoorBlock(mcpServers[BOX_DOOR_SERVER]) ? mcpServers[BOX_DOOR_SERVER] : null;
+  // The exact values the door's block carries (never a header NAME: every door has its own bearer).
+  const secrets = new Set();
+  if (doorBlock && doorBlock.headers && typeof doorBlock.headers === "object") {
+    for (const value of Object.values(doorBlock.headers)) {
+      if (typeof value !== "string" || value === "") continue;
+      secrets.add(value);
+      if (value.startsWith("Bearer ")) secrets.add(value.slice("Bearer ".length));
+    }
+  }
+  for (const [name, block] of Object.entries(mcpServers)) {
+    if (!block || typeof block !== "object" || block.disabled === true) continue;
+    if (name === BOX_DOOR_SERVER) continue;
+    if (isDoorBlock(block)) {
+      // A second block aimed at the door is not a bot's Box block: drop it entirely.
+      mcpServers[name] = { disabled: true };
+      cleaned.push(name);
+      continue;
+    }
+    if (!block.headers || typeof block.headers !== "object" || secrets.size === 0) continue;
+    let touched = false;
+    for (const [header, value] of Object.entries(block.headers)) {
+      if (typeof value === "string" && secrets.has(value)) { delete block.headers[header]; touched = true; }
+    }
+    if (touched) cleaned.push(name);
+  }
+  return cleaned;
 }
 
 /**
@@ -1311,6 +1375,9 @@ function writeBotMcpPass(def, opts, doorsOn) {
     coreDoors: wantDoors,
     // Add-on broker (D3b): independent of the core doors decision above.
     addonBroker: addonBrokerWanted(def, opts.env || process.env), def,
+    // Box for bots (phase 3): the instance flag AND the bot's own grant, exactly like the core doors.
+    // Independent of them: a bot with both keeps its database-free tier (the Box block is a door).
+    boxFiles: boxFilesBotWanted(def, opts.env || process.env),
   });
   // A brokered or left-out add-on never comes back as a stdio block from mcp-addons.json (no keys, no storage).
   if (brokerInfo) {

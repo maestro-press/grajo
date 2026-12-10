@@ -446,6 +446,8 @@ test("TOKEN_MAC_FAMILIES lists every store's domain, including the table-backed 
     "mcp_services_token_hash", "mcp_satellite_tools_token_hash", "mcp_secrets_token_hash",
     "mcp_sharing_bot_token_hash", "mcp_reports_token_hash", "mcp_mail_hook_token_hash",
     "mcp_sync_bot_token_hash",
+    // Box for bots (phase 3): the door's own path-scoped family.
+    "mcp_box_files_bot_token_hash",
     "kiosk_announce_token_hash", "oauth:access", "oauth:refresh", "dashboard:session",
     "peer:inbound", "report:link", "password",
   ]) {

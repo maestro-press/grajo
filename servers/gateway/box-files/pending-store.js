@@ -41,9 +41,12 @@
  * re-hashes the `.bin` against it, which is what makes "approve acts on exactly the sealed bytes" true.
  *
  * CAPS. At most `BOX_PENDING_MAX_OPEN` requests wait at once, and at most `BOX_PENDING_MAX_BYTES` of
- * bytes in total; over either, staging refuses with one fixed code (`caps` / `caps_bytes`). A request
- * older than `BOX_PENDING_TTL_MS` is SWEPT: its `.bin` is removed and it reads as `expired` — and
- * `readPendingWrite` refuses an open request past that age itself, so a sweep that has not run yet
+ * bytes in total; over either, staging refuses with one fixed code (`caps` / `caps_bytes`). A bot's own
+ * requests stop at `BOX_PENDING_MAX_OPEN_PER_BOT` (`caps_bot`), and all bots TOGETHER at
+ * `BOX_PENDING_MAX_OPEN_BOTS` (`caps`) and `BOX_PENDING_MAX_BYTES_BOTS` (`caps_bytes`) — the owner always
+ * keeps five of the twenty review slots and at least 250 MB of the 500 MB. A
+ * request older than `BOX_PENDING_TTL_MS` is SWEPT: its `.bin` is removed and it reads as `expired` —
+ * and `readPendingWrite` refuses an open request past that age itself, so a sweep that has not run yet
  * cannot make a week-old request approvable.
  *
  * STAGING IS SERIALIZED. The caps are read AND written inside one `withSecretsFileLock` on the pending
@@ -123,6 +126,31 @@ export const BOX_PENDING_CLAIM_REFUSED_TEXT = t(BOX_PENDING_CLAIM_REFUSED_KEY, "
 export const BOX_PENDING_OPS = Object.freeze([
   "upload", "new_version", "create_folder", "copy", "task", "comment",
 ]);
+
+/**
+ * WHO a request is from (phase 3, §4 + Rev 1). A closed allow-list: the owner's own chat and tools, or
+ * a BOT. The `id` is the bot's id from its verified actor and is sealed WITH the request, so a bot is
+ * never handed the owner's request id nor another bot's, and the staging dedupe is keyed on the
+ * requester too. The bot's NAME is never stored — the card reads it from the verified definition.
+ */
+export const BOX_PENDING_REQUESTER_KINDS = Object.freeze(["owner", "bot"]);
+/** How many requests ONE BOT may have waiting at once (the owner's shared cap is still 20). */
+export const BOX_PENDING_MAX_OPEN_PER_BOT = 5;
+/**
+ * How many requests ALL BOTS TOGETHER may have waiting at once. The owner always keeps five of
+ * `BOX_PENDING_MAX_OPEN`: however many bots are granted Box, their proposals can never take the last
+ * review slots, so the owner's own request is always stagable. A bot refused here gets the tool's
+ * existing `caps` sentence (AI-facing text only — the owner sees no new words).
+ */
+export const BOX_PENDING_MAX_OPEN_BOTS = BOX_PENDING_MAX_OPEN - 5;
+/**
+ * How many bytes ALL BOTS TOGETHER may have waiting. Half of `BOX_PENDING_MAX_BYTES`, so the owner always
+ * keeps 250 MB of the pending folder for their own requests however much the bots stage (the count cap's
+ * own rule, in bytes). A bot refused here gets the tool's existing `caps_bytes` sentence.
+ */
+export const BOX_PENDING_MAX_BYTES_BOTS = 250 * 1024 * 1024;
+/** A bot id as the definition carries it (the same shape the bot store accepts). */
+const BOT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$/;
 /** The request states. `open` is the only one that can be approved. */
 export const BOX_PENDING_STATES = Object.freeze(["open", "done", "check_in_box", "failed", "expired", "discarded"]);
 /** The one grouped bell's key (and the notification row's `source`). */
@@ -214,8 +242,13 @@ const boxId = (value) => {
 /**
  * A list of address-book logins, in the seal's own order: trimmed, lower-cased, de-duplicated and
  * SORTED, so one set of people has exactly one seal (and idempotent staging can recognise it).
+ *
+ * A COMMENT's mention list is the exception, and it is why `ordered` exists (#361 L1): the mentions of
+ * a comment are sealed IN THE ORDER THE MESSAGE NAMES THEM, because that order is what the tagged
+ * message Box receives carries — `@{b} … @{a}` and `@{a} … @{b}` are two different comments. A task's
+ * assignees stay a set (Box assigns them all the same way), so they stay sorted.
  */
-const loginList = (value, max) => {
+const loginList = (value, max, { ordered = false } = {}) => {
   if (!Array.isArray(value)) return null;
   if (value.length > max) return null;
   const logins = [];
@@ -224,7 +257,7 @@ const loginList = (value, max) => {
     if (!login) return null;
     if (!logins.includes(login)) logins.push(login);
   }
-  return logins.sort();
+  return ordered ? logins : logins.sort();
 };
 
 const nameOf = (value) => {
@@ -283,7 +316,8 @@ function pendingTargetShape(op, target) {
   if (op === "comment") {
     const fileId = boxId(target.file_id);
     const message = messageOf(target.message, BOX_COMMENT_MESSAGE_MAX);
-    const mentions = loginList(target.mentions === undefined ? [] : target.mentions, BOX_COMMENT_MENTIONS_MAX);
+    // #361 L1: the mention list keeps the ORDER it was resolved in (the message's own order).
+    const mentions = loginList(target.mentions === undefined ? [] : target.mentions, BOX_COMMENT_MENTIONS_MAX, { ordered: true });
     if (!fileId || !message || !mentions) throw new TypeError("box-files: a comment needs a file, a message and its mentions");
     return { file_id: fileId, message, mentions };
   }
@@ -366,8 +400,12 @@ export function canonicalPendingSealText(raw) {
     created_at: raw?.created_at === undefined ? null : raw.created_at,
     requested_by: {
       kind: requestedBy.kind === undefined ? null : requestedBy.kind,
+      id: requestedBy.id === undefined ? null : requestedBy.id,
       label: requestedBy.label === undefined ? null : requestedBy.label,
     },
+    // A bot's request is ALWAYS tainted (its words came from a turn that read outside content), and the
+    // flag is inside the seal so the card cannot be shown a request that quietly lost it.
+    tainted: raw?.tainted === true,
     target: targetSealFields(raw?.op, raw?.target),
   });
 }
@@ -405,8 +443,20 @@ function toRecord(parsed) {
     return { record: null, reason: "invalid" };
   }
   const kind = typeof parsed.requested_by.kind === "string" ? parsed.requested_by.kind : "";
-  const label = typeof parsed.requested_by.label === "string" ? parsed.requested_by.label : "";
-  if (!kind) return { record: null, reason: "invalid" };
+  if (!BOX_PENDING_REQUESTER_KINDS.includes(kind)) return { record: null, reason: "invalid" };
+  const rawId = parsed.requested_by.id;
+  const requesterId = rawId === undefined || rawId === null ? null : (typeof rawId === "string" ? rawId : "");
+  if (kind === "bot" && !(typeof requesterId === "string" && BOT_ID_RE.test(requesterId))) {
+    return { record: null, reason: "invalid" };
+  }
+  if (kind === "owner" && requesterId !== null) return { record: null, reason: "invalid" };
+  // The optional word beside the requester (phase 2a wrote "Box tools" for the owner's own mount). It is
+  // sealed like every other field, and a BOT never carries one: a bot's name is read from its verified
+  // definition when the card is drawn, never stored.
+  const rawLabel = parsed.requested_by.label;
+  const requesterLabel = rawLabel === undefined || rawLabel === null ? null : (typeof rawLabel === "string" ? rawLabel : null);
+  if (rawLabel !== undefined && rawLabel !== null && requesterLabel === null) return { record: null, reason: "invalid" };
+  if (kind === "bot" && requesterLabel !== null) return { record: null, reason: "invalid" };
   let target;
   try {
     target = pendingTargetShape(parsed.op, parsed.target);
@@ -442,7 +492,12 @@ function toRecord(parsed) {
       id: String(parsed.id),
       op: parsed.op,
       created_at: new Date(createdAt).toISOString(),
-      requested_by: { kind, label },
+      requested_by: {
+        kind,
+        ...(requesterId === null ? {} : { id: requesterId }),
+        ...(requesterLabel === null ? {} : { label: requesterLabel }),
+      },
+      tainted: parsed.tainted === true,
       target,
       seal: typeof parsed.seal === "string" ? parsed.seal : "",
       state,
@@ -460,7 +515,12 @@ function toDocument(record) {
     id: record.id,
     op: record.op,
     created_at: record.created_at,
-    requested_by: { kind: record.requested_by.kind, label: record.requested_by.label },
+    requested_by: {
+      kind: record.requested_by.kind,
+      ...(record.requested_by.id === undefined || record.requested_by.id === null ? {} : { id: record.requested_by.id }),
+      ...(typeof record.requested_by.label === "string" ? { label: record.requested_by.label } : {}),
+    },
+    tainted: record.tainted === true,
     target: record.target,
     seal: record.seal,
     state: record.state,
@@ -573,6 +633,43 @@ export function listPendingRecords({ crowHome, now } = {}) {
 
 /** The bytes one open record holds (0 for an operation that stages none). */
 const heldBytes = (record) => (record.op === "upload" || record.op === "new_version" ? Number(record.target.size) || 0 : 0);
+
+/**
+ * THE SHARED BOT CAP, as one decision: how many requests ALL bots together may have waiting. The owner
+ * always keeps five of `BOX_PENDING_MAX_OPEN`, so however many bots the owner grants Box, their
+ * proposals can never take the last review slots. Answers the refusal to return, or null.
+ *
+ * @param {object[]} open the open records, as the staging lock just listed them
+ * @param {string} kind the requester kind of THIS request
+ * @param {number} maxOpenBots how many open requests bots together may hold
+ * @returns {{ok: false, code: string}|null}
+ */
+function botQueueVerdict(open, kind, maxOpenBots) {
+  if (kind !== "bot") return null;
+  const byBots = open.filter((record) => record.requested_by.kind === "bot").length;
+  return byBots >= maxOpenBots ? { ok: false, code: "caps" } : null;
+}
+
+/**
+ * THE SHARED BOT BYTE CAP, the count cap's twin: how many BYTES all bots together may have waiting. The
+ * owner always keeps the other half of `BOX_PENDING_MAX_BYTES` (250 MB), so however many bots are granted
+ * Box, their staged bytes can never use up the owner's own room. Answers the tool's existing `caps_bytes`
+ * refusal, or null.
+ *
+ * @param {object[]} open the open records, as the staging lock just listed them
+ * @param {string} kind the requester kind of THIS request
+ * @param {number} maxBytesBots how many bytes bots together may hold
+ * @param {number} adding the bytes this request would add
+ * @returns {{ok: false, code: string}|null}
+ */
+function botBytesVerdict(open, kind, maxBytesBots, adding) {
+  if (kind !== "bot") return null;
+  const byBots = open.reduce(
+    (sum, record) => sum + (record.requested_by.kind === "bot" ? heldBytes(record) : 0),
+    0,
+  );
+  return byBots + Number(adding || 0) > maxBytesBots ? { ok: false, code: "caps_bytes" } : null;
+}
 
 /* ------------------------------------------------------------------------- claim */
 
@@ -794,17 +891,30 @@ function expectedVersionFor({ crowHome, fileId }) {
  * @param {"upload"|"new_version"|"create_folder"|"copy"} args.op
  * @param {object} args.target
  * @param {Buffer|null} [args.bytes]
- * @param {{kind: string, label: string}} args.requestedBy
+ * @param {{kind: "owner"|"bot", id?: string|null}} args.requestedBy who asked (a bot's id is sealed)
+ * @param {boolean} [args.tainted] a bot's request is always tainted (`true` is sealed; the tool sets it)
  * @param {number} [args.now]
  * @param {Function|null} [args.notify] the bell seam (`({id, op, groupKey, actionUrl}) => Promise`);
  *   `null` rings nothing (tests)
- * @param {{maxOpen?: number, maxBytes?: number}} [args.caps] test seams; production uses the constants
+ * @param {{maxOpen?: number, maxBytes?: number, maxOpenPerBot?: number, maxOpenBots?: number,
+ *   maxBytesBots?: number}} [args.caps] test seams; production uses the constants
  */
 export async function stagePendingWrite({
   crowHome, op, target, bytes = null, requestedBy, now, notify, caps = {},
 } = {}) {
   const home = homeOf(crowHome);
   if (typeof home !== "string" || home === "") return { ok: false, code: "store" };
+  // WHO ASKED, before anything is sealed: a closed allow-list, and a bot always names itself.
+  const kind = typeof requestedBy?.kind === "string" ? requestedBy.kind : "";
+  const requesterId = requestedBy?.id === undefined || requestedBy?.id === null ? null : requestedBy.id;
+  if (!BOX_PENDING_REQUESTER_KINDS.includes(kind)) return { ok: false, code: "target" };
+  if (kind === "bot" && !(typeof requesterId === "string" && BOT_ID_RE.test(requesterId))) return { ok: false, code: "target" };
+  if (kind === "owner" && requesterId !== null) return { ok: false, code: "target" };
+  // The owner's own mount has always carried a word beside the requester ("Box tools"); a BOT never
+  // does — its name is read from the verified definition when the card is drawn, never stored.
+  const requesterLabel = kind === "owner" && typeof requestedBy?.label === "string" && requestedBy.label !== ""
+    ? requestedBy.label
+    : null;
   let canonical;
   try {
     // A new version is sealed against the version Crow last SAW of that file: recorded here, inside the
@@ -819,11 +929,15 @@ export async function stagePendingWrite({
   } catch {
     return { ok: false, code: "target" };
   }
-  const kind = typeof requestedBy?.kind === "string" && requestedBy.kind !== "" ? requestedBy.kind : "owner";
-  const label = typeof requestedBy?.label === "string" ? requestedBy.label : "";
+  // Every bot request is TAINTED (Rev 1: its words came from a turn that read outside content); an
+  // owner's own request never is, whatever a caller passes in.
+  const isTainted = kind === "bot";
   const createdAt = iso(now);
   const maxOpen = Number.isFinite(Number(caps.maxOpen)) ? Number(caps.maxOpen) : BOX_PENDING_MAX_OPEN;
   const maxBytes = Number.isFinite(Number(caps.maxBytes)) ? Number(caps.maxBytes) : BOX_PENDING_MAX_BYTES;
+  const maxPerBot = Number.isFinite(Number(caps.maxOpenPerBot)) ? Number(caps.maxOpenPerBot) : BOX_PENDING_MAX_OPEN_PER_BOT;
+  const maxOpenBots = Number.isFinite(Number(caps.maxOpenBots)) ? Number(caps.maxOpenBots) : BOX_PENDING_MAX_OPEN_BOTS;
+  const maxBytesBots = Number.isFinite(Number(caps.maxBytesBots)) ? Number(caps.maxBytesBots) : BOX_PENDING_MAX_BYTES_BOTS;
 
   // The directory: created at 0700 (and the secrets directory with it) on the first staging.
   try {
@@ -840,11 +954,27 @@ export async function stagePendingWrite({
       if (!listed.ok) return { ok: false, code: "store" };
       const open = listed.records.filter((record) => record.state === "open");
 
-      // Idempotent: the same request (op + target + bytes) already waiting answers its own id.
-      const same = open.find((record) => record.op === op && JSON.stringify(record.target) === JSON.stringify(canonical));
+      // Idempotent, WITHIN one requester: the same request (op + target + bytes) already waiting from
+      // the SAME asker answers its own id. A bot is never handed the owner's request id, nor another
+      // bot's (Rev 1: the dedupe is keyed on the requester too).
+      const sameRequester = (record) => record.requested_by.kind === kind && (record.requested_by.id ?? null) === requesterId;
+      const same = open.find((record) => sameRequester(record) && record.op === op && JSON.stringify(record.target) === JSON.stringify(canonical));
       if (same) return { ok: true, id: same.id, created: false };
 
       if (open.length >= maxOpen) return { ok: false, code: "caps" };
+      // A BOT cannot fill the owner's queue: at most five open requests per bot, inside the shared cap.
+      if (kind === "bot") {
+        const mine = open.filter(sameRequester).length;
+        if (mine >= maxPerBot) return { ok: false, code: "caps_bot" };
+      }
+      // ...and all bots TOGETHER stop at `maxOpenBots`, so five of the twenty slots are always the
+      // owner's (the tool's existing `caps` refusal; no new copy for anyone).
+      const crowded = botQueueVerdict(open, kind, maxOpenBots);
+      if (crowded) return crowded;
+      // ...and the same for BYTES: bots together stop at half the pending folder, so the owner always
+      // keeps the other half (the tool's existing `caps_bytes` refusal; no new copy for anyone).
+      const crowdedBytes = botBytesVerdict(open, kind, maxBytesBots, canonical.size);
+      if (crowdedBytes) return crowdedBytes;
       const waiting = open.reduce((sum, record) => sum + heldBytes(record), 0);
       if (waiting + Number(canonical.size || 0) > maxBytes) return { ok: false, code: "caps_bytes" };
 
@@ -854,7 +984,12 @@ export async function stagePendingWrite({
         id,
         op,
         created_at: createdAt,
-        requested_by: { kind, label },
+        requested_by: {
+          kind,
+          ...(requesterId === null ? {} : { id: requesterId }),
+          ...(requesterLabel === null ? {} : { label: requesterLabel }),
+        },
+        tainted: isTainted,
         target: canonical,
         seal: "",
         state: "open",

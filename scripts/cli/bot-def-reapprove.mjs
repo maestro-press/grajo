@@ -97,6 +97,9 @@ export const SECURITY_FIELDS = Object.freeze([
   "spawn_env", "gateways", "models", "engine", "session_dir", "skills", "triggers", "voice",
   // Opt-in containment keys: removing one widens what the bot can reach.
   "core_doors", "addon_broker", "addon_grants", "contain_net",
+  // Box for bots (phase 3): the owner's grant and the folders it opens. Removing one narrows; adding
+  // one hands the bot a folder in the owner's Box, which is exactly an authority change.
+  "box_files",
   // F1 §3.3 (T11): the home-project uuid the sync door puts on the wire. Removing or changing it
   // moves every memory and context section this bot sends into another project on every peer.
   "home_project_uuid",

@@ -248,7 +248,12 @@ export function boxFilesPeopleRouter(dashboardAuth, deps = {}) {
     try {
       let owner = false;
       try { owner = (await ownerCheck(db, req)) === true; } catch { owner = false; }
-      if (!owner) return res.status(403).type("text/plain").send("Only the owner, signed in on this Crow, can do that.");
+      if (!owner) {
+        // The approved owner-only line, in the owner's language (Crow's existing `fixit.flash` key).
+        let lang = "en";
+        try { lang = await pageLang(db, req); } catch { /* the cookie decides, or English */ }
+        return res.status(403).type("text/plain").send(t("fixit.flash.ownerOnly", lang));
+      }
       return next();
     } finally {
       try { db.close(); } catch { /* already closed */ }

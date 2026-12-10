@@ -237,6 +237,24 @@ export function verifyStorageActorSig({ botId, threadId, gatewayType, sig } = {}
   return verifyActorSig({ kind: "storage", botId, threadId, gatewayType, sig });
 }
 
+// ---- Box for bots (phase 3: /box-files-bot/mcp) ----
+//
+// The door that serves the owner's own Box tools to a bot admits only a signed (bot, thread, gateway)
+// of ITS OWN kind. "box-files" is its own MAC domain, so no other door's signature replays here, nor
+// this one there. The door itself also requires the VERIFIED definition's owner grant (and the
+// instance flag), so a signature alone reads nothing; the signing relay signs this kind only for a
+// bot whose verified definition carries the grant (routes/actor-sign.js).
+
+/** Signature for the Box door's actor headers, or null without a key / bot id. */
+export function signBoxFilesActor({ botId, threadId, gatewayType } = {}) {
+  return signActor({ kind: "box-files", botId, threadId, gatewayType });
+}
+
+/** Constant-time check of a presented Box door signature. False without a key. */
+export function verifyBoxFilesActorSig({ botId, threadId, gatewayType, sig } = {}) {
+  return verifyActorSig({ kind: "box-files", botId, threadId, gatewayType, sig });
+}
+
 // ---- bot sync door actor headers (F1 §3.1, PR2 T9: POST /sync-bot/enqueue) ----
 //
 // A contained bot's write reaches a peer only through the sync door, under that door's own
@@ -581,7 +599,7 @@ function messageFor(kind, { botId, sessionId, threadId, gatewayType, jobId, work
   if (kind === "mail-draft") return v1Message({ kind, botId, threadId, gatewayType: null });
   // report-pickup: the same shape over `<pickupId>:<turnId>`, gatewayType null (signReportPickupActor).
   if (kind === "report-pickup") return v1Message({ kind, botId, threadId, gatewayType: null });
-  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects" || kind === "storage" || kind === "sync") return v1Message({ kind, botId, threadId, gatewayType });
+  if (kind === "bot" || kind === "artifacts" || kind === "board-thread" || kind === "sharing" || kind === "reports" || kind === "memory" || kind === "projects" || kind === "storage" || kind === "sync" || kind === "box-files") return v1Message({ kind, botId, threadId, gatewayType });
   return null;
 }
 

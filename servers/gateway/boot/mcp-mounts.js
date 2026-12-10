@@ -22,7 +22,7 @@ import { mountMcpServer } from "../routes/mcp.js";
 import { enforcePeerExposure } from "../peer-exposure.js";
 import { connectedServers } from "../proxy.js";
 import { createBoardMcpServer } from "../board-mcp.js";
-import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, STORAGE_BOT_TOKEN, SYNC_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN } from "../local-token.js";
+import { ensureBoardToken, ensurePhoneToken, ensureModelsToken, ensureArtifactsToken, ensurePeerRelayToken, rotateLlmCloudToken, SERVICES_TOKEN, SATELLITE_TOOLS_TOKEN, SECRETS_TOKEN, SHARING_BOT_TOKEN, REPORTS_TOKEN, MEMORY_BOT_TOKEN, PROJECTS_BOT_TOKEN, STORAGE_BOT_TOKEN, SYNC_BOT_TOKEN, ADDON_BOT_TOKEN, MAIL_HOOK_TOKEN, BOX_FILES_BOT_TOKEN } from "../local-token.js";
 import { peerRelayRouter } from "../routes/peer-relay.js";
 import { addonDoorsRouter } from "../routes/addon-doors.js";
 import { actorSignRouter } from "../routes/actor-sign.js";
@@ -33,6 +33,7 @@ import { z } from "zod";
 import { mailEnabled } from "../mail/flag.js";
 import { addonBrokerFlagOn } from "../../shared/addon-broker-flag.js";
 import { coreDoorsFlagOn } from "../../shared/core-doors-flag.js";
+import { boxFilesBotFlagOn } from "../../shared/box-files-bot-flag.js";
 import { createNotification } from "../../shared/notifications.js";
 import { keptSkillNotification } from "../bundle-skill-sync.js";
 import { startOutboxDrain } from "../../sharing/sync-outbox-drain.js";
@@ -92,26 +93,54 @@ export async function rotateCloudDoorTokenAtBoot({
 }
 
 /**
+ * Which path-scoped families a boot rotates: every family, EXCEPT the four the instance flag owns —
+ * the add-on broker door (`CROW_BOT_ADDON_BROKER`), the bot sync door and the storage door
+ * (`CROW_BOT_CORE_DOORS`), and the Box door (`CROW_BOT_BOX_FILES`). With a flag off its door is not
+ * mounted, so a minted token file would only point a bot's block at a path the gateway does not
+ * serve (and Box for bots mints nothing at all until the owner grants it).
+ *
+ * Exported so the rule is testable without standing a boot up: the list IS the gate.
+ */
+export function familyTokensAtBoot(env = process.env) {
+  const all = [
+    [SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"],
+    [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"],
+    [PROJECTS_BOT_TOKEN, "projects-bot"], [STORAGE_BOT_TOKEN, "storage-bot"], [SYNC_BOT_TOKEN, "sync-bot"],
+    [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"], [BOX_FILES_BOT_TOKEN, "box-files-bot"],
+  ];
+  return all.filter(([tok]) => {
+    if (tok === ADDON_BOT_TOKEN && !addonBrokerFlagOn(env)) return false;
+    if (tok === SYNC_BOT_TOKEN && !coreDoorsFlagOn(env)) return false;
+    if (tok === STORAGE_BOT_TOKEN && !coreDoorsFlagOn(env)) return false;
+    if (tok === BOX_FILES_BOT_TOKEN && !boxFilesBotFlagOn(env)) return false;
+    return true;
+  });
+}
+
+/**
  * Boot step: rotate every loopback-mount family token (pathScopedToken), each
  * with its own DB client. A failed rotation has already deleted that family's
  * stored hash (fail closed: not even the previous boot's token validates), so
- * the log says the family is off until the next boot. Two families are rotated
+ * the log says the family is off until the next boot. Four families are rotated
  * (and written) only when THEIR instance flag is on: the add-on broker door's
  * token when `CROW_BOT_ADDON_BROKER` is (with the flag off that door is not
- * mounted, so no token file is made for it), and the bot sync door's when
+ * mounted, so no token file is made for it), the bot sync door's when
  * `CROW_BOT_CORE_DOORS` is (it is mounted under that same flag, so a minted
  * `secrets/sync-bot-token` with the flag off would only point a bot's block at
- * a path the gateway does not serve). The storage door's token is minted under that same
- * core-doors flag, for the same reason: `/storage-bot/mcp` is not mounted with it off.
+ * a path the gateway does not serve), the storage door's under that same
+ * core-doors flag (for the same reason: `/storage-bot/mcp` is not mounted with
+ * it off), and the Box door's when `CROW_BOT_BOX_FILES` is (with that flag off
+ * `/box-files-bot/mcp` is not mounted, and Box for bots mints nothing at all
+ * until the owner grants it).
  */
 export async function rotateFamilyTokensAtBoot({
-  createDb = createDbClient, log = console, env = process.env,
-  tokens = [[SERVICES_TOKEN, "services-tools"], [SATELLITE_TOOLS_TOKEN, "satellite-tools"], [SECRETS_TOKEN, "secrets"], [SHARING_BOT_TOKEN, "sharing-bot"], [REPORTS_TOKEN, "reports"], [MEMORY_BOT_TOKEN, "memory-bot"], [PROJECTS_BOT_TOKEN, "projects-bot"], [STORAGE_BOT_TOKEN, "storage-bot"], [SYNC_BOT_TOKEN, "sync-bot"], [ADDON_BOT_TOKEN, "addon-bot"], [MAIL_HOOK_TOKEN, "mail-hook"]],
+  createDb = createDbClient, log = console, env = process.env, tokens = null,
 } = {}) {
-  for (const [tok, label] of tokens) {
+  for (const [tok, label] of (tokens || familyTokensAtBoot(env))) {
     if (tok === ADDON_BOT_TOKEN && !addonBrokerFlagOn(env)) continue;
     if (tok === SYNC_BOT_TOKEN && !coreDoorsFlagOn(env)) continue;
     if (tok === STORAGE_BOT_TOKEN && !coreDoorsFlagOn(env)) continue;
+    if (tok === BOX_FILES_BOT_TOKEN && !boxFilesBotFlagOn(env)) continue;
     try {
       const tokenDb = createDb();
       try {
@@ -836,6 +865,29 @@ export async function mountMcpServers(app, deps) {
     console.log("[gateway] box files MCP mounted at /box-files/mcp");
   } catch (err) {
     console.warn(`[gateway] box files mount skipped: ${err.message}`);
+  }
+
+  // BOX FOR BOTS (phase 3): /box-files-bot/mcp, the owner's own Box tools served to a bot the owner
+  // GRANTED Box. Mounted only while `CROW_BOT_BOX_FILES` is on (flag off: the path is not a route at
+  // all, and no token is rotated) and behind its own guard: the path-scoped BOX_FILES_BOT_TOKEN, a
+  // signed `box-files` actor, a VERIFIED definition carrying `box_files.grant`, and an enabled row. A
+  // relayed socket is expected there (that is how a contained bot arrives), which is why this door —
+  // unlike /box-files — never refuses one.
+  //
+  // THIS MOUNT IS SIGNED, AND IT SAYS SO WHERE IT IS WRITTEN DOWN: the factory names
+  // `verifyActor: verifyBoxFilesActorSig`, which is what the owner-mount audit
+  // (tests/mcp-writer-owner-mounts.test.js) reads as a signed bot door. `/box-files` above stays the
+  // owner's mount and is never derived as a door. A failure never blocks boot.
+  try {
+    const { boxFilesBotFlagOn } = await import("../../shared/box-files-bot-flag.js");
+    if (!boxFilesBotFlagOn()) throw new Error("the Box-for-bots flag is off");
+    const { boxFilesBotMountAuth, boxFilesBotCaller, createBoxFilesBotServer } = await import("../box-files/bot-door.js");
+    const { verifyBoxFilesActorSig } = await import("../../../scripts/pi-bots/actor-sig.mjs");
+    app.use("/box-files-bot", boxFilesBotMountAuth({ createDb: createDbClient, verifyActor: verifyBoxFilesActorSig }));
+    mountMcpServer(app, "/box-files-bot", () => createBoxFilesBotServer({ verifyActor: verifyBoxFilesActorSig }), sessionManager, authMiddleware, peerExposureGate, { callerFor: boxFilesBotCaller });
+    console.log("[gateway] box files bot door mounted at /box-files-bot/mcp");
+  } catch (err) {
+    console.warn(`[gateway] box files bot door skipped: ${err.message}`);
   }
 
   mountMcpServer(app, "/memory", () => createMemoryServer(undefined, { instructions, syncManager }), sessionManager, authMiddleware, peerExposureGate);

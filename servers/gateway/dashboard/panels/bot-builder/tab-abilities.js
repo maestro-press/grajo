@@ -28,6 +28,8 @@ import { csrfInput } from "../../shared/csrf.js";
 import { carriesCredentials } from "../../../addon-broker/policy.js";
 import { addonBrokerFlagOn, defGrantsAddon } from "../../../../shared/addon-broker-flag.js";
 import { selectedLocalAddonIds } from "./addon-broker-ui.js";
+import { renderBoxFilesCard, boxFilesPicker } from "./box-files-card.js";
+import { boxFilesBotFlagOn, boxFilesFolders } from "../../../../shared/box-files-bot-flag.js";
 
 /**
  * A stored "sandbox" (never implemented; runs as Off): a one-click offer to
@@ -330,8 +332,22 @@ export async function renderAbilities(ctx) {
   // ---- skills (def.skills is the one store) ----
   const skills = renderSkillsCard({ def, lang, crowHome, repoSkillsDir: ctx.repoSkillsDir });
 
+  // ---- Box (phase 3): the grant and its folder picker, only while the instance flag is on ----
+  let boxCard = "";
+  if (boxFilesBotFlagOn(process.env)) {
+    let picker = null;
+    if (boxFilesFolders(def).length || def.box_files?.grant === true) {
+      const requested = typeof ctx.req?.query?.box_folder === "string" ? ctx.req.query.box_folder : null;
+      try {
+        picker = await boxFilesPicker({ client: ctx.boxClient, folderId: requested });
+      } catch { picker = { connected: false, folderId: null, path: [], entries: [] }; }
+    }
+    boxCard = card(t("botbuilder.abBoxFiles", lang),
+      renderBoxFilesCard({ def, lang, botId, folders: boxFilesFolders(def), picker }));
+  }
+
   return `<form method="POST" class="btb-form" id="btb-abilities-form">${hidden("abilities")}` +
-    computer + services + connectedCard + skills +
+    computer + services + connectedCard + boxCard + skills +
     actionBar(`<button type="submit" class="btb-btn">${escapeHtml(t("botbuilder.abSave", lang))}</button>`) +
     `</form>` + sandboxOfferForm({ def, req, bot, botId, lang }) + abilitiesScript();
 }
