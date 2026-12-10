@@ -2,35 +2,46 @@
 //
 // The base actor is fixed when the server is built (stdio: the process env; gateway mounts: an
 // authenticated mount is the owner, a --no-auth mount is unknown; the voice executor: its bound
-// bot). Each call may then narrow it: a peer-instance caller is unknown (checked before `_meta`,
-// so a peer cannot pose as a bot), and a `crow/actor` in the call's `_meta` can name a bot or
-// make the caller unknown. A product-generated client (a voice device, rookery) that holds the
-// gateway token marks itself with an `x-crow-actor-kind` request header (bot | unknown, plus
+// bot; a `/session` door: the verified grant). Each call may then narrow it: a peer-instance caller
+// is unknown (checked before `_meta`, so a peer cannot pose as a bot), and a `crow/actor` in the
+// call's `_meta` can name a bot, name a GRANT (the per-grant router forwards one) — but only ever as
+// a NARROWING of the OWNER base, never over an unknown or a header-narrowed one —, or make the
+// caller unknown. A product-generated client (a voice device, rookery) that holds the gateway
+// token marks itself with an `x-crow-actor-kind` request header (bot | unknown, plus
 // `x-crow-actor-id` for a bot): the same downgrade, read from the HTTP request. Nothing per call
-// ever yields the owner, and a missing actor is never the owner.
+// ever yields the owner, and a missing actor is never the owner. A forwarded grant is a NON-owner
+// that the bot rules BIND (its own project, no shares, owner-only tools refused) — never the
+// operator's own-client actor and never an unbound `unknown`. On any base that is not still the
+// owner it answers the bound, PROJECT-LESS grant instead, so a `_meta` grant can never re-widen a
+// caller to a project.
 import { peerActorMeta } from "../shared/peer-label.js";
 
 export const OWNER = Object.freeze({ kind: "owner" });
 export const UNKNOWN = Object.freeze({ kind: "unknown" });
 
 /**
- * Kinds that mean the operator, TODAY. `owner` is the positive form (the gateway's authenticated
- * mounts, the voice executor's owner paths, an internal "the owner wrote this" write); `session` is
- * the legacy spelling the artifacts/board/history/reports callers and fixtures still construct — it
- * was never a credential, nothing per-call can produce it (`headerActor` answers UNKNOWN for
- * anything but bot/owner, and `resolveCallActor`'s `_meta` branch only ever builds a bot), and #95
- * R1 retires it for connected sessions (their kind is `grant`). Every other kind — known
- * (`bot`, `agent`, `contact`, `peer`, `unknown`) or unknown to this module — is NOT the owner.
- */
-const ACTOR_OWNER_KINDS = new Set(["owner", "session"]);
-
-/**
- * POSITIVE owner identification (design §5, R3): true only for the kinds that mean the operator.
- * Every branch that used to treat "not a bot" (or a default) as the owner asks this instead, so a
- * kind this module has never heard of is REFUSED rather than quietly promoted.
+ * POSITIVE owner identification (design §5, R3): true only for the kinds that mean the operator, and
+ * every other kind is REFUSED rather than quietly promoted.
+ *
+ * The two operator kinds, named LITERALLY here (lane B's PR 1 follow-up: an audit of every owner
+ * check can see the positive test in the code):
+ *
+ *   owner    the positive form (the gateway's authenticated mounts, the voice executor's owner
+ *            paths, an internal "the owner wrote this" write);
+ *   session  the legacy spelling the artifacts/board/history/reports callers and fixtures still
+ *            construct — it was never a credential, nothing per-call can produce it (`headerActor`
+ *            answers UNKNOWN for anything but bot/owner, and `resolveCallActor`'s `_meta` branch
+ *            only ever builds a bot), and #95 R1 retires it for connected sessions (their kind is
+ *            `grant`).
+ *
+ * Every other kind — known (`bot`, `agent`, `grant`, `contact`, `peer`, `unknown`) or unknown to this
+ * module — is NOT the owner. Every branch that used to treat "not a bot" (or a default) as the
+ * owner asks this instead.
  */
 export function isOwner(actor) {
-  return typeof actor === "object" && actor !== null && typeof actor.kind === "string" && ACTOR_OWNER_KINDS.has(actor.kind);
+  if (typeof actor !== "object" || actor === null) return false;
+  if (typeof actor.kind !== "string") return false;
+  return actor.kind === "owner" || actor.kind === "session";
 }
 
 /**
@@ -89,6 +100,34 @@ function metaActor(extra) {
 }
 
 const ACTOR_ID_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
+
+/**
+ * A forwarded grant that carried no usable id: still `kind: "grant"` and still BOUND by the bot
+ * rules, with no project, so every read it makes matches nothing and every write is refused. The id
+ * is a fixed, non-`sg_` word so an audit row can never be mistaken for a real grant id.
+ */
+const UNKNOWN_FORWARDED_GRANT = Object.freeze({ kind: "grant", id: "unknown", projectId: null, label: null });
+
+/**
+ * The frozen actor a call's `_meta["crow/actor"]` builds for `{kind: "grant", id, projectId, label}`
+ * (the per-grant router's `grantMeta`, `servers/gateway/session-grant-router.js`).
+ *
+ * Only the four fields are copied, so whatever else a call puts in the `_meta` object stays behind: a
+ * forwarded grant can never carry the operator-voice marker, its kind can never become a bot, and an
+ * id / project that is not a plain actor id / positive safe integer is dropped rather than trusted
+ * (`UNKNOWN_FORWARDED_GRANT`: bound by the bot rules, but with no project at all). Frozen, so
+ * nothing can widen it after the fact.
+ */
+export function forwardedGrantActor(m) {
+  const raw = m && m.id !== undefined && m.id !== null ? String(m.id) : "";
+  if (!ACTOR_ID_RE.test(raw)) return UNKNOWN_FORWARDED_GRANT;
+  const projectId = Number(m.projectId);
+  return grantActor({
+    id: raw,
+    projectId: Number.isSafeInteger(projectId) && projectId > 0 ? projectId : null,
+    label: typeof m.label === "string" ? m.label.slice(0, 200) : null,
+  });
+}
 
 function headerValue(extra, name) {
   const headers = extra && extra.requestInfo && extra.requestInfo.headers;
@@ -185,6 +224,21 @@ export function resolveCallActor(base, extra) {
   if (h) base = h;
   const m = metaActor(extra);
   if (m !== undefined && m !== null) {
+    if (m && typeof m === "object" && m.kind === "grant") {
+      // A forwarded GRANT (the per-grant router's `grantMeta`) may only NARROW the OWNER base: the
+      // router's path is owner → ONE project. It is a NON-owner that the bot rules bind, so it must
+      // never resolve to the own-client base below (which would be the operator) and never to an
+      // unbound UNKNOWN (which the share gate would let through): `forwardedGrantActor` rebuilds it
+      // from kind, id, project and label alone, and answers a bound, project-less grant when the id
+      // is unusable.
+      //
+      // `isOwner(base)` is the whole rule: at this point `base` is still the owner only when no
+      // `x-crow-actor-*` header narrowed it. On EVERY other base — an UNKNOWN `--no-auth` mount, a
+      // base a request HEADER narrowed to a bot — keeping the marker's projectId would be a
+      // WIDENING (the caller would gain any project it named), so the answer is the bound,
+      // project-less grant: it keeps its non-owner treatment and reaches nothing.
+      return isOwner(base) ? forwardedGrantActor(m) : UNKNOWN_FORWARDED_GRANT;
+    }
     if (m && m.kind === "bot" && m.id !== undefined && m.id !== null && String(m.id) !== "") {
       // Only kind and id are copied: whatever else a call puts in `_meta` stays behind. In
       // particular a per-call actor can never carry the operator-voice marker.
@@ -203,7 +257,9 @@ export function forwardActorMeta(extra) {
   const m = metaActor(extra);
   if (m && typeof m === "object") {
     // A forwarded bot is forwarded as kind and id only, so extra fields (the operator-voice
-    // marker among them) do not travel to the server this router dispatches to.
+    // marker among them) do not travel to the server this router dispatches to. A forwarded GRANT
+    // travels as the frozen kind/id/project/label shape `forwardedGrantActor` reads, so the server
+    // this router dispatches to binds it exactly as the door's own base actor would be.
     return { _meta: { "crow/actor": m.kind === "bot" ? { kind: "bot", id: m.id } : m } };
   }
   const h = headerActor(extra);

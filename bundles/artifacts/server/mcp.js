@@ -472,7 +472,18 @@ export function createArtifactsMcpServer({ db, blobs, McpServer, z, verifyActor,
   const libsSchema = z.array(z.string().max(120)).max(40).optional();
   const withDesign = (out, v) => (v.design ? { ...out, design: v.design } : out);
   /** Did THIS grant create the artifact? `artifact_audit`'s create row is the attribution (a grant
-   *  never sets `created_by_bot`); no row, another grant, or the owner means "not this grant". */
+   *  never sets `created_by_bot`); no row, another grant, or the owner means "not this grant".
+   *
+   *  SOURCE, AND WHAT IT IS WORTH (#95 PR 2, lane B's PR 1 follow-up): `artifact_audit` lives in
+   *  bot-writable `crow.db`, so a contained bot (or any same-uid writer) could INSERT a `create` row
+   *  claiming `actor_kind = "grant"` + this grant's id for an artifact the grant never made. The
+   *  consequence is bounded and stated here on purpose: that grant's next UPDATE of the artifact is
+   *  written `current` instead of `proposed` (review MED 5c), so a bot can widen a session's edit from
+   *  "proposal the owner accepts" to "the current version". It does NOT make the version trusted —
+   *  every grant write is still marked tainted (`isGrant(actor) || …` below) and still
+   *  waits for the owner's Approve — and it cannot reach an artifact outside the grant's own project
+   *  (`store.canAccess`). Closing the residual needs a tamper-evident create link (a MAC'd row), which
+   *  is the deferred artifact-trust work, not this door. */
   const grantCreatedArtifact = async (artifactId, grantId) => {
     const { rows } = await db.execute({
       sql: "SELECT actor_kind, actor_id FROM artifact_audit WHERE artifact_id=? AND action='create' ORDER BY id",

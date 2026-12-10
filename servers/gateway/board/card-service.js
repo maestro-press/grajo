@@ -94,7 +94,12 @@ function createDetail(actor) {
 export function recordMutation(tdb, { itemId, verb, actor, detail }) {
   // board_mutations.actor_kind is CHECKed to human/session/bot: an agent board token's actor is
   // recorded as a bot-kind actor whose id carries an `agent/` prefix (a separator outside the bot-id charset, so no bot id can equal it) (never as the owner session).
-  const a = actor && actor.kind === "agent" ? { kind: "bot", id: `agent/${actor.id}`, jobId: null } : (actor || {});
+  // A connected session's `grant` actor is filed the same way, with the `grant:` prefix the rest of
+  // Crow attributes it by (`servers/research/actor.js` auditActor), so its rows are never the
+  // operator's and never a real bot's.
+  const a = actor && actor.kind === "agent" ? { kind: "bot", id: `agent/${actor.id}`, jobId: null }
+    : actor && actor.kind === "grant" ? { kind: "bot", id: `grant:${actor.id}`, jobId: null }
+      : (actor || {});
   const write = tdb.execute({
     sql: "INSERT INTO board_mutations (item_id, verb, actor_kind, actor_id, job_id, detail_json) VALUES (?,?,?,?,?,?)",
     args: [itemId, verb, a.kind || "human", a.id ?? null, a.jobId ?? null, JSON.stringify(detail || {})],

@@ -150,11 +150,12 @@ test("resolveActor: env bot beats _meta; _meta of kind owner is ignored; authorF
   const meta = (a) => ({ _meta: { "crow/actor": a } });
   assert.deepEqual(resolveActor({ CROW_ACTOR_KIND: "bot", CROW_ACTOR_BOT_ID: "alex", CROW_ACTOR_BOT_NAME: "alex" }, meta(HANK)), { kind: "bot", id: "alex", name: "alex" });
   assert.deepEqual(resolveActor({}, meta(HANK)), HANK);
-  assert.equal(resolveActor({}, meta({ kind: "owner", name: "alex" })), null);
+  // #95 PR 2 (lane B MED-1b): a caller-supplied _meta that is neither bot nor peer is never the owner.
+  assert.deepEqual(resolveActor({}, meta({ kind: "owner", name: "alex" })), { kind: "other", id: null, name: null, label: "Unknown caller" });
   assert.equal(resolveActor({}, undefined), null);
   assert.deepEqual(resolveActor({ CROW_ACTOR_KIND: "owner", CROW_OWNER_NAME: "Alex" }, meta(HANK)), HANK, "env owner + _meta bot -> the bot");
   assert.deepEqual(resolveActor({ CROW_ACTOR_KIND: "owner", CROW_OWNER_NAME: "Alex" }, undefined), { kind: "owner", name: "Alex" });
-  assert.deepEqual(resolveActor({ CROW_ACTOR_KIND: "owner", CROW_OWNER_NAME: "Alex" }, meta({ kind: "owner", name: "x" })), { kind: "owner", name: "Alex" });
+  assert.deepEqual(resolveActor({ CROW_ACTOR_KIND: "owner", CROW_OWNER_NAME: "Alex" }, meta({ kind: "owner", name: "x" })), { kind: "other", id: null, name: null, label: "Unknown caller" }, "a _meta owner claim never rides the env owner");
   assert.deepEqual(resolveActor({}, meta({ kind: "bot", id: "", name: "​" })), { kind: "bot", id: "", name: "bot" }, "empty name and id still label as a bot");
   assert.deepEqual(resolveActor({}, meta({ kind: "bot", id: "h1", name: "‮hank​ " })), { kind: "bot", id: "h1", name: "hank" }, "the name is sanitized");
   assert.deepEqual(resolveActor({}, meta({ kind: "bot", id: "h1", name: "" })), { kind: "bot", id: "h1", name: "h1" }, "falls back to the id");

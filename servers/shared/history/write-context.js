@@ -204,6 +204,12 @@ export function botActorWriteContext(actor) {
     const label = str(actor.id);
     return label === null ? null : botWriteContext(`agent/${label}`);
   }
+  // A CONNECTED SESSION's `grant` actor (#95): the same bot-kind author, carrying the `grant:<id>`
+  // label the rest of Crow attributes it by. Never the owner, never a real bot's id.
+  if (actor && typeof actor === "object" && actor.kind === "grant") {
+    const id = str(actor.id);
+    return id === null ? null : botWriteContext(`grant:${id}`);
+  }
   if (!actor || typeof actor !== "object" || actor.kind !== "bot") return null;
   return botWriteContext(actor.id ?? null, { cardId: actor.jobId ?? null, threadId: actor.thread?.id ?? null });
 }

@@ -447,6 +447,23 @@ export async function mountMcpServers(app, deps) {
   // this process (idempotent; the phone mount below reuses it).
   initGatewayActorKey();
   mountMcpServer(app, "/board", () => createBoardMcpServer({ instructions, verifyActor: verifyBoardActorSig, verifyThread: verifyBoardThreadActorSig }), sessionManager, authMiddleware, peerExposureGate);
+  // #95 PR 2 (design §5 "Per door" → board): the SAME board server on `/session/board/mcp`, for a
+  // connected session's grant. The `/session/*` admission chain in index.js owns that path (a `csg_`
+  // grant is the ONLY credential there), and the mount's caller context is the grant it verified; the
+  // board's `resolveActor` has its own explicit `grant` branch. A connected session gets the agent
+  // token's eleven verbs (anything else answers `agent_refused`), its project list is exactly the
+  // grant's project, and every owner-only guard (`assertNotBot` / `assertNotBotOrAgent`, both
+  // positive `isOwner`) refuses it. A failure never blocks boot; the path then answers 404, a refusal.
+  try {
+    const { mountSessionGrantBoardDoor } = await import("../session-grant-doors.js");
+    mountSessionGrantBoardDoor({
+      app, sessionManager, instructions,
+      verifyActor: verifyBoardActorSig, verifyThread: verifyBoardThreadActorSig,
+    });
+    console.log("[gateway] session grant board door mounted at /session/board/mcp");
+  } catch (err) {
+    console.warn(`[gateway] session grant board door skipped: ${err.message}`);
+  }
   // Crow Mail (plan 3, Task 8a): the drafting turn's three tools, beside /board. Mounted only when
   // the flag is on (unset: /mail-draft/mcp is not a route at all, like any unmounted path), and
   // behind mailDraftMountAuth: a live per-turn `mdt_` token AND a `mail-draft` actor signature for
@@ -950,6 +967,20 @@ export async function mountMcpServers(app, deps) {
   if (process.env.CROW_DISABLE_ROUTER !== "1") {
     mountMcpServer(app, "/router", () => createRouterServer({ instructions: routerInstructions, actor: mountActor }), sessionManager, authMiddleware, peerExposureGate);
     console.log("Router server mounted (category tools instead of the full raw tool surface)");
+  }
+  // #95 PR 2 (design §5 "Per door" → router, R6): the PER-GRANT router on `/session/router/mcp`. It
+  // is not the owner's router and changes nothing about it: it exposes exactly `crow_discover` and
+  // `crow_tools`, filtered to the grant's `servers` (verified against the hub's CURRENT install
+  // stamps) BEFORE any lookup, refuses `instance_id`, always excludes remote instances and
+  // satellites, never offers an owner category, and forwards the grant actor. Mounted whether or not
+  // CROW_DISABLE_ROUTER is set: that switch trims the OPERATOR's context, and a connected session's
+  // own router is a different surface. A failure never blocks boot.
+  try {
+    const { mountSessionGrantRouterDoor } = await import("../session-grant-router.js");
+    mountSessionGrantRouterDoor({ app, sessionManager, instructions: routerInstructions });
+    console.log("[gateway] session grant router door mounted at /session/router/mcp");
+  } catch (err) {
+    console.warn(`[gateway] session grant router door skipped: ${err.message}`);
   }
 
   // C2: return peerExposureGate for module-3's /storage and /blog-mcp mounts

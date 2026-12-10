@@ -592,6 +592,27 @@ try {
   console.error("[token-hmac] boot conversion failed:", err.message);
 }
 
+// #95 (§4, the in-memory high-water mark): seed it from the session-grant store ONCE, here and long
+// before listen — the same rail and reason as the boots above. The floor is the persisted rollback
+// guard; the mark is the per-process one, and it exists only after something in this process has read
+// or written the store, so without this a rollback that happens AFTER boot but before the first
+// `/session` request would be accepted (that first read would be the first to set the mark). It does
+// NOT catch a store AND floor rolled back together while the gateway was DOWN: boot seeds from those
+// very files, so the seed blesses the generation they carry and the floor agrees with them. Consistent
+// files can only be caught by a process that was already running when the rollback happened.
+// Read-only and fail-soft: a store that cannot be read is refused by every later read anyway, so this
+// logs one line and changes nothing. It runs on a --no-auth gateway too (a companion shares the
+// instance's `secrets/`), and on a box that never issued a grant it is the normal empty state.
+try {
+  const { seedSessionGrantHighWater } = await import("../shared/session-grants.js");
+  const seeded = seedSessionGrantHighWater();
+  if (!seeded.ok) {
+    console.warn(`[session-grants] the store could not be read at boot (${seeded.reason}); the rollback watermark starts empty`);
+  }
+} catch (err) {
+  console.warn("[session-grants] the rollback watermark could not be seeded:", err?.message || err);
+}
+
 // The sync outbox's DERIVED key, its SEALED tables, the id high-water marks and the era (F1 §2.3, §2.7).
 // Runs here, right after the token-hmac boot created or loaded the master, and long before listen: every
 // `emitOrQueue` queue write in this process (a feeds-off gateway, a settings save, a bot's own write)
@@ -1052,10 +1073,11 @@ app.use(resolveClientMiddleware());
 // request. Mounted AFTER resolveClientMiddleware (the loopback audience check reads the classified
 // peer, never a header) and before every other auth layer. `/session/*` is not in
 // PUBLIC_FUNNEL_PREFIXES, so rejectFunneledMiddleware above already refused a Funnel-marked request.
-// The doors themselves (`/session/memory`, `/session/projects`, `/session/artifacts`) are mounted from
-// boot/mcp-mounts.js with the grant this chain verified as their base actor
-// (servers/gateway/session-grant-doors.js); `/session/board` and `/session/router` are PR 2 and answer
-// 404 until then, exactly like any path this chain admits and no mount serves.
+// The doors themselves (`/session/memory`, `/session/projects`, `/session/artifacts`, and PR 2's
+// `/session/board` and `/session/router`) are mounted from boot/mcp-mounts.js with the grant this
+// chain verified as their base actor (servers/gateway/session-grant-doors.js and
+// servers/gateway/session-grant-router.js); a `/session` path this chain admits and no mount serves
+// answers 404, exactly like any other unmatched path.
 import { sessionGrantAuthMiddleware } from "./session-grant-auth.js";
 app.use(sessionGrantAuthMiddleware({ createDb: () => createDbClient() }));
 

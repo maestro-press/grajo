@@ -1266,6 +1266,13 @@ function stepStateVector(state) {
  *
  * A call without an author is treated as an agent: the strictest reading, so a
  * caller that forgets to say who it is never gets the operator's privileges.
+ *
+ * POSITIVE about the operator (#95 R3, PR 2 follow-up): the hub models exactly two author kinds —
+ * `human` (the dashboard route's author, set only after it verified the owner's session) and `agent`
+ * (everyone else). Every other kind is an AGENT, never the operator: a bot kind, a connected
+ * session's `grant` actor, and any kind a future transport introduces. Without this a non-modelled
+ * kind kept its own name here, so whether it reached an operator-only branch was decided by a
+ * default instead of by a positive rule.
  * @param {{kind?: string, id?: string, label?: string}|null} author
  * @returns {{kind: string, id: string|null, label: string|null}}
  */
@@ -1273,7 +1280,9 @@ function normalizeAuthor(author) {
   if (!author || typeof author !== "object" || typeof author.kind !== "string") {
     return { kind: "agent", id: author?.id ?? "unknown", label: author?.label ?? "Unknown agent" };
   }
-  return { kind: author.kind, id: author.id ?? null, label: author.label ?? null };
+  // The operator's own kind, named positively; anything else is an agent.
+  const kind = author.kind === "human" ? "human" : "agent";
+  return { kind, id: author.id ?? null, label: author.label ?? null };
 }
 
 /**

@@ -7,6 +7,13 @@
  * A `_meta` bot WITH `instance` is a paired instance's bot (0.4.3, item 46 PR-B): that instance's gateway signed
  * which of its bots made the call and this gateway verified it, then forwarded {kind:"bot", id:"<bot>@<instance>",
  * name, instance, from}. It reads "<name> (bot from <from>)", never a local "<name> (bot)" and never the owner.
+ *
+ * EVERY OTHER FORWARDED ACTOR IS A NON-OWNER (lane B MED-1b, Studio's OTHER_AUTHOR rule): a connected
+ * session's `grant`, an `agent`, an `unknown`, a malformed marker — and even a marker claiming `owner` — resolves
+ * to `OTHER_ACTOR`, never to `null`. `null` is reserved for "this process carries no actor", which is the
+ * owner's own add-on child (`mayQueue` lets it queue, and the seal key — not the actor — is what really gates a
+ * queued edit). A forwarded actor must never borrow that meaning, or a connected session could queue a write
+ * and author it as "Crow".
  */
 import { createHash } from "node:crypto";
 import { appImport } from "./app-root.js";
@@ -48,14 +55,27 @@ function remoteBotActor(m) {
   return { kind: "bot", id, name, instance: m.instance, from: peerFrom(m.from) };
 }
 
+/**
+ * The actor for a forwarded caller this bundle cannot attribute to the operator or a known bot (Studio's
+ * OTHER_AUTHOR pattern): `kind: "other"`, which `mayQueue` refuses and `authorFor` never renders as "Crow".
+ * Frozen, so nothing downstream can widen it into an owner.
+ */
+const OTHER_ACTOR = Object.freeze({ kind: "other", id: null, name: null, label: "Unknown caller" });
+
 /** → {kind:"bot", id, name} | {kind:"bot", id, name, instance, from} (a paired instance's bot) |
- *  {kind:"peer", instance, from} | {kind:"owner", name} | null. Order: env bot, `_meta` bot, `_meta` peer, env owner.
- *  A bot is never shadowed by an owner env, and a peer's call (or a peer's bot) is never the owner. */
+ *  {kind:"peer", instance, from} | {kind:"owner", name} | {kind:"other"} (any other forwarded actor: a
+ *  connected session's grant, an agent, an unknown, a malformed marker) | null (no actor at all). Order: env
+ *  bot, `_meta` bot, `_meta` peer, `_meta` anything-else, env owner. A bot is never shadowed by an owner env,
+ *  and a peer's call (or a peer's bot) is never the owner — nor is any other forwarded actor. */
 export function resolveActor(env = {}, extra) {
   if (env?.CROW_ACTOR_KIND === "bot") return botActor(env.CROW_ACTOR_BOT_ID, env.CROW_ACTOR_BOT_NAME);
   const m = extra?._meta?.["crow/actor"];
   if (m && typeof m === "object" && m.kind === "bot") return m.instance !== undefined ? remoteBotActor(m) : botActor(m.id, m.name);
   if (m && typeof m === "object" && m.kind === "peer") return peerActor(m.instance, m.from);
+  // ANY other forwarded actor is NOT the operator (lane B MED-1b): the gateway only ever forwards a bot, a
+  // peer or a connected session's grant, and none of the rest may inherit the owner's own-child meaning of
+  // `null`. Fail closed to OTHER_ACTOR, never to the env owner below.
+  if (m !== undefined && m !== null) return OTHER_ACTOR;
   if (env?.CROW_ACTOR_KIND === "owner") { const name = sanitizeActorName(env.CROW_OWNER_NAME, ""); return name ? { kind: "owner", name } : null; }
   return null;
 }
@@ -69,9 +89,10 @@ const botInitials = (name) => `${Array.from(name).slice(0, 2).join("").toUpperCa
  * evidence, never authority. That is why an actor-less caller qualifies: in production the owner reaches the Workspace
  * tools through the GATEWAY's own add-on child, which carries no actor env, so `resolveActor` gives `null` — refusing
  * it refused the owner himself. So `null` (the gateway's own child) and `{kind:"owner"}` (the explicit owner actor,
- * also the gateway's Quick edit path) may queue; a bot (env, `_meta`, local or a paired instance's), a peer and an
- * unknown kind may not — they get the refusal their own write path already uses. `null` is stored as `actor_json` null,
- * exactly as before, so such a change still authors as "Crow"; the seal covers it.
+ * also the gateway's Quick edit path) may queue; a bot (env, `_meta`, local or a paired instance's), a peer, and every
+ * other forwarded actor (a connected session's `grant` arrives as `OTHER_ACTOR`, `kind: "other"`) may not — they get
+ * the refusal their own write path already uses. `null` is stored as `actor_json` null, exactly as before, so such a
+ * change still authors as "Crow"; the seal covers it.
  */
 export const mayQueue = (actor) => {
   if (actor === null || actor === undefined) return true;
@@ -80,8 +101,11 @@ export const mayQueue = (actor) => {
 };
 
 /** The comment author and initials for an actor (null, or a peer with no name → "Crow"). A paired instance's bot
- *  with no usable `from` reads "Crow (via peer [<8 hex of sha256(instance)>])", never "<name> (bot)". */
+ *  with no usable `from` reads "Crow (via peer [<8 hex of sha256(instance)>])", never "<name> (bot)". A forwarded
+ *  actor this bundle cannot attribute (a connected session's grant, an agent, an unknown) is NEVER "Crow" — it
+ *  reads as an unattributed caller, the same rule Studio's OTHER_AUTHOR applies. */
 export function authorFor(actor) {
+  if (actor?.kind === "other") return { author: "Unknown caller", initials: "UC" };
   if (actor?.kind === "bot" && actor.instance) {
     if (actor.from && actor.name) return { author: `${actor.name} (bot from ${actor.from})`, initials: botInitials(actor.name) };
     const h = createHash("sha256").update(String(actor.instance)).digest("hex").slice(0, 8);

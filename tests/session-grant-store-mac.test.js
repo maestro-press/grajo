@@ -210,3 +210,53 @@ test("LOW: the token lookup compares equal-length MAC values only (a same-length
   assert.equal(grants.findSessionGrantByToken(forged, loc).ok, false);
   assert.equal(grants.findSessionGrantByToken(issued.token.slice(0, -1), loc).ok, false, "a short token is refused before any compare");
 });
+
+// ── the boot seed (#95 PR 2) ────────────────────────────────────────────────
+//
+// The in-memory mark used to appear only after something read or wrote the store, so the FIRST
+// `/session` request after a restart was the first read — and a store AND floor rolled back together
+// while the gateway was down would be accepted. `seedSessionGrantHighWater` reads the store once, at
+// boot, so the mark is already at the live generation before any request arrives.
+
+test("the boot seed raises the mark from the store, so an in-process rollback is still refused", async () => {
+  const loc = freshHome("seed");
+  const issued = await issue(loc);
+  assert.equal(issued.ok, true, issued.reason);
+  const oldStore = readFileSync(grants.sessionGrantsPath(loc), "utf8");
+  const oldFloor = readFileSync(grants.sessionGrantsFloorPath(loc), "utf8");
+  const revoked = await grants.revokeSessionGrant({ db: fakeDb(), id: issued.grant.id, via: "cli", ...loc });
+  assert.equal(revoked.ok, true, revoked.reason);
+  const live = rawStore(loc).generation;
+
+  // A fresh process: no cache, no mark. The boot seed reads once.
+  grants.forgetSessionGrantCache();
+  grants.forgetSessionGrantHighWater();
+  const seeded = grants.seedSessionGrantHighWater(loc);
+  assert.equal(seeded.ok, true, seeded.reason);
+  assert.equal(seeded.generation, live, "the seed reports the store's generation");
+  assert.equal(seeded.floor, live, "and the floor it read beside it");
+
+  // Now a rollback of BOTH files is refused even though the disk looks like an honest old store.
+  writeFileSync(grants.sessionGrantsPath(loc), oldStore, { mode: 0o600 });
+  writeFileSync(grants.sessionGrantsFloorPath(loc), oldFloor, { mode: 0o600 });
+  grants.forgetSessionGrantCache();
+  assert.equal(grants.readSessionGrants(loc).reason, "store-below-watermark");
+  grants.forgetSessionGrantHighWater();
+});
+
+test("the boot seed is fail-soft: an unreadable or corrupt store changes nothing and reports why", () => {
+  const loc = freshHome("seed-fault");
+  grants.forgetSessionGrantHighWater();
+  // No store at all yet: the normal empty state, seeded at generation 0.
+  const empty = grants.seedSessionGrantHighWater(loc);
+  assert.equal(empty.ok, true);
+  assert.equal(empty.generation, 0);
+  // A store that cannot be parsed is a REFUSAL (the store's own rule), reported, never thrown.
+  writeFileSync(grants.sessionGrantsPath(loc), "not json", { mode: 0o600 });
+  writeFloor(loc, 3);
+  grants.forgetSessionGrantCache();
+  const bad = grants.seedSessionGrantHighWater(loc);
+  assert.equal(bad.ok, false);
+  assert.equal(bad.reason, "store-invalid");
+  grants.forgetSessionGrantHighWater();
+});

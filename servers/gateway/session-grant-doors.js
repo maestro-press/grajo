@@ -1,7 +1,8 @@
 /**
- * THE GRANT DOORS (#95 PR 1, design §5 "Per door"): the memory, projects and artifacts tools served
- * BY THE GATEWAY to a connected session, at `/session/memory/mcp`, `/session/projects/mcp` and
- * `/session/artifacts/mcp`.
+ * THE GRANT DOORS (#95 PR 1 + PR 2, design §5 "Per door"): the tools served BY THE GATEWAY to a
+ * connected session, at `/session/memory/mcp`, `/session/projects/mcp`, `/session/artifacts/mcp`
+ * (PR 1) and `/session/board/mcp` (PR 2). The per-grant ROUTER lives beside this file
+ * (`servers/gateway/session-grant-router.js`) and reuses the mount guard and caller context here.
  *
  * ADMISSION IS NOT HERE. `servers/gateway/session-grant-auth.js` owns every `/session/*` path: a
  * `csg_` grant is the ONLY credential it accepts, it refuses a relayed socket, a proxied loopback and
@@ -50,18 +51,21 @@
  */
 import { createMemoryServer } from "../memory/server.js";
 import { createProjectServer } from "../research/server.js";
+import { createBoardMcpServer } from "./board-mcp.js";
 import { isGrant } from "../research/actor.js";
 import { currentCaller } from "./caller-context.js";
 import { mountMcpServer } from "./routes/mcp.js";
 import { refuseSessionGrant } from "./session-grant-auth.js";
 
-/** The three door mounts this PR serves (board and router are PR 2). */
+/** The door mounts this module serves, and the per-grant router's own module (PR 2). */
 export const SESSION_MEMORY_MCP_PREFIX = "/session/memory";
 export const SESSION_MEMORY_DOOR_PATH = "/session/memory/mcp";
 export const SESSION_PROJECTS_MCP_PREFIX = "/session/projects";
 export const SESSION_PROJECTS_DOOR_PATH = "/session/projects/mcp";
 export const SESSION_ARTIFACTS_MCP_PREFIX = "/session/artifacts";
 export const SESSION_ARTIFACTS_DOOR_PATH = "/session/artifacts/mcp";
+export const SESSION_BOARD_MCP_PREFIX = "/session/board";
+export const SESSION_BOARD_DOOR_PATH = "/session/board/mcp";
 
 /** The caller-context scope every grant door stamps (the admission chain's own token scope). */
 export const SESSION_GRANT_DOOR_SCOPE = "session-grant";
@@ -82,7 +86,7 @@ const NO_CALLER = Object.freeze({ caller: null, peer: false, crossHost: false, b
  * future re-ordering, a second app, a mount registered on its own. It is the belt to the chain's
  * braces: a `/session` mount is never reachable with any credential but a verified grant.
  *
- * @param {"memory"|"projects"|"artifacts"} doorName
+ * @param {"memory"|"projects"|"artifacts"|"board"|"router"} doorName
  * @returns {(req: object, res: object, next: Function) => unknown}
  */
 export function sessionGrantDoorMountAuth(doorName) {
@@ -98,7 +102,7 @@ export function sessionGrantDoorMountAuth(doorName) {
  * THIS request, for THIS door. Anything else — a request admitted for another door, or one that never
  * passed the chain — is a null caller, and the server factory then refuses to build.
  *
- * @param {"memory"|"projects"|"artifacts"} doorName
+ * @param {"memory"|"projects"|"artifacts"|"board"|"router"} doorName
  * @returns {(req: object) => object}
  */
 export function sessionGrantDoorCaller(doorName) {
@@ -115,6 +119,8 @@ export function sessionGrantDoorCaller(doorName) {
       label: admitted.actor.label ?? null,
       door: doorName,
       actor: admitted.actor,
+      // The grant's `servers` list, which the per-grant router filters to (never widened here).
+      servers: Array.isArray(admitted.grant?.servers) ? admitted.grant.servers.map((s) => ({ id: String(s?.id ?? ""), installed_at: String(s?.installed_at ?? "") })) : [],
       peer: false,
       crossHost: false,
       botId: null,
@@ -281,5 +287,69 @@ export function mountSessionGrantArtifactsDoor(o = {}) {
     null,
     null,
     { callerFor: sessionGrantDoorCaller("artifacts") },
+  );
+}
+
+/**
+ * The board server for the grant the admission chain verified (#95 PR 2, design §5 "board").
+ *
+ * It is the SAME board server the owner's `/board` mount uses, with the grant's `grant` actor in the
+ * caller's place: the board's `resolveActor` has an explicit `grant` branch (attribution
+ * `grant:<id>`), and a grant is scoped exactly like an agent token — the eleven `AGENT_TOOLS` verbs,
+ * `agent_refused` for every owner verb, and a project list that is exactly the grant's project
+ * (`agentProjectIds`). Owner-only guards (`assertNotBot`, `assertNotBotOrAgent`) are POSITIVE
+ * (`isOwner`), so a grant is refused them like any other non-owner.
+ *
+ * The bot actor verifiers are passed through exactly as the owner's mount gets them, so nothing about
+ * this mount is a weaker board: a grant presents no actor headers (its actor comes from the token
+ * scope the chain verified), and a forged header on a grant call is ignored by `resolveActor` before
+ * the headers are ever read.
+ *
+ * @param {{instructions?: string, verifyActor?: Function, verifyThread?: Function, tdb?: object,
+ *   cdb?: object, caller?: object, createServer?: Function}} [options]
+ */
+export function createSessionBoardServer(options = {}) {
+  // Proven at construction: this server is built only for a verified grant on THIS door. The per-call
+  // actor is the same one, resolved from the token scope the admission chain set on `req.auth`.
+  doorGrant("board", options.caller);
+  const build = typeof options.createServer === "function" ? options.createServer : createBoardMcpServer;
+  return build({
+    ...(options.instructions ? { instructions: options.instructions } : {}),
+    ...(typeof options.verifyActor === "function" ? { verifyActor: options.verifyActor } : {}),
+    ...(typeof options.verifyThread === "function" ? { verifyThread: options.verifyThread } : {}),
+    // Test seams only: the gateway's own mount uses the board's defaults (tasks.db / crow.db).
+    ...(options.tdb ? { tdb: options.tdb } : {}),
+    ...(options.cdb ? { cdb: options.cdb } : {}),
+  });
+}
+
+/**
+ * Mount `/session/board/mcp`.
+ *
+ * `authMiddleware: null` is deliberate, exactly as on the memory/projects/artifacts doors: the
+ * `/session/*` admission chain already owns the path (a `csg_` grant is its only credential), so
+ * this mount never runs the peer branch, never reaches the OAuth fallback and never rebuilds an
+ * owner auth. The board resolves the grant from that chain's `req.auth` token scope.
+ *
+ * @param {{app: object, sessionManager: object, instructions?: string, verifyActor?: Function,
+ *   verifyThread?: Function, tdb?: object, cdb?: object}} o
+ */
+export function mountSessionGrantBoardDoor(o = {}) {
+  const { app, sessionManager } = o;
+  app.use(SESSION_BOARD_MCP_PREFIX, sessionGrantDoorMountAuth("board"));
+  mountMcpServer(
+    app,
+    SESSION_BOARD_MCP_PREFIX,
+    () => createSessionBoardServer({
+      instructions: o.instructions,
+      verifyActor: o.verifyActor,
+      verifyThread: o.verifyThread,
+      tdb: o.tdb,
+      cdb: o.cdb,
+    }),
+    sessionManager,
+    null,
+    null,
+    { callerFor: sessionGrantDoorCaller("board") },
   );
 }

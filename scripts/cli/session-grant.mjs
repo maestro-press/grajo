@@ -6,6 +6,7 @@
  *   node scripts/cli/session-grant.mjs issue <slug> [--holder=local|keeper] [--label=…]
  *                                              [--doors=memory,projects] [--days=30] [--level=1]
  *                                              [--audience=loopback|origin:https://host:port]
+ *                                              [--servers=trello,files]
  *   node scripts/cli/session-grant.mjs list [--json]
  *   node scripts/cli/session-grant.mjs revoke <grant-id>
  *   node scripts/cli/session-grant.mjs reset-floor [--confirm]
@@ -18,6 +19,15 @@
  *
  * THE PROJECT is given by slug and verified as the full `{id, uuid, slug}` triple of an ACTIVE
  * project, so a renamed slug or a re-created id cannot inherit a grant.
+ *
+ * `--servers` TICKS OUTSIDE ADD-ONS, WITH THE OWNER'S OWN ACCOUNT. Each id must be installed. Ticking
+ * one lends a connected session the whole add-on, so `issue` prints ONE WARNING LINE per ticked
+ * add-on before the token (`warnings` on the issue result, which the dashboard issue dialog reuses).
+ * The words come from `servers/shared/session-grants.js`: `accountWarning` for an ordinary account
+ * integration or any unfamiliar id, `instanceWideWarning` for an add-on on
+ * `GRANT_INSTANCE_WIDE_ADDONS` (its server opens Crow's database or the owner's own account for every
+ * project and never reads the caller). Only a reviewed, grant-aware add-on (`studio`, `workspace`,
+ * `artifacts`) is quiet.
  *
  * `reset-floor` is the owner-only way back from a lost write (a full disk, a restore that rolled the
  * store back): it refuses while this instance's gateway is running (`gatewayLooksRunning`, the same
@@ -52,12 +62,16 @@ const USAGE = `Usage:
   node scripts/cli/session-grant.mjs issue <slug> [--holder=local|keeper] [--label=TEXT]
                                             [--doors=memory,projects] [--days=30] [--level=1]
                                             [--audience=loopback|origin:https://host:port]
+                                            [--servers=trello,files]
   node scripts/cli/session-grant.mjs list [--json]
   node scripts/cli/session-grant.mjs revoke <grant-id>
   node scripts/cli/session-grant.mjs reset-floor [--confirm]
 
 Defaults for issue: holder=local, doors=memory,projects, level=1, audience=loopback,
-days=30 (local grants; at most 90). A keeper grant always lasts 24 h.`;
+days=30 (local grants; at most 90). A keeper grant always lasts 24 h.
+--servers ticks outside add-ons by id; every ticked add-on is granted, and each one that is not
+reviewed as grant-aware warns you in full before the token is printed (an add-on that reaches your
+database or every project warns in stronger words).`;
 
 /** Parse `--key=value` and bare `--flag` arguments. */
 function parseFlags(argv) {
@@ -224,17 +238,20 @@ export async function main({
       const project = await activeProjectBySlug(db, slug);
       if (!project.ok) return fail(`not an active project: ${slug}; nothing was written`);
       const stamps = currentInstallStamps(location);
+      // `--servers=trello,files` records the install stamps of the hub servers this grant may reach.
+      const rawServers = flagString(flags, "servers");
+      const requestedServers = (rawServers || "").split(",").map((s) => s.trim()).filter(Boolean);
       const issued = await issueSessionGrant({
         db,
         project: project.project,
         doors,
         level,
         audience,
-        // `--servers=trello,files` records the install stamps of the hub servers this grant may reach.
-        servers: (flagString(flags, "servers") || "")
-          .split(",").map((s) => s.trim()).filter(Boolean)
+        servers: requestedServers
           .filter((id) => stamps[id])
           .map((id) => ({ id, installed_at: stamps[id] })),
+        // Every TICKED id, so a listed add-on that is not installed yet still earns its warning.
+        tickedServerIds: requestedServers,
         holder,
         label: flagString(flags, "label") || `Claude session (${holder}) ${slug} ${stamp(new Date(now()).toISOString())}`,
         createdVia: flagString(flags, "via") === "dashboard" || flagString(flags, "via") === "keeper-start"
@@ -245,6 +262,10 @@ export async function main({
       });
       if (!issued.ok) return fail(`refused: ${issued.reason}; nothing usable was written`);
       const grant = issued.grant;
+      // THE WARNINGS (#95 PR 2, fix round 3): one line per ticked add-on that is not grant-aware,
+      // printed BEFORE the token, in the exact words `accountWarning` / `instanceWideWarning` build
+      // (the dashboard reuses the same lines). A grant with no ticked add-on has none.
+      for (const warning of issued.warnings || []) out(`${warning}\n`);
       out("\nSession grant issued. THE TOKEN IS SHOWN ONCE:\n\n");
       out(`  ${issued.token}\n\n`);
       out(`  id        ${grant.id}\n`);

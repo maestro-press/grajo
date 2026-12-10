@@ -267,11 +267,39 @@ test("the owner-marked child: nothing narrowing is the owner, `unknown` is nobod
   assert.ok((await childCall("crow_data_schema", { backend_id: B_BACKEND }, botMeta)).isError);
 
   // A widening attempt cannot widen: `_meta` never yields the owner.
-  for (const claim of [{ kind: "owner" }, { kind: "session" }, { kind: "grant", id: "g1", projectId: A }, { kind: "peer" }]) {
+  for (const claim of [{ kind: "owner" }, { kind: "session" }, { kind: "peer" }]) {
     const scope = await scopeForMeta({ "crow/actor": claim });
     assert.equal(scope.owner, false, JSON.stringify(claim));
     assert.equal(scope.projectId, null, JSON.stringify(claim));
   }
+
+  // A forwarded GRANT over the OWNER base is the per-grant router's path (owner -> ONE project): a
+  // NARROWING to the grant's own project, never a widening (and still never the owner).
+  assert.deepEqual(await scopeForMeta({ "crow/actor": { kind: "grant", id: "g1", projectId: A } }),
+    { owner: false, projectId: A }, "the owner base is narrowed to the grant's one project, never inherited");
+});
+
+test("a forwarded grant may only NARROW the owner: an unknown or header-narrowed base gains no project", async () => {
+  const grantClaim = { kind: "grant", id: "g1", projectId: A };
+
+  // An UNKNOWN base (a `--no-auth` mount): the marker must NOT hand it the project it names. It stays
+  // a bound, project-less grant, so it reads nothing.
+  const onUnknown = actor.resolveCallActor(actor.UNKNOWN, { _meta: { "crow/actor": grantClaim } });
+  assert.equal(onUnknown.kind, "grant", "still grant-shaped (bound by the bot rules)");
+  assert.equal(onUnknown.projectId, null, "an unknown base is never re-widened to the grant's project");
+  assert.deepEqual(await ds.datasetCallerScope(db, onUnknown), { owner: false, projectId: null });
+
+  // A base a request HEADER already narrowed to a bot: the grant must not re-point that bot at project
+  // A (or B). No header, no `_meta` can widen; the answer is the same bound, project-less grant.
+  const onHeaderBot = actor.resolveCallActor(actor.OWNER, {
+    requestInfo: { headers: { "x-crow-actor-kind": "bot", "x-crow-actor-id": BOT } },
+    _meta: { "crow/actor": grantClaim },
+  });
+  assert.equal(onHeaderBot.kind, "grant");
+  assert.equal(onHeaderBot.projectId, null, "a header-narrowed bot is never re-widened by a _meta grant");
+  assert.notEqual(onHeaderBot.projectId, A);
+  assert.notEqual(onHeaderBot.projectId, B);
+  assert.deepEqual(await ds.datasetCallerScope(db, onHeaderBot), { owner: false, projectId: null });
 });
 
 // ------------------------------- 3. through BOTH call paths, over the real mount chain

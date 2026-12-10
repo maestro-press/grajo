@@ -22,6 +22,25 @@
  * A site that is not in the table FAILS the test, and so does a table entry whose site is gone: the
  * table cannot rot in either direction.
  *
+ * THE POSITIVE-FORM CHECK (#95 PR 2, lane B's PR 1 follow-up, tightened by MED-2). An `owner-check`
+ * row must SHOW its positive test at EVERY site it holds, not merely at one of them (`texts.some`
+ * was the hole: a two-site row still passed when one site was rewritten into a negative test). A site
+ * of an `owner-check` row is accounted for only when it IS a positive owner test — `isOwner(`,
+ * `kind === "owner"` (or `!== "owner"`), or one of the row's declared `positive` expressions — or
+ * when it is a BARE call delegating the decision to a reviewed helper:
+ *
+ *   an OWNER guard      isOwner, assertNotBot, assertNotBotOrAgent, assertOwnerDispatchCaller — the
+ *                       helper's own row must be `owner-check` and prove itself the same way;
+ *   a SCOPE guard       boundByBotRules — a bound caller is refused; its row is `scoped-actor`.
+ *
+ * A row whose sites also hold a bot/grant branch (`if (actor.kind !== "bot") …`, `actor.kind === "bot"`)
+ * declares those site texts in `scopes`, one reviewed entry each, so EVERY site is still accounted
+ * for and the operator decision is still named positively. A row may not declare its way out: each
+ * declared `positive`/`scopes` entry must match a real site, and at least one site must still be a
+ * positive owner test or an owner-guard call. A module that models the operator in its OWN vocabulary
+ * (Studio's `human` author kind, the frozen operator-voice bot actor, a frozen owner-kind allow-list)
+ * declares that expression as the row's `positive`, which must appear verbatim in one of its sites.
+ *
  * THE SCAN'S SCOPE, stated so nobody reads it as more than it is. A candidate site is
  *
  *   (1) a `kind` comparison against an ACTOR-KIND literal (`===`, `!==`, `==`, `!=`, `case`), on any
@@ -225,9 +244,10 @@ export function sitesInSource(rel, source) {
   const found = new Map();
   const add = (offset, text) => {
     const key = keyAt(src, spans, rel, offset);
+    const clean = text.trim().slice(0, 160);
     const hit = found.get(key);
-    if (hit) { hit.count += 1; return; }
-    found.set(key, { key, count: 1, line: src.slice(0, offset).split("\n").length, text: text.trim().slice(0, 160) });
+    if (hit) { hit.count += 1; hit.texts.push(clean); return; }
+    found.set(key, { key, count: 1, line: src.slice(0, offset).split("\n").length, text: clean, texts: [clean] });
   };
 
   // (1) `X.kind === "bot"` and `"bot" === X.kind` (any subject, any of ===/!==/==/!=).
@@ -260,9 +280,13 @@ export function sitesInSource(rel, source) {
     add(m.index, src.slice(start, end));
   }
 
-  // (5) the actor helper CALLS: `isBot(`, `assertNotBot(`, `assertNotBotOrAgent(`, `boundByBotRules(`.
-  // A helper call is a decision site even when it names no literal kind, so it is reviewed here too.
-  for (const m of src.matchAll(/\b(?:isBot|assertNotBot|assertNotBotOrAgent|boundByBotRules)\s*\(/g)) {
+  // (5) the actor helper CALLS: `isBot(`, `assertNotBot(`, `assertNotBotOrAgent(`, `boundByBotRules(`,
+  // and the POSITIVE owner test itself, `isOwner(`. A helper call is a decision site even when it
+  // names no literal kind, so it is reviewed here too. A helper's DEFINITION is not a call site: the
+  // rule it defines is scanned like any other code, and `export function isOwner(actor)` must not be
+  // reported as if it were a call to itself.
+  for (const m of src.matchAll(/\b(?:isBot|assertNotBot|assertNotBotOrAgent|boundByBotRules|isOwner)\s*\(/g)) {
+    if (/\bfunction\s+$/.test(src.slice(Math.max(0, m.index - 40), m.index))) continue;
     add(m.index, m[0]);
   }
   return [...found.values()];
@@ -340,8 +364,8 @@ test("the scan reports a synthetic NEW site injected into a copy of a scanned fi
   const before = new Map(sitesInSource(rel, original).map((s) => [s.key, s.count]));
   const after = new Map(sitesInSource(rel, copy).map((s) => [s.key, s.count]));
   const key = `${rel}::isOwner`;
-  assert.equal(before.get(key) || 0, 1, "the original isOwner holds one site");
-  assert.equal(after.get(key), 2, "the injected site is reported under the same key, with a higher count");
+  assert.equal(before.get(key) || 0, 2, "the original isOwner holds its two positive owner-kind tests");
+  assert.equal(after.get(key), 3, "the injected site is reported under the same key, with a higher count");
   const doc = readTable();
   assert.notEqual(reviewedCount(doc.sites[key]), after.get(key),
     "the injected site is UNCLASSIFIED: its count no longer matches the reviewed table");
@@ -352,6 +376,127 @@ test("the reviewed table has no entries whose site is gone", () => {
   const seen = new Set(allSites().map((s) => s.key));
   assert.deepEqual([...Object.keys(doc.sites)].filter((k) => !seen.has(k)).sort(), [],
     "a table entry whose site no longer exists: delete it (the table must not rot)");
+});
+
+/**
+ * The POSITIVE forms an `owner-check` row has to show at every site (design §5, R3; lane B's PR 1
+ * follow-up, tightened by MED-2): the guard itself, or the operator's own kind named positively. A
+ * rewrite of `if (isOwner(actor)) …` into `if (actor.kind !== "bot") …` keeps the key AND the count,
+ * so only the TEXT catches it.
+ */
+const POSITIVE_OWNER_RE = /isOwner\s*\(|kind\s*[!=]==?\s*["'`]owner["'`]/;
+
+/** The bare CALLS that delegate the owner decision to a reviewed helper whose own row proves the rule. */
+export const OWNER_GUARD_HELPERS = Object.freeze([
+  "isOwner", "assertNotBot", "assertNotBotOrAgent", "assertOwnerDispatchCaller",
+]);
+
+/** A bare call that delegates the SCOPE decision (`boundByBotRules`): a bound caller is refused. */
+export const SCOPE_GUARD_HELPERS = Object.freeze(["boundByBotRules"]);
+
+const GUARD_CALL_RE = new RegExp(`^(${[...OWNER_GUARD_HELPERS, ...SCOPE_GUARD_HELPERS].join("|")})\\s*\\($`);
+
+/** A fixture declaration (`positive`/`scopes`) as a list: a string or an array of strings. */
+export function declaredList(value) {
+  if (typeof value === "string") return value === "" ? [] : [value];
+  if (Array.isArray(value)) return value.filter((v) => typeof v === "string" && v !== "");
+  return [];
+}
+
+/** Every site text a row holds (`[]` when this scan found none). */
+function siteTexts(site) {
+  if (!site) return [];
+  if (Array.isArray(site.texts) && site.texts.length) return site.texts;
+  return typeof site.text === "string" ? [site.text] : [];
+}
+
+/** Is this ONE site text a bare call to an OWNER guard helper (not a scope helper)? */
+function isOwnerGuardCall(text) {
+  const m = GUARD_CALL_RE.exec(String(text).trim());
+  return !!(m && OWNER_GUARD_HELPERS.includes(m[1]));
+}
+
+/**
+ * Is ONE site of an `owner-check` row accounted for?
+ *
+ *  - the positive owner test itself (`isOwner(`, `kind === "owner"`, or the row's declared `positive`);
+ *  - one of the row's reviewed `scopes` entries (a bot/grant branch inside an owner-check function);
+ *  - a bare call to a SCOPE guard, or to an OWNER guard whose own row proves itself the same way.
+ */
+function siteIsProven(doc, sites, key, text, seen = new Set()) {
+  const trimmed = String(text).trim();
+  if (POSITIVE_OWNER_RE.test(trimmed)) return true;
+  const entry = doc.sites[key] || {};
+  if (declaredList(entry.positive).some((d) => trimmed.includes(d))) return true;
+  if (declaredList(entry.scopes).some((d) => trimmed.includes(d))) return true;
+  const m = GUARD_CALL_RE.exec(trimmed);
+  if (!m) return false;
+  if (SCOPE_GUARD_HELPERS.includes(m[1])) return true;
+  const file = key.slice(0, key.lastIndexOf("::"));
+  const helperKey = `${file}::${m[1]}`;
+  if (seen.has(helperKey)) return false;   // a cycle proves nothing
+  return rowIsProven(doc, sites, helperKey, new Set([...seen, key]));
+}
+
+/**
+ * Does EVERY site of an `owner-check` row show a positive owner test (or a reviewed delegation)? Exported
+ * so the MED-2 regression test can prove a one-site rewrite is caught.
+ *
+ * Beyond each-site coverage, a row may not declare its way out: every declared `positive` and `scopes`
+ * expression must match a REAL site, and at least one site must still be a positive owner test or an
+ * owner-guard call — so rewriting the one `isOwner(` site into a declared negative fails.
+ */
+export function rowIsProven(doc, sites, key, seen = new Set()) {
+  const entry = doc.sites[key];
+  if (!entry || entry.verdict !== "owner-check") return false;
+  const texts = siteTexts(sites.get(key));
+  if (!texts.length) return false;
+  if (!texts.every((t) => siteIsProven(doc, sites, key, t, seen))) return false;
+  const declaredPos = declaredList(entry.positive);
+  const declaredScopes = declaredList(entry.scopes);
+  if (!declaredPos.every((d) => texts.some((t) => t.includes(d)))) return false;
+  if (!declaredScopes.every((d) => texts.some((t) => t.includes(d)))) return false;
+  return texts.some((t) => POSITIVE_OWNER_RE.test(String(t).trim())
+    || declaredPos.some((d) => t.includes(d))
+    || isOwnerGuardCall(t));
+}
+
+test("every owner-check row shows its POSITIVE owner test at EVERY site (MED-2)", () => {
+  const doc = readTable();
+  const sites = new Map(allSites().map((s) => [s.key, s]));
+  const problems = [];
+  for (const [key, entry] of Object.entries(doc.sites)) {
+    if (entry.verdict !== "owner-check") continue;
+    if (!sites.has(key)) continue; // "an entry whose site is gone" is the other test's finding
+    if (rowIsProven(doc, sites, key)) continue;
+    problems.push(`${key}: ${siteTexts(sites.get(key)).join(" | ")}`);
+  }
+  assert.deepEqual(problems, [],
+    "an owner-check row must account for EVERY site: a positive owner test (isOwner( / kind === \"owner\" / "
+    + "the row's declared `positive`), a reviewed `scopes` entry (a bot/grant branch), or a bare call to "
+    + "an owner guard whose own row proves itself; one negative test (kind !== \"bot\") is not enough");
+});
+
+test("MED-2: rewriting ONE of a two-site owner-check row's sites fails the sweep", () => {
+  const rel = "servers/research/server.js";
+  const original = readFileSync(join(ROOT, rel), "utf8");
+  const doc = readTable();
+  const key = `${rel}::tool:crow_verify_source`;
+  assert.equal(doc.sites[key]?.verdict, "owner-check", "crow_verify_source is an owner-check row");
+  assert.equal(reviewedCount(doc.sites[key]), 2, "the row holds two sites (the project-less test and manual_owner)");
+  const before = new Map(sitesInSource(rel, original).map((s) => [s.key, s]));
+  assert.equal(rowIsProven(doc, before, key), true, "the row proves itself as it stands");
+
+  // Rewrite the manual_owner site — after the `manual_owner` branch, the FIRST owner test — into a bot test.
+  const needle = 'actor.kind !== "owner"';
+  const anchor = original.indexOf('if (method === "manual_owner")');
+  const at = original.indexOf(needle, anchor);
+  assert.ok(anchor > 0 && at > anchor, "the manual_owner owner test is where the review says it is");
+  const copy = original.slice(0, at) + 'actor.kind === "bot"' + original.slice(at + needle.length);
+  const after = new Map(sitesInSource(rel, copy).map((s) => [s.key, s]));
+  assert.equal(after.get(key)?.count, 2, "the rewrite keeps the key AND the count: only the TEXT can tell");
+  assert.equal(rowIsProven(doc, after, key), false,
+    "one rewritten site in a two-site owner-check row must fail the sweep");
 });
 
 test("every verdict is one of the three, and a scoped-actor entry states the grant behaviour", () => {
@@ -369,6 +514,18 @@ test("every verdict is one of the three, and a scoped-actor entry states the gra
     }
     if (entry.verdict === "not-an-actor") {
       assert.equal(entry.grant, undefined, `${key}: not-an-actor carries no grant behaviour`);
+    }
+    if (entry.positive !== undefined) {
+      assert.ok(entry.verdict === "owner-check", `${key}: only an owner-check row declares a positive test`);
+      const declared = declaredList(entry.positive);
+      assert.ok(declared.length > 0, `${key}: positive is the source expression(s) that ARE the owner test`);
+      for (const d of declared) assert.ok(d.length > 5, `${key}: a declared positive is a real expression`);
+    }
+    if (entry.scopes !== undefined) {
+      assert.ok(entry.verdict === "owner-check", `${key}: only an owner-check row declares scope sites`);
+      const declared = declaredList(entry.scopes);
+      assert.ok(Array.isArray(entry.scopes) && declared.length > 0, `${key}: scopes is a non-empty array of site expressions`);
+      for (const d of declared) assert.ok(d.length > 5, `${key}: a declared scope is a real expression`);
     }
   }
 });

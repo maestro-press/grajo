@@ -34,6 +34,18 @@
  * 'session' alone cannot tell the operator's full local token from a peer's or
  * an OAuth client's request, and board_dispatch_card must (cardCreatorVerdict).
  *
+ * #95 PR 2 — a CONNECTED SESSION (`/session/board/mcp`). A request the gateway's `/session/*`
+ * admission chain admitted arrives with `authInfo.extra.tokenScope === 'session-grant'`, and
+ * resolveActor answers `{kind:'grant', id, projectId, label}` from that scope BEFORE any actor
+ * header is read (and independently of `clientId`: the chain records the session owner as
+ * `grant:<id>` so one MCP session id can never be shared with another grant). A grant is scoped
+ * exactly like an agent token: the eleven AGENT_TOOLS verbs and `agent_refused` for every other
+ * verb, a project list that is exactly the grant's project (`agentProjectIds`), and an omitted
+ * project meaning its home. It is NEVER the operator: every owner-only guard below asks the
+ * POSITIVE rule (`isOwner`), so a grant is refused like a bot or an agent, and its writes are
+ * attributed to `grant:<id>` (board_mutations records the bot row kind with that id, because the
+ * column CHECK allows no grant kind; the version history author is `grant:<id>` too).
+ *
  * S5 (2026-10-02): the bot's id and job id are honoured ONLY with a valid
  * X-Crow-Actor-Sig (scripts/pi-bots/actor-sig.mjs signBoardActor, keyed by
  * the gateway's per-boot in-memory key). Every token holder is a bot or the
@@ -101,7 +113,7 @@ import { loadDispatchableCard, giveCard } from "./board/give-service.js";
 import { withWriteContext, botActorWriteContext } from "../shared/history/write-context.js";
 // #95 R3: positive owner identification. `isOwner` refuses every kind it does not know, so a
 // connected session's `grant` actor is never promoted to the operator by a default branch.
-import { isOwner } from "../research/actor.js";
+import { isGrant, isOwner } from "../research/actor.js";
 
 const TASKS_DB = tasksDbPath();
 
@@ -150,9 +162,16 @@ function registerTool(server, name, description, schema, fn, resolveActor) {
         let who = null;
         try { who = resolveActor(extra); } catch { who = null; }
         // The agent board token reaches only the named verbs; every other tool is refused here,
-        // before its handler (and so before any argument is looked at).
-        if (who && who.kind === "agent" && !AGENT_TOOLS.has(name)) {
-          throw fail(`${name} is not available to an agent token; the operator decides this`, "agent_refused", 403);
+        // before its handler (and so before any argument is looked at). A CONNECTED SESSION's
+        // `grant` actor gets the same eleven verbs (design §5, "board": "agent semantics"): it is a
+        // trusted AI session, not the operator, so an owner verb answers `agent_refused` for it too.
+        if (who && isAgentScoped(who) && !AGENT_TOOLS.has(name)) {
+          throw fail(
+            isGrant(who)
+              ? `${name} is not available to a connected session; the operator decides this`
+              : `${name} is not available to an agent token; the operator decides this`,
+            "agent_refused", 403,
+          );
         }
         try { ctx = botActorWriteContext(who); } catch { ctx = null; }
       }
@@ -175,8 +194,20 @@ const UNATTRIBUTED_BOT = Object.freeze({ kind: "bot", id: null, jobId: null });
 
 // ---- the agent board token (trusted AI sessions) ----
 
-/** The verbs an agent token may call. Everything else on this mount is refused for it. Briefings are
- *  instance-wide (not project-scoped), so they stay out. */
+/**
+ * Does the board treat this actor's card scope as an AGENT's: the trusted-AI-session rule, one
+ * closed list of projects and no tracker boards?
+ *
+ * A connected session's `grant` actor (#95, design §5) is scoped exactly like an agent token, except
+ * that its list is the ONE project the grant was issued for instead of the owner file's list. Being
+ * an explicit predicate keeps every site below honest: `grant` never rides in on a default.
+ */
+function isAgentScoped(actor) {
+  return !!actor && (actor.kind === "agent" || isGrant(actor));
+}
+
+/** The verbs an agent token (and a connected session's grant) may call. Everything else on this
+ *  mount is refused for it. Briefings are instance-wide (not project-scoped), so they stay out. */
 export const AGENT_TOOLS = Object.freeze(new Set([
   "board_list_boards", "board_list_items", "board_get_item", "board_create_item", "board_update_item",
   "board_move_item", "board_archive_item", "board_unarchive_item", "board_ask_decision",
@@ -198,6 +229,13 @@ export function agentLabel(raw) {
  *  ANY mismatch (a rename, a freed slug reused, an archived or deleted project) the WHOLE scope is
  *  refused, with one warning per process. Read on every call, so a change takes effect at once. */
 export async function agentProjectIds(cdb, actor) {
+  // A CONNECTED SESSION (#95): the ONE project its grant was issued for, which the admission chain
+  // re-verified (id, uuid, slug, active) before this mount ran. No list is read for it, and a record
+  // with no usable project id is scoped to nothing.
+  if (isGrant(actor)) {
+    const id = Number(actor.projectId);
+    return Number.isSafeInteger(id) && id > 0 ? [id] : [];
+  }
   if (!actor || actor.kind !== "agent") return null;
   const entries = readAgentBoardProjects(resolveCrowHome());
   if (!entries.length) return [];
@@ -218,31 +256,50 @@ export async function agentProjectIds(cdb, actor) {
   } catch { return []; }
 }
 
-/** 404 unless an agent may read card `id` (a tracker item, a card outside scope, a card with no
- *  project, and a missing id all answer the same). Non-agent actors pass. */
+/** 404 unless an agent-like actor may read card `id` (a tracker item, a card outside scope, a card
+ *  with no project, and a missing id all answer the same). Every other actor passes (its own guard —
+ *  the bot rule, the owner's list — already decided). */
 export async function assertAgentMayReadCard(tdb, cdb, actor, id) {
-  if (!actor || actor.kind !== "agent") return;
+  if (!isAgentScoped(actor)) return;
   const row = Number.isInteger(id)
     ? (await tdb.execute({ sql: "SELECT project_id, board_id FROM tasks_items WHERE id=?", args: [id] })).rows[0]
     : null;
   const ids = await agentProjectIds(cdb, actor);
-  if (!row || row.board_id != null || row.project_id == null || !ids.includes(Number(row.project_id))) {
+  if (!row || row.board_id != null || row.project_id == null || !(ids || []).includes(Number(row.project_id))) {
     throw fail(`not found: ${id}`, "not_found", 404);
   }
 }
 
-/** The project an agent creates a card in: required, and in scope. */
+/** The project an agent creates a card in: required and in scope for an agent token; for a connected
+ *  session an OMITTED project is its home (the grant's project), the way every other grant write
+ *  treats an omitted `project_id`, and any other project is refused. */
 async function agentCreateProject(cdb, actor, requested) {
-  if (!actor || actor.kind !== "agent") return requested;
-  const ids = await agentProjectIds(cdb, actor);
+  if (!isAgentScoped(actor)) return requested;
+  const ids = await agentProjectIds(cdb, actor) || [];
   if (requested != null && ids.includes(Number(requested))) return Number(requested);
-  throw fail("an agent can only add cards to a project the operator listed for it", "forbidden_project", 403);
+  if (isGrant(actor) && requested == null && ids.length === 1) return ids[0];
+  throw fail(
+    isGrant(actor)
+      ? "a connected session can only add cards to the project its grant names"
+      : "an agent can only add cards to a project the operator listed for it",
+    "forbidden_project", 403,
+  );
 }
 
-/** Owner-only fields (a card's autonomy) are refused to bots AND agents. */
-function assertNotBotOrAgent(actor, what) {
-  assertNotBot(actor, what);
-  if (actor && actor.kind === "agent") throw fail(`only the operator can ${what}; an agent can't`, "operator_only", 403);
+/**
+ * Who is refused an owner-only verb, said the way the caller can act on: a bot that owns a board, a
+ * trusted AI session's agent token, or a connected session's grant.
+ */
+function notOwnerLabel(actor) {
+  if (isGrant(actor)) return "a connected session";
+  if (actor && actor.kind === "agent") return "an agent";
+  return "a bot";
+}
+
+/** Owner-only fields (a card's autonomy) are refused to bots, agents AND a connected session. */
+export function assertNotBotOrAgent(actor, what) {
+  if (isOwner(actor)) return;
+  throw fail(`only the operator can ${what}; ${notOwnerLabel(actor)} can't`, "operator_only", 403);
 }
 
 /** @param verifyActor ({botId, jobId, sig}) => boolean — the gateway injects
@@ -252,13 +309,31 @@ function assertNotBotOrAgent(actor, what) {
  *  only when that signature verifies for the SAME bot id, else `thread: null`. */
 export function resolveActor(extra, verifyActor, verifyThread) {
   const auth = extra?.authInfo;
-  const tokenAuthed = auth?.clientId === "local-mcp";
-  // What authenticated a non-bot caller: the client id ("local-mcp" for either
-  // static token, "instance:<id>" for a paired peer, the OAuth client's own id)
-  // and, for a path-scoped static token, its scope. card-service.js writes these
-  // into a card's create row, so "who made this card" survives the round trip.
+  // What authenticated a non-bot caller: the client id ("local-mcp" for either STATIC token,
+  // "instance:<id>" for a paired peer, the OAuth client's own id, `grant:<id>` for a connected
+  // session) and, for a path-scoped static token, its scope. card-service.js writes these into a
+  // card's create row, so "who made this card" survives the round trip.
   const clientId = typeof auth?.clientId === "string" && auth.clientId.trim() !== "" ? auth.clientId.trim() : null;
   const tokenScope = auth?.extra?.tokenScope == null ? null : String(auth.extra.tokenScope);
+  // A CONNECTED SESSION (#95, design §5): the grant door's caller is its own kind, decided from the
+  // token scope the ADMISSION CHAIN set — before any other branch and before any actor header. It
+  // is deliberately independent of `clientId`: the chain records the session owner as `grant:<id>`
+  // (so one MCP session id can never be shared with another grant), not as `local-mcp`. The grant's
+  // project and doors were verified by that chain and are never widened here.
+  if (tokenScope === "session-grant") {
+    const grantId = typeof auth.extra.grantId === "string" ? auth.extra.grantId : null;
+    const projectId = Number(auth.extra.projectId);
+    return {
+      kind: "grant",
+      id: grantId,
+      projectId: Number.isSafeInteger(projectId) && projectId > 0 ? projectId : null,
+      label: typeof auth.extra.label === "string" ? auth.extra.label : null,
+      jobId: null,
+      clientId,
+      tokenScope,
+    };
+  }
+  const tokenAuthed = auth?.clientId === "local-mcp";
   if (tokenAuthed) {
     const headers = extra?.requestInfo?.headers || {};
     // The agent board token: a trusted AI session, never a bot and never the owner. Decided from the
@@ -267,22 +342,8 @@ export function resolveActor(extra, verifyActor, verifyThread) {
     if (auth?.extra?.tokenScope === "agent") {
       return { kind: "agent", id: agentLabel(headerValue(headers, "x-crow-agent")), jobId: null };
     }
-    // A CONNECTED SESSION (#95, design §5): the grant door's caller is its own kind, decided from the
-    // token scope BEFORE any actor header — the grant's project and doors were verified by the door's
-    // admission and are never widened by a header. Explicit, so no default-to-the-owner path catches it.
-    if (auth?.extra?.tokenScope === "session-grant") {
-      const grantId = typeof auth.extra.grantId === "string" ? auth.extra.grantId : null;
-      const projectId = Number(auth.extra.projectId);
-      return {
-        kind: "grant",
-        id: grantId,
-        projectId: Number.isSafeInteger(projectId) && projectId > 0 ? projectId : null,
-        label: typeof auth.extra.label === "string" ? auth.extra.label : null,
-        jobId: null,
-        clientId,
-        tokenScope,
-      };
-    }
+    // A CONNECTED SESSION (#95, design §5) was already answered ABOVE, from the token scope alone;
+    // no default branch below can catch it, and no header can move it.
     const kind = headerValue(headers, "x-crow-actor-kind");
     if (kind === "bot") {
       const id = headerValue(headers, "x-crow-actor-id");
@@ -432,9 +493,18 @@ export async function botCreateProject(cdb, actor, requested) {
   throw fail("a bot can only add cards to its own project's board", "forbidden_project", 403);
 }
 
-/** Plans and results are approved or decided by the operator, never a bot. */
+/**
+ * Every owner-only board verb asks THIS: is the caller the operator?
+ *
+ * POSITIVE since #95 R3: `isOwner(actor)` decides, so a kind this module has never heard of is
+ * REFUSED rather than quietly promoted. A bot (signed or unattributed), an agent token and a
+ * connected session's `grant` all answer false, so none of them can approve a plan, decide a
+ * result, set a card's autonomy or read the operator's briefings. The name is kept because every
+ * call site and the reviewed actor-kind sweep know it.
+ */
 export function assertNotBot(actor, what) {
-  if (actor && actor.kind === "bot") throw fail(`only the operator can ${what}; a bot can't`, "operator_only", 403);
+  if (isOwner(actor)) return;
+  throw fail(`only the operator can ${what}; ${notOwnerLabel(actor)} can't`, "operator_only", 403);
 }
 
 // ---- card/item dispatch (D-T1.8) ----
@@ -818,7 +888,7 @@ export function createBoardMcpServer(options = {}) {
       assertNoHomeLocation(fields);
       const actor = resolveActor(extra);
       const isTracker = fields.board_id != null || !!fields.slug;
-      if (actor.kind === "agent") {
+      if (isAgentScoped(actor)) {
         if (isTracker) throw fail("an agent can work on project cards only, not tracker items", "forbidden_project", 403);
         // Handing work (and its text) to a bot is the operator's call, as for a bot.
         if (fields.assigned_bot != null && fields.assigned_bot !== "") throw fail("only the operator can assign a card to a bot; an agent can't", "operator_only", 403);
@@ -841,16 +911,16 @@ export function createBoardMcpServer(options = {}) {
       }
       if (fields.autonomy != null) assertNotBotOrAgent(actor, "set a card's autonomy");
       assertBotCardWriteChannel(actor);
-      if (actor.kind === "agent") {
+      if (isAgentScoped(actor)) {
         // A subtask inherits its parent's project, so the parent must be in scope; otherwise the
         // named project must be.
         if (fields.parent_id != null) await assertAgentMayReadCard(tdb, cdb, actor, Number(fields.parent_id));
         else fields = { ...fields, project_id: await agentCreateProject(cdb, actor, fields.project_id) };
       } else if (fields.parent_id != null) await assertBotMayParentUnder(tdb, cdb, actor, Number(fields.parent_id));
       else fields = { ...fields, project_id: await botCreateProject(cdb, actor, fields.project_id) };
-      // A bot's (or agent's) card never falls back to "the instance's only project": a bot
-      // with no linked project creates an unassigned card.
-      return createCard(tdb, fields, actor, { soleProjectFallback: !actor || (actor.kind !== "bot" && actor.kind !== "agent") });
+      // A bot's (or agent's, or connected session's) card never falls back to "the instance's only
+      // project": a scoped caller with no project creates an unassigned card, never another's.
+      return createCard(tdb, fields, actor, { soleProjectFallback: !actor || (actor.kind !== "bot" && !isAgentScoped(actor)) });
     });
 
   tool(server, "board_update_item",
@@ -880,7 +950,7 @@ export function createBoardMcpServer(options = {}) {
       // Title, description, action_needed and tags (the report-pickup tag decides whether the text is
       // quoted as untrusted) feed the dispatch brief of the bot a card is assigned
       // to, so an agent may not change them there (moving or archiving such a card is fine).
-      if (actor.kind === "agent" && (fields.title !== undefined || fields.description !== undefined || fields.action_needed !== undefined || fields.tags !== undefined)) {
+      if (isAgentScoped(actor) && (fields.title !== undefined || fields.description !== undefined || fields.action_needed !== undefined || fields.tags !== undefined)) {
         const row = (await tdb.execute({ sql: "SELECT assigned_bot FROM tasks_items WHERE id=?", args: [id] })).rows[0];
         if (row && row.assigned_bot) throw fail("an agent can't change the text of a card assigned to a bot", "agent_refused", 403);
       }
@@ -1017,7 +1087,7 @@ export function createBoardMcpServer(options = {}) {
       // put its question in a chat it is not in.
       const actor = resolveActor(extra);
       const source = actor.thread && actor.thread.gateway === "perch" ? { thread_id: actor.thread.id } : undefined;
-      if (actor.kind === "agent") {
+      if (isAgentScoped(actor)) {
         // The follow-up card an option creates may name a bot; handing work to a bot is the operator's call.
         for (const o of decision?.options || []) {
           if (o && o.then && o.then.create_card && o.then.create_card.assign_bot) {
@@ -1025,7 +1095,7 @@ export function createBoardMcpServer(options = {}) {
           }
         }
       }
-      const projectId = actor.kind === "agent" ? await agentCreateProject(cdb, actor, project_id) : await botCreateProject(cdb, actor, project_id);
+      const projectId = isAgentScoped(actor) ? await agentCreateProject(cdb, actor, project_id) : await botCreateProject(cdb, actor, project_id);
       return askDecision(tdb, cdb, { projectId, title, tags, decision, source }, actor);
     });
 

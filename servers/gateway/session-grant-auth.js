@@ -33,10 +33,11 @@
  * (`servers/gateway/local-token.js`) KEEPS the auth this module built instead of rebuilding an
  * owner's — the door mount admits it without ever going near the OAuth fallback.
  *
- * The doors that serve these paths (`/session/memory`, `/session/projects`, `/session/artifacts`) are
- * mounted from boot/mcp-mounts.js and read the grant THIS chain verified on the request
- * (`servers/gateway/session-grant-doors.js`). `/session/board` and `/session/router` are PR 2: a
- * request that passes admission for one of them reaches no route and answers 404.
+ * The doors that serve these paths (`/session/memory`, `/session/projects`, `/session/artifacts`,
+ * `/session/board` and `/session/router`) are mounted from boot/mcp-mounts.js and read the grant THIS
+ * chain verified on the request (`servers/gateway/session-grant-doors.js` and
+ * `servers/gateway/session-grant-router.js`). A `/session` path this chain admits and no mount serves
+ * answers 404, exactly like any other unmatched path.
  *
  * `/session/*` is NEVER on Funnel (`PUBLIC_FUNNEL_PREFIXES` has no entry, so `rejectFunneledMiddleware`
  * answers 403 before this middleware ever runs), and this module refuses a Funnel-marked request

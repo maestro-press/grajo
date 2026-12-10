@@ -56,7 +56,9 @@
  * that id (`<CROW_HOME>/installed.json`, `installedAt`/`installed_at` — the same value
  * `installStampOf` in servers/gateway/bundle-api-token.js reads), so an add-on removed and re-added
  * under the same id does not inherit an old grant. A mismatch or a missing id refuses THAT SERVER
- * only (the design's §4), which `currentInstallStamps` + `grantServersUsable` implement.
+ * only (the design's §4), which `currentInstallStamps` + `grantServersUsable` implement. Every id is
+ * granted like any other (#95 PR 2: the owner decided a warning, not a refusal, is the right
+ * treatment), and issuing one RETURNS its warning — see `sessionGrantWarnings`.
  *
  * CAPS. 20 live grants per project, 100 per instance, 10 issues per minute per instance. "Live"
  * means not revoked and not expired.
@@ -104,6 +106,187 @@ export const GRANT_LEVELS = Object.freeze([1, 2, 3]);
 export const GRANT_DOORS = Object.freeze(["memory", "projects", "board", "artifacts", "router"]);
 export const GRANT_HOLDERS = Object.freeze(["keeper", "local"]);
 export const GRANT_CREATED_VIA = Object.freeze(["dashboard", "cli", "keeper-start"]);
+
+/**
+ * ADD-ONS THAT REACH THE WHOLE INSTANCE (#95 PR 2, lane B MED-1c; fix round 2 = WARN, not refuse).
+ *
+ * The per-grant router hands a granted server the GRANT actor, and Crow's own servers read it — but an
+ * installed add-on largely does not: its server opens this instance's `crow.db` (or `tasks.db`) and
+ * the owner's own account for that service DIRECTLY, at the whole-instance level, and nothing in it
+ * looks at who is calling. Ticking one for a connected session lends that session the owner's whole
+ * add-on, across every project, with no scope to narrow and no audit line saying a session did it.
+ *
+ * THE OWNER'S DECISION (review round 2, and fix round 3's inverted default): such a grant is ALLOWED
+ * and is granted like any other server
+ * — the operator may want exactly that — but it WARNS, once per ticked listed add-on, in the words
+ * `instanceWideWarning` builds. It is never refused, never recorded differently and never filtered
+ * out of a stored grant. `issueSessionGrant` returns those lines as `warnings`, the CLI prints them
+ * before the token, and the dashboard's issue dialog shows the same string.
+ *
+ * The list is code-held, not a setting: it is a review decision, and
+ * `tests/session-grant-instance-wide-addons.test.js` fails when a bundle whose server imports the
+ * database client is on neither this list nor the reviewed `GRANT_AWARE_ADDONS` one, so a new add-on
+ * cannot slip in unreviewed. The REASONS live beside the ids (one line each) as the reviewer's note
+ * of what that add-on reaches.
+ */
+const INSTANCE_WIDE_REASONS = Object.freeze({
+  // One instance-wide admin account, its own token rows in crow.db, and no per-caller scope: a
+  // session would act as the operator's whole identity on that network.
+  funkwhale: "it acts as your one Funkwhale account for the whole instance",
+  gotosocial: "it acts as your one GoToSocial account for the whole instance",
+  lemmy: "it acts as your one Lemmy account for the whole instance",
+  mastodon: "it acts as your one Mastodon account for the whole instance",
+  "matrix-dendrite": "it acts as your one Matrix account for the whole instance",
+  peertube: "it acts as your one PeerTube account for the whole instance",
+  pixelfed: "it acts as your one Pixelfed account for the whole instance",
+  writefreely: "it acts as your one WriteFreely account for the whole instance",
+  // Content / library servers that keep their own rows in crow.db and act for the whole instance.
+  campaigns: "it reads and writes every campaign in Crow's database, not one project's",
+  "data-dashboard": "it reads and republishes every dataset in Crow's database",
+  iptv: "it manages one instance-wide channel list in Crow's database",
+  "knowledge-base": "it reads and writes the whole knowledge base in Crow's database",
+  "maker-lab": "it manages every maker project and its erasure list in Crow's database",
+  media: "it manages the whole media library in Crow's database",
+  nominatim: "it queries one instance-wide place database and Crow's own tables",
+  "pm-workspace": "it reads the whole tracker and tasks databases and sends your digest mail",
+  ramble: "it manages your whole Ramble library in Crow's database",
+  reader: "it manages the whole feed reader and its rows in Crow's database",
+  "sunvox-studio": "it manages every SunVox song in Crow's database",
+  tax: "it reads and writes your whole tax ledger, which is nobody else's to see",
+  // A device's server: photos and note sessions keyed by device, never by caller.
+  "meta-glasses": "it reads every glasses photo and note session, keyed by device and not by caller",
+  // No database at all, but the owner's own Google account.
+  "google-workspace": "it acts as your own Google account across all your projects",
+});
+
+/** The add-on ids that reach the whole instance (every reason above has one). */
+export const GRANT_INSTANCE_WIDE_ADDONS = Object.freeze(Object.keys(INSTANCE_WIDE_REASONS));
+
+/** The reviewer's note for that add-on (one line, no secrets), or null when it is not on the list. */
+export function instanceWideAddonReason(id) {
+  const key = String(id ?? "");
+  return Object.prototype.hasOwnProperty.call(INSTANCE_WIDE_REASONS, key) ? INSTANCE_WIDE_REASONS[key] : null;
+}
+
+/**
+ * ADD-ONS REVIEWED AS GRANT-AWARE: their own server code reads the caller's actor and scopes a
+ * connected session (`studio`'s author normalisation downgrades a grant to an agent; `workspace`
+ * refuses it the queue and never authors it as "Crow"; `artifacts` scopes it by `shell_items`
+ * project through the gateway's own door, and gets its database injected rather than opened). A
+ * bundle whose server imports the database client must be on this list or
+ * `GRANT_INSTANCE_WIDE_ADDONS` (see the instance-wide test's scan).
+ */
+export const GRANT_AWARE_ADDONS = Object.freeze(["artifacts", "studio", "workspace"]);
+
+/** Is this add-on id one that is on the instance-wide list (so its tick warns in those words)? */
+export function isGrantInstanceWideAddon(id) {
+  return instanceWideAddonReason(id) !== null;
+}
+
+/** Is this add-on id one reviewed as GRANT-AWARE (so its tick warns about nothing)? */
+export function isGrantAwareAddon(id) {
+  const key = String(id ?? "");
+  return GRANT_AWARE_ADDONS.includes(key);
+}
+
+/**
+ * THE WARNING A TICKED INSTANCE-WIDE ADD-ON GETS (#95 PR 2, fix round 3).
+ *
+ * The wording lives HERE, in one constant-shaped function, so the CLI and (PR 3) the dashboard's issue
+ * dialog say exactly the same thing and can never drift. `name` is the add-on's display name, which
+ * `addonDisplayName` reads from its manifest (its id when the manifest cannot be read). Nothing else
+ * is interpolated: the warning is produced from the code-held list, never from a column, a flag or
+ * anything else the caller passes.
+ *
+ * @param {string} name the add-on's display name
+ * @returns {string} the exact line to show the operator
+ */
+export function instanceWideWarning(name) {
+  return `Warning: ${name} can read and change data in ALL your projects, not just this one. `
+    + "Tick it only if you trust this session with everything.";
+}
+
+/**
+ * THE WARNING EVERY OTHER TICKED ADD-ON GETS (#95 PR 2, fix round 3: unreviewed NEVER means silent).
+ *
+ * Only a `GRANT_AWARE_ADDONS` id is reviewed as scoping a connected session itself. Every other
+ * add-on — an account integration, an unfamiliar third-party one, an id nobody has reviewed at all —
+ * acts with the owner's own account for that service, so a tick lends the session that account. The
+ * line says exactly that, naming the add-on the same way `instanceWideWarning` does (its manifest
+ * name, its id when that cannot be read) in BOTH places.
+ *
+ * @param {string} name the add-on's display name
+ * @returns {string} the exact line to show the operator
+ */
+export function accountWarning(name) {
+  return `Warning: ${name} acts with your own ${name} account, not just this project. `
+    + "Tick it only if you trust this session with that account.";
+}
+
+/** One add-on id, as a single safe path segment (no `.`/`..`, no separator, no NUL). */
+const ADDON_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** A manifest `name` with control / bidi characters dropped, trimmed and bounded (it is PRINTED). */
+function displayNameOf(value) {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .trim()
+    .slice(0, 80);
+}
+
+/**
+ * An add-on's DISPLAY NAME for the warning: its manifest's `name`, falling back to the id when the
+ * manifest cannot be read. The installed copy (`<CROW_HOME>/bundles/<id>/manifest.json`) is tried
+ * first, then this checkout's own `bundles/<id>/manifest.json`.
+ *
+ * @param {string} id the add-on id
+ * @param {{crowHome?: string}} [opts]
+ * @returns {string}
+ */
+export function addonDisplayName(id, opts = {}) {
+  const key = String(id ?? "");
+  if (!ADDON_ID_RE.test(key)) return key;
+  const candidates = [];
+  let home = null;
+  try { home = opts.crowHome || resolveCrowHome(); } catch { home = null; }
+  if (home) candidates.push(join(home, "bundles", key, "manifest.json"));
+  candidates.push(join(import.meta.dirname, "..", "..", "bundles", key, "manifest.json"));
+  for (const file of candidates) {
+    let doc;
+    try { doc = JSON.parse(readFileSync(file, "utf8")); } catch { continue; }
+    const name = displayNameOf(doc?.name);
+    if (name) return name;
+  }
+  return key;
+}
+
+/**
+ * The warnings a grant issue must show: exactly ONE line per DISTINCT ticked id, in the caller's
+ * order, and none for a `GRANT_AWARE_ADDONS` id (the one reviewed as scoping a grant itself). Every
+ * other ticked id earns a line: `instanceWideWarning` for a `GRANT_INSTANCE_WIDE_ADDONS` id,
+ * `accountWarning` for anything else — an account integration, a third-party add-on, or an id no one
+ * has reviewed (#95 PR 2, fix round 3: the default is WARN, so an unreviewed add-on is never silent).
+ * This is the ONE place the code-held lists decide whether a tick warns and in which words, so no
+ * caller can skip or invent a warning.
+ *
+ * @param {string[]} serverIds the ids the operator ticked (or the issue recorded)
+ * @param {{crowHome?: string}} [opts]
+ * @returns {string[]}
+ */
+export function sessionGrantWarnings(serverIds, opts = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const id of Array.isArray(serverIds) ? serverIds : []) {
+    const key = String(id ?? "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isGrantAwareAddon(key)) continue;
+    const name = addonDisplayName(key, opts);
+    out.push(isGrantInstanceWideAddon(key) ? instanceWideWarning(name) : accountWarning(name));
+  }
+  return out;
+}
 
 export const GRANT_ID_RE = /^sg_[A-Za-z0-9_-]{22}$/;
 export const GRANT_TOKEN_RE = /^csg_[A-Za-z0-9_-]{43}$/;
@@ -505,6 +688,33 @@ export function forgetSessionGrantHighWater() {
   highWater.clear();
 }
 
+/**
+ * Seed the in-memory high-water mark from the store on disk, once, at gateway boot (#95 PR 2).
+ *
+ * The FLOOR is the persisted guard; this mark is the second, per-process one, and it only exists once
+ * something in this process has read or written the store. Seeding at boot means the mark covers a
+ * rollback that happens AFTER boot but BEFORE the first `/session` request (which would otherwise be
+ * the first read, and would accept it). It does NOT cover a store AND floor rolled back together
+ * while the gateway was DOWN: boot seeds from those very files, so the seed blesses whatever
+ * generation the restored files carry, and the floor agrees with them — a rollback that leaves both
+ * files consistent is only visible to a process that was already running when it happened (review
+ * LOW). Fail-soft on purpose: a store that cannot be read is refused by every later read anyway, so
+ * this returns the reason and changes nothing; the caller logs one line.
+ *
+ * @param {object} [opts] the usual store path options
+ * @returns {{ok: true, generation: number, floor: number}|{ok: false, reason: string}}
+ */
+export function seedSessionGrantHighWater(opts = {}) {
+  let read;
+  try {
+    read = readSessionGrants(opts);
+  } catch (err) {
+    return { ok: false, reason: err?.message || "store-unreadable" };
+  }
+  if (!read || read.ok !== true) return { ok: false, reason: read?.reason || "store-unreadable" };
+  return { ok: true, generation: read.store.generation, floor: read.floor };
+}
+
 function statKey(path) {
   try {
     const st = lstatSync(path);
@@ -620,8 +830,11 @@ export function currentInstallStamps(opts = {}) {
 
 /**
  * The servers of a grant that are still usable: each `{id, installed_at}` must match the hub's
- * current stamp. A mismatch or a missing id refuses THAT SERVER only (design §4), so a store whose
- * `servers` list went stale loses a router tool, not the grant.
+ * current stamp (the per-grant router re-reads this on EVERY call, so an uninstall takes effect
+ * immediately). A mismatch or a missing id refuses THAT SERVER only (design §4), so a store whose
+ * `servers` list went stale loses a router tool, not the grant. An add-on on
+ * `GRANT_INSTANCE_WIDE_ADDONS` is NOT special here: the owner decided (#95 PR 2, fix round 2) that it
+ * is granted like any other and merely warns at issue time.
  */
 export function grantServersUsable(grant, stamps) {
   const list = Array.isArray(grant?.servers) ? grant.servers : [];
@@ -769,11 +982,17 @@ export function expiryForHolder(holder, { ttlMs = null, at = Date.now() } = {}) 
  * Mint a grant.
  *
  * @param {{db?: object, project: {id, uuid, slug}, doors: string[], level?: 1|2|3,
- *          audience?: string, servers?: Array<{id, installed_at}>, holder: "keeper"|"local",
- *          label: string, createdVia: "dashboard"|"cli"|"keeper-start", ttlMs?: number,
+ *          audience?: string, servers?: Array<{id, installed_at}>, tickedServerIds?: string[],
+ *          holder: "keeper"|"local", label: string, createdVia: "dashboard"|"cli"|"keeper-start",
+ *          ttlMs?: number,
  *          at?: number, crowHome?: string, dir?: string, storePath?: string, floorPath?: string,
  *          tokenDir?: string}} args
- * @returns {Promise<{ok: true, grant: object, token: string}|{ok: false, reason: string}>}
+ * @returns {Promise<{ok: true, grant: object, token: string, warnings: string[]}
+ *          |{ok: false, reason: string}>}
+ *
+ * `warnings` is the list of warning lines the issued grant earned: one per recorded or ticked id
+ * that is not on `GRANT_AWARE_ADDONS`, in the caller's order (`instanceWideWarning` for an
+ * instance-wide id, `accountWarning` for any other) — empty only when every ticked id is grant-aware.
  */
 export async function issueSessionGrant(args = {}, opts = {}) {
   const at = Number.isFinite(args.at) ? args.at : Date.now();
@@ -800,6 +1019,19 @@ export async function issueSessionGrant(args = {}, opts = {}) {
     return { ok: false, reason: "record-enum" };
   }
   if (typeof args.label !== "string" || args.label.trim() === "") return { ok: false, reason: "record-invalid" };
+
+  // EVERY ADD-ON IS GRANTED, WITH ITS WARNING (#95 PR 2, fix round 3 — the owner's decision).
+  // An id is recorded exactly like any other server; the warning comes from the code-held lists
+  // through `sessionGrantWarnings` (one line per non-grant-aware id), spends nothing, and is returned
+  // so EVERY issue path can show it.
+  const requestedServers = Array.isArray(args.servers)
+    ? args.servers.map((s) => ({ id: String(s?.id ?? ""), installed_at: String(s?.installed_at ?? "") }))
+    : [];
+  // `tickedServerIds` is what the operator TICKED when that is wider than what got RECORDED (the CLI
+  // records only installed ids): a listed id the operator ticked still warns. It can only ADD ids —
+  // every recorded id is checked too — so no caller can narrow a warning away.
+  const tickedIds = Array.isArray(args.tickedServerIds) ? args.tickedServerIds.map((v) => String(v ?? "")) : [];
+  const warnings = sessionGrantWarnings([...requestedServers.map((s) => s.id), ...tickedIds], location);
 
   // CAPS. A refused issue spends no budget and writes nothing.
   const perProject = liveGrantsPerProject(read.store, at);
@@ -847,9 +1079,7 @@ export async function issueSessionGrant(args = {}, opts = {}) {
     },
     audience,
     doors: [...new Set(doors)],
-    servers: Array.isArray(args.servers)
-      ? args.servers.map((s) => ({ id: String(s.id), installed_at: String(s.installed_at ?? "") }))
-      : [],
+    servers: requestedServers,
     holder,
     label: args.label.trim().slice(0, 200),
     created_at: new Date(at).toISOString(),
@@ -894,7 +1124,7 @@ export async function issueSessionGrant(args = {}, opts = {}) {
   try { writeSessionGrantFloor(generation, location); } catch { /* the store is now AHEAD of the floor, which reads fine */ }
   forgetSessionGrantCache();
   await auditGrant(args.db, row.project.id, "grant.issue", row);
-  return { ok: true, grant: row, token };
+  return { ok: true, grant: row, token, warnings };
 }
 
 function pickLocation(args) {
