@@ -62,6 +62,10 @@
  *         a word nobody approved may not keep a page taking comments;
  *       - any other word (a `draft`, an archived report, anything a future PR invents) is `unknown`, the
  *         same answer a token that never existed gets. A link in a mail is a link to an APPROVED report.
+ *   - THE RUN'S OWN SEALED TRIGGER, never `report_runs.trigger`. A preview's record NAMES the version it
+ *     wrote (since #372), so the seal-only read below can verify for one, while the run row (and the map
+ *     row) are crow.db columns a contained bot can flip to `manual`. A record that says `preview` is
+ *     `unknown`, exactly as `mintLinkToken` refuses to mint for one.
  * *
  * THE HOLD: a minted token holds the version it stored for `reports.link_days` (the same setting and the
  * same default `delivery.js` reads for send holds) under the holder `report-link:<token id>`, so retention
@@ -695,6 +699,12 @@ export async function resolveLinkToken(db, deps, rawToken) {
   // binding's, so a second read of `report_runs` would add nothing but a row a bot can write.
   const sealed = await verifyRunMail(db, { reportId, runId, matchRun: false });
   if (!sealed.ok || sealed.artifactId !== artifactId || sealed.pinned !== versionN) return unknown;
+  // THE SEALED TRIGGER DECIDES, NEVER THE ROW. A PREVIEW record never authorises a page, and since
+  // #372 it NAMES the version it wrote, so this seal-only read can verify for one — while
+  // `report_runs.trigger` (and the map row's own `trigger`) are crow.db columns a contained bot can
+  // flip to `manual`. Step 5 above reads the row, which a bot can write; this reads the record, which
+  // it cannot. The mint refuses it the same way (`mintLinkToken`).
+  if (text(sealed.trigger) === "preview") return unknown;
   // PRIVATE IS RETROACTIVE, AND IT IS THE OWNER'S RELEASE THAT LIFTS IT: the sets this run sealed are
   // re-judged against the receipts AS THEY ARE NOW (`reports/private-release.js`), so a set that became
   // private after the run was sealed (`boundary-set add --private --replace` over an ordinary set) closes
