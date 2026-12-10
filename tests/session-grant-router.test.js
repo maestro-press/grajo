@@ -438,3 +438,68 @@ test("a grant without `router` in its doors is the one fixed 401", { timeout: TE
   const ok = await raw({ bearer: (await issue()).token });
   assert.notEqual(ok.status, 401);
 });
+
+/**
+ * A granted server whose `callTool` always throws the given error. Added to the fake hub for the
+ * length of one test and removed again, so no other case sees it.
+ */
+async function withFailingServer(error, run) {
+  hub.servers.set("flaky", {
+    status: "connected",
+    isAddon: true,
+    tools: [{ name: "flaky_call", description: "always throws", inputSchema: { type: "object", properties: {} } }],
+    client: { callTool: async () => { throw error; } },
+  });
+  const savedStamps = { ...stamps };
+  stamps = { ...stamps, flaky: STAMP };
+  try {
+    const g = await issue({ servers: [{ id: "flaky", installed_at: STAMP }] });
+    const client = await connect(g.token);
+    const warned = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => { warned.push(args.map((a) => String(a)).join(" ")); };
+    let answer;
+    try {
+      answer = await call(client, "crow_tools", { action: "flaky_call", params: {} });
+    } finally {
+      console.warn = originalWarn;
+    }
+    await run({ g, answer, warned });
+    try { await client.close(); } catch { /* ignore */ }
+  } finally {
+    stamps = savedStamps;
+    hub.servers.delete("flaky");
+  }
+}
+
+// Backlog 143 (lane A): a failed forwarded call reaches a CONNECTED SESSION, so the exception's own
+// message — which can carry local paths, ports or host names — never reaches the answer. The session
+// gets a fixed sentence (it already knows `action` and `id`); the details go to one host-side line,
+// which carries a short code (or the constructor name) and never the message.
+test("a failed call answers a fixed sentence; the host log carries the constructor name, not the message", { timeout: TEST_TIMEOUT }, async () => {
+  const error = new Error("/home/x/secret ECONNREFUSED 127.0.0.1:3001");   // `code` unset
+  await withFailingServer(error, async ({ g, answer, warned }) => {
+    assert.equal(answer.isError, true);
+    assert.equal(textOf(answer), "Error calling flaky_call (flaky).", "a fixed sentence, no message, no code");
+    assert.doesNotMatch(textOf(answer), /\/home\/x\/secret/);
+    assert.doesNotMatch(textOf(answer), /127\.0\.0\.1/);
+    const lines = warned.filter((l) => l.includes("[session-router]"));
+    assert.equal(lines.length, 1, "exactly one host-side line");
+    assert.equal(lines[0], `[session-router] ${g.grant.id} call to flaky/flaky_call failed (Error)`);
+    assert.doesNotMatch(lines[0], /\/home\/x\/secret/);
+    assert.doesNotMatch(lines[0], /127\.0\.0\.1/);
+  });
+});
+
+test("a failed call whose error carries a code logs that code and still answers a fixed sentence", { timeout: TEST_TIMEOUT }, async () => {
+  const error = Object.assign(new Error("/home/x/secret ECONNREFUSED 127.0.0.1:3001"), { code: "ECONNREFUSED" });
+  await withFailingServer(error, async ({ g, answer, warned }) => {
+    assert.equal(answer.isError, true);
+    assert.equal(textOf(answer), "Error calling flaky_call (flaky).");
+    assert.doesNotMatch(textOf(answer), /\/home\/x\/secret|127\.0\.0\.1/);
+    const lines = warned.filter((l) => l.includes("[session-router]"));
+    assert.equal(lines.length, 1, "exactly one host-side line");
+    assert.equal(lines[0], `[session-router] ${g.grant.id} call to flaky/flaky_call failed (ECONNREFUSED)`);
+    assert.doesNotMatch(lines[0], /\/home\/x\/secret|127\.0\.0\.1/);
+  });
+});

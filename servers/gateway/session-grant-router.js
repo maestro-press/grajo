@@ -82,6 +82,22 @@ export const OWNER_ROUTER_CATEGORIES = Object.freeze([
 const text = (t) => ({ content: [{ type: "text", text: t }] });
 const refusal = (t) => ({ ...text(t), isError: true });
 
+/** A code the host log may carry: a short upper-case token, never free text. */
+const LOGGABLE_CODE = /^[A-Z0-9_]{1,40}$/;
+/** A constructor name the host log may carry (`Error`, `TypeError`, `McpError`), never arbitrary text. */
+const LOGGABLE_NAME = /^[A-Za-z_$][A-Za-z0-9_$]{0,39}$/;
+
+/**
+ * The ONE word this door may log about a failed forwarded call: the error's `code` when it is a short
+ * token, else its constructor name, else "Error". Never the message (see the catch below).
+ */
+function failureCode(error) {
+  const code = error?.code;
+  if (typeof code === "string" && LOGGABLE_CODE.test(code)) return code;
+  const name = error?.constructor?.name;
+  return typeof name === "string" && LOGGABLE_NAME.test(name) ? name : "Error";
+}
+
 /** A caller context for a request the admission chain did not admit: no grant, no server. */
 const NO_CALLER = Object.freeze({ caller: null, peer: false, crossHost: false, botId: null, doorScope: null });
 
@@ -214,7 +230,13 @@ export function createSessionRouterServer(options = {}) {
             ...grantMeta(),
           });
         } catch (error) {
-          return refusal(`Error calling ${action} (${id}): ${error?.message || "failed"}`);
+          // The caller of this door is a CONNECTED SESSION (a grant), never the owner, and a server or
+          // transport exception's message can carry local paths, ports or host names. So the session
+          // gets a fixed sentence — `action` matched one of the granted entry's own tool names and `id`
+          // is the granted server id, so both are already known to it — and the details go to ONE
+          // host-side line for the operator instead (`code` only, never the message).
+          console.warn(`[session-router] ${grant.id} call to ${id}/${action} failed (${failureCode(error)})`);
+          return refusal(`Error calling ${action} (${id}).`);
         }
       }
       // Not found — the answer names only the servers this session was GRANTED (and only their tools),
