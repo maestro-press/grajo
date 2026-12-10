@@ -67,6 +67,7 @@ import { gatewayListenPort } from "../listen-port.js";
 import { createFlowStore } from "../mail/oauth/state.js";
 import { challengeFor, newVerifier } from "../mail/oauth/pkce.js";
 import { BOX_ENDPOINTS, BOX_FILES_DISPLAY_OWNER, BoxFilesError, gatewayBoxFilesClient } from "../box-files/client.js";
+import { BOX_PENDING_REVIEW_PATH } from "../box-files/pending-store.js";
 import { readBoxFilesSecrets } from "../box-files/secrets.js";
 import { BOX_FILES_PEOPLE_PATH } from "./box-files-people.js";
 
@@ -74,6 +75,8 @@ import { BOX_FILES_PEOPLE_PATH } from "./box-files-people.js";
 export const BOX_FILES_PATH = "/dashboard/box-files";
 /** Where Box sends the browser back (the URI the app must be told about). */
 export const BOX_FILES_CALLBACK_PATH = "/dashboard/box-files/oauth/callback";
+/** The changes waiting for the owner's approval (phase 2a's page; the link below points here). */
+export const BOX_FILES_PENDING_PATH = BOX_PENDING_REVIEW_PATH;
 
 /** Every status key the page understands, as a fixed key in `?boxStatus=`. */
 export const BOX_FILES_STATUS_KEYS = Object.freeze([
@@ -143,6 +146,10 @@ export const BOX_FILES_KEYS = Object.freeze({
   notDisconnected: "boxFiles.notDisconnected",
   // phase 2b: the way to the Box ADDRESS BOOK, whose title is the link's own words (no new sentence)
   peopleTitle: "boxFiles.people.title",
+  // phase 4: the way to the CHANGES WAITING list, whose approved words are the link's own label
+  pendingTitle: "boxFiles.pending.title",
+  // phase 4: the one line a page that cannot be drawn answers (plain text, in the owner's language)
+  pageError: "boxFiles.pageError",
 });
 
 /**
@@ -348,6 +355,7 @@ function renderPage({ lang, status, error, address, redirectUri, savedClientId, 
 <h1>${e(c("title"))}</h1>
 ${noticeOf({ lang, status, error, address })}
 <p class="intro">${e(c("intro"))}</p>
+<p class="intro"><a class="open" href="${e(BOX_FILES_PENDING_PATH)}">${e(c("pendingTitle"))}</a></p>
 <p class="intro"><a class="open" href="${e(BOX_FILES_PEOPLE_PATH)}">${e(c("peopleTitle"))}</a></p>
 <section class="card">
 ${guideStep({ number: 1, title: c("guideStep1Title"), body: c("guideStep1Body"), label: seeLabel, see: c("guideStep1See") })}
@@ -588,7 +596,7 @@ export function boxFilesRouter(dashboardAuth, deps = {}) {
       res.status(statusCode).type("html").send(html);
     } catch (err) {
       log.warn(`[box-files] the page could not be drawn (${(err && err.code) || "error"})`);
-      if (!res.headersSent) res.status(500).type("text/plain").send("Crow could not draw the Box page.");
+      if (!res.headersSent) res.status(500).type("text/plain").send(boxFilesText("pageError", lang));
     } finally {
       try { db.close(); } catch { /* already closed */ }
     }

@@ -63,6 +63,8 @@ export const BOX_FILES_PEOPLE_KEYS = Object.freeze({
   invalid: "boxFiles.people.invalid",
   remove: "common.remove",
   badField: "skills.errorBadRequest",
+  // phase 4: the one line a page that cannot be drawn answers (plain text, in the owner's language)
+  pageError: "boxFiles.pageError",
 });
 
 /** One approved sentence for this page, or "" when the key has none (never a hard-coded fallback). */
@@ -294,7 +296,7 @@ ${list}`);
       res.status(statusCode).type("html").send(html);
     } catch (err) {
       log.warn(`[box-files] the address book page could not be drawn (${(err && err.code) || "error"})`);
-      if (!res.headersSent) res.status(500).type("text/plain").send("Crow could not draw the Box page.");
+      if (!res.headersSent) res.status(500).type("text/plain").send(boxPeopleText("pageError", lang));
     } finally {
       try { db.close(); } catch { /* already closed */ }
     }

@@ -364,3 +364,79 @@ test("the Box page links to the Box address book, in both languages", async () =
   assert.ok(visibleText(spanish.text).includes(translations["boxFiles.people.title"].es), "and in Spanish");
   assert.ok(spanish.text.includes('href="/dashboard/box-files/people"'), "the link is the same in both languages");
 });
+
+/* ----------------------------------------- phase 4: the waiting list, and a failed page */
+
+// The Box page is also where the owner is told a Box change is waiting, so it carries the way to the
+// review list beside the address book's link. The words are approved EN/ES and live in one i18n key.
+const PENDING_LINK = Object.freeze({
+  en: "Changes waiting for you",
+  es: "Cambios esperando tu aprobación",
+});
+
+test("the Box page links to the changes waiting list, in both languages", async () => {
+  const { BOX_PENDING_REVIEW_PATH } = await import("../servers/gateway/box-files/pending-store.js");
+  assert.equal(BOX_PENDING_REVIEW_PATH, "/dashboard/box-files/pending", "the existing path constant");
+  const world = await startApp({ home: await makeHome() });
+
+  for (const lang of ["en", "es"]) {
+    const page = await get(world, BOX_FILES_PATH, { lang });
+    assert.equal(page.status, 200);
+    assert.ok(
+      page.text.includes(`<a class="open" href="/dashboard/box-files/pending">${PENDING_LINK[lang]}</a>`),
+      `${lang}: the link and its approved words are on the page`,
+    );
+    assert.ok(visibleText(page.text).includes(PENDING_LINK[lang]), `${lang}: a reader sees the words`);
+    assert.ok(page.text.includes('href="/dashboard/box-files/pending"'), `${lang}: the href is the review list`);
+    assert.equal(translations["boxFiles.pending.title"][lang], PENDING_LINK[lang], `${lang}: read from the i18n key`);
+  }
+  // It sits with the address book's link, above the guide, not buried in a step.
+  const html = (await get(world, BOX_FILES_PATH)).text;
+  const people = html.indexOf('href="/dashboard/box-files/people"');
+  const pending = html.indexOf('href="/dashboard/box-files/pending"');
+  assert.ok(people > 0 && pending > 0);
+  assert.ok(Math.abs(people - pending) < 200, "the two links are placed together");
+});
+
+// Phase 4: the plain-text 500 a failed draw answers is the approved EN/ES line, not invented words.
+const PAGE_ERROR = Object.freeze({
+  en: "Crow could not show the Box page. Try again.",
+  es: "Crow no pudo mostrar la página de Box. Vuelve a intentarlo.",
+});
+
+/** The setup page's router, with a client whose `status()` throws (the renderer fails). */
+async function startBrokenApp({ home }) {
+  const lines = [];
+  const app = express();
+  app.use(express.urlencoded({ extended: false }));
+  const dash = express.Router();
+  dash.use(boxFilesRouter((req, _res, next) => {
+    const m = /(?:^|;\s*)crow_session=([^;]+)/.exec(String(req.headers.cookie || ""));
+    if (m) req.dashboardSession = m[1];
+    next();
+  }, {
+    crowHome: home,
+    openDb: () => ({ execute: async () => ({ rows: [] }), close() {} }),
+    ownerCheck: async () => true,
+    client: { status() { throw new Error("renderer failed"); } },
+    recordSecrets: () => {},
+    recordDisplaySecrets: () => {},
+    log: { warn: (l) => lines.push(String(l)), error: (l) => lines.push(String(l)) },
+  }));
+  app.use(dash);
+  const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
+  servers.push(server);
+  return { server, port: server.address().port, lines };
+}
+
+test("a Box page that cannot be drawn answers the approved line, in the owner's language", async () => {
+  const world = await startBrokenApp({ home: await makeHome() });
+  for (const lang of ["en", "es"]) {
+    const res = await get(world, BOX_FILES_PATH, { lang });
+    assert.equal(res.status, 500);
+    assert.equal(res.text, PAGE_ERROR[lang], `${lang}: the approved page-error line, verbatim`);
+    assert.equal(translations["boxFiles.pageError"][lang], PAGE_ERROR[lang], `${lang}: read from the i18n key`);
+    assert.equal(res.text.includes("could not draw"), false, "the old invented sentence is gone");
+  }
+  assert.ok(world.lines.some((line) => line.startsWith("[box-files]")), "the failure is still logged");
+});

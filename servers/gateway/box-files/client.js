@@ -72,6 +72,7 @@ import { lstatSync } from "node:fs";
 import { resolveCrowHome } from "../../shared/crow-home.js";
 import { recordDisplaySecretValues, recordServiceSecretValues } from "../../shared/secret-values.js";
 import { withSecretsFileLock } from "../../shared/secrets-file-lock.js";
+import { t } from "../dashboard/shared/i18n.js";
 import {
   BOX_FILES_LOCK_SLACK_MS,
   BOX_FILES_LOCK_TIMEOUT_MS,
@@ -119,21 +120,37 @@ export const BOX_BELL_REPEAT_MS = 24 * 60 * 60 * 1000;
 export { boxFilesLockStaleMs };
 
 /**
- * The two notices this client can raise. The words are the approved ones; only the English half is
- * stored (a notification row holds one string), and the body is the whole approved sentence.
+ * The two notices this client can raise, as i18n keys (`boxFiles.bell.*`, EN + ES).
+ *
+ * A notification row holds ONE string, so the language is decided when the notice is CREATED
+ * (`boxBellCopy`), from the owner's own setting — see `ownerLanguage` in `../../shared/notifications.js`.
+ * The group keys are the ones these notices have always carried.
  */
 export const BOX_BELL_COPY = Object.freeze({
   needs_reconnect: {
-    title: "Box needs to be reconnected",
-    body: "Box needs to be reconnected. Crow could not renew its access.",
+    titleKey: "boxFiles.bell.needsReconnectTitle",
+    bodyKey: "boxFiles.bell.needsReconnectBody",
     groupKey: "box-files:needs-reconnect",
   },
   save_failed: {
-    title: "Crow could not save new access from Box",
-    body: "Crow got new access from Box but could not save it. It will keep trying; until then, Box works only until Crow restarts.",
+    titleKey: "boxFiles.bell.saveFailedTitle",
+    bodyKey: "boxFiles.bell.saveFailedBody",
     groupKey: "box-files:save-failed",
   },
 });
+
+/**
+ * The approved words of one notice, in `lang` (`es` or else `en`), or null for an unknown kind.
+ * @param {"needs_reconnect"|"save_failed"} kind
+ * @param {"en"|"es"} [lang]
+ * @returns {{title: string, body: string} | null}
+ */
+export function boxBellCopy(kind, lang) {
+  const entry = BOX_BELL_COPY[kind];
+  if (!entry) return null;
+  const l = lang === "es" ? "es" : "en";
+  return { title: t(entry.titleKey, l), body: t(entry.bodyKey, l) };
+}
 
 /**
  * The owner every Box value belongs to in this process's display mask. OWNED, because the display set
@@ -257,22 +274,27 @@ export function startBoxFilesKeepAlive() {
   }
 }
 
-/** The bell, through the notification helper. A notice that cannot be written never fails a call. */
-async function defaultNotify(kind, { log = console } = {}) {
-  const copy = BOX_BELL_COPY[kind];
-  if (!copy) return;
+/**
+ * The bell, through the notification helper. A notice that cannot be written never fails a call.
+ *
+ * The row's words are written in the OWNER'S LANGUAGE, read from the language setting exactly when the
+ * notice is created (a row holds one string, so a later language change cannot re-word it).
+ */
+async function defaultNotify(kind, { log = console, lang = null } = {}) {
+  if (!BOX_BELL_COPY[kind]) return;
   try {
     const { createDbClient } = await import("../../db.js");
-    const { upsertGroupedNotification } = await import("../../shared/notifications.js");
+    const { ownerLanguage, upsertGroupedNotification } = await import("../../shared/notifications.js");
     const db = createDbClient();
     try {
+      const copy = boxBellCopy(kind, lang === null ? await ownerLanguage(db) : lang);
       await upsertGroupedNotification(db, {
         title: copy.title,
         body: copy.body,
         type: "attention",
         priority: "high",
         action_url: "/dashboard/box-files",
-        groupKey: copy.groupKey,
+        groupKey: BOX_BELL_COPY[kind].groupKey,
         item: { kind },
       });
     } finally {

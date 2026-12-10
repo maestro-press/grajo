@@ -186,13 +186,28 @@ function pendingDiffShape(value) {
   return null;
 }
 
-/** The fixed English words of the bell. A notification row holds one string (as phase 1's do). */
+/**
+ * The grouped bell for the review page, as i18n keys. A notification row holds ONE string, so the
+ * language is decided when the bell is CREATED (`boxPendingBellCopy`), from the owner's own setting —
+ * see `ownerLanguage` in `../../shared/notifications.js`. The group key and the action URL are the ones
+ * this bell has always carried.
+ */
 export const BOX_PENDING_BELL = Object.freeze({
-  title: "A Box change is waiting for you",
-  body: "Crow will not save it to Box until you approve it.",
+  titleKey: "boxFiles.bell.pendingTitle",
+  bodyKey: "boxFiles.bell.pendingBody",
   groupKey: BOX_PENDING_GROUP_KEY,
   actionUrl: BOX_PENDING_REVIEW_PATH,
 });
+
+/**
+ * The approved words of the grouped bell, in `lang` (`es` or else `en`).
+ * @param {"en"|"es"} [lang]
+ * @returns {{title: string, body: string}}
+ */
+export function boxPendingBellCopy(lang) {
+  const l = lang === "es" ? "es" : "en";
+  return { title: t(BOX_PENDING_BELL.titleKey, l), body: t(BOX_PENDING_BELL.bodyKey, l) };
+}
 
 const ID_RE = /^[0-9a-f]{32}$/;
 const BOX_ID_RE = /^[0-9]{1,20}$/;
@@ -1194,17 +1209,21 @@ export async function sweepPendingRecords({ crowHome, now } = {}) {
  * Ring the ONE grouped bell for the review page. `upsertGroupedNotification` keeps a single row per
  * group key while it is unread, so twenty staged requests are one bell whose count is twenty.
  *
- * @param {{record?: object, deliver?: Function, log?: object}} item
+ * The row's words are written in the OWNER'S LANGUAGE, read from the language setting as the bell is
+ * created (a row holds one string, so a later language change cannot re-word it).
+ *
+ * @param {{record?: object, deliver?: Function, log?: object, db?: object, lang?: "en"|"es"}} item
  */
-export async function ringPendingBell({ deliver, log = console, record } = {}) {
+export async function ringPendingBell({ deliver, log = console, record, db: dbSeam = null, lang = null } = {}) {
   try {
     const { createDbClient } = await import("../../db.js");
-    const { upsertGroupedNotification } = await import("../../shared/notifications.js");
-    const db = createDbClient();
+    const { ownerLanguage, upsertGroupedNotification } = await import("../../shared/notifications.js");
+    const db = dbSeam || createDbClient();
     try {
+      const copy = boxPendingBellCopy(lang === null ? await ownerLanguage(db) : lang);
       await upsertGroupedNotification(db, {
-        title: BOX_PENDING_BELL.title,
-        body: BOX_PENDING_BELL.body,
+        title: copy.title,
+        body: copy.body,
         type: "attention",
         priority: "high",
         action_url: BOX_PENDING_BELL.actionUrl,

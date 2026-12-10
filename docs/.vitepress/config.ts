@@ -349,6 +349,7 @@ export default defineConfig({
           { text: 'Your First Bot (Tutorial)', link: '/guide/bot-builder-tutorial' },
           { text: 'Crow Messages', link: '/guide/crow-messages' },
           { text: 'Mail', link: '/guide/mail' },
+          { text: 'Box', link: '/guide/box' },
           { text: 'Public report links', link: '/guide/report-public-links' },
           { text: 'Meta Glasses', link: '/guide/meta-glasses' },
           { text: 'Kiosk Mode', link: '/guide/kiosk-mode' },

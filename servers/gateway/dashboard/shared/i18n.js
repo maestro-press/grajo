@@ -6993,6 +6993,22 @@ export const translations = {
   "boxFiles.tainted": { en: "Written from outside content: read it before you approve.", es: "Escrito a partir de contenido externo: léelo antes de aprobarlo." },
   // §6, the card-list note when a bot is at its own cap of five waiting requests.
   "boxFiles.botCap": { en: "{bot} already has 5 requests waiting. Approve or discard some first.", es: "{bot} ya tiene 5 solicitudes esperando. Aprueba o descarta algunas primero." },
+
+  // ---- Box files (phase 4), the owner approved these EN and ES verbatim ----
+  // THE THREE BOX BELLS. A notification row holds ONE string, so the language is picked when the bell
+  // is CREATED — from the owner's own setting, the `dashboard_settings` `language` row every
+  // server-side bell reads — and never at view time. `boxFiles.bell.pendingTitle`/`pendingBody` are
+  // the one grouped bell for a change waiting on the review page (`BOX_PENDING_BELL`), and the two
+  // `client.js` notices follow the same rule (`BOX_BELL_COPY`). The group keys and action URLs are
+  // unchanged by the language.
+  "boxFiles.pending.title": { en: "Changes waiting for you", es: "Cambios esperando tu aprobación" },
+  "boxFiles.pageError": { en: "Crow could not show the Box page. Try again.", es: "Crow no pudo mostrar la página de Box. Vuelve a intentarlo." },
+  "boxFiles.bell.pendingTitle": { en: "A Box change is waiting for you", es: "Hay un cambio de Box esperándote" },
+  "boxFiles.bell.pendingBody": { en: "Crow will not save it to Box until you approve it.", es: "Crow no lo guardará en Box hasta que lo apruebes." },
+  "boxFiles.bell.needsReconnectTitle": { en: "Box needs to be reconnected", es: "Hay que volver a conectar Box" },
+  "boxFiles.bell.needsReconnectBody": { en: "Box needs to be reconnected. Crow could not renew its access.", es: "Hay que volver a conectar Box. Crow no pudo renovar su acceso." },
+  "boxFiles.bell.saveFailedTitle": { en: "Box access could not be saved", es: "No se pudo guardar el acceso a Box" },
+  "boxFiles.bell.saveFailedBody": { en: "Crow got new access from Box but could not save it. It will keep trying; until then, Box works only until Crow restarts.", es: "Crow recibió un nuevo acceso de Box pero no pudo guardarlo. Seguirá intentándolo; mientras tanto, Box funciona solo hasta que Crow se reinicie." },
 };
 
 export const SUPPORTED_LANGS = ["en", "es"];

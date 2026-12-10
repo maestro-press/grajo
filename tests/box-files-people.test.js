@@ -602,3 +602,57 @@ test("a non-owner gets the approved owner-only line, EN and ES, never a hand-wri
   assert.equal(remove.text, t("fixit.flash.ownerOnly", "en"));
   assert.deepEqual(P.readPeople({ crowHome: home }).people, [ALEX], "nothing was saved or removed");
 });
+
+/* ------------------------------------------ phase 4: a page that cannot be drawn */
+
+// The plain-text 500 the address book page answers when it cannot be drawn is the approved EN/ES
+// line from ONE i18n key — the same line the Box setup page answers, never a hand-written sentence.
+const PAGE_ERROR = Object.freeze({
+  en: "Crow could not show the Box page. Try again.",
+  es: "Crow no pudo mostrar la página de Box. Vuelve a intentarlo.",
+});
+
+/** One dashboard stand-in whose address book cannot be read: `crowHome` itself throws. */
+async function startBrokenWorld() {
+  const lines = [];
+  const log = { warn: (line) => lines.push(String(line)), error: (line) => lines.push(String(line)) };
+  const app = express();
+  app.use(express.urlencoded({ extended: false }));
+  const sessionGate = (req, _res, next) => {
+    const m = /(?:^|;\s*)crow_session=([^;]+)/.exec(String(req.headers.cookie || ""));
+    if (m) req.dashboardSession = m[1];
+    next();
+  };
+  const dash = express.Router();
+  dash.use("/dashboard", csrfMiddleware);
+  dash.use(boxFilesPeopleRouter(sessionGate, {
+    crowHome: () => { throw new Error("the address book renderer failed"); },
+    openDb: () => ({ execute: async () => ({ rows: [] }), close() {} }),
+    ownerCheck: async () => true,
+    client: { boxFetch: async () => new Response("{}", { status: 500 }) },
+    log,
+  }));
+  app.use(dash);
+  const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
+  servers.push(server);
+  return { port: server.address().port, lines };
+}
+
+test("an address book page that cannot be drawn answers the approved line, in the owner's language", async () => {
+  const { translations } = await import("../servers/gateway/dashboard/shared/i18n.js");
+  const world = await startBrokenWorld();
+
+  const english = await get(world, BOX_FILES_PEOPLE_PATH);
+  assert.equal(english.status, 500);
+  assert.equal(english.text, PAGE_ERROR.en, "the approved page-error line, verbatim");
+  assert.equal(translations["boxFiles.pageError"].en, PAGE_ERROR.en, "read from the one i18n key");
+  assert.equal(english.text.includes("could not draw"), false, "the old invented sentence is gone");
+
+  const spanish = await get(world, BOX_FILES_PEOPLE_PATH, SPANISH_GET);
+  assert.equal(spanish.status, 500);
+  assert.equal(spanish.text, PAGE_ERROR.es, "the same line, in the owner's language");
+  assert.equal(translations["boxFiles.pageError"].es, PAGE_ERROR.es);
+  assert.equal(spanish.text.includes("could not draw"), false);
+
+  assert.ok(world.lines.some((line) => line.startsWith("[box-files]")), "the failure is still logged");
+});

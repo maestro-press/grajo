@@ -51,6 +51,33 @@ async function isRecurringReminder(db, row) {
 }
 
 /**
+ * The owner's dashboard language, for a bell whose rows hold ONE string and that therefore has to
+ * pick a language when it is CREATED (`es` or `en`).
+ *
+ * It reads the same `dashboard_settings` `language` row every server-side bell reads (the bundle pull
+ * alert, the auto-update failure bell, the classifier notice), and answers `en` when the setting is
+ * unset, unknown or the database cannot be read — a missing bell is the worse error, so this never
+ * throws and never waits on anything else.
+ *
+ * Lives here because this is the one helper every bell already calls (`createNotification`), so a new
+ * bell has no reason to grow a reader of its own. It deliberately does NOT go through
+ * `dashboard/settings/registry.js` (`readSetting`): that module reaches `sharing/instance-sync.js` and
+ * `sharing/identity.js`, and a bot-reachable caller (the Box pending store is one) may not import
+ * either.
+ *
+ * @param {object} db an async client (`{execute({sql,args})}`)
+ * @returns {Promise<"en"|"es">}
+ */
+export async function ownerLanguage(db) {
+  try {
+    const { rows } = await db.execute({ sql: "SELECT value FROM dashboard_settings WHERE key = 'language'", args: [] });
+    return rows && rows[0] && String(rows[0].value) === "es" ? "es" : "en";
+  } catch {
+    return "en";
+  }
+}
+
+/**
  * Create a notification, respecting user preferences.
  *
  * @param {object} db - Database client
