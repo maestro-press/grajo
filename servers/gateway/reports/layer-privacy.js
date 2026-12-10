@@ -38,6 +38,11 @@
  * that list is inside the MAC: that is exactly why new runs seal it. Sealing the boundary sets of runs from
  * before this key existed is not possible — the record is a fact about a run that has already finished.
  *
+ * The RELEASE question (`nonOwnerReleaseRefusal`, backlog 142) no longer reads `report_runs.recipe_rev` at all:
+ * the revision a release is scoped to comes from the run's VERIFIED seal (a seal naming none is
+ * `RECIPE_UNREADABLE`), so the residual above is now only step 3's drawing judgement, never the revision a
+ * bot or a session is judged against.
+ *
  * FAIL CLOSED, in the only direction that matters: a set whose receipt is present and cannot be read, a
  * tombstone file that cannot be read (EVERY set is then private), a recipe revision row that is gone or does
  * not parse, a report row that is gone, and a report with no project at all (there is then no folder to read a
@@ -461,11 +466,16 @@ export async function sealOfVersion(db, { reportId, runId, artifactId, n } = {})
 
 /**
  * THE RELEASE QUESTION for a NON-OWNER reader: the run drew a private set, so may it reach `destination` at
- * the run's own recipe revision? `null` when the owner's sealed release covers it, a refusal code otherwise.
+ * the revision the run's VERIFIED SEAL names? `null` when the owner's sealed release covers it, a refusal code
+ * otherwise.
  *
  * The drawn sets come from the run's VERIFIED seal (never from a bot-writable recipe row), and each one's
  * digest is the receipt as it stands NOW, so a changed receipt is not covered. A private-reports-only project
  * is refused with its own code and NO ask: nothing may leave Crow from it, so there is no choice to offer.
+ *
+ * SO IS THE REVISION (backlog 142): `sealed.fields.recipeRev`, never `report_runs.recipe_rev` — a bot with
+ * crow.db write access could otherwise repoint the row at a revision the owner already released. A seal that
+ * names no revision is `RECIPE_UNREADABLE` (and no ask is recorded: there is no revision to name).
  *
  * A record sealed before `boundarySets` existed names no set, and nothing bot-writable may stand in for it, so
  * such a version is never covered for a non-owner (see below).
@@ -483,13 +493,16 @@ async function nonOwnerReleaseRefusal(db, { reportId, runId, destination, quiet 
   const report = await reportRow(db, reportId);
   if (report.refusal) return report.refusal;
   if (await reportIsPrivate(db, report.row)) return PRIVATE_ONLY_PROJECT;
-  const runFound = await read(db,
-    "SELECT recipe_rev FROM report_runs WHERE id = ? AND report_id = ?", [text(runId), text(reportId)]);
-  if (runFound.missing || runFound.error || !runFound.rows[0]) return REPORT_GONE;
-  const recipeRev = Number(runFound.rows[0].recipe_rev);
-  if (!Number.isSafeInteger(recipeRev) || recipeRev < 1) return RECIPE_UNREADABLE;
+  // Backlog 142: the seal is read FIRST, and the revision comes from it — never from the run's row, which a
+  // contained bot can rewrite. A record that cannot be verified is the same refusal it always was.
   const sealed = await readVerifiedRunSeal(db, { reportId: text(reportId), runId: text(runId) });
   if (!sealed.ok) return SEAL_UNREADABLE;
+  // The row is read ONLY to answer REPORT_GONE: a decision about a run that is not there is a refusal.
+  const runFound = await read(db,
+    "SELECT 1 AS present FROM report_runs WHERE id = ? AND report_id = ?", [text(runId), text(reportId)]);
+  if (runFound.missing || runFound.error || !runFound.rows[0]) return REPORT_GONE;
+  const recipeRev = Number(sealed.fields.recipeRev);
+  if (!Number.isSafeInteger(recipeRev) || recipeRev < 1) return RECIPE_UNREADABLE;
   const dir = boundariesDirOf(report.row.project_id);
   const ids = Array.isArray(sealed.fields.boundarySets) ? sealed.fields.boundarySets : [];
   const drawn = [];

@@ -767,6 +767,11 @@ async function runClaimed(db, d, runId, processRunId, expected) {
         // the send door never read the bot-writable `reports` columns again.
         deliveryMode: live?.deliveryMode,
         commentTierDefault: live?.commentTierDefault,
+        // The RECIPE REVISION THIS RUN EXECUTED (`recipeRev` above: the preview's recorded revision, or the
+        // verified live set's `rev`), sealed because a private map layer's release is scoped to a revision and
+        // `report_runs.recipe_rev` is bot-writable: a bot that rewrote that row must not be able to carry the
+        // owner's release across a recipe change (`reports/private-release.js` `runRevisionOf`).
+        recipeRev,
         status,
         errorText,
         late: run.late,
@@ -839,6 +844,9 @@ async function runClaimed(db, d, runId, processRunId, expected) {
           ? written.allowedLinksJson
           : null,
         itemAnchors: artifactVersion != null && Array.isArray(written?.itemAnchors) ? written.itemAnchors : null,
+        // The revision this preview EXECUTED, sealed exactly as a full run's is: `runRevisionOf` reads it, so a
+        // preview record is scoped only to the revision it really read.
+        recipeRev,
         privateLayers: result != null && result.privateLayers === true,
         boundarySets: result != null && Array.isArray(result.boundarySets) ? result.boundarySets : null,
         now: clock(d),

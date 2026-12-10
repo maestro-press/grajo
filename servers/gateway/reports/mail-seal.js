@@ -21,6 +21,10 @@
  * read back from the row; the blob keys are content hashes, so the manifest pins the bytes the public
  * page serves), of its exact `allowed_links_json` text, and (when the run recorded any) of the canonical
  * JSON of its per-item anchors (`item-anchors.js` `readItemAnchors`, the same re-check the reader does).
+ * The record also carries the RECIPE REVISION the run EXECUTED (`recipeRev`), because that revision is what
+ * a private map layer's release is scoped to and `report_runs.recipe_rev` is bot-writable: a bot that
+ * rewrote that row could otherwise carry an owner's release across a recipe change. It is OPTIONAL in the
+ * same way as the keys below — written only for a real revision — so every earlier record still verifies.
  * The anchors digest is OPTIONAL: a record sealed before it existed carries no `anchorsSha256`, verifies
  * exactly as it always did and mails with no item list. The record lives in `report_state`
  * under the RESERVED prefix `mail_seal:` (`artifact-bridge.js` `RESERVED_STATE_PREFIXES`, so no recipe
@@ -29,7 +33,7 @@
  *
  * WHAT A READER USES. `verifyRunMail` answers the SEALED title, mode, tier, status, error text and late
  * flag, whether the run drew a private boundary layer (`privateLayers`), which boundary sets it drew
- * (`boundarySets`), and the document, links and
+ * (`boundarySets`), which recipe revision it executed (`recipeRev`), and the document, links and
  * per-item anchors read from the sealed version only after every
  * digest matches. A
  * version row a bot added for the run is never read: the sealed `(artifactId, n)` is. `readSealedRun`
@@ -104,6 +108,16 @@ function sha256Hex(value) {
 const digestOrNull = (value) => (typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null);
 
 /**
+ * The recipe revision ONE record carries: a plain positive safe integer, or null for anything else (a string, a
+ * float, `null`, `true`, a negative number). The STRICT reading is deliberate on both sides: a sealed revision is
+ * a number this module wrote, so a stored value of any other shape must not canonicalise into the same signed
+ * text (a record retyped to `"2"` or `2.0` is not the record that was sealed).
+ */
+function recipeRevOf(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1 ? value : null;
+}
+
+/**
  * The boundary sets a run drew, canonicalised: unique, sorted, non-empty strings. Sorting and deduplicating
  * HERE (never at the caller) is what makes the sealed list a stable fact: two runs that drew the same sets
  * in another order seal the same text.
@@ -163,6 +177,16 @@ function fieldsOf(input, { stored = false } = {}) {
   // existed — and every ordinary run since — canonicalises byte for byte as it always did and its MAC still
   // verifies. A stored `false` is dropped here, so a record that carries one does not verify at all.
   if (input.privateLayers === true || Number(input.privateLayers) === 1) fields.privateLayers = true;
+  // `recipeRev` is OPTIONAL in the same way, and is the REVISION THIS RUN EXECUTED (`run.js` passes its own local
+  // `recipeRev`, never a re-read of the run row): `report_runs.recipe_rev` and the recipe rows are bot-writable,
+  // and a private map layer's release is scoped to a revision (`reports/private-release.js`), so a bot could
+  // otherwise repoint a run at another revision of a report the owner already released. Written ONLY for a real
+  // revision (a plain positive safe integer, never `null`), so a record sealed before the key existed — and one
+  // from a caller that names no revision — canonicalises byte for byte as it always did and its MAC still
+  // verifies. A stored value that is not such an integer (a string, a float, `null`, `true`) is dropped here,
+  // so a record carrying one does not verify at all.
+  const recipeRev = recipeRevOf(input.recipeRev);
+  if (recipeRev != null) fields.recipeRev = recipeRev;
   // `boundarySets` is OPTIONAL in exactly the same way, and for the same reason: a run that drew ANY
   // boundary set (`blocks/present/layered-map.js`, `blocks/present/choropleth.js`) seals the ids it drew, so
   // a surface that reads its artifact long after the run re-judges THOSE sets instead of trusting the
@@ -215,10 +239,13 @@ const clockOf = (now) => (Number.isFinite(Number(now)) ? Number(now) : Date.now(
  * resend lists no items. `privateLayers` is the run's own answer that it drew a private boundary layer: the
  * key is stored only when it is true, so every earlier record verifies exactly as it did. `boundarySets` is
  * the same kind of key: the sorted, unique ids of every boundary set the run drew, stored only when the list
- * is not empty.
+ * is not empty. `recipeRev` is the revision this run EXECUTED (`run.js`'s own local value — the preview's
+ * recorded revision, or the verified live set's `rev`): a real revision is sealed, and a caller that names none
+ * seals a record that says nothing about it (which `private-release.js` treats as "ask the owner again").
  *
  * @param {object} db
  * @param {{reportId: string, runId: string, trigger: string, requestedBy: string, title: string,
+ *   recipeRev?: number|null,
  *   deliveryMode?: string, commentTierDefault?: string, status: string, errorText?: string|null,
  *   late?: number|boolean, artifactId?: string|null, n?: number|null, markdown?: string|null,
  *   filesJson?: string|null, allowedLinksJson?: string|null, itemAnchors?: object[]|null,

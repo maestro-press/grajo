@@ -182,6 +182,7 @@ async function addVersion(db, {
     reportId, runId, trigger: "manual", requestedBy: "owner", title,
     projectId: PROJECT, deliveryMode: "email_full", commentTierDefault: "c", status: "ok",
     artifactId, n: version, markdown: "# Weekly listings", filesJson: "[]", allowedLinksJson: "[]",
+    recipeRev: rev,
     privateLayers, ...(Array.isArray(sets) && sets.length ? { boundarySets: sets } : {}), now: T0,
   });
   assert.equal(sealed, true, "the run sealed");

@@ -134,7 +134,7 @@ async function privateArtifact(db, { label, creator = { kind: "bot", id: "bobby"
     reportId, runId, trigger: "manual", requestedBy: "owner", title: "Weekly listings",
     projectId: PROJECT, deliveryMode: "crow_only", commentTierDefault: "c", status: "ok",
     artifactId: art.id, n: art.versionN, markdown: "# Weekly listings", filesJson: "[]",
-    allowedLinksJson: "[]", privateLayers: true, boundarySets: [SET], now: T0,
+    allowedLinksJson: "[]", privateLayers: true, boundarySets: [SET], recipeRev: saved.rev, now: T0,
   });
   assert.equal(ok, true, "the run sealed");
   await db.execute({

@@ -129,7 +129,7 @@ async function freshWorld() {
     reportId: report.id, runId: RUN_ID, trigger: "schedule", requestedBy: "owner",
     title: "Weekly listings", projectId: PROJECT, deliveryMode: "email_link", commentTierDefault: "a",
     status: "ok", artifactId: ARTIFACT, n: 1, markdown: "# Weekly listings", filesJson: "[]",
-    allowedLinksJson: "[]", privateLayers: true, boundarySets: ["districts"], now: T0,
+    allowedLinksJson: "[]", recipeRev: saved.rev, privateLayers: true, boundarySets: ["districts"], now: T0,
   }), true);
   return {
     db, report: fresh, rev: saved.rev, dirPath,

@@ -152,7 +152,7 @@ async function privateArtifact(db, { label } = {}) {
     reportId, runId, trigger: "manual", requestedBy: "owner", title: "Weekly listings",
     projectId: PROJECT, deliveryMode: "crow_only", commentTierDefault: "c", status: "ok",
     artifactId: art.id, n: art.versionN, markdown: "# Weekly listings", filesJson: "[]",
-    allowedLinksJson: "[]", privateLayers: true, boundarySets: [SET], now: T0,
+    allowedLinksJson: "[]", recipeRev: saved.rev, privateLayers: true, boundarySets: [SET], now: T0,
   });
   await db.execute({
     sql: "INSERT INTO report_versions (artifact_id, n, report_id, run_id, \"trigger\", allowed_links_json, created_at) VALUES (?, ?, ?, ?, 'manual', '[]', ?)",

@@ -189,7 +189,7 @@ async function reportArtifact(db, {
       reportId, runId, trigger: "manual", requestedBy: "owner", title: "Weekly listings",
       projectId: PROJECT, deliveryMode: "crow_only", commentTierDefault: "c", status: "ok",
       artifactId: art.id, n: art.versionN, markdown: source.markdown ?? null, filesJson: "[]",
-      allowedLinksJson: "[]", privateLayers, ...(boundarySets ? { boundarySets } : {}), now: T0,
+      allowedLinksJson: "[]", recipeRev: saved.rev, privateLayers, ...(boundarySets ? { boundarySets } : {}), now: T0,
     });
     await db.execute({
       sql: `INSERT INTO report_versions (artifact_id, n, report_id, run_id, "trigger", allowed_links_json, created_at)

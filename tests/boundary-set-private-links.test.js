@@ -418,7 +418,7 @@ test("a tier c recipient gets the full report only once the owner released the e
   });
   // The run seals the set it drew, so a release has something to name.
   await sealRunFromRows(w.db, RUN_ID, {
-    now: T0, overrides: { privateLayers: true, boundarySets: ["districts"] },
+    now: T0, overrides: { recipeRev: w.report.recipe_rev, privateLayers: true, boundarySets: ["districts"] },
   });
 
   // No release: nothing is mailed, and the owner is told once, with the report id only.

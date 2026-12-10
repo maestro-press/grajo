@@ -31,6 +31,12 @@
  * the receipts as they stand NOW — so a set that turns private later, or a receipt replaced under a set the
  * owner allowed, is not covered and the owner is asked again.
  *
+ * WHICH REVISION A RUN NAMED comes from the run's VERIFIED MAIL SEAL (`mail-seal.js` `recipeRev`), never from
+ * `report_runs.recipe_rev`: crow.db is bot-writable, so a bot that rewrote that row could otherwise repoint a
+ * run at another revision of a report the owner already released and carry the release across a recipe change.
+ * A seal that does not verify, or that carries no revision (a record sealed before the key existed), is
+ * `RECIPE_UNREADABLE` — the owner is asked again, and nothing is ever released implicitly.
+ *
  * WHO MAY WRITE ONE: the owner only (`{kind: "owner"}`), from the dashboard page or the owner CLI. A
  * previous-reports-only project (`reports/private-only.js`) is never covered and never written.
  *
@@ -547,8 +553,9 @@ async function drawnSetsOfRun(db, { report, runId }) {
  * when the owner released every private set it drew for this destination at its recipe revision; the refusal
  * code otherwise (`PRIVATE_LAYER`, or the judgement's own `SEAL_UNREADABLE`/`RECIPE_UNREADABLE`).
  *
- * A run whose record cannot be verified, whose recipe revision cannot be named and a PREVIEW run are all
- * refusals, whatever the ledger says.
+ * A run whose record cannot be verified, whose SEAL names no recipe revision and a PREVIEW run are all
+ * refusals, whatever the ledger says: the revision is taken from the seal (`runRevisionOf`), never from
+ * `report_runs.recipe_rev`.
  *
  * @param {object} db
  * @param {{reportId: string, runId: string, destination: string, crowHome?: string}} input
@@ -626,27 +633,43 @@ export async function privateLayerGap(db, {
   }
 }
 
-/** The recipe revision one run names, or null when no row accounts for it (a caller that only needs it for
- * a notice's cap, never for a judgement). Never throws. */
+/** The recipe revision one run's VERIFIED SEAL names, or null when the seal does not verify or names none (a
+ * caller that only needs it for a notice's cap, never for a judgement). Never throws. */
 export async function runRecipeRevision(db, { reportId, runId } = {}) {
   const found = await runRevisionOf(db, { reportId, runId });
   return found.ok ? found.recipeRev : null;
 }
 
-/** The recipe revision one run names, or a refusal: a run no row accounts for cannot be covered. */
+/**
+ * THE RECIPE REVISION ONE RUN NAMED, taken ONLY from its VERIFIED seal (`mail-seal.js` `recipeRev`, through the
+ * import-free seam) — never from `report_runs.recipe_rev`, which is bot-writable: a bot that rewrote that row
+ * could otherwise repoint a run at another revision of a report the owner already released and carry that
+ * release across a recipe change, which is meant to ask the owner again.
+ *
+ * The run row is read for ONE answer only: `REPORT_GONE` when no run row exists at all. A seal that does not
+ * verify, or that verifies but carries no valid `recipeRev` (a record sealed before the key existed), is
+ * `RECIPE_UNREADABLE` — fail closed, so every caller treats the run as NOT covered and the owner is asked again.
+ * Never throws.
+ */
 async function runRevisionOf(db, { reportId, runId }) {
   try {
     const { rows } = await db.execute({
-      sql: "SELECT recipe_rev FROM report_runs WHERE id = ? AND report_id = ?",
+      sql: "SELECT 1 AS present FROM report_runs WHERE id = ? AND report_id = ?",
       args: [text(runId), text(reportId)],
     });
     if (!rows[0]) return { ok: false, refusal: REPORT_GONE };
-    const recipeRev = rows[0].recipe_rev;
-    if (!releaseScope(recipeRev)) return { ok: false, refusal: RECIPE_UNREADABLE };
-    return { ok: true, recipeRev };
   } catch {
     return { ok: false, refusal: RECIPE_UNREADABLE };
   }
+  const sealed = await readVerifiedRunSeal(db, { reportId: text(reportId), runId: text(runId) });
+  if (!sealed.ok) return { ok: false, refusal: RECIPE_UNREADABLE };
+  const recipeRev = sealed.fields == null ? null : sealed.fields.recipeRev;
+  // A sealed revision has to be a plain positive whole number: anything else names no revision this module can
+  // scope a release to.
+  if (typeof recipeRev !== "number" || !releaseScope(recipeRev)) {
+    return { ok: false, refusal: RECIPE_UNREADABLE };
+  }
+  return { ok: true, recipeRev };
 }
 
 /* -------------------------------------------------------------------------- the go-live tuple */

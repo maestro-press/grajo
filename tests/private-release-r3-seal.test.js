@@ -168,7 +168,7 @@ async function addRun(db, {
     reportId, runId, trigger: "manual", requestedBy: "owner", title: "Weekly listings",
     projectId: PROJECT, deliveryMode: "email_full", commentTierDefault: "c", status: "ok",
     artifactId, n: version, markdown: "# Weekly listings", filesJson: "[]", allowedLinksJson: "[]",
-    privateLayers, ...(boundarySets && boundarySets.length ? { boundarySets } : {}), now: T0,
+    privateLayers, recipeRev: 1, ...(boundarySets && boundarySets.length ? { boundarySets } : {}), now: T0,
   });
   assert.equal(ok, true, "the run sealed");
 }

@@ -237,6 +237,7 @@ async function world({
   await sealRunFromRows(db, RUN_ID, {
     now: T0,
     overrides: {
+      recipeRev: live.recipe_rev,
       ...(privateLayers ? { privateLayers: true } : {}),
       ...(boundarySets.length ? { boundarySets } : {}),
     },

@@ -125,7 +125,7 @@ async function freshWorld({ boundarySets = [SET] } = {}) {
     reportId: report.id, runId: RUN_ID, trigger: "schedule", requestedBy: "owner",
     title: "Weekly listings", projectId: PROJECT, deliveryMode: "email_full", commentTierDefault: "c",
     status: "ok", artifactId: ARTIFACT, n: 1, markdown: "# Weekly listings", filesJson: "[]",
-    allowedLinksJson: "[]", privateLayers: true, boundarySets, now: T0,
+    allowedLinksJson: "[]", privateLayers: true, boundarySets, recipeRev: saved.rev, now: T0,
   }), true);
   return { db, report: fresh, rev: saved.rev, drawn: [{ id: SET, digest: boundarySetReceipt(dirPath, SET).digest }] };
 }
