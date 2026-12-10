@@ -528,7 +528,7 @@
     {
       "id": "browser",
       "name": "Browser Automation",
-      "version": "1.9.7",
+      "version": "1.9.8",
       "description": "Stealth browser automation — navigate, fill forms, take screenshots, extract content via Chrome DevTools Protocol with VNC viewing",
       "type": "bundle",
       "author": "Crow",
@@ -2023,7 +2023,7 @@
     {
       "id": "funkwhale",
       "name": "Funkwhale",
-      "version": "1.0.9",
+      "version": "1.0.10",
       "description": "Federated music server — self-hosted audio library + podcast streaming + fediverse-federated listening over ActivityPub. Upload your own library; follow remote channels and artists across the fediverse.",
       "type": "bundle",
       "author": "Crow",
