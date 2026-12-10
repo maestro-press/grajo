@@ -54,7 +54,7 @@ const { ensureKey } = await import("../servers/shared/token-mac.js");
 const { noteSeenVersion } = await import("../servers/gateway/box-files/seen.js");
 
 const HEX32 = /^[0-9a-f]{32}$/;
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const NOW = Date.parse("2099-06-01T12:00:00.000Z");
 let n = 0;
 
 /** A fresh Crow home: `secrets/` at 0700 and the key the seal is minted under (as boot makes it). */

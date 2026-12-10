@@ -62,7 +62,7 @@ const { writeBoxFilesSecrets } = await import("../servers/gateway/box-files/secr
 const { ensureKey } = await import("../servers/shared/token-mac.js");
 
 const API = "https://api.box.test/2.0";
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const NOW = Date.parse("2099-06-01T12:00:00.000Z");
 const RELAY_SOURCE_V4 = "127.0.77.1";
 const sha1 = (buf) => createHash("sha1").update(buf).digest("hex");
 const sha256 = (buf) => createHash("sha256").update(buf).digest("hex");

@@ -47,7 +47,7 @@ async function mods() {
   return M;
 }
 
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const NOW = Date.parse("2099-06-01T12:00:00.000Z");
 const BOX_TEST_API = "https://api.box.test/2.0";
 const ALEX = { name: "Alex Smith", login: "alex@example.com" };
 const SAM = { name: "Sam Lee", login: "sam@example.com" };
@@ -181,7 +181,7 @@ async function startDash({ home, client }) {
 test("an unexpected failure while approving settles request_failed instead of a 500", async () => {
   const home = await makeHome();
   const box = fakeBox({ failWrites: true });
-  const client = M.client.createBoxFilesClient({ crowHome: home, fetchImpl: box.impl, notify: async () => {}, endpoints: { apiBaseUrl: BOX_TEST_API } });
+  const client = M.client.createBoxFilesClient({ crowHome: home, fetchImpl: box.impl, now: () => NOW, notify: async () => {}, endpoints: { apiBaseUrl: BOX_TEST_API } });
   const staged = await M.store.stagePendingWrite({
     crowHome: home,
     op: "upload",

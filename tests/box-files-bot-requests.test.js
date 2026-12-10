@@ -54,7 +54,7 @@ async function mods() {
   return M;
 }
 
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+const NOW = Date.parse("2099-06-01T12:00:00.000Z");
 const BOX_TEST_API = "https://api.box.test/2.0";
 const KEEPER = "keeper";
 
@@ -96,7 +96,7 @@ function fakeBox() {
 }
 
 function clientFor(home, box) {
-  return M.client.createBoxFilesClient({ crowHome: home, fetchImpl: box.impl, notify: async () => {}, endpoints: { apiBaseUrl: BOX_TEST_API } });
+  return M.client.createBoxFilesClient({ crowHome: home, fetchImpl: box.impl, now: () => NOW, notify: async () => {}, endpoints: { apiBaseUrl: BOX_TEST_API } });
 }
 
 /** The dashboard's pending pages, wired the way boot wires them (with a scripted owner session). */
