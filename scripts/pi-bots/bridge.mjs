@@ -228,6 +228,28 @@ function seccompFileFd(buf) {
   return fd;
 }
 const BRIDGE_APP_ROOT = resolvePath(dirname(fileURLToPath(import.meta.url)), "..", "..");
+/** One "inherited CROW_APP_ROOT differs" line per bridge process, however many children it spawns. */
+let inheritedAppRootLogged = false;
+/**
+ * Backlog 144: every bot child gets BRIDGE_APP_ROOT unconditionally, so an inherited value naming
+ * anything else is ignored — worth ONE operator line (never one per turn), because the process that
+ * set it may believe it took effect. Plain string comparison, never realpath (two spellings may name
+ * the same tree, and that is not a fact this line needs), and never throwing: a log line must not
+ * stop a spawn.
+ */
+function logInheritedAppRootMismatch() {
+  try {
+    const inherited = process.env.CROW_APP_ROOT;
+    if (!inherited || inherited === BRIDGE_APP_ROOT || inheritedAppRootLogged) return;
+    inheritedAppRootLogged = true;
+    console.error("[pi-bots] CROW_APP_ROOT (" + inherited + ") differs from this bridge's checkout (" +
+      BRIDGE_APP_ROOT + "); bot children get the checkout");
+  } catch { /* a diagnostic must never stop a spawn */ }
+}
+/** Test-only: forget that the line was logged, so one test cannot see another's. */
+export function _resetInheritedAppRootLogForTest() {
+  inheritedAppRootLogged = false;
+}
 
 let containSwept = false;
 
@@ -1257,6 +1279,15 @@ export class PiRpc {
       // Model roles: the instance's role snapshot. After extraEnv (M2), so
       // nothing a caller or def passes can repoint it.
       { CROW_MODEL_ROLES_FILE: roleSnapshotPath() });
+    // Backlog 144: every bot child (pi and every MCP server it starts) carries CROW_APP_ROOT, so a
+    // bundle resolver (bundles/*/server/app-root.js) never falls through to a `~/crow` guess that a
+    // contained bot could plant in its writable home. The child ALWAYS gets THIS bridge's checkout,
+    // whatever the parent env says: inside a contained spawn the only app root that exists is the one
+    // the sandbox binds read-only, BRIDGE_APP_ROOT (the checkout this bridge runs from), so an
+    // inherited value spelled any other way (a symlinked /opt/crow, a second checkout) fails the
+    // resolver's check inside the sandbox and falls through to that very writable `~/crow` guess.
+    logInheritedAppRootMismatch();
+    env.CROW_APP_ROOT = BRIDGE_APP_ROOT;
     // Item 46 PR-B: whatever was merged above (an operator allow, passthrough,
     // extraEnv), pi never learns where the peer credential store is.
     stripPeerCredentialEnv(env);

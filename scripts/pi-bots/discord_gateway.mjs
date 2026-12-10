@@ -25,6 +25,8 @@
  *  - MessageManager cache capped at 50 to bound memory
  *  - Graceful SIGTERM: destroy all clients
  */
+import { resolve as resolvePath, dirname as dirnamePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { Client, GatewayIntentBits, Partials, Options } from "discord.js";
 import { handleInbound } from "./bridge.mjs";
@@ -34,6 +36,13 @@ import { chunkedSend, downloadImages, passesAllowlist, SerialQueue, typingHeartb
 import { botsDbPath } from "./instance-paths.mjs";
 import { runtimeGate } from "./runtime-gate.mjs";
 import { readActorKeyFromStdin } from "./actor-sig.mjs";
+
+// Backlog 144: this unit runs with no gateway above it, so it exports CROW_APP_ROOT from its own file path.
+// This takes effect before any child spawns (see bot-env-app-root tests): ES imports are hoisted, so an
+// imported module that read CROW_APP_ROOT at import time would still see the earlier value.
+const __appRootDir = dirnamePath(fileURLToPath(import.meta.url));
+const __appRoot = resolvePath(__appRootDir, "..", "..");
+process.env.CROW_APP_ROOT ||= __appRoot;
 
 const CROW_DB = botsDbPath();
 const MAX_QUEUE = 5;

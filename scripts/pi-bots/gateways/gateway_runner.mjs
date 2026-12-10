@@ -23,6 +23,8 @@
  */
 // Systemd credentials (LoadCredential=) first, before any other module reads env.
 import "./apply-credentials.mjs";
+import { resolve as resolvePath, dirname as dirnamePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { hostAdapters, getAdapter, isHostManaged } from "./index.mjs";
 import { reapStalePi } from "../pi_lifecycle.mjs";
@@ -34,6 +36,13 @@ import { makeChannelDeliverer } from "./deliver.mjs";
 import { warnIfPiLabIncompatible } from "../pi-lab-compat.mjs";
 import { SKILL_OFF_LIST_SUPPORTED } from "../skill_resolver.mjs";
 import { warnIfAddonKeysUnanchorable } from "../mcp_writer.mjs";
+
+// Backlog 144: pibot-gateways@<instance> has no gateway above it, so it exports CROW_APP_ROOT itself.
+// This takes effect before any child spawns (see bot-env-app-root tests): ES imports are hoisted, so an
+// imported module that read CROW_APP_ROOT at import time would still see the earlier value.
+const __appRootDir = dirnamePath(fileURLToPath(import.meta.url));
+const __appRoot = resolvePath(__appRootDir, "..", "..", "..");
+process.env.CROW_APP_ROOT ||= __appRoot;
 
 const CROW_DB = botsDbPath();
 const REAP_INTERVAL_MS = Number(process.env.PIBOT_REAP_INTERVAL_MS || 60000);

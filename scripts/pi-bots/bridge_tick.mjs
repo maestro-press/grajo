@@ -12,7 +12,16 @@
  * body), so this wrapper's crash catch only needs to log + exit(1); by the
  * time a throw reaches here the lib has already cleaned up after itself.
  */
+import { resolve as resolvePath, dirname as dirnamePath } from "node:path";
+import { fileURLToPath } from "node:url";
 import { runBridgeTick } from "./bridge_tick_lib.mjs";
+
+// Backlog 144: this unit runs with no gateway above it, so it exports CROW_APP_ROOT from its own file path.
+// This takes effect before any child spawns (see bot-env-app-root tests): ES imports are hoisted, so an
+// imported module that read CROW_APP_ROOT at import time would still see the earlier value.
+const __appRootDir = dirnamePath(fileURLToPath(import.meta.url));
+const __appRoot = resolvePath(__appRootDir, "..", "..");
+process.env.CROW_APP_ROOT ||= __appRoot;
 
 (async () => {
   const r = await runBridgeTick();
