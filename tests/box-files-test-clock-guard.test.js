@@ -11,10 +11,10 @@
  * fails when a file's NOW is less than `MIN_AHEAD_MS` ahead of the real clock, and says what to do —
  * inject the clock, or use a far-future NOW.
  *
- * A file may be EXEMPT with a reason (`EXCEPTIONS`), and only for a reason that cannot be fixed by
- * moving the constant: some of these stage their requests through an MCP tool whose server is built
- * with no clock seam, so their records carry the REAL time and a far-future NOW makes them read as past
- * their 7-day TTL. Every exemption is listed here, reviewed, with why.
+ * A file that stages its records through the box MCP server cannot satisfy that rule in either
+ * direction — that server has no clock seam and stamps the REAL clock — so such a file takes its NOW
+ * from `Date.now()` instead, and the last test here holds it to that. `EXCEPTIONS` stays for a reason
+ * that can be neither fixed by moving the constant nor by using the real clock; nothing needs one now.
  *
  * A test may still inject a deliberately PAST clock — that is the whole point of the approve-clock
  * test — as long as it is not the file's top-level `NOW`: a `NOW` is a test's "the time until which
@@ -32,23 +32,19 @@ const TESTS_DIR = dirname(fileURLToPath(import.meta.url));
 export const MIN_AHEAD_MS = 30 * 24 * 60 * 60 * 1000;
 
 /**
- * Reviewed exemptions. Each one stages its records through the MCP tool, whose server is built without
- * a clock seam (`createBoxFilesServer({ client, crowHome })`), so `stagePendingWrite` stamps the REAL
- * time: with a far-future NOW the route's TTL check (`now - created_at > 7 days`) reads every request as
- * `expired` and the whole file fails. Moving the constant cannot fix that; adding a clock seam to that
- * server can, and is a separate change.
+ * Reviewed exemptions, empty on purpose: the only two files that ever needed one (they stage through
+ * the box MCP tools, whose server is built without a clock seam, so a far-future NOW made the route
+ * read their records as past the 7-day TTL) now take their NOW from `Date.now()` — which is the one
+ * clock that agrees with that server in both directions, so the rule below is satisfiable rather than
+ * exemptible. An entry here is still reviewed, with why, and the stale-entry test below still applies.
  */
-const EXCEPTIONS = Object.freeze({
-  "box-files-tasks.test.js":
-    "stages through the box MCP tools (no clock seam on that server), so the record carries the real time; "
-    + "a far-future NOW makes the route read it as past its 7-day TTL (expired).",
-  "box-files-comments.test.js":
-    "stages through the box MCP tools (no clock seam on that server), so the record carries the real time; "
-    + "a far-future NOW makes the route read it as past its 7-day TTL (expired).",
-});
+const EXCEPTIONS = Object.freeze({});
 
 /** A top-level `NOW` pinned to a literal date: `const NOW = Date.parse("…")`. */
 const NOW_LINE = /^(?:const|let|var)\s+NOW\s*=\s*Date\.parse\(\s*"([^"]+)"\s*\)/;
+
+/** A top-level `NOW` and whatever it is assigned: `const NOW = <rhs>`. */
+const NOW_ASSIGNMENT = /^(?:const|let|var)\s+NOW\s*=\s*(.+?)\s*;?\s*$/;
 
 function boxFilesTestFiles() {
   return readdirSync(TESTS_DIR).filter((name) => /^box-files-.*\.test\.js$/.test(name)).sort();
@@ -105,4 +101,41 @@ test("every exemption names a box-files test that exists and pins a NOW", () => 
     assert.equal(pinnedClocks(file).length > 0, true, `the exemption for ${file} is stale: that file pins no NOW`);
     assert.ok(typeof reason === "string" && reason.length > 20, `the exemption for ${file} carries no reason`);
   }
+});
+
+/**
+ * THE OTHER CLOCK DIRECTION, and the one that actually ran out.
+ *
+ * A file that builds the box MCP server (`createBoxFilesServer`, `servers/gateway/box-files/mcp.js`) is
+ * stamped by `stagePendingWrite`'s own clock, `iso(now)` → `Date.now()`
+ * (`servers/gateway/box-files/pending-store.js`), and the tool's staging path also SWEEPS with the real
+ * clock (`listPendingRecords` → `sweepPendingRecords`, `now` unset): a pinned `NOW` therefore cannot be
+ * fixed by moving it — far-future makes the route read every staged request as past its 7-day TTL, and
+ * a literal in the past lets that sweep expire the requests the file stages with the same clock. The
+ * only clock that agrees with the server in both directions is the real one.
+ *
+ * `box-files-tasks.test.js` went red on a date this way (its shared-cap test lost the records it had
+ * staged with its own NOW); this rule keeps a pinned literal from coming back.
+ */
+test("a box-files test that builds the box MCP server takes NOW from the real clock", () => {
+  const checked = [];
+  const offenders = [];
+  for (const file of boxFilesTestFiles()) {
+    const text = readFileSync(join(TESTS_DIR, file), "utf8");
+    // Only a file that publishes those tools: its records come from the server, not from a `now` seam.
+    if (!text.includes("createBoxFilesServer(")) continue;
+    text.split("\n").forEach((line, index) => {
+      const match = NOW_ASSIGNMENT.exec(line);
+      if (!match) return;
+      checked.push(`${file}:${index + 1}`);
+      if (/^Date\.now\(\)$/.test(match[1])) return;
+      offenders.push(
+        `${file}:${index + 1}: NOW is ${match[1]} — the box MCP server stamps the REAL clock, so a pinned `
+        + "NOW drifts out of step with the requests this file stages; use `const NOW = Date.now()`",
+      );
+    });
+  }
+  // The rule is only worth anything if it sees the files it is guarding.
+  assert.ok(checked.length >= 2, `expected the box-MCP-staging files with a NOW, found ${JSON.stringify(checked)}`);
+  assert.deepEqual(offenders, []);
 });

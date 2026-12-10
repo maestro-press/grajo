@@ -46,7 +46,12 @@ const M = {
 const COPY = M.pending.BOX_FILES_PENDING_COPY;
 const REVIEW = M.pending.BOX_FILES_PENDING_PATH;
 const BOX_TEST_API = "https://api.box.test/2.0";
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+// THE REAL CLOCK, never a pinned instant: every record here is staged through the box MCP tools, whose
+// `stagePendingWrite` stamps `Date.now()`, and this same NOW is what the approval route judges with. A
+// pinned NOW drifts out of step with those records (past it makes the tool's own sweep expire them;
+// far-future makes the route read them as past the 7-day TTL). The `DAY` arithmetic below stays
+// relative to NOW, so it is right either way.
+const NOW = Date.now();
 const DAY = 24 * 60 * 60 * 1000;
 
 const ALEX = { name: "Alex Smith", login: "alex@example.com" };

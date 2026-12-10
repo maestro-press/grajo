@@ -45,7 +45,13 @@ const M = {
 const COPY = M.pending.BOX_FILES_PENDING_COPY;
 const REVIEW = M.pending.BOX_FILES_PENDING_PATH;
 const BOX_TEST_API = "https://api.box.test/2.0";
-const NOW = Date.parse("2026-12-10T12:00:00.000Z");
+// THE REAL CLOCK, never a pinned instant. Everything below is staged through the box MCP tools, whose
+// `stagePendingWrite` stamps `Date.now()` (`servers/gateway/box-files/pending-store.js`), and the
+// approval route is handed this same NOW. A pinned NOW drifts out of step with the records, and once
+// the real clock is more than the 7-day pending TTL past it the tool's own sweep expires them — that is
+// how this file's shared-cap test started failing on a date. `DUE` and the fake Box's dates below are
+// calendar strings compared against each other, never against a clock, so they stay literals.
+const NOW = Date.now();
 const DUE = "2026-12-20";
 const MESSAGE = "Please review this before Friday.";
 
@@ -1419,4 +1425,33 @@ test("a Box failure on the dry run at approve settles as failed, and a second ap
   assert.equal(box.calls.length, callsBefore, "the second approve asked Box nothing");
   assert.deepEqual(box.writes(), [], "and still wrote nothing");
   assert.equal(M.store.readPendingRecord({ crowHome: home, id: staged.id }).record.result.code, "request_failed");
+});
+
+/* ---------------------------------------------------------------------- the clock */
+
+/**
+ * THE CLOCK THIS FILE JUDGES WITH IS THE CLOCK THAT STAMPS ITS REQUESTS.
+ *
+ * Everything here is staged through the box MCP tools, and `createBoxFilesServer` has no clock seam
+ * (`servers/gateway/box-files/mcp.js`; `stagePendingWrite` → `iso(now)` → `Date.now()`), so a staged
+ * record's `created_at` is the REAL time while the approval route is handed this file's `NOW`
+ * (`startDash`). While NOW was a pinned instant the two drifted apart, and once the real clock had
+ * passed NOW by the 7-day pending TTL the tool's own sweep (which runs with the real clock, on the
+ * staging path) expired the requests this file stages with its own clock — the shared-cap test went
+ * red on a date. Five minutes of slack covers a slow runner and is a thousand times smaller than that
+ * TTL, so a clock that falls out of step fails here the day it is introduced.
+ */
+test("the clock this file judges with is the clock that stamps its requests", async () => {
+  const home = await makeHome();
+  const box = fakeBox();
+  const world = await startWorld({ home, box });
+  const staged = await stageTask(world, { assignees: [ALEX.name] });
+  const record = M.store.readPendingRecord({ crowHome: home, id: staged.id }).record;
+  const stamped = Date.parse(record.created_at);
+  assert.ok(Number.isFinite(stamped), `the record carries a time: ${JSON.stringify(record.created_at)}`);
+  assert.ok(
+    Math.abs(stamped - NOW) <= 5 * 60 * 1000,
+    `NOW (${new Date(NOW).toISOString()}) and the staged request (${record.created_at}) are out of step: `
+    + "take NOW from Date.now() so staging and the approval route share one clock",
+  );
 });
