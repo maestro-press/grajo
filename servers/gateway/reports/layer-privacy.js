@@ -68,6 +68,9 @@ import {
 } from "../../shared/reports-schema.js";
 import { readVerifiedRunSeal } from "../../shared/reports-seal-seam.js";
 import { notePrivateLayerAsk, releaseCovers } from "../../shared/private-release-seam.js";
+// Lane A (backlog 128): the host ANCHOR that says this artifact is a report's, whatever bot-writable
+// crow.db says. Reached through the import-free seam, like every other host proof here.
+import { ANCHOR_DAMAGED, ANCHOR_ORDINARY, ANCHOR_REPORT, ANCHOR_UNLISTED, reportArtifactAnchor } from "../../shared/report-anchor.js";
 import { PRIVATE_LAYER, boundarySetReceipt, privateSetInRecipe, sealedSetAudience } from "./private-layers.js";
 import { reportIsPrivate } from "./private-only.js";
 
@@ -196,10 +199,17 @@ async function reportsHalfPresent(db) {
  * What a MISSING reports table means to a NON-OWNER reader: a refusal (`VERSION_UNSEALED`) when this install
  * has a reports half, and nothing (`null`, the ordinary-artifact answer) when it never had one.
  *
- * The gap this leaves — a bot that drops EVERY reports table AND the migration rows is answered as an instance
- * with no reports half — is backlog 128, which needs a host anchor outside bot-writable crow.db.
+ * THE ANCHOR DECIDES FIRST (lane A, backlog 128). Post-era (and with the marker absent, which fails
+ * closed) a NON-OWNER reader is answered by the host anchor: an artifact it calls ordinary is ordinary —
+ * nothing names it a report's, so there is no reports half to miss — and every other answer here is a
+ * refusal, because a table no one can read must never hand an artifact out. `reportsHalfPresent` is the
+ * PRE-ERA fallback only: it reads bot-writable tables and bookkeeping, so it can answer nothing about a
+ * home whose record has converted (`servers/shared/report-anchor.js`).
  */
-async function missingReportsTableRefusal(db) {
+async function missingReportsTableRefusal(db, anchor = null) {
+  const decided = anchor
+    && [ANCHOR_REPORT, ANCHOR_DAMAGED, ANCHOR_ORDINARY, ANCHOR_UNLISTED].includes(anchor.decision);
+  if (decided) return anchor.decision === ANCHOR_ORDINARY ? null : VERSION_UNSEALED;
   return (await reportsHalfPresent(db)) ? VERSION_UNSEALED : null;
 }
 
@@ -545,8 +555,12 @@ async function nonOwnerReleaseRefusal(db, { reportId, runId, destination, quiet 
  * bot-writable, so a contained bot can `DROP TABLE report_versions` and this instance stays report-less until
  * the next boot recreates it. A NON-OWNER reader is then refused (`version_unsealed`), never handed an
  * artifact on a missing table — ON THIS INSTALL: when any one of the reports half's tables is still there or a
- * reports migration is on file (`reportsHalfPresent`). A database that never had a reports half answers the
- * same `no such table`, and its own ordinary artifacts must keep showing. The OWNER's own reads keep the old
+ * reports migration is on file (`reportsHalfPresent`). AND THE HOST ANCHOR DECIDES FIRST (lane A, backlog 128):
+ * `servers/shared/report-anchor.js` answers `report` (the record names this artifact a report's: its mapping
+ * rows being gone is damage), `damaged` (refused), `ordinary` (nothing names it a report's, so an absence is
+ * an absence) or `pre-era` (a home that predates the record, where `reportsHalfPresent` — bot-writable tables
+ * and migration bookkeeping — is the only fallback there is). A database that never had a reports half answers
+ * the same `no such table`, and its own ordinary artifacts must keep showing. The OWNER's own reads keep the old
  * rule in every case, so their own ordinary artifacts keep showing in a database with no reports half at all.
  * A version the run's own record names is judged by that record (sealed `privateLayers`, then its sealed
  * `boundarySets`), whatever its row's `trigger` says; a genuine preview — never mailed, and never one a
@@ -575,6 +589,13 @@ export async function artifactPrivateLayerRefusal(db, artifactId, {
 } = {}) {
   const id = text(artifactId);
   if (!id) return null;
+  // Lane A (backlog 128): a NON-OWNER reader is answered by the host ANCHOR first — an artifact the record
+  // names a report's is one whatever the rows say, so its mapping rows being gone (deleted, or a table
+  // dropped and recreated empty, the #366 full-drop gap) is DAMAGE and not "an ordinary artifact". The
+  // OWNER's own reads keep today's rule, exactly as they keep the missing-table rule below.
+  const anchor = nonOwner ? await reportArtifactAnchor(db, id) : null;
+  if (anchor && anchor.decision === ANCHOR_DAMAGED) return VERSION_UNSEALED;
+  if (anchor && anchor.decision === ANCHOR_ORDINARY) return null;
   const found = await read(db,
     `SELECT report_id, run_id, n, "trigger" FROM report_versions WHERE artifact_id = ?`, [id]);
   // #366: a `report_versions` TABLE that is not there is not an ordinary artifact for a NON-OWNER reader ON AN
@@ -582,7 +603,7 @@ export async function artifactPrivateLayerRefusal(db, artifactId, {
   // is bot-writable, and `DROP TABLE` leaves this instance report-less until the next boot recreates it). The
   // OWNER's own reads keep the old rule, and so does a database that never had the reports half at all: a
   // MISSING table means nothing until `reportsHalfPresent` says this instance has one (R4).
-  if (found.missing) return nonOwner ? await missingReportsTableRefusal(db) : null;
+  if (found.missing) return nonOwner ? await missingReportsTableRefusal(db, anchor) : null;
   if (found.error) return RECIPE_UNREADABLE;
   if (!found.rows.length) {
     if (!nonOwner) return null;
@@ -591,7 +612,7 @@ export async function artifactPrivateLayerRefusal(db, artifactId, {
     // artifact the report's own runs wrote into. A `reports` table that is gone is the same absence (#366):
     // a non-owner gets nothing when this install has a reports half; the OWNER's own read still answers null.
     const claimed = await read(db, "SELECT 1 AS n FROM reports WHERE artifact_id = ? LIMIT 1", [id]);
-    if (claimed.missing) return missingReportsTableRefusal(db);
+    if (claimed.missing) return missingReportsTableRefusal(db, anchor);
     if (claimed.error) return RECIPE_UNREADABLE;
     return claimed.rows.length ? VERSION_UNSEALED : null;
   }

@@ -46,12 +46,40 @@
  * restored from a backup, never started over. That is the same missing-file rule the other sealed host
  * ledgers keep.
  *
+ * THE REPORT ANCHOR IS THE SAME FILE, A SECOND ENTRY KIND (kind `report`). A report draws its document
+ * as an artifact version (`servers/gateway/reports/artifact-bridge.js`), and "this artifact is a
+ * report's, and version n of it came from a run" used to be answerable ONLY from rows in bot-writable
+ * crow.db (`report_versions`, `reports.artifact_id`): a bot that deleted the rows, nulled the claim, or
+ * dropped and recreated the reports tables made a report artifact look ordinary, which is the whole
+ * publish / bot-read / publication gate (#366 + #37). The anchor is the POSITIVE host proof, outside
+ * crow.db, that the artifact is a report's whatever the rows say:
+ *
+ *   report_artifacts[<artifact id>] = {kind: "report", artifact_id, report_ids: [...],
+ *                                      ranges: [[from, to], …], at, mac}
+ *
+ * The versions are stored as a COMPACT RANGE LIST (`ranges`, consecutive n merged), so a busy recurring
+ * report — hundreds of versions — costs one range instead of hundreds of entries and can never grow the
+ * record past its shared size cap (over the cap NOTHING is proven, which fails the anchor closed).
+ * `reportAnchorOf` answers `{listed, reportIds, versions(n)}` or `{fault}`: a listed artifact is a
+ * report's, and a `fault` (missing/unreadable/unsafe/corrupt entry, a bad MAC, a kind that is not
+ * `report`) proves nothing at all — post-era `servers/shared/report-anchor.js` therefore reads EVERY
+ * artifact as damaged while the record cannot be used (deleting crow.db's evidence is the attack, so the
+ * refusing answer cannot be limited to the artifacts it still names). The anchor is written BEFORE the
+ * version batch (an anchor never hurts: once a report's, always a report's) and the version n is
+ * recorded AFTER the batch commits (a row with no record is merely stricter; a
+ * recorded n whose row is gone is damage). An anchor is NEVER pruned (`ARTIFACT_TRUST_PRUNABLE_KINDS`
+ * is `version`/`title`): it outlives its rows by design, because that is exactly the case it defends.
+ * The rows are copied into it ONCE, by the era converter's `finishConversion` (trust on first use) —
+ * never on a later boot of a converted home, so a bot's fake `report_versions` rows are never anchored.
+ *
  * THE ERA (`<CROW_HOME>/secrets/artifact-trust-era.json`) is the boot converter's marker: until it is
  * written, a home predates the record and the DB columns still decide (that is the trust-on-first-use
  * window the design states; the suite marks its scratch home "pre-era" exactly as it does for the bot
  * definition, job and schedule eras). The converter writes it on the first boot, so every home a
- * gateway has SERVED from is "converted", and absent/unreadable states fail closed. See
- * `artifact-trust.js`'s `hostRecordDecides()`.
+ * gateway has SERVED from is "converted", and absent/unreadable states fail closed. Only an explicit
+ * "pre-era" marker hands a decision back to bot-writable crow.db — for the report anchor too, where
+ * that is the ONE home state in which `reportsHalfPresent`-style DB heuristics still decide
+ * (`servers/shared/report-anchor.js`). See `artifact-trust.js`'s `hostRecordDecides()`.
  */
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
@@ -62,13 +90,13 @@ import { macToken, tokenMacKeyPath, verifyMacValue } from "./token-mac.js";
 import { ensureSigningKeyFor } from "./bot-def-mac.js";
 import { HOST_LEDGER_MAX_BYTES, readLedgerFile, updateLedger } from "./host-ledger.js";
 import { installArtifactTrust } from "./artifact-trust-seam.js";
-import { readArtifactTrustEraState } from "./artifact-trust.js";
+import { ARTIFACT_TRUST_RECORD_FILENAME, readArtifactTrustEraState } from "./artifact-trust.js";
 
 /** The family domain of an artifact trust MAC. A separate family keeps it from ever being replayed as
  *  a credential verifier (or vice versa). */
 export const ARTIFACT_TRUST_FAMILY = "artifact:trust";
 /** The record's file name inside the 0700 secrets dir (never bound into a bot). */
-export const ARTIFACT_TRUST_FILENAME = "artifact-trust.json";
+export const ARTIFACT_TRUST_FILENAME = ARTIFACT_TRUST_RECORD_FILENAME;
 /** The boot converter's era marker (see the header). */
 export const ARTIFACT_TRUST_ERA_FILENAME = "artifact-trust-era.json";
 /** Who proved a version clean. */
@@ -77,7 +105,7 @@ export const ARTIFACT_TRUST_CLEARED_BY = Object.freeze(["save", "approve"]);
  * The entry KINDS this record knows. `kind` is bound into every entry's MAC input, so an entry can
  * never be replayed as another kind (a version entry lifted into the session map, or vice versa).
  */
-export const ARTIFACT_TRUST_KINDS = Object.freeze(["version", "title", "session", "round"]);
+export const ARTIFACT_TRUST_KINDS = Object.freeze(["version", "title", "session", "round", "report"]);
 /**
  * The only kinds `pruneArtifactTrustRecord` may ever remove. `session` and `round` are append-only
  * (rev 3), and a kind this release does not know (an entry a later release wrote, e.g. lane A's
@@ -92,6 +120,15 @@ const AT_MAX = 40;
 const HASH_MAX = 128;
 const ID_MAX = 200;
 const TITLE_MAX = 4000;
+/** The most report ids one anchor may name (a report artifact belongs to one report today; the list is
+ *  a list so a future merge of two reports does not need a new shape). */
+export const REPORT_IDS_MAX = 200;
+/** The most ranges one anchor may hold. A range is `[from, to]` and consecutive versions MERGE, so a
+ *  report with 20,000 versions in 20,000 distinct runs still fits; past this the write is refused rather
+ *  than letting one artifact grow the shared record toward its fail-closed cap. */
+export const REPORT_RANGES_MAX = 20000;
+/** Versions are bounded by the same number the sync ledgers use for ids (a safe whole number). */
+const RANGE_MAX = 2 ** 40;
 
 // ─── paths ─────────────────────────────────────────────────────────────────
 
@@ -121,6 +158,9 @@ export const versionRecordKey = (artifactId, n) => `${artifactId}#${Number(n)}`;
 /** The session key in the record (`<bot id>\u0000<thread id>`: neither id can hold a NUL). */
 export const sessionRecordKey = (botId, threadId) => `${botId}\u0000${threadId}`;
 
+/** The report anchor's key in the record: the artifact id itself. */
+export const reportRecordKey = (artifactId) => artifactId;
+
 /** The MAC input of one version entry (a fixed-order array: canonical, no key order to drift). */export function versionCanonical(entry) {
   return JSON.stringify([
     "artifact-trust:v1", "version", entry.artifact_id, Number(entry.n), entry.content_hash, entry.files_sha256, entry.source_sha256, entry.cleared_by, entry.at,
@@ -144,6 +184,16 @@ export function sessionCanonical(entry) {
  */
 export function roundCanonical(entry) {
   return JSON.stringify(["artifact-trust:v1", "round", entry.bot_id, entry.thread_id, entry.at]);
+}
+
+/**
+ * The MAC input of one report ANCHOR entry. `ranges` is the compact version list, so the proof covers
+ * exactly which versions were anchored (a bot-writable mapping row can never add one).
+ */
+export function reportCanonical(entry) {
+  return JSON.stringify([
+    "artifact-trust:v1", "report", entry.artifact_id, entry.report_ids, entry.ranges, entry.at,
+  ]);
 }
 
 /** One readable version entry, or null (a shape the record never writes is dropped, never trusted). */
@@ -188,27 +238,83 @@ function cleanPairEntry(e) {
 }
 
 /**
+ * One readable REPORT ANCHOR entry, or null when it is not exactly the shape this module writes. A
+ * malformed entry never reads as "not listed" on its own — `parseRecord` keeps the artifact id in
+ * `reportFaults` so the anchor answers `{fault}`, which is the refusing answer (see `reportAnchorOf`).
+ */
+function cleanReportEntry(e) {
+  if (!e || typeof e !== "object" || Array.isArray(e)) return null;
+  if (e.kind !== "report") return null;
+  if (!isArtifactId(e.artifact_id)) return null;
+  if (!Array.isArray(e.report_ids) || !e.report_ids.length || e.report_ids.length > REPORT_IDS_MAX) return null;
+  const reportIds = [];
+  for (const id of e.report_ids) {
+    if (!isArtifactId(id)) return null;
+    reportIds.push(id);
+  }
+  const ranges = cleanRanges(e.ranges);
+  if (!ranges) return null;
+  if (!isAt(e.at) || !isMac(e.mac)) return null;
+  return { kind: "report", artifact_id: e.artifact_id, report_ids: reportIds, ranges, at: e.at, mac: e.mac };
+}
+
+/**
+ * A stored range list, canonicalized/validated: pairs of safe whole numbers, `1 <= from <= to`, sorted,
+ * non-overlapping and NEVER adjacent (a consecutive n always merges), and bounded by `REPORT_RANGES_MAX`.
+ * An EMPTY list is legitimate (the artifact was anchored before its first version batch committed, or
+ * that batch failed). Anything else is null: the record only ever writes the canonical form, so a list
+ * that is not is not a list this release wrote.
+ */
+function cleanRanges(list) {
+  if (!Array.isArray(list) || list.length > REPORT_RANGES_MAX) return null;
+  const out = [];
+  for (const range of list) {
+    if (!Array.isArray(range) || range.length !== 2) return null;
+    const from = Number(range[0]);
+    const to = Number(range[1]);
+    if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to)) return null;
+    if (from < 1 || to < from || to > RANGE_MAX) return null;
+    out.push([from, to]);
+  }
+  for (let i = 1; i < out.length; i += 1) if (out[i][0] <= out[i - 1][1] + 1) return null;
+  return out;
+}
+
+/** Is `n` inside these ranges? (The anchor's own `versions(n)` question.) */
+function inRanges(ranges, n) {
+  return ranges.some(([from, to]) => n >= from && n <= to);
+}
+
+/**
  * The ledger engine's `parse`: `{state}` for a usable file, `{corrupt: true}` for structural damage
  * (a wrong version, a non-object `versions`). Individual malformed entries are DROPPED instead of
  * failing the file: one bad entry taints that one version, and must never destroy the owner's other
  * proofs (nor make a writer refuse the whole file forever).
  */
 /** Top-level members this module OWNS. Everything else in the file is carried through untouched. */
-const OWN_KEYS = new Set(["v", "versions", "titles", "sessions", "updated_at"]);
+const OWN_KEYS = new Set(["v", "versions", "titles", "sessions", "report_artifacts", "updated_at"]);
 
 function parseRecord(doc) {
-  if (doc === null) return { state: { versions: {}, titles: {}, sessions: {}, extra: {} } };
+  if (doc === null) return { state: { versions: {}, titles: {}, sessions: {}, reports: {}, reportFaults: new Set(), extra: {} } };
   if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { corrupt: true };
   if (doc.v !== RECORD_VERSION) return { corrupt: true };
   const versionsIn = doc.versions === undefined ? {} : doc.versions;
   const titlesIn = doc.titles === undefined ? {} : doc.titles;
   const sessionsIn = doc.sessions === undefined ? {} : doc.sessions;
+  const reportsIn = doc.report_artifacts === undefined ? {} : doc.report_artifacts;
   if (!versionsIn || typeof versionsIn !== "object" || Array.isArray(versionsIn)) return { corrupt: true };
   if (!titlesIn || typeof titlesIn !== "object" || Array.isArray(titlesIn)) return { corrupt: true };
   if (!sessionsIn || typeof sessionsIn !== "object" || Array.isArray(sessionsIn)) return { corrupt: true };
+  if (!reportsIn || typeof reportsIn !== "object" || Array.isArray(reportsIn)) return { corrupt: true };
   const versions = {};
   const titles = {};
   const sessions = {};
+  const reports = {};
+  // An artifact id whose anchor entry this release cannot read as a `report` entry (a wrong kind — a
+  // REPLAYED `version` entry, say — a bad shape, a non-canonical range list). It must NOT read as "not
+  // listed": that would let a damaged anchor hand a report artifact back to crow.db, so it is a FAULT
+  // for that artifact (and only that artifact: one bad entry never sinks the others).
+  const reportFaults = new Set();
   for (const [key, entry] of Object.entries(versionsIn)) {
     const c = cleanVersionEntry(entry);
     if (c && key === versionRecordKey(c.artifact_id, c.n)) versions[key] = c;
@@ -221,12 +327,17 @@ function parseRecord(doc) {
     const c = cleanPairEntry(entry);
     if (c && key === sessionRecordKey(c.bot_id, c.thread_id)) sessions[key] = c;
   }
+  for (const [key, entry] of Object.entries(reportsIn)) {
+    const c = cleanReportEntry(entry);
+    if (c && key === reportRecordKey(c.artifact_id)) reports[key] = c;
+    else if (isArtifactId(key)) reportFaults.add(key);
+  }
   // A kind this release does not know is PRESERVED verbatim and never read as a proof: the prune can
   // only ever remove the kinds on its allow-list, so a later release's entries survive an older
   // boot untouched.
   const extra = {};
   for (const [key, value] of Object.entries(doc)) if (!OWN_KEYS.has(key)) extra[key] = value;
-  return { state: { versions, titles, sessions, extra } };
+  return { state: { versions, titles, sessions, reports, reportFaults, extra } };
 }
 
 /** The document to persist (`updated_at` is bookkeeping, never MAC'd). */
@@ -237,6 +348,9 @@ function recordDoc(state, at) {
     versions: state.versions,
     titles: state.titles,
     sessions: state.sessions || {},
+    // The report ANCHORS are never pruned and never rewritten by any other writer: an anchor outlives the
+    // rows it defends, which is exactly the case it exists for.
+    report_artifacts: state.reports || {},
     updated_at: at,
   };
 }
@@ -244,11 +358,12 @@ function recordDoc(state, at) {
 // ─── reads ─────────────────────────────────────────────────────────────────
 
 /**
- * Read the record HARDENED. `{versions, titles, sessions, extra}` when it can be used; `{unusable:
- * reason}` otherwise (missing, unsafe, over the cap, corrupt, unreadable). Every caller treats
+ * Read the record HARDENED. `{versions, titles, sessions, reports, extra}` when it can be used;
+ * `{unusable: reason}` otherwise (missing, unsafe, over the cap, corrupt, unreadable). Every caller treats
  * `unusable` as "nothing is proven": an unreadable record must never read as "no entries" (that is
  * the same answer) NOR as "trust the columns" (that would fail open), and for the session ledger it is
- * the TAINTED answer outright.
+ * the TAINTED answer outright. `reports` is the report-anchor map and `reportFaults` the artifact ids
+ * whose entry could not be read (a fault, never "not listed").
  */
 export function readArtifactTrustRecord(opts = {}) {
   const path = artifactTrustPath(opts);
@@ -358,6 +473,56 @@ export function isRoundTaintedOnHost(botId, threadId, opts = {}) {
     return !!entry && entry.kind === "round";
   } catch {
     return true;
+  }
+}
+
+/**
+ * IS THIS ARTIFACT A REPORT'S? The host ANCHOR's answer, and the only positive one there is (see the
+ * header):
+ *
+ *   `{listed: true, reportIds, ranges, versions(n)}` — a VERIFIED entry names this artifact, so it is a
+ *     report's whatever crow.db says, `ranges` is the compact version list as stored and `versions(n)`
+ *     says whether that version was anchored to a run;
+ *   `{listed: false}`                     — the record is readable and holds no anchor for it (this is
+ *     NOT "ordinary" on its own: an artifact the DB calls a report's is then judged as damaged, see
+ *     `servers/shared/report-anchor.js`, which is where the rule lives);
+ *   `{fault: reason}`                     — the record cannot prove anything about it (missing,
+ *     unreadable, unsafe, over the cap, corrupt, a bad MAC, an entry of another KIND replayed into the
+ *     report map), and NOTHING is the refusing answer.
+ *
+ * A listed entry is answered whatever the DB rows say; the MAC is still required, because a report
+ * anchor decides a REFUSAL and a forged or damaged one must fail closed rather than open. Never throws.
+ */
+export function reportAnchorOf(artifactId, opts = {}) {
+  try {
+    if (!isArtifactId(artifactId)) return { fault: "id" };
+    const rec = readArtifactTrustRecord(opts);
+    if (rec.unusable) return { fault: rec.unusable };
+    const entry = rec.reports[reportRecordKey(artifactId)];
+    if (!entry) {
+      if (rec.reportFaults && rec.reportFaults.has(artifactId)) return { fault: "entry" };
+      return { listed: false };
+    }
+    if (entry.artifact_id !== artifactId) return { fault: "entry" };
+    if (verifyMacValue(ARTIFACT_TRUST_FAMILY, reportCanonical(entry), entry.mac, keyLocation(opts)).ok !== true) {
+      return { fault: "mac" };
+    }
+    const ranges = entry.ranges.map(([from, to]) => [from, to]);
+    return {
+      listed: true,
+      reportIds: [...entry.report_ids],
+      // The compact version list as stored, so a caller can ask "which versions were anchored?" without
+      // re-reading the file (`servers/shared/report-anchor.js` walks it to notice a deleted mapping row).
+      ranges,
+      at: entry.at,
+      // The version question the readers ask: was THIS n anchored to a run of the report?
+      versions: (n) => {
+        const nn = Number(n);
+        return Number.isSafeInteger(nn) && nn >= 1 && inRanges(ranges, nn);
+      },
+    };
+  } catch {
+    return { fault: "read" };
   }
 }
 
@@ -532,6 +697,123 @@ export function recordCleanTitle(artifactId, title, opts = {}) {
 }
 
 /**
+ * Add `n` to a canonical range list, MERGING it with its neighbours (consecutive versions must never
+ * accumulate one range per version: the record would grow without bound and its cap is a fail-closed
+ * cliff). Returns the new list, or null when it would exceed `REPORT_RANGES_MAX`.
+ */
+function addRangeVersion(ranges, n) {
+  const out = ranges.map(([from, to]) => [from, to]);
+  out.push([n, n]);
+  out.sort((a, b) => a[0] - b[0]);
+  const merged = [];
+  for (const [from, to] of out) {
+    const last = merged[merged.length - 1];
+    if (last && from <= last[1] + 1) last[1] = Math.max(last[1], to);
+    else merged.push([from, to]);
+  }
+  return merged.length > REPORT_RANGES_MAX ? null : merged;
+}
+
+/**
+ * Record REPORT ANCHORS in ONE locked write (the boot converter's whole history, so a busy instance is
+ * not rewritten once per version). `anchors` is `[{artifactId, reportId, n?}]`: an entry with no `n`
+ * anchors the ARTIFACT only (it is a report's), one with `n` also anchors that version. Entries are
+ * ADDITIVE — an existing anchor is extended, never replaced — because "once a report's, always a
+ * report's": a deleted row must not be able to take the anchor back.
+ *
+ * THE LEDGER IS NEVER CREATED HERE (`allowCreate: false` unless the caller passes `true`, which only the
+ * era converter's trust-on-first-use step does, before its marker says "converted" — cross-review L1).
+ * Post-era the file IS the record, so a write to a missing one REFUSES (`ARTIFACT_TRUST_MISSING`) and the
+ * anchor is not made; the gateway's report bridge turns that into a failed run (lane A MED B) rather than
+ * a report artifact nobody anchored.
+ *
+ * KNOWN LIMIT (lane A LOW, accepted): a fake `report_versions` row can still EXTEND a real anchor — it
+ * adds report ids or a version range — so a report artifact can be made unavailable (its evidence no
+ * longer accounts for every anchored version, which the readers refuse on). It cannot go the other way:
+ * nothing a bot writes can make an anchored artifact read ORDINARY. Availability only, and the direction
+ * that fails closed.
+ *
+ * @returns {{written: number, skipped: number, error?: string}} Never throws.
+ */
+export function recordReportEntries({ anchors = [], at } = {}, opts = {}) {
+  const stamp = isAt(at) ? at : new Date().toISOString();
+  const wanted = new Map();
+  let skipped = 0;
+  const list = Array.isArray(anchors) ? anchors : [];
+  for (const anchor of list) {
+    const artifactId = anchor?.artifactId;
+    const reportId = anchor?.reportId;
+    if (!isArtifactId(artifactId) || !isArtifactId(reportId)) { skipped += 1; continue; }
+    const want = wanted.get(artifactId) || { reportIds: new Set(), ns: [] };
+    want.reportIds.add(reportId);
+    if (anchor.n !== undefined && anchor.n !== null) {
+      const n = Number(anchor.n);
+      if (!Number.isSafeInteger(n) || n < 1 || n > RANGE_MAX) { skipped += 1; continue; }
+      want.ns.push(n);
+    }
+    wanted.set(artifactId, want);
+  }
+  if (!wanted.size) return { written: 0, skipped };
+  const path = artifactTrustPath(opts);
+  try {
+    ensureSigningKeyFor(keyLocation(opts));
+    return updateLedger(path, (state) => {
+      if (!state.reports) state.reports = {};
+      let written = 0;
+      for (const [artifactId, want] of wanted) {
+        const prev = state.reports[artifactId];
+        const reportIds = new Set(prev ? prev.report_ids : []);
+        for (const id of want.reportIds) reportIds.add(id);
+        if (reportIds.size > REPORT_IDS_MAX) { skipped += 1; continue; }
+        let ranges = prev ? prev.ranges.map(([from, to]) => [from, to]) : [];
+        let tooMany = false;
+        for (const n of want.ns) {
+          const next = addRangeVersion(ranges, n);
+          if (!next) { tooMany = true; break; }
+          ranges = next;
+        }
+        if (tooMany) { skipped += 1; continue; }
+        const sortedIds = [...reportIds].sort();
+        if (prev
+          && JSON.stringify(prev.report_ids) === JSON.stringify(sortedIds)
+          && JSON.stringify(prev.ranges) === JSON.stringify(ranges)) continue;
+        const entry = { kind: "report", artifact_id: artifactId, report_ids: sortedIds, ranges, at: stamp };
+        state.reports[artifactId] = { ...entry, mac: macToken(ARTIFACT_TRUST_FAMILY, reportCanonical(entry), keyLocation(opts)) };
+        written += 1;
+      }
+      if (!written) return { write: false, value: { written: 0, skipped } };
+      return { doc: recordDoc(state, stamp), value: { written, skipped } };
+    }, ledgerOptions({ ...opts, allowCreate: opts.allowCreate === true && mayCreateRecord(opts) }));
+  } catch (err) {
+    warnOnce(`report-${err?.code || "write"}`, err?.message || String(err));
+    return { written: 0, skipped, error: err?.code || "write" };
+  }
+}
+
+/**
+ * Anchor one ARTIFACT as a report's (its report id, no version yet). The bridge calls this BEFORE the
+ * version batch: an anchor never hurts (once a report's, always a report's), while a version row with no
+ * anchor is a row a bot could delete unnoticed. Never throws.
+ * @returns {boolean} true when the anchor is in the record now
+ */
+export function recordReportArtifact(artifactId, reportId, opts = {}) {
+  const res = recordReportEntries({ anchors: [{ artifactId, reportId }] }, opts);
+  // A no-op write (the anchor already names this report) is a success: the record holds it now.
+  return !res.error;
+}
+
+/**
+ * Anchor one VERSION of a report artifact. Called AFTER the version's batch committed: a crash between
+ * leaves a row with no record (harmless — the row is stricter, and the row-driven judgement still runs),
+ * while a recorded `n` whose row is gone is exactly the damage the readers refuse on. Never throws.
+ * @returns {boolean} true when the anchor is in the record now
+ */
+export function recordReportVersion(artifactId, reportId, n, opts = {}) {
+  const res = recordReportEntries({ anchors: [{ artifactId, reportId, n }] }, opts);
+  return !res.error;
+}
+
+/**
  * Create the record file EMPTY when it does not exist (the era converter's first act, BEFORE the marker
  * says "converting"). A converted home must always hold a READABLE ledger: post-era a missing file means
  * "nothing can be proven", so without this a home with no artifacts yet — or with nothing recorded —
@@ -540,7 +822,9 @@ export function recordCleanTitle(artifactId, title, opts = {}) {
  * operator's.
  *
  * Cross-review L1: this NEVER starts a converted home's ledger over (`mayCreateRecord`) — there it
- * answers false and the boot logs its one "which file to restore" line instead.
+ * answers false and the boot logs its one "which file to restore" line instead. It is also the ONE
+ * place that may create the file after the anchors start being written: the conversion step calls it
+ * BEFORE the marker says "converting", and no report-anchor write ever creates one (`allowCreate`).
  * @returns {boolean} true when the record is readable afterwards. Never throws.
  */
 export function ensureArtifactTrustRecord(opts = {}) {
@@ -651,6 +935,10 @@ export function recordRoundTaint(botId, threadId, opts = {}) {
  * session ledger is append-only, and a kind this release does not know is carried through untouched,
  * so a newer release's entries are never dropped by an older boot.
  *
+ * A REPORT ANCHOR is never removed here (lane A backlog 128): it outlives the rows it defends by
+ * design, so "no live row matches it" is the state it exists for, not a reason to forget it. Nothing
+ * in this module can tell an owner's deletion of an artifact from a bot's, so the anchor stays.
+ *
  * @param {{versions: Iterable<string>, artifacts: Iterable<string>}} live `versionRecordKey(...)` values
  *   and live artifact ids
  * @returns {{prunedVersions: number, prunedTitles: number, error?: string}} Never throws.
@@ -692,6 +980,9 @@ export function installArtifactTrustRecord() {
     recordCleanTitle: (artifactId, title) => recordCleanTitle(artifactId, title),
     isVersionClean: (artifactId, n, contentHash, filesDigest, sourceSha256) => isVersionClean(artifactId, n, contentHash, filesDigest, sourceSha256),
     isTitleClean: (artifactId, title) => isTitleClean(artifactId, title),
+    recordReportArtifact: (artifactId, reportId) => recordReportArtifact(artifactId, reportId),
+    recordReportVersion: (artifactId, reportId, n) => recordReportVersion(artifactId, reportId, n),
+    reportAnchorOf: (artifactId) => reportAnchorOf(artifactId),
     recordSessionTaint: (botId, threadId) => recordSessionTaint(botId, threadId),
     recordRoundTaint: (botId, threadId) => recordRoundTaint(botId, threadId),
     isSessionTaintedOnHost: (botId, threadId) => isSessionTaintedOnHost(botId, threadId),

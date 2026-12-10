@@ -16,7 +16,7 @@ const { withSqliteLock } = await appImport("servers/shared/sqlite-lock.js");
 // through this import-free seam. With no record installed in this process nothing can be proven, so
 // every version and title reads tainted.
 const { flagUntrusted, isTainted, isTitleTainted, filesDigest, sourceDigest } = await appImport("servers/shared/artifact-trust.js");
-const { recordCleanTitle, recordCleanVersion } = await appImport("servers/shared/artifact-trust-seam.js");
+const { recordCleanTitle, recordCleanVersion, reportAnchorOf } = await appImport("servers/shared/artifact-trust-seam.js");
 // #95 R3: positive owner identification. `isOwner` refuses every kind it does not know, so a
 // connected session's `grant` actor (and every other non-owner kind) is never promoted to the
 // operator by a "not a bot" default. `isGrant` is the connected session's own kind: it is scoped by
@@ -1035,6 +1035,10 @@ async function publishPrivateGate(db, { art, target }) {
   const answer = await publishRefusal(db, { artifactId: art.id, destination });
   if (answer == null) {
     if (privateReleaseInstalled()) return; // nothing private is drawn, or the owner covered all of it
+    // Lane A (backlog 128): the host ANCHOR is the positive proof that this artifact is a report's. A
+    // process with no private-layer host half still holds this one (both are installed by the same
+    // gateway boot), and an anchored artifact cannot be cleared by a process that cannot judge it.
+    if (reportAnchorOf(art.id).listed === true) throw err(PRIVATE_LAYER_PUBLIC_LINK, PRIVATE_LAYER_PUBLIC_LINK);
     const membership = await reportArtifactMembership(db, art.id);
     // A reports half that cannot be READ is not "ordinary": nobody here can say what the artifact is (#366).
     if (membership.unreadable) throw err(PRIVATE_LAYER_PUBLIC_LINK, PRIVATE_LAYER_PUBLIC_LINK);
@@ -1064,8 +1068,10 @@ async function shownVersionClear(db, { artifactId, n, targets }) {
   if (!destinations.length) return true;
   // A process with no host half cannot judge a REPORT version, and shows nothing rather than guessing. The
   // seam answers `true` for "nothing to say", which is right for an ordinary artifact and wrong here. A read
-  // FAULT is withheld too: only a MISSING table is an ordinary artifact (#366).
+  // FAULT is withheld too: only a MISSING table is an ordinary artifact (#366). The host ANCHOR (lane A,
+  // backlog 128) is asked first: an artifact the record names a report's is one whatever crow.db says.
   if (!privateReleaseInstalled()) {
+    if (reportAnchorOf(artifactId).listed === true) return false;
     const membership = await reportArtifactMembership(db, artifactId);
     return !membership.member && !membership.unreadable;
   }

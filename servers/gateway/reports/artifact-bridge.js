@@ -119,6 +119,12 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createDbClient, resolveDataDir } from "../../db.js";
 import { resolveCrowHome } from "../../shared/crow-home.js";
+// Lane A (backlog 128): the report ANCHOR in the host record — the positive, out-of-crow.db proof that
+// this artifact is a report's and which of its versions a run wrote. Reached through the import-free seam
+// (the record holds the MAC key, and this module sits on the run engine's load path): the gateway installs
+// it before it listens, so the writes below land there; a process that never installed the record writes
+// nothing, and its report artifacts are judged by the rows as before.
+import { artifactTrustInstalled, recordReportArtifact, recordReportVersion } from "../../shared/artifact-trust-seam.js";
 import { REPORT_LIVE } from "./approvals.js";
 import { DASHBOARD_SPECS_PER_VERSION, deliveryModeOf, isDashboardMode } from "./delivery-mode.js";
 import { readItemAnchors } from "./item-anchors.js";
@@ -604,7 +610,7 @@ export function normalizeAllowedLinks(links, onTruncated) {
  * @returns {Promise<number>} the version number
  * @throws {Error} `artifacts_missing`, `artifacts_outdated`, `artifact_unsealed`, `preview_into_live`,
  *   `storage_nearly_full`, `dashboard_no_schedule` (a dashboard never runs on a schedule), `not_found`,
- *   `bad_input`
+ *   `bad_input`, `seal_failed` (the host anchor could not be recorded, so no version is written)
  */
 export async function writeRunVersion(db, deps, input = {}) {
   return (await writeRunVersionWithNote(db, deps, input)).n;
@@ -678,6 +684,26 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
     if (deps != null && typeof deps.log === "function") deps.log("allowed_links_truncated", { runId: run.id, max: MAX_ALLOWED_LINKS });
   });
   const design = rt.design ?? null;
+  // LANE A (BACKLOG 128): ANCHOR THE ARTIFACT IN THE HOST RECORD BEFORE ITS VERSION BATCH. The anchor says
+  // "this artifact is a report's" outside bot-writable crow.db, so deleting the `report_versions` rows (or
+  // dropping and recreating the reports tables) can no longer make it look like an ordinary page. Before
+  // the batch, never after: an anchor on its own never hurts (once a report's, always a report's) while a
+  // version row with no anchor is a row a bot could delete unnoticed.
+  //
+  // A WRITE THAT FAILS FAILS THE RUN (lane B, MED B), the way a mail seal that cannot be written mails
+  // nothing: a lock timeout, a record at its cap, a corrupt or missing record — the anchor is the proof
+  // this whole path exists for, so a run that could not make one writes NO version and NO `report_versions`
+  // row. The fixed internal code `seal_failed` is reused (the run settles `failed` with that word, like
+  // `state_write_failed` above: never owner wording). A process with no record installed (the seam absent)
+  // is not this rule's: it cannot write one at all, and the rows keep deciding exactly as before.
+  //
+  // The VERSION anchor after the batch stays best-effort (see below): a missed version record is only
+  // stricter. KNOWN LIMIT (lane A LOW, accepted): a fake `report_versions` row can still EXTEND a real
+  // anchor with a range or a report id, which makes that artifact unavailable (its rows must account for
+  // every anchored version). It fails closed: nothing a bot writes makes an anchored artifact ordinary.
+  if (artifactTrustInstalled() && !recordReportArtifact(artifactId, report.id)) {
+    throw fail("seal_failed");
+  }
   // The chart cap, from the mode the run's own document check was judged by (`documentLimitsFor`,
   // `blocks/run-recipe.js`): the verified live set's word when there is one, else the row being written.
   // A dashboard alone names its number to the renderer; every other mode leaves the renderer's twelve.
@@ -740,6 +766,10 @@ async function writeRunVersionWithNote(db, deps, { report, run, source, allowedL
   if (!(await reportVersionFor(db, artifactId, n))) {
     throw fail("artifacts_outdated", ARTIFACTS_OUTDATED_TEXT);
   }
+  // ...and only NOW is the version anchored (lane A): the row is committed, so a crash between the two
+  // leaves a row with no record (harmless — the row is stricter, and the row-driven judgement still runs),
+  // while a recorded n whose row is gone is the damage the readers refuse on.
+  recordReportVersion(artifactId, report.id, n);
   return {
     n,
     chartFallback,

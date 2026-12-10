@@ -91,6 +91,16 @@ export function artifactTrustEraPath() {
   return join(resolveCrowHome(), "secrets", ARTIFACT_TRUST_ERA_FILENAME);
 }
 
+/** The record itself (`artifact-trust-record.js` owns it; this copy of the name is what the reader that
+ *  cannot import it — `servers/shared/report-anchor.js`, on the bundle's load path — names in its one
+ *  operator line). It is a NAME, not a proof: nothing here reads or writes the file. */
+export const ARTIFACT_TRUST_RECORD_FILENAME = "artifact-trust.json";
+
+/** `<CROW_HOME>/secrets/artifact-trust.json` — the path an operator line points at. */
+export function artifactTrustRecordPath() {
+  return join(resolveCrowHome(), "secrets", ARTIFACT_TRUST_RECORD_FILENAME);
+}
+
 /** path → {mtimeMs, size, state}: the marker changes once (the converter's write), so a stat per
  *  predicate call is the whole cost of asking. */
 const eraCache = new Map();

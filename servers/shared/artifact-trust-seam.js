@@ -18,6 +18,11 @@
  * nothing can prove is not on the ledger is treated as tainted; a missing ledger can only ever make
  * a session read tainted, never clean).
  *
+ * THE REPORT ANCHOR (lane A backlog 128) rides the same slot: `reportAnchorOf` names the artifact a
+ * report's, or answers `{fault}`, and with nothing installed it answers `{fault: "uninstalled"}` — a
+ * process that holds no record cannot prove an artifact is ORDINARY either, so the callers that refuse
+ * on a fault keep refusing (an ordinary artifact never depends on the anchor, so it is never hurt).
+ *
  * FIRST INSTALL WINS (the house pattern, `servers/shared/peer-bearer.js`): a second install in the
  * same process is IGNORED with one console line. The slot is what every reader in this process
  * consults, so a later install (a module loaded twice by two URLs, a bundle's own copy, a test
@@ -28,7 +33,7 @@
  */
 
 const SLOT = Symbol.for("crow.artifact-trust/1");
-const IMPL_KEYS = ["recordCleanVersion", "recordCleanTitle", "isVersionClean", "isTitleClean", "recordSessionTaint", "isSessionTaintedOnHost", "recordRoundTaint", "isRoundTaintedOnHost"];
+const IMPL_KEYS = ["recordCleanVersion", "recordCleanTitle", "isVersionClean", "isTitleClean", "recordSessionTaint", "isSessionTaintedOnHost", "recordRoundTaint", "isRoundTaintedOnHost", "recordReportArtifact", "recordReportVersion", "reportAnchorOf"];
 const slot = globalThis[SLOT] || (globalThis[SLOT] = Object.fromEntries(IMPL_KEYS.map((k) => [k, null])));
 /** Set once, so an ignored second install says so once rather than on every import. */
 let secondInstallWarned = false;
@@ -43,6 +48,9 @@ let secondInstallWarned = false;
  *   isSessionTaintedOnHost(botId, threadId)                      → boolean (unusable ledger → true)
  *   recordRoundTaint(botId, threadId)                            → boolean (append-only; the round kind)
  *   isRoundTaintedOnHost(botId, threadId)                        → boolean (only the round kind; unusable → true)
+ *   recordReportArtifact(artifactId, reportId)                   → boolean (anchor an artifact as a report's)
+ *   recordReportVersion(artifactId, reportId, n)                 → boolean (anchor one version)
+ *   reportAnchorOf(artifactId)                                   → {listed, reportIds, versions} | {fault}
  * @returns {boolean} true when this call installed; false when a first install already won
  */
 export function installArtifactTrust(impl = {}) {
@@ -130,4 +138,44 @@ export function recordRoundTaint(botId, threadId) {
 export function isRoundTaintedOnHost(botId, threadId) {
   if (typeof slot.isRoundTaintedOnHost !== "function") return true;
   try { return slot.isRoundTaintedOnHost(botId, threadId) !== false; } catch { return true; }
+}
+
+/**
+ * Anchor one ARTIFACT as a report's (see `artifact-trust-record.js`): the positive host proof that this
+ * artifact belongs to a report, written BEFORE its version batch (an anchor never hurts). Nothing
+ * installed (or a refusal) → false; never throws.
+ */
+export function recordReportArtifact(artifactId, reportId) {
+  if (typeof slot.recordReportArtifact !== "function") return false;
+  try { return slot.recordReportArtifact(artifactId, reportId) === true; } catch { return false; }
+}
+
+/**
+ * Anchor one VERSION of a report artifact, AFTER its row committed. Nothing installed (or a refusal) →
+ * false; never throws.
+ */
+export function recordReportVersion(artifactId, reportId, n) {
+  if (typeof slot.recordReportVersion !== "function") return false;
+  try { return slot.recordReportVersion(artifactId, reportId, n) === true; } catch { return false; }
+}
+
+/**
+ * THE ANCHOR READ: `{listed: true, reportIds, versions(n)}` when a verified entry names this artifact a
+ * report's, `{listed: false}` when the record is readable and holds no anchor for it, and `{fault}` when
+ * nothing can be proven (missing/unreadable/unsafe/over-cap/corrupt record, a bad MAC, an entry of
+ * another kind replayed into the report map). With nothing installed the answer is `{fault:
+ * "uninstalled"}`: this process holds no record, so it can prove neither that the artifact is a
+ * report's nor that it is ordinary — and the callers refuse on a fault when the DB calls it one.
+ * Never throws.
+ */
+export function reportAnchorOf(artifactId) {
+  if (typeof slot.reportAnchorOf !== "function") return { fault: "uninstalled" };
+  try {
+    const answer = slot.reportAnchorOf(artifactId);
+    if (answer && typeof answer === "object" && typeof answer.listed === "boolean") return answer;
+    if (answer && typeof answer === "object" && typeof answer.fault === "string") return answer;
+    return { fault: "answer" };
+  } catch {
+    return { fault: "read" };
+  }
 }

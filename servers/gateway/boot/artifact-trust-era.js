@@ -20,17 +20,19 @@
  * treated exactly like "converting" (cross-review L2). A marker that exists and cannot be read may be
  * one a bot wrote (or one a bot damaged after a boot began), so re-running the version/title half would
  * re-bless rows forged since; the boot only finishes the session/round copies and writes "converted",
- * which is taint-only and idempotent. A failure logs one line, writes "failed" and leaves the record
+ * which is taint-only and idempotent. Nor does it copy any REPORT ANCHOR (#369 R5): a boot that cannot
+ * read the marker cannot prove it is the first, so it vouches for no report artifact — the same
+ * principle as the boot that lost the "converting" race. A failure logs one line, writes "failed" and leaves the record
  * alone: unrecorded rows then read TAINTED (fail closed) until a boot succeeds. Nothing is deleted, and
  * nothing is ever marked clean on a guess.
  *
  * A RETRY NEVER RE-CONVERTS. The marker says "converting" from the moment just BEFORE the first
  * version/title entry write: a boot that dies after that point (a crash, a killed process, a write
  * that failed half way) leaves "converting" behind, and the next boot only FINISHES the session/round
- * copies and writes "converted" — it records no version and no title again, because the rows it would
- * read are rows a bot could have forged in between (it has crow.db read-write). "failed" is written
- * only when no entry write was attempted (the row read or the record file itself was the problem), so
- * a plain retry of that boot still converts normally.
+ * copies, the additive report-anchor pass and the marker — it records no version and no title again,
+ * because the rows it would read are rows a bot could have forged in between (it has crow.db
+ * read-write). "failed" is written only when no entry write was attempted (the row read or the record
+ * file itself was the problem), so a plain retry of that boot still converts normally.
  *
  * THE SESSION LEDGER (review rev 3) is copied here too, once: every `artifact_session_taint` row is a
  * `session` entry, and every (bot, thread) pair of a round the columns call untrusted (or that
@@ -46,7 +48,7 @@
  * after this boot until the owner Approves it, which is what writes the proof.
  */
 import { readArtifactTrustEraState, artifactTrustEraPath, forgetArtifactTrustEraCache, filesDigest, sourceDigest } from "../../shared/artifact-trust.js";
-import { pruneArtifactTrustRecord, recordCleanEntries, recordSessionTaints, recordRoundTaints, ensureArtifactTrustRecord, readArtifactTrustRecord } from "../../shared/artifact-trust-record.js";
+import { pruneArtifactTrustRecord, recordCleanEntries, recordSessionTaints, recordRoundTaints, recordReportEntries, ensureArtifactTrustRecord, readArtifactTrustRecord } from "../../shared/artifact-trust-record.js";
 import { writeBotDefEraState } from "../../shared/bot-def-mac.js";
 
 /**
@@ -165,23 +167,170 @@ async function copyRoundTaint(db, log) {
 }
 
 /**
- * The SECOND half of a conversion: the session/round taint copies, the marker and the upkeep. Shared by
- * a fresh conversion and by a retry after a boot died between the "converting" write and "converted"
- * — which is exactly why it never records a version or a title: that half happens once (see
- * `runArtifactTrustEraBoot`). A throw here leaves the marker as it was, so the retry simply runs again.
- * @returns {Promise<{sessions: number, rounds: number}>}
+/**
+ * THE CAPS the conversion copy keeps (lane B, MED A). The rows it reads are bot-writable, so its growth
+ * is bounded: `artifacts` distinct artifacts in total, and per artifact `versions` anchored versions (the
+ * most ranges a merged range list can hold) and `reportIds` report ids. Past a cap nothing more is added
+ * — what the record already holds is NEVER removed — and the conversion still finishes.
+ *
+ * THE CAPS ARE PER CONVERSION RUN, not per home: a `converting` retry after a crash (a boot that died
+ * between the marker and "converted") copies again, so one artifact can gain up to the cap once more —
+ * at most 2x in practice, since the marker keeps a home from converting a third time. A bot cannot force
+ * that crash, and a retry is additive only (it never removes an anchor), so the bound is a bound on the
+ * record's growth, never a way past the refuse-on-damage rule.
  */
-async function finishConversion(db, log, { resumed }) {
+export const REPORT_ANCHOR_COPY_CAPS = Object.freeze({ artifacts: 2000, versions: 200, reportIds: 50 });
+
+/**
+ * ANCHOR EVERY ARTIFACT THE DB STILL CALLS A REPORT'S (lane A, backlog 128) — ONCE, TRUST ON FIRST USE.
+ *
+ * `report_versions` (the artifact × n → report map) and `reports.artifact_id` (the claim a go-live seal
+ * covers) are rows in bot-writable crow.db, so before this release nothing OUTSIDE crow.db said "this
+ * artifact is a report's". From the first boot after the deploy the host record does: one entry per such
+ * artifact, its report ids and its version ranges, MAC'd in `<CROW_HOME>/secrets/artifact-trust.json`.
+ *
+ * TRUST ON FIRST USE, STATED: whatever the rows say at this boot is recorded. A forgery made between the
+ * deploy and this boot cannot be told apart from the truth, exactly like the version/title conversion above
+ * — and the direction it can be wrong in is the REFUSING one (an artifact a bot bolted a mapping row onto
+ * is anchored as a report's and stays one). Missing tables are "nothing to anchor" — an artifacts only
+ * install has no reports half at all.
+ *
+ * THIS RUNS ONLY INSIDE `finishConversion` (lane B, MED A), so it happens ONCE: on the boot that converts
+ * this home and on the retry of one that died half way. It is NOT run on a later boot of a converted
+ * home — that would let a bot insert fake `report_versions` rows now and have the next boot anchor them,
+ * which is the trust-on-first-use window reopened on every restart.
+ *
+ * THE COPY IS CAPPED, because what it reads is bot-writable: at most `CAPS.artifacts` artifacts and, per
+ * artifact, `CAPS.versions` anchored versions (the most ranges a merged range list can hold) and
+ * `CAPS.reportIds` report ids. Past a cap the copy STOPS ADDING — it never removes what the record already
+ * holds — logs ONE operator line with the counts (no ids), and still finishes the conversion: anchoring is
+ * a fail-closed extra, never something a flooded table may use to stop a home converting.
+ *
+ * @returns {Promise<number>} how many anchors were written (0 for a no-op run)
+ */
+async function convertReportAnchors(db, log) {
+  const found = [];
+  const rowsOf = async (label, sql) => {
+    try {
+      const { rows } = await db.execute({ sql, args: [] });
+      return rows || [];
+    } catch (err) {
+      const why = String(err?.message || "");
+      if (!/no such (table|column)/i.test(why)) throw err;
+      log.warn?.(`[artifact-trust] the report anchor copy skipped ${label} (${why}).`);
+      return [];
+    }
+  };
+  // The mapping rows: the report ids and the exact versions a run wrote.
+  for (const row of await rowsOf("report_versions", "SELECT artifact_id, report_id, n FROM report_versions")) {
+    found.push({ artifactId: row.artifact_id, reportId: row.report_id, n: row.n });
+  }
+  // The claim: a report still naming the artifact as its own (`reports.artifact_id`, what a go-live seal
+  // covers), even when no version row survives.
+  for (const row of await rowsOf("reports", "SELECT id, artifact_id FROM reports WHERE artifact_id IS NOT NULL AND artifact_id <> ''")) {
+    found.push({ artifactId: row.artifact_id, reportId: row.id });
+  }
+  if (!found.length) return 0;
+  // The caps are applied HERE, before the record sees the rows, so one flooded table cannot fill a record
+  // whose over-cap state proves nothing at all.
+  const wanted = new Map();
+  let droppedArtifacts = 0;
+  let droppedVersions = 0;
+  let droppedReportIds = 0;
+  for (const row of found) {
+    const artifactId = row.artifactId == null ? "" : String(row.artifactId);
+    if (!artifactId) continue; // the record skips an unusable id too
+    let slot = wanted.get(artifactId);
+    if (!slot) {
+      if (wanted.size >= REPORT_ANCHOR_COPY_CAPS.artifacts) { droppedArtifacts += 1; continue; }
+      slot = { reportIds: new Set(), versions: new Map() };
+      wanted.set(artifactId, slot);
+    }
+    const reportId = row.reportId == null ? "" : String(row.reportId);
+    if (reportId && !slot.reportIds.has(reportId)) {
+      if (slot.reportIds.size >= REPORT_ANCHOR_COPY_CAPS.reportIds) droppedReportIds += 1;
+      else slot.reportIds.add(reportId);
+    }
+    if (row.n !== undefined && row.n !== null) {
+      const n = Number(row.n);
+      if (!Number.isSafeInteger(n) || n < 1) continue; // unusable version row
+      if (!slot.versions.has(n)) {
+        if (slot.versions.size >= REPORT_ANCHOR_COPY_CAPS.versions) droppedVersions += 1;
+        else slot.versions.set(n, reportId);
+      }
+    }
+  }
+  if (!wanted.size) return 0;
+  const anchors = [];
+  for (const [artifactId, slot] of wanted) {
+    for (const reportId of slot.reportIds) anchors.push({ artifactId, reportId });
+    const fallbackId = [...slot.reportIds][0];
+    for (const [n, reportId] of slot.versions) {
+      // An entry with a version needs a report id: the artifact-only entries above carry the whole list,
+      // so any usable id of this artifact will do.
+      const id = reportId || fallbackId;
+      if (id) anchors.push({ artifactId, reportId: id, n });
+    }
+  }
+  if (droppedArtifacts || droppedVersions || droppedReportIds) {
+    log.log?.(`[artifact-trust] the report anchor copy stopped at its caps (${REPORT_ANCHOR_COPY_CAPS.artifacts} artifact(s), ${REPORT_ANCHOR_COPY_CAPS.versions} version(s) and ${REPORT_ANCHOR_COPY_CAPS.reportIds} report id(s) each): ${droppedArtifacts} artifact row(s), ${droppedVersions} version(s) and ${droppedReportIds} report id(s) were not copied`);
+  }
+  // The ONLY writer allowed to CREATE the record (`allowCreate: true`): this step runs before the marker
+  // says "converted", and a home with nothing recorded yet must still end up with a readable ledger.
+  const res = recordReportEntries({ anchors }, { allowCreate: true });
+  if (res.error) {
+    log.error?.(`[artifact-trust] the report anchors could not be written (${res.error}); report artifacts read as report artifacts by their rows only until it can.`);
+    return 0;
+  }
+  if (res.written) log.log?.(`[artifact-trust] ${res.written} report artifact anchor(s) recorded (${res.skipped} unusable row(s))`);
+  return res.written;
+}
+
+/**
+ * The SECOND half of a conversion: the session/round taint copies, the REPORT ANCHORS, the marker and
+ * the upkeep. Shared by a fresh conversion and by a retry after a boot died between the "converting"
+ * write and "converted" — which is exactly why it never records a version or a title: that half
+ * happens once (see `runArtifactTrustEraBoot`). A throw here leaves the marker as it was, so the retry
+ * simply runs again.
+ *
+ * THE ANCHOR STEP IS THE ONE THING A CONVERSION MAY REPEAT. It is additive by construction
+ * (`recordReportEntries` extends an entry, never replaces it) and it touches ONLY `report` entries, so
+ * a retry can neither re-prove a version or a title a bot forged in between nor take an anchor back.
+ * It runs before the marker, so a converted home always holds what the boot could see — and it runs
+ * HERE and nowhere else (lane B, MED A): a later boot of a converted home copies nothing, so rows a bot
+ * inserts afterwards are never anchored.
+ *
+ * ONLY THE BOOT THAT TOOK THE CONVERSION COPIES ANCHORS (lane B, LOW 1): a boot that LOST the
+ * "converting" race (another writer had just marked the era converted) calls this with
+ * `anchors: false` — it finishes the marker and the upkeep, but the trust-on-first-use copy belongs to
+ * the boot that won, and this one must not re-read rows it did not vouch for. The same `anchors: false`
+ * applies to a boot that resumed an UNREADABLE marker (#369 R5): it cannot prove it is the first boot
+ * of this conversion either. Only a readable "converting" marker earns the additive anchor pass.
+ * @returns {Promise<{sessions: number, rounds: number, reports: number}>}
+ */
+async function finishConversion(db, log, { resumed, anchors = true }) {
   // The session ledger is copied BEFORE the marker: a bot that deletes its taint rows between this
   // boot and the next one gains nothing, because the ledger already holds them. Session entries and
   // round entries are SEPARATE kinds (rev 3b): only a round LOCKS a chat. Both copies skip pairs the
   // ledger already lists, so running them again after a crash adds nothing and loses nothing.
   const sessions = await copySessionTaint(db, log);
   const rounds = await copyRoundTaint(db, log);
+  // Lane A: the report ANCHORS, from the same bot-writable rows, recorded here ONCE (trust on first use).
+  // Never fatal: the marker must still reach "converted", so a failed anchor write costs the anchors,
+  // never the conversion (the report bridge fails a RUN whose anchor it cannot write, which is the place
+  // that can still be refused — lane B MED B).
+  let reports = 0;
+  if (anchors) {
+    try {
+      reports = await convertReportAnchors(db, log);
+    } catch (err) {
+      log.error?.(`[artifact-trust] the report anchors could not be listed (${err?.code || err?.message || err}).`);
+    }
+  }
   writeEra("converted", resumed ? "finished a conversion a previous boot had already begun" : "conversion complete");
   forgetArtifactTrustEraCache();
   await pruneRecord(db, log);
-  return { sessions, rounds };
+  return { sessions, rounds, reports };
 }
 
 /**
@@ -192,8 +341,10 @@ async function finishConversion(db, log, { resumed }) {
 export async function runArtifactTrustEraBoot({ db, log = console } = {}) {
   if (!db) throw new TypeError("runArtifactTrustEraBoot needs a crow.db client");
   const era = readArtifactTrustEraState().state;
-  // Already converted: no row is ever re-proven here (a later forgery must stay unproven); only the
-  // upkeep of entries no live row can match runs on every boot.
+  // Already converted: no row is ever re-proven here (a later forgery must stay unproven), and NOTHING is
+  // copied either (lane B, MED A: the report anchors are a trust-on-first-use step of the conversion, so
+  // fake `report_versions` rows inserted after it are never anchored). Only the upkeep of entries no live
+  // row can match runs on every boot.
   if (era === "converted") {
     // A converted home must hold a readable ledger. Nothing is repaired here — starting a ledger over
     // would forget taint the DB rows no longer carry — but the operator gets one loud line saying
@@ -211,14 +362,22 @@ export async function runArtifactTrustEraBoot({ db, log = console } = {}) {
   // UNREADABLE marker (cross-review L2) is the same answer for the same reason: the file exists, so
   // this home is past its pre-record era, and nothing about it can be re-proven. The copies are
   // taint-only and idempotent, and the marker writer moves an unreadable file to "converted".
+  //
+  // BUT A BOOT THAT CANNOT READ THE MARKER COPIES NO REPORT ANCHOR (lane B, #369 R5): a readable
+  // "converting" marker proves a previous boot took this conversion and died mid-way, so its anchor
+  // pass may be finished by the next boot (the pass is additive). An UNREADABLE marker proves nothing
+  // of the sort — this boot cannot show it is the first, and the file may be one a bot wrote or one a
+  // bot damaged after a boot began — so it vouches for no report artifact, exactly like the boot that
+  // LOST the "converting" race (see `finishConversion`). The taint-only copies still run: they can
+  // only add to the ledger.
   if (era === "converting" || era === "unreadable") {
     const resumedFromUnreadable = era === "unreadable";
     try {
-      const done = await finishConversion(db, log, { resumed: true });
+      const done = await finishConversion(db, log, { resumed: true, anchors: !resumedFromUnreadable });
       log.log?.(resumedFromUnreadable
         ? "[artifact-trust] the era marker could not be read: recorded NO version or title (they read tainted until the owner Approves them) and wrote \"converted\""
         : "[artifact-trust] finished the conversion a previous boot began; no version or title was recorded again");
-      return { state: "converted", resumed: true, sessions: done.sessions, rounds: done.rounds };
+      return { state: "converted", resumed: true, sessions: done.sessions, rounds: done.rounds, reports: done.reports };
     } catch (err) {
       const reason = String(err?.code || err?.message || err);
       log.error?.(`[artifact-trust] the interrupted conversion could not be finished (${reason}); clean versions read tainted.`);
@@ -263,8 +422,11 @@ export async function runArtifactTrustEraBoot({ db, log = console } = {}) {
     // refuses to move a marker that already says "converted" — and then this boot records NOTHING.
     if (writeEra("converting", `recording ${(versions || []).length} version(s) and ${(titles || []).length} title(s)`) === false) {
       log.error?.("[artifact-trust] the era marker already says \"converted\": this boot records no version and no title.");
-      const done = await finishConversion(db, log, { resumed: true });
-      return { state: "converted", resumed: true, sessions: done.sessions, rounds: done.rounds };
+      // Lane B (LOW 1): this boot did NOT take the conversion, so it copies NO report anchor either. The
+      // anchor pass is trust-on-first-use and belongs to the boot that won the race; re-reading the rows here
+      // would open that window on a boot with no claim to it.
+      const done = await finishConversion(db, log, { resumed: true, anchors: false });
+      return { state: "converted", resumed: true, sessions: done.sessions, rounds: done.rounds, reports: done.reports };
     }
     forgetArtifactTrustEraCache();
     converting = true;
@@ -288,7 +450,7 @@ export async function runArtifactTrustEraBoot({ db, log = console } = {}) {
     }
     const done = await finishConversion(db, log, { resumed: false });
     log.log?.(`[artifact-trust] converted: ${(versions || []).length} owner-made/approved version(s) and ${(titles || []).length} owner-created title(s) recorded as clean (${res.skipped} unusable row(s))`);
-    return { state: "converted", versions: (versions || []).length, titles: (titles || []).length, recorded: res.written, sessions: done.sessions, rounds: done.rounds };
+    return { state: "converted", versions: (versions || []).length, titles: (titles || []).length, recorded: res.written, sessions: done.sessions, rounds: done.rounds, reports: done.reports };
   } catch (err) {
     const reason = String(err?.code || err?.message || err);
     log.error?.(`[artifact-trust] the boot could not complete (${reason}); clean versions read tainted.`);

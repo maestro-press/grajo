@@ -58,6 +58,13 @@ import {
   RECIPE_UNREADABLE, REPORT_GONE, SEAL_UNREADABLE, runPrivateLayerRefusal, sealOfVersion,
 } from "./layer-privacy.js";
 import { installPrivateReleaseImpl } from "../../shared/private-release-seam.js";
+// Lane A (backlog 128): the host ANCHOR that says an artifact is a report's, whatever bot-writable crow.db
+// says. It answers `report` / `damaged` / `ordinary` / `unlisted` / `pre-era`; the two judgements below
+// refuse on DAMAGE and skip an artifact the anchor calls ordinary — and POST-ERA A RECORD FAULT IS DAMAGE
+// FOR EVERY ARTIFACT (publish, publication and the non-owner read all refuse), so `ordinary` only ever
+// means "the record is readable and nothing names this artifact". Owner reads never ask the anchor, and
+// a pre-era home keeps the old rule (hole 1's tainted direction, never a refusal on a lost file).
+import { ANCHOR_DAMAGED, ANCHOR_ORDINARY, reportArtifactAnchor } from "../../shared/report-anchor.js";
 import { notePrivateLayerAsk } from "./private-layer-notices.js";
 // The destination enum is shared with the artifacts bundle (which may not hold this module's key), so it
 // lives in a key-free module and is re-exported here for the callers that already import from this file.
@@ -1141,6 +1148,15 @@ async function reportArtifactMembership(db, artifactId) {
  *      table that is not there was DROPPED (`DROP TABLE` is the same bot's to run against bot-writable
  *      crow.db) and the artifact it held the evidence for is withheld, never called ordinary (#366).
  *
+ * THE HOST ANCHOR COMES FIRST (lane A, backlog 128). Every judgement above starts from rows a bot can
+ * delete, so `servers/shared/report-anchor.js` is asked before any of them: `damaged` is the hard refusal
+ * (an artifact the host record names a report's whose mapping rows — or ONE anchored version's row — are
+ * gone, or an artifact the DB still calls a report's in a home whose record cannot be read); `ordinary` is
+ * "nothing here to refuse" (the record is readable, holds no anchor for it and the DB shows no evidence);
+ * and `report` / `unlisted` / `pre-era` run the judgements below, unchanged. That is what closes #366's
+ * remaining gap: a bot dropping EVERY reports table AND the migration bookkeeping leaves an anchored
+ * artifact damaged, not ordinary.
+ *
  * A version whose VERIFIED record drew a private set that NO release can name is damaged too: a preview (it
  * never authorises anything) and a set with no readable receipt (nothing to pin). `artifactReleaseChoice`
  * would otherwise skip a preview run altogether (`artifactSealedRuns` only counts `refused`).
@@ -1154,6 +1170,11 @@ async function reportArtifactMembership(db, artifactId) {
 async function publishEvidenceDamaged(db, { artifactId } = {}) {
   const id = text(artifactId);
   if (!id) return true;
+  // THE HOST ANCHOR DECIDES FIRST (lane A): a listed artifact whose evidence is gone is DAMAGE, whatever
+  // the rows say; an artifact the anchor (and the DB) call ordinary has nothing here to refuse.
+  const anchor = await reportArtifactAnchor(db, id);
+  if (anchor.decision === ANCHOR_DAMAGED) return true;
+  if (anchor.decision === ANCHOR_ORDINARY) return false;
   let rows;
   try {
     ({ rows } = await db.execute({
@@ -1516,6 +1537,15 @@ export async function artifactVersionClear(db, { artifactId, n, destinations = [
   if (!id || !Number.isSafeInteger(version) || version < 1) return false;
   const asked = (Array.isArray(destinations) ? destinations : []).filter(isReleaseDestination);
   if (!asked.length) return true; // nothing was asked about this version: nothing to withhold for
+  // THE HOST ANCHOR DECIDES FIRST (lane A): damage withholds the version. POST-ERA a RECORD FAULT is
+  // DAMAGED for EVERY artifact (a lost, unreadable, over-cap or bad-MAC record: publish, this publication
+  // and the non-owner read all refuse), so a lost record file DOES take an ordinary page down here; the
+  // OWNER's own read never asks the anchor (`layer-privacy.js` asks it for a non-owner only) and is
+  // unchanged, and a pre-era home keeps the old rule (the record cannot be asked at all: `pre-era`).
+  // `ordinary` is a readable record that names nothing: an ordinary page, clear.
+  const anchor = await reportArtifactAnchor(db, id);
+  if (anchor.decision === ANCHOR_DAMAGED) return false;
+  if (anchor.decision === ANCHOR_ORDINARY) return true;
   let rows = [];
   try {
     ({ rows } = await db.execute({
